@@ -762,34 +762,46 @@ impl Render for EditorView {
             if !visible_blocks.get(idx).copied().unwrap_or(true) {
                 continue;
             }
-            let elem = block.render_with_id(
-                ElementId::Name(format!("para-{idx}").into()),
-                FlowPosition::at(&refs, idx, true),
-                &render_ctx,
-                window,
-                cx,
-            );
-
             let heading_level = match parsed.blocks.get(idx).map(|b| &b.kind) {
                 Some(BlockKind::Heading { level, .. }) => Some(*level),
                 _ => None,
             };
 
+            // Pass `.first(true)` on headings so `editor_host` does NOT inject asymmetric top spacing
+            // inside the heading element; we apply heading top margin on the outer `row` instead,
+            // guaranteeing the fold button always centers on the exact visual midline of H1..H6.
+            let flow = if heading_level.is_some() {
+                FlowPosition::at(&refs, idx, true).first(true)
+            } else {
+                FlowPosition::at(&refs, idx, true)
+            };
+            let elem = block.render_with_id(
+                ElementId::Name(format!("para-{idx}").into()),
+                flow,
+                &render_ctx,
+                window,
+                cx,
+            );
+
             if let Some(level) = heading_level {
                 let is_folded = self.folded_headings.contains(&idx);
                 let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
                 let group_name: gpui_kit::SharedString = format!("heading-row-{idx}").into();
-                // Compensate for Heading's top spacing so the 22px fold button aligns with the visual midline of the heading text.
-                let btn_top_nudge = match level {
-                    1 => px(8.0),
-                    2 => px(6.0),
-                    3 => px(4.0),
-                    _ => px(2.0),
+                let row_mt = if idx == 0 {
+                    px(0.0)
+                } else {
+                    match level {
+                        1 => px(14.0),
+                        2 => px(10.0),
+                        3 => px(6.0),
+                        _ => px(4.0),
+                    }
                 };
 
                 // Pull row left by 28px so the gutter button sits INSIDE the group's hover hitbox!
                 let mut row = div()
                     .group(group_name.clone())
+                    .mt(row_mt)
                     .ml(px(-28.0))
                     .w_full()
                     .flex()
@@ -801,7 +813,6 @@ impl Render for EditorView {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .pt(btn_top_nudge)
                             .child(
                                 div()
                                     .id(ElementId::Name(format!("fold-btn-{idx}").into()))
@@ -848,7 +859,6 @@ impl Render for EditorView {
                         div()
                             .id(ElementId::Name(format!("fold-pill-{idx}").into()))
                             .ml(px(8.0))
-                            .mt(btn_top_nudge)
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(10.0))
