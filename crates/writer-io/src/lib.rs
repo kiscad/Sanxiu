@@ -1,5 +1,10 @@
-//! M03 format I/O: ExportPlan resolution (glued chains, material filtering, TOC),
-//! Plain Text / Markdown / HTML export (E01/E02 subset), and plain-text/Markdown import (I02).
+//! M03-M06 format I/O: ExportPlan resolution (glued chains, material filtering, TOC),
+//! Plain Text / Markdown / HTML / RTF export (E01/E02), TextBundle & Native Exchange (I03/I06),
+//! and External Folders (I07).
+
+pub mod exchange;
+pub mod external_folder;
+pub mod html_rtf;
 
 use writer_core::{
     BlockKind, ExportExclusion, ExportPlan, GroupId, InlineSpanKind, ObjectKind, SheetId,
