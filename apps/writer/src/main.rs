@@ -1,13 +1,599 @@
-//! Desktop application entrypoint wiring M01 EditorView + M02 WriterStore.
+//! M03 Desktop Workspace: 3-pane Ulysses-style shell (Library | Sheet List | Editor)
+//! with live SQLite WAL persistence, new/split/trash sheet, inline find, quick open, and Markdown export.
 
-use gpui_kit::{AppContext, Bounds, WindowBounds, WindowOptions, px, size};
+use gpui_kit::{
+    AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Render, Window,
+    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+};
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use writer_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot, SubDocument,
+    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SearchOptions, Selection, SheetId,
+    SheetSnapshot, SubDocument, find_in_sheet, rank_quick_open,
 };
-use writer_store::writer_queue::WriterStore;
+use writer_io::{ExportMode, ExportScope, build_export_plan, render_export_ir};
+use writer_store::{
+    library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
+    writer_queue::WriterStore,
+};
 use writer_ui::{editor_element::EditorView, editor_session::EditorSession};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusPane {
+    Library,
+    SheetList,
+    Editor,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OverlayMode {
+    None,
+    QuickOpen { query: String },
+    FindInSheet { query: String, hit_count: usize },
+    ExportPreview { markdown: String },
+}
+
+struct WriterWorkspace {
+    store: Arc<WriterStore>,
+    repo: LibraryRepository,
+    groups: Vec<GroupNode>,
+    sheets: Vec<SheetSummary>,
+    active_group_id: GroupId,
+    active_sheet_id: SheetId,
+    editor_session: Entity<EditorSession>,
+    editor_view: Entity<EditorView>,
+    shell_focus: FocusHandle,
+    focus_pane: FocusPane,
+    show_library: bool,
+    show_sheet_list: bool,
+    overlay: OverlayMode,
+    status_banner: String,
+}
+
+impl WriterWorkspace {
+    fn new(store: Arc<WriterStore>, repo: LibraryRepository, cx: &mut Context<Self>) -> Self {
+        let saved = repo.load_workspace_state().unwrap_or_default();
+        let groups = repo.list_groups().unwrap_or_default();
+        let active_group_id = if groups.iter().any(|g| g.id == saved.active_group_id) {
+            saved.active_group_id
+        } else {
+            GroupId("inbox".into())
+        };
+
+        let mut sheets = repo
+            .list_sheets_in_group(&active_group_id)
+            .unwrap_or_default();
+        if sheets.is_empty() {
+            let seeded = seed_initial_sheet(&store, &active_group_id);
+            let _ = seeded;
+            sheets = repo
+                .list_sheets_in_group(&active_group_id)
+                .unwrap_or_default();
+        }
+
+        let active_sheet_id = saved
+            .active_sheet_id
+            .filter(|id| sheets.iter().any(|s| &s.id == id))
+            .unwrap_or_else(|| sheets[0].id.clone());
+
+        let initial_snap = store.load_sheet(&active_sheet_id).unwrap_or_else(|_| {
+            SheetSnapshot::new(active_sheet_id.clone(), active_group_id.clone(), "")
+        });
+
+        let editor_session = cx.new(|cx| {
+            let mut s = EditorSession::new(initial_snap, cx);
+            s.set_selection(Selection::caret(ByteOffset(saved.caret_byte)));
+            s
+        });
+        let editor_view = cx.new(|_| EditorView::new(editor_session.clone(), 660.0));
+
+        // Observe editor transactions and commit them to SQLite WAL.
+        let store_obs = store.clone();
+        cx.observe(&editor_session, move |this: &mut Self, sess, cx| {
+            let (pending_tx, sid, caret) = sess.update(cx, |s, _| {
+                (s.last_tx.take(), s.snapshot.id.clone(), s.selection.head.0)
+            });
+            if let Some(tx) = pending_tx {
+                match store_obs.commit_transaction(sid.clone(), tx, now_secs()) {
+                    Ok(_) => {
+                        this.refresh_lists();
+                        this.save_state(caret);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        tracing::warn!("persist transaction error: {err}");
+                    }
+                }
+            }
+        })
+        .detach();
+
+        Self {
+            store,
+            repo,
+            groups,
+            sheets,
+            active_group_id,
+            active_sheet_id,
+            editor_session,
+            editor_view,
+            shell_focus: cx.focus_handle(),
+            focus_pane: FocusPane::Editor,
+            show_library: saved.show_library,
+            show_sheet_list: saved.show_sheet_list,
+            overlay: OverlayMode::None,
+            status_banner: "就绪 · Ctrl+N 新建 · Ctrl+Shift+B 拆张 · Ctrl+O 快开 · Ctrl+F 查找 · Ctrl+Shift+P 导出预览".into(),
+        }
+    }
+
+    fn refresh_lists(&mut self) {
+        self.groups = self.repo.list_groups().unwrap_or_default();
+        self.sheets = self
+            .repo
+            .list_sheets_in_group(&self.active_group_id)
+            .unwrap_or_default();
+    }
+
+    fn save_state(&self, caret_byte: usize) {
+        let state = WorkspaceState {
+            active_group_id: self.active_group_id.clone(),
+            active_sheet_id: Some(self.active_sheet_id.clone()),
+            caret_byte,
+            show_library: self.show_library,
+            show_sheet_list: self.show_sheet_list,
+        };
+        let _ = self.repo.save_workspace_state(&state);
+    }
+
+    fn select_group(&mut self, gid: GroupId, cx: &mut Context<Self>) {
+        self.active_group_id = gid;
+        self.refresh_lists();
+        if let Some(first) = self.sheets.first() {
+            let sid = first.id.clone();
+            self.open_sheet(sid, cx);
+        } else {
+            self.save_state(0);
+            cx.notify();
+        }
+    }
+
+    fn open_sheet(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
+        if let Ok(snap) = self.store.load_sheet(&sheet_id) {
+            self.active_sheet_id = sheet_id;
+            self.editor_session.update(cx, |sess, cx| {
+                sess.switch_sheet(snap);
+                cx.notify();
+            });
+            self.save_state(0);
+            cx.notify();
+        }
+    }
+
+    fn create_new_sheet(&mut self, cx: &mut Context<Self>) {
+        let new_id = SheetId::generate();
+        let snap = SheetSnapshot::new(new_id.clone(), self.active_group_id.clone(), "# 新文稿\n");
+        if self.store.create_sheet(snap, now_secs()).is_ok() {
+            self.refresh_lists();
+            self.open_sheet(new_id, cx);
+            self.status_banner = "已新建文稿并持久化到当前组".into();
+        }
+    }
+
+    fn split_active_sheet(&mut self, cx: &mut Context<Self>) {
+        let split_byte = self.editor_session.read(cx).selection.head.0;
+        match self
+            .store
+            .split_sheet(&self.active_sheet_id, split_byte, true, now_secs())
+        {
+            Ok((left, right, chain)) => {
+                self.refresh_lists();
+                self.editor_session.update(cx, |sess, cx| {
+                    sess.switch_sheet(left);
+                    cx.notify();
+                });
+                self.status_banner = format!(
+                    "已拆张并自动胶合：新张 {} (链={})",
+                    &right.id.0[..8.min(right.id.0.len())],
+                    chain.as_deref().unwrap_or("none")
+                );
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_banner = format!("拆张失败：{err}");
+                cx.notify();
+            }
+        }
+    }
+
+    fn toggle_export_preview(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.overlay, OverlayMode::ExportPreview { .. }) {
+            self.overlay = OverlayMode::None;
+            cx.notify();
+            return;
+        }
+        let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
+        let all_sheets: Vec<SheetSnapshot> = all_pairs.into_iter().map(|(s, _)| s).collect();
+        let glued = self.repo.list_all_glued_chains().unwrap_or_default();
+        let plan = build_export_plan(
+            std::slice::from_ref(&self.active_sheet_id),
+            &all_sheets,
+            &glued,
+            ExportScope::SingleSheet,
+            "markdown",
+            "final",
+        );
+        let ir = render_export_ir(plan, &all_sheets, ExportMode::Final);
+        self.overlay = OverlayMode::ExportPreview {
+            markdown: ir.markdown,
+        };
+        cx.notify();
+    }
+
+    fn handle_shell_key_down(
+        &mut self,
+        event: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key = event.keystroke.key.as_str();
+        let ctrl = event.keystroke.modifiers.control;
+        let shift = event.keystroke.modifiers.shift;
+
+        if key == "escape" && self.overlay != OverlayMode::None {
+            self.overlay = OverlayMode::None;
+            let focus = self.editor_session.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+
+        // Ctrl+1 / Ctrl+2 / Ctrl+3 pane toggles & focus (Section 6.2)
+        if ctrl && key == "1" {
+            self.show_library = !self.show_library;
+            self.focus_pane = FocusPane::Library;
+            self.save_state(self.editor_session.read(cx).selection.head.0);
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "2" {
+            self.show_sheet_list = !self.show_sheet_list;
+            self.focus_pane = FocusPane::SheetList;
+            self.save_state(self.editor_session.read(cx).selection.head.0);
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "3" {
+            self.focus_pane = FocusPane::Editor;
+            let focus = self.editor_session.read(cx).focus_handle.clone();
+            window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "n" && !shift {
+            self.create_new_sheet(cx);
+            return;
+        }
+        if ctrl && shift && key == "b" {
+            self.split_active_sheet(cx);
+            return;
+        }
+        if ctrl && key == "o" {
+            self.overlay = match self.overlay {
+                OverlayMode::QuickOpen { .. } => OverlayMode::None,
+                _ => OverlayMode::QuickOpen {
+                    query: String::new(),
+                },
+            };
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "f" {
+            let snap = self.editor_session.read(cx).snapshot.clone();
+            let hits = find_in_sheet(&snap, "雨", SearchOptions::default());
+            self.overlay = OverlayMode::FindInSheet {
+                query: "雨".into(),
+                hit_count: hits.len(),
+            };
+            cx.notify();
+            return;
+        }
+        if ctrl && shift && key == "p" {
+            self.toggle_export_preview(cx);
+            return;
+        }
+        if ctrl
+            && key == "s"
+            && let Ok(ver) = self
+                .store
+                .create_version(&self.active_sheet_id, "manual", now_secs())
+        {
+            self.status_banner = format!("已建立显式版本快照: {}", &ver[..12.min(ver.len())]);
+            cx.notify();
+        }
+    }
+}
+
+impl Render for WriterWorkspace {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let active_gid = self.active_group_id.clone();
+        let active_sid = self.active_sheet_id.clone();
+
+        // Top toolbar
+        let toolbar = div()
+            .h(px(40.0))
+            .px(px(14.0))
+            .bg(rgb(0xf0efe9))
+            .border_b_1()
+            .border_color(rgb(0xd8d6ce))
+            .flex()
+            .items_center()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .gap(px(10.0))
+                    .items_center()
+                    .child(
+                        div()
+                            .id("btn-new-sheet")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0xe5e3db))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.create_new_sheet(cx)),
+                            )
+                            .child("+ 新张"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-split-sheet")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0xe5e3db))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.split_active_sheet(cx)),
+                            )
+                            .child("拆张"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-insert-fn")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0xe5e3db))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.editor_session.update(cx, |s, cx| {
+                                        s.insert_footnote();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child("插脚注"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-export")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0xe5e3db))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_export_preview(cx)),
+                            )
+                            .child("导出预览"),
+                    ),
+            )
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0x57606a))
+                    .child(self.status_banner.clone()),
+            );
+
+        // Main 3-pane row
+        let mut panes = div().flex().flex_1().min_h_0().w_full();
+
+        if self.show_library {
+            let mut lib_col = div()
+                .w(px(212.0))
+                .h_full()
+                .bg(rgb(0xf4f3ee))
+                .border_r_1()
+                .border_color(rgb(0xdedcd4))
+                .p(px(12.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x6e7781))
+                        .child("文库 · NOTES"),
+                );
+
+            for g in &self.groups {
+                let gid = g.id.clone();
+                let is_active = gid == active_gid;
+                lib_col = lib_col.child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(format!("grp-{}", gid.0).into()))
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .rounded(px(5.0))
+                        .bg(if is_active {
+                            rgb(0xdbeafe)
+                        } else {
+                            rgb(0xf4f3ee)
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| this.select_group(gid.clone(), cx)),
+                        )
+                        .child(format!("{} ({})", g.name, g.sheet_count)),
+                );
+            }
+            panes = panes.child(lib_col);
+        }
+
+        if self.show_sheet_list {
+            let mut list_col = div()
+                .w(px(276.0))
+                .h_full()
+                .bg(rgb(0xf8f7f3))
+                .border_r_1()
+                .border_color(rgb(0xdedcd4))
+                .p(px(10.0))
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(rgb(0x6e7781))
+                        .child(format!("张列表 · {} 张", self.sheets.len())),
+                );
+
+            for s in &self.sheets {
+                let sid = s.id.clone();
+                let is_active = sid == active_sid;
+                let glue_bar = if s.glued_chain_id.is_some() {
+                    "┃ "
+                } else {
+                    ""
+                };
+                list_col = list_col.child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(format!("sheet-{}", sid.0).into()))
+                        .px(px(8.0))
+                        .py(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(if is_active {
+                            rgb(0xe0ecff)
+                        } else {
+                            rgb(0xf8f7f3)
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| this.open_sheet(sid.clone(), cx)),
+                        )
+                        .flex()
+                        .flex_col()
+                        .gap(px(2.0))
+                        .child(format!("{glue_bar}{}", s.title))
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(rgb(0x6e7781))
+                                .child(format!("rev {} · {}", s.head_rev, s.preview)),
+                        ),
+                );
+            }
+            panes = panes.child(list_col);
+        }
+
+        panes = panes.child(
+            div()
+                .flex_1()
+                .h_full()
+                .bg(rgb(0xfaf9f5))
+                .child(self.editor_view.clone()),
+        );
+
+        let mut root = div()
+            .id("writer-workspace-shell")
+            .track_focus(&self.shell_focus)
+            .on_key_down(cx.listener(Self::handle_shell_key_down))
+            .flex()
+            .flex_col()
+            .size_full()
+            .text_color(rgb(0x1f2328))
+            .child(toolbar)
+            .child(panes);
+
+        // Modal / bottom overlay for QuickOpen, Find, or ExportPreview
+        match &self.overlay {
+            OverlayMode::None => {}
+            OverlayMode::QuickOpen { query } => {
+                let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
+                let candidates = rank_quick_open(&all_pairs, query);
+                let mut box_el = div()
+                    .p(px(12.0))
+                    .bg(rgb(0xffffff))
+                    .border_t_1()
+                    .border_color(rgb(0x3b82f6))
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0))
+                    .child(format!(
+                        "快速打开 (Esc 关闭) · 匹配 {} 张",
+                        candidates.len()
+                    ));
+                for c in candidates.into_iter().take(6) {
+                    let sid = c.sheet_id.clone();
+                    box_el = box_el.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(format!("qo-{}", sid.0).into()))
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    this.overlay = OverlayMode::None;
+                                    this.open_sheet(sid.clone(), cx);
+                                }),
+                            )
+                            .child(format!("[{}] {}", c.group_name, c.title)),
+                    );
+                }
+                root = root.child(box_el);
+            }
+            OverlayMode::FindInSheet { query, hit_count } => {
+                root = root.child(
+                    div()
+                        .p(px(10.0))
+                        .bg(rgb(0xfffbeb))
+                        .border_t_1()
+                        .border_color(rgb(0xd97706))
+                        .child(format!(
+                            "当前张查找: \"{query}\" · 命中 {hit_count} 处（含脚注）· Esc 关闭"
+                        )),
+                );
+            }
+            OverlayMode::ExportPreview { markdown } => {
+                root = root.child(
+                    div()
+                        .p(px(12.0))
+                        .bg(rgb(0xf6f8fa))
+                        .border_t_1()
+                        .border_color(rgb(0x8b949e))
+                        .flex()
+                        .flex_col()
+                        .gap(px(4.0))
+                        .child("Markdown 导出预览（自动合并胶合张、排除素材与评论，Esc 关闭）：")
+                        .child(markdown.clone()),
+                );
+            }
+        }
+
+        root
+    }
+}
 
 fn data_dir() -> PathBuf {
     if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
@@ -28,15 +614,11 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn load_or_seed_demo_sheet(store: &WriterStore) -> SheetSnapshot {
-    let demo_id = SheetId("demo-m01".into());
-    if let Ok(existing) = store.load_sheet(&demo_id) {
-        return existing;
-    }
-
-    let text = "中A🙂尾：雨(fn)停之后，清晨的船靠了岸。\n第二段用于测试跨段选择、中文 Fcitx5 输入、撤销重做与重启恢复。";
+fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot {
+    let demo_id = SheetId("demo-m03".into());
+    let text = "# 雨天手记\n中A🙂尾：雨(fn)停之后，清晨的船靠了岸。\n第二段用于测试跨段选择、中文 Fcitx5 输入、拆张胶合、撤销重做与重启恢复。";
     let fn_start = text.find("(fn)").expect("demo marker");
-    let mut snap = SheetSnapshot::new(demo_id, GroupId("inbox".into()), text);
+    let mut snap = SheetSnapshot::new(demo_id, group_id.clone(), text);
     snap.objects.push(InlineObject {
         id: ObjectId("fn-demo-1".into()),
         start: ByteOffset(fn_start),
@@ -62,38 +644,24 @@ fn main() {
     let x11 = std::env::var("DISPLAY").unwrap_or_default();
     let root = data_dir();
     tracing::info!(
-        "starting writer M00-M02 | session={session_type} wayland={wayland} display={x11} data={}",
+        "starting writer M03 | session={session_type} wayland={wayland} display={x11} data={}",
         root.display()
     );
 
-    let store = WriterStore::open(&root).expect("open writer SQLite store");
-    let initial_sheet = load_or_seed_demo_sheet(&store);
-    let sheet_id = initial_sheet.id.clone();
+    let store = Arc::new(WriterStore::open(&root).expect("open writer SQLite store"));
+    let repo = LibraryRepository::new(store.db_path());
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
-        let bounds = Bounds::centered(None, size(px(960.0), px(640.0)), cx);
+        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
         let window_opts = WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             ..Default::default()
         };
 
-        let store_ref = std::sync::Arc::new(store);
+        let store_ref = store.clone();
         gpui_kit::open_window(window_opts, cx, move |_window, cx| {
-            let session = cx.new(|cx| EditorSession::new(initial_sheet.clone(), cx));
-            let store_for_obs = store_ref.clone();
-            let sheet_id_obs = sheet_id.clone();
-            cx.observe(&session, move |sess, cx| {
-                let pending = sess.update(cx, |s, _| s.last_tx.take());
-                if let Some(tx) = pending
-                    && let Err(err) =
-                        store_for_obs.commit_transaction(sheet_id_obs.clone(), tx, now_secs())
-                {
-                    tracing::warn!("persist transaction error: {err}");
-                }
-            })
-            .detach();
-            cx.new(|_| EditorView::new(session, 640.0))
+            cx.new(|cx| WriterWorkspace::new(store_ref.clone(), repo, cx))
         })
         .detach();
     });

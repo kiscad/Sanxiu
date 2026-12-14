@@ -29,5 +29,6 @@ uuid = { version = "1.11", features = ["v4", "serde"] }
 tempfile = "3.14"
 
 writer-core = { path = "crates/writer-core" }
+writer-io = { path = "crates/writer-io" }
 writer-store = { path = "crates/writer-store" }
 writer-ui = { path = "crates/writer-ui" }

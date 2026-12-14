@@ -1,15 +1,15 @@
 use crate::editor_session::EditorSession;
 use gpui_kit::{
     AnyElement, App, Bounds, Context, Element, ElementId, ElementInputHandler, Entity,
-    GlobalElementId, InspectorElementId, IntoElement, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, Pixels, Render, Window,
+    GlobalElementId, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    Pixels, Render, Window,
     base::text::editor_host::{
         BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext,
         collect_leaf_geometry,
     },
-    div,
+    div, fill,
     prelude::*,
-    px, rgb,
+    px, rgb, rgba, size,
 };
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -93,7 +93,53 @@ impl Element for EditorElement {
             ElementInputHandler::new(bounds, self.session.clone()),
             cx,
         );
+
+        // Paint selection highlight & caret overlay using collected LeafGeometry.
+        let (proj, sel, has_ime) = {
+            let sess = self.session.read(cx);
+            (sess.projection(), sess.selection, sess.ime_state.is_some())
+        };
+        let leaves = self.captured_leaves.borrow();
+
+        if !sel.is_collapsed() {
+            let ordered = sel.ordered_range();
+            let (s_blk, s_idx) = proj.source_to_display(ordered.start);
+            let (e_blk, e_idx) = proj.source_to_display(ordered.end);
+            for blk_idx in s_blk..=e_blk {
+                if let Some(block) = proj.blocks.get(blk_idx)
+                    && let Some(geom) = leaves.get(&block.leaf_key)
+                {
+                    let from = if blk_idx == s_blk { s_idx } else { 0 };
+                    let to = if blk_idx == e_blk {
+                        e_idx
+                    } else {
+                        block.display_text.len()
+                    };
+                    let p0 = geom.position_for_index(from.min(geom.len()));
+                    let p1 = geom.position_for_index(to.min(geom.len()));
+                    let w = (p1.x - p0.x).max(px(6.0));
+                    let rect = Bounds::new(p0, size(w, px(22.0)));
+                    window.paint_quad(fill(rect, rgba(0x3b82f644)));
+                }
+            }
+        }
+
         inner.paint(window, cx);
+
+        // Paint visible caret bar at selection head.
+        let (head_blk, head_idx) = proj.source_to_display(sel.head);
+        if let Some(block) = proj.blocks.get(head_blk)
+            && let Some(geom) = leaves.get(&block.leaf_key)
+        {
+            let pt = geom.position_for_index(head_idx.min(geom.len()));
+            let caret_color = if has_ime {
+                rgb(0xd97706)
+            } else {
+                rgb(0x2563eb)
+            };
+            let caret_rect = Bounds::new(pt, size(px(2.0), px(22.0)));
+            window.paint_quad(fill(caret_rect, caret_color));
+        }
     }
 }
 
@@ -147,6 +193,17 @@ impl EditorView {
                 return;
             }
 
+            if ctrl && key == "b" {
+                sess.toggle_inline_wrapper("**", "**", "toggle bold");
+                cx.notify();
+                return;
+            }
+            if ctrl && key == "i" {
+                sess.toggle_inline_wrapper("_", "_", "toggle emphasis");
+                cx.notify();
+                return;
+            }
+
             match key {
                 "left" => {
                     sess.move_left(shift);
@@ -154,6 +211,18 @@ impl EditorView {
                 }
                 "right" => {
                     sess.move_right(shift);
+                    cx.notify();
+                }
+                "up" => {
+                    sess.move_vertical(-1, shift);
+                    cx.notify();
+                }
+                "down" => {
+                    sess.move_vertical(1, shift);
+                    cx.notify();
+                }
+                "enter" => {
+                    sess.insert_newline();
                     cx.notify();
                 }
                 "backspace" => {

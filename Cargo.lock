@@ -8794,6 +8794,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "writer-core",
+ "writer-io",
  "writer-store",
  "writer-ui",
 ]

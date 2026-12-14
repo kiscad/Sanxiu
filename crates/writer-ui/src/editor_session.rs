@@ -184,6 +184,101 @@ impl EditorSession {
         self.commit_transaction(tx)
     }
 
+    /// Insert a literal newline (`\n`) at the current selection (Enter key).
+    pub fn insert_newline(&mut self) -> bool {
+        if self.ime_state.is_some() {
+            return false;
+        }
+        let r = self.selection.ordered_range();
+        let after = ByteOffset(r.start.0 + 1);
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::replace(r.start, r.end, "\n"),
+            self.selection,
+            Selection::caret(after),
+            false,
+            "insert newline",
+        );
+        self.commit_transaction(tx)
+    }
+
+    /// Wrap/toggle the current selection with Markdown XL delimiters (e.g. `**` or `_`).
+    pub fn toggle_inline_wrapper(&mut self, prefix: &str, suffix: &str, label: &str) -> bool {
+        if self.ime_state.is_some() {
+            return false;
+        }
+        let r = self.selection.ordered_range();
+        let src = self.snapshot.text_string();
+        let selected = &src[r.start.0..r.end.0];
+        let wrapped = writer_core::wrap_selection_text(selected, prefix, suffix);
+        let new_end = ByteOffset(r.start.0 + wrapped.len());
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::replace(r.start, r.end, wrapped),
+            self.selection,
+            Selection::range(r.start, new_end),
+            false,
+            label,
+        );
+        self.commit_transaction(tx)
+    }
+
+    /// Insert a new footnote `(fn)` at caret and immediately open its popover.
+    pub fn insert_footnote(&mut self) -> bool {
+        if self.ime_state.is_some() {
+            return false;
+        }
+        let r = self.selection.ordered_range();
+        let fn_start = r.start;
+        let fn_end = ByteOffset(fn_start.0 + 4);
+        let obj_id = ObjectId::generate();
+        let obj = writer_core::InlineObject {
+            id: obj_id.clone(),
+            start: fn_start,
+            end: fn_end,
+            kind: ObjectKind::Footnote {
+                body: SubDocument::new(""),
+            },
+        };
+        let tx = EditTransaction {
+            id: writer_core::TransactionId::generate(),
+            base_rev: self.snapshot.rev,
+            edits: vec![TextEdit::replace(r.start, r.end, "(fn)")],
+            object_ops: vec![ObjectOp::Insert(obj)],
+            selection_before: self.selection,
+            selection_after: Selection::caret(fn_end),
+            mergeable: false,
+            label: "insert footnote".to_string(),
+        };
+        if self.commit_transaction(tx) {
+            self.open_footnote(&obj_id);
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Move caret up/down by one paragraph (preserving approximate byte column).
+    pub fn move_vertical(&mut self, delta: isize, extend_selection: bool) {
+        let proj = self.projection();
+        let (cur_block, cur_disp) = proj.source_to_display(self.selection.head);
+        let next_block = if delta < 0 {
+            cur_block.saturating_sub(delta.unsigned_abs())
+        } else {
+            (cur_block + delta as usize).min(proj.blocks.len().saturating_sub(1))
+        };
+        if next_block == cur_block {
+            return;
+        }
+        let target_disp = cur_disp.min(proj.blocks[next_block].display_text.len());
+        let target_src = proj.display_to_source(next_block, target_disp);
+        if extend_selection {
+            self.selection.head = target_src;
+        } else {
+            self.selection = Selection::caret(target_src);
+        }
+    }
+
     /// Open a footnote popover for `object_id` while saving the return selection.
     pub fn open_footnote(&mut self, object_id: &ObjectId) -> bool {
         if self.ime_state.is_some() {

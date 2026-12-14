@@ -9,5 +9,6 @@ gpui-kit.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 writer-core.workspace = true
+writer-io.workspace = true
 writer-store.workspace = true
 writer-ui.workspace = true
