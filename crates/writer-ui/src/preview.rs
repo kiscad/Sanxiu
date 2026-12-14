@@ -5,7 +5,40 @@
 //! a clean preview card; clicking the preview places the caret inside that block to immediately
 //! switch back to raw Markdown XL editing.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+
+/// Supported image file extensions for drag-and-drop insertion.
+pub fn is_image_path(path: &Path) -> bool {
+    let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+        return false;
+    };
+    matches!(
+        ext.to_ascii_lowercase().as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "svg"
+            | "avif"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "qoi"
+    )
+}
+
+/// Format a local image path as a standalone Markdown image line `![alt](path)`.
+pub fn format_markdown_image_for_path(path: &Path) -> String {
+    let alt = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("image")
+        .trim();
+    let alt = if alt.is_empty() { "image" } else { alt };
+    format!("![{alt}]({})", path.display())
+}
 
 /// Parsed Markdown image syntax `![alt](src)`.
 #[derive(Debug, Clone, PartialEq, Eq)]

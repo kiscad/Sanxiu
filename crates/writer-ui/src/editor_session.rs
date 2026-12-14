@@ -471,6 +471,110 @@ impl EditorSession {
         src[r].to_string()
     }
 
+    /// Insert one or more dragged image paths at a specific block index (`block_index == blocks.len()`
+    /// appends at the end of the document; otherwise inserts right before that block's line, or
+    /// replaces an empty target line cleanly). Moves caret after the inserted image line(s) so they
+    /// render immediately in Preview mode.
+    pub fn insert_images_at_block(
+        &mut self,
+        block_index: usize,
+        paths: &[std::path::PathBuf],
+    ) -> bool {
+        if self.ime_state.is_some() {
+            self.cancel_ime_composition();
+        }
+        let md_lines: Vec<String> = paths
+            .iter()
+            .filter(|p| crate::preview::is_image_path(p))
+            .map(|p| crate::preview::format_markdown_image_for_path(p))
+            .collect();
+        if md_lines.is_empty() {
+            return false;
+        }
+        let payload = md_lines.join("\n");
+        let proj = self.projection();
+        let src = self.snapshot.text_string();
+
+        let (edit, caret_after) = if block_index >= proj.blocks.len() {
+            // Insert at the end of the document on a new line
+            let end = src.len();
+            if src.is_empty() {
+                let text = format!("{payload}\n");
+                let after = text.len();
+                (TextEdit::insert(ByteOffset(end), text), ByteOffset(after))
+            } else if src.ends_with('\n') {
+                let text = format!("{payload}\n");
+                let after = end + text.len();
+                (TextEdit::insert(ByteOffset(end), text), ByteOffset(after))
+            } else {
+                let text = format!("\n{payload}\n");
+                let after = end + text.len();
+                (TextEdit::insert(ByteOffset(end), text), ByteOffset(after))
+            }
+        } else {
+            let blk = &proj.blocks[block_index];
+            let line_start = blk.source_range.start;
+            let line_end = blk.source_range.end;
+            let is_empty_line = src[line_start..line_end].trim().is_empty();
+            if is_empty_line {
+                // Replace the empty line and place caret on a trailing line so preview activates
+                let has_next_line = line_end < src.len();
+                if has_next_line {
+                    let after = line_start + payload.len() + 1;
+                    (
+                        TextEdit::replace(ByteOffset(line_start), ByteOffset(line_end), payload),
+                        ByteOffset(after),
+                    )
+                } else {
+                    let text = format!("{payload}\n");
+                    let after = line_start + text.len();
+                    (
+                        TextEdit::replace(ByteOffset(line_start), ByteOffset(line_end), text),
+                        ByteOffset(after),
+                    )
+                }
+            } else {
+                // Insert above `block_index`; place caret on the original block line so the new image previews
+                let text = format!("{payload}\n");
+                let after = line_start + text.len();
+                (
+                    TextEdit::insert(ByteOffset(line_start), text),
+                    ByteOffset(after),
+                )
+            }
+        };
+
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            edit,
+            self.selection,
+            Selection::caret(caret_after),
+            false,
+            "drop image",
+        );
+        self.commit_transaction(tx)
+    }
+
+    /// Resolve a window-space drop position `point` to a target block insertion index
+    /// (`0..=blocks.len()`, where `i` means "before block `i`" and `blocks.len()` means "at end").
+    pub fn drop_target_block_for_point(&self, point: Point<Pixels>) -> usize {
+        let proj = self.projection();
+        let py = f32::from(point.y);
+        let mut last_seen: Option<usize> = None;
+        for block in &proj.blocks {
+            if let Some(geom) = self.hit_map.leaves.get(&block.leaf_key) {
+                let bounds = geom.bounds();
+                let top = f32::from(bounds.origin.y);
+                let mid = top + f32::from(bounds.size.height) * 0.5;
+                if py < mid {
+                    return block.block_index;
+                }
+                last_seen = Some(block.block_index);
+            }
+        }
+        last_seen.map_or(proj.blocks.len(), |i| (i + 1).min(proj.blocks.len()))
+    }
+
     /// Replace current selection with `text` (used by clipboard Paste).
     pub fn insert_text_plain(&mut self, text: &str, label: &str) -> bool {
         if self.ime_state.is_some() {

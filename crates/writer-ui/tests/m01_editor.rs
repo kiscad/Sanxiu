@@ -711,3 +711,75 @@ fn math_and_image_preview_mode_toggles_with_edit_state(cx: &mut TestAppContext) 
     let editing_math_leaves = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
     assert_eq!(editing_math_leaves, 3);
 }
+
+/// Regression test for drag-and-drop image insertion at a specific line:
+/// 1. `is_image_path` filters image files and ignores non-image files.
+/// 2. `drop_target_block_for_point` maps Y coordinates to exact target line indices.
+/// 3. `insert_images_at_block` inserts `![stem](path)` at the target line and moves caret off the
+///    image line so it renders in Preview mode immediately.
+#[gpui_kit::test]
+fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+    });
+
+    assert!(writer_ui::preview::is_image_path(std::path::Path::new(
+        "/tmp/photo.png"
+    )));
+    assert!(writer_ui::preview::is_image_path(std::path::Path::new(
+        "/tmp/banner.WEBP"
+    )));
+    assert!(!writer_ui::preview::is_image_path(std::path::Path::new(
+        "/tmp/readme.txt"
+    )));
+
+    let snap = SheetSnapshot::new(
+        SheetId("drop-img".into()),
+        GroupId("g1".into()),
+        "Line 0\nLine 1\nLine 2",
+    );
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 460.0));
+    vcx.run_until_parked();
+    vcx.update(|w, c| w.draw(c).clear(c));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        session.update(cx, |sess, _| {
+            // Find the Y coordinate of Line 1 and verify drop_target_block_for_point targets block 1 or 2
+            let proj = sess.projection();
+            let line1_bounds = sess.hit_map.leaves[&proj.blocks[1].leaf_key].bounds();
+            let above_mid = gpui_kit::Point::new(
+                line1_bounds.origin.x,
+                line1_bounds.origin.y + gpui_kit::px(1.0),
+            );
+            assert_eq!(sess.drop_target_block_for_point(above_mid), 1);
+
+            let below_mid = gpui_kit::Point::new(
+                line1_bounds.origin.x,
+                line1_bounds.origin.y + line1_bounds.size.height - gpui_kit::px(1.0),
+            );
+            assert_eq!(sess.drop_target_block_for_point(below_mid), 2);
+
+            // Drop one image + one ignored non-image at block 1 (between Line 0 and Line 1)
+            let ok = sess.insert_images_at_block(
+                1,
+                &[
+                    std::path::PathBuf::from("/tmp/diagram.png"),
+                    std::path::PathBuf::from("/tmp/notes.txt"),
+                ],
+            );
+            assert!(ok);
+            assert_eq!(
+                sess.snapshot.text_string(),
+                "Line 0\n![diagram](/tmp/diagram.png)\nLine 1\nLine 2"
+            );
+
+            // Caret is placed on `Line 1`, so the newly dropped image line is NOT being edited
+            // and will render in Preview mode immediately.
+            let line1_start = sess.snapshot.text_string().find("Line 1").unwrap();
+            assert_eq!(sess.selection.head, ByteOffset(line1_start));
+        });
+    });
+}

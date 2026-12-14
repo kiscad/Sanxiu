@@ -9,10 +9,10 @@ use crate::preview::{
 };
 use crate::projection::ProjectedSegment;
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
-    Entity, GlobalElementId, Hsla, InspectorElementId, KeyBinding, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, Window,
-    actions,
+    AnyElement, App, Bounds, ClipboardItem, Context, DragMoveEvent, Element, ElementId,
+    ElementInputHandler, Entity, ExternalPaths, GlobalElementId, Hsla, InspectorElementId,
+    KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
+    ObjectFit, Pixels, Render, Window, actions,
     base::text::editor_host::{
         BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
@@ -212,6 +212,8 @@ pub struct EditorView {
     pub folded_headings: HashSet<usize>,
     folded_sheet_id: Option<SheetId>,
     dragging_selection: bool,
+    /// Block index (`0..=blocks.len()`) where an externally dragged image will be inserted.
+    drag_drop_target_block: Option<usize>,
 }
 
 impl EditorView {
@@ -225,6 +227,7 @@ impl EditorView {
             folded_headings: HashSet::new(),
             folded_sheet_id: None,
             dragging_selection: false,
+            drag_drop_target_block: None,
         }
     }
 
@@ -1069,12 +1072,26 @@ impl Render for EditorView {
         let preview_border = if dark { rgb(0x30363d) } else { rgb(0xe2dfd5) };
         let preview_fg = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
         let preview_muted = if dark { rgb(0x8b949e) } else { rgb(0x6e7781) };
+        let drop_line_color = if dark { rgb(0x60a5fa) } else { rgb(0x2563eb) };
+        let drop_target = self.drag_drop_target_block;
+
+        let render_drop_indicator = || {
+            div()
+                .w_full()
+                .h(px(2.0))
+                .rounded(px(1.0))
+                .bg(drop_line_color)
+                .my(px(2.0))
+        };
 
         let mut idx = 0usize;
         while idx < block_nodes.len() {
             if !visible_blocks.get(idx).copied().unwrap_or(true) {
                 idx += 1;
                 continue;
+            }
+            if drop_target == Some(idx) {
+                content_col = content_col.child(render_drop_indicator());
             }
 
             // Preview mode for standalone Math Equation (`$$...$$`) and Image (`![alt](src)`)
@@ -1662,6 +1679,9 @@ impl Render for EditorView {
             }
             idx += 1;
         }
+        if drop_target.is_some_and(|t| t >= block_nodes.len()) {
+            content_col = content_col.child(render_drop_indicator());
+        }
 
         let editor_elem = EditorElement::new(
             self.session.clone(),
@@ -1729,6 +1749,30 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_drag_move(
+                cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
+                    let pos = event.event.position;
+                    let target = this.session.read(cx).drop_target_block_for_point(pos);
+                    if this.drag_drop_target_block != Some(target) {
+                        this.drag_drop_target_block = Some(target);
+                        cx.notify();
+                    }
+                }),
+            )
+            .on_drop(cx.listener(|this, paths: &ExternalPaths, window, cx| {
+                let target = this
+                    .drag_drop_target_block
+                    .take()
+                    .unwrap_or_else(|| this.session.read(cx).projection().blocks.len());
+                let focus = this.session.read(cx).focus_handle.clone();
+                window.focus(&focus, cx);
+                this.session.update(cx, |sess, cx| {
+                    if sess.insert_images_at_block(target, paths.paths()) {
+                        cx.notify();
+                    }
+                });
+                cx.notify();
+            }))
             .flex()
             .flex_col()
             .size_full()
