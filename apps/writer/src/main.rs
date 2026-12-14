@@ -954,6 +954,108 @@ fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot 
     snap
 }
 
+fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32> {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let first = args.first()?.as_str();
+    match first {
+        "--help" | "-h" => {
+            println!("writer — Offline Linux Writing App (GPUI + Rust)");
+            println!("Usage:");
+            println!("  writer                             Launch desktop GUI");
+            println!(
+                "  writer new-sheet [--group ID]      Create a new sheet reading body from stdin"
+            );
+            println!(
+                "  writer list-sheets [--group ID]    List sheets in a group (default: inbox)"
+            );
+            println!("  writer export <SHEET_ID>           Export a sheet as Markdown to stdout");
+            println!(
+                "  writer open <writer-local://...>   Validate and print local deep-link target"
+            );
+            Some(0)
+        }
+        "new-sheet" => {
+            use std::io::Read;
+            let group_id = args
+                .windows(2)
+                .find(|w| w[0] == "--group")
+                .map(|w| GroupId(w[1].clone()))
+                .unwrap_or_else(|| GroupId("inbox".into()));
+            let mut body = String::new();
+            let _ = std::io::stdin().read_to_string(&mut body);
+            let sid = SheetId::generate();
+            let snap = SheetSnapshot::new(sid.clone(), group_id, &body);
+            match store.create_sheet(snap, now_secs()) {
+                Ok(_) => {
+                    println!("{}", sid.0);
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    Some(1)
+                }
+            }
+        }
+        "list-sheets" => {
+            let group_id = args
+                .windows(2)
+                .find(|w| w[0] == "--group")
+                .map(|w| GroupId(w[1].clone()))
+                .unwrap_or_else(|| GroupId("inbox".into()));
+            match repo.list_sheets_in_group(&group_id) {
+                Ok(list) => {
+                    for s in list {
+                        println!("{}\t{}", s.id.0, s.title);
+                    }
+                    Some(0)
+                }
+                Err(err) => {
+                    eprintln!("error: {err}");
+                    Some(1)
+                }
+            }
+        }
+        "export" => {
+            let Some(sid) = args.get(1) else {
+                eprintln!("usage: writer export <SHEET_ID>");
+                return Some(2);
+            };
+            let target_id = SheetId(sid.clone());
+            let all_pairs = repo.load_all_active_sheets().unwrap_or_default();
+            let all_sheets: Vec<SheetSnapshot> = all_pairs.into_iter().map(|(s, _)| s).collect();
+            let glued = repo.list_all_glued_chains().unwrap_or_default();
+            let plan = build_export_plan(
+                &[target_id],
+                &all_sheets,
+                &glued,
+                ExportScope::SingleSheet,
+                "markdown",
+                "manuscript",
+            );
+            let ir = render_export_ir(plan, &all_sheets, writer_io::ExportMode::Final);
+            println!("{}", ir.markdown);
+            Some(0)
+        }
+        "open" => {
+            let Some(uri) = args.get(1) else {
+                eprintln!("usage: writer open <writer-local://sheet/<id> | group/<id>>");
+                return Some(2);
+            };
+            match writer_store::sync_privacy::parse_deep_link(uri) {
+                Some(target) => {
+                    println!("{target:?}");
+                    Some(0)
+                }
+                None => {
+                    eprintln!("rejected invalid or unsafe deep-link: {uri}");
+                    Some(1)
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -966,13 +1068,18 @@ fn main() {
     let wayland = std::env::var("WAYLAND_DISPLAY").unwrap_or_default();
     let x11 = std::env::var("DISPLAY").unwrap_or_default();
     let root = data_dir();
-    tracing::info!(
-        "starting writer M03 | session={session_type} wayland={wayland} display={x11} data={}",
-        root.display()
-    );
 
     let store = Arc::new(WriterStore::open(&root).expect("open writer SQLite store"));
     let repo = LibraryRepository::new(store.db_path());
+
+    if let Some(code) = handle_cli_args(&store, &repo) {
+        std::process::exit(code);
+    }
+
+    tracing::info!(
+        "starting writer | session={session_type} wayland={wayland} display={x11} data={}",
+        root.display()
+    );
 
     gpui_kit::application().run(move |cx| {
         gpui_kit::init(cx);
