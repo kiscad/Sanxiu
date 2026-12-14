@@ -1185,13 +1185,7 @@ impl Render for EditorView {
                                     });
                                 }),
                             )
-                            .child(formula_row)
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(preview_muted)
-                                    .child("Math Preview · Click to edit"),
-                            );
+                            .child(formula_row);
 
                         content_col = content_col.child(card);
                         idx += 1;
@@ -1257,13 +1251,6 @@ impl Render for EditorView {
                                     .child(format!("Image not found: {}", parsed_img.src)),
                             );
                         }
-
-                        let caption = if parsed_img.alt.is_empty() {
-                            format!("{} · Click to edit", parsed_img.src)
-                        } else {
-                            format!("{} · Click to edit", parsed_img.alt)
-                        };
-                        card = card.child(div().text_xs().text_color(preview_muted).child(caption));
 
                         content_col = content_col.child(card);
                         idx += 1;

@@ -25,8 +25,11 @@ use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
 /// Preferred programming monospace fonts in priority order.
+/// Note: `fontdb` / `cosmic-text` matches OpenType `name` table ID 1/16 (e.g. `"JetBrainsMono NFM"`,
+/// `"Maple Mono NF"`), whereas `fc-list` may also report alias names like `"JetBrainsMono Nerd Font Mono"`.
+/// Putting the exact `name`-table family names first guarantees `cosmic-text` loads the ligature-capable font!
 const PREFERRED_CODE_FONTS: &[&str] = &[
-    "JetBrainsMono Nerd Font Mono",
+    "JetBrainsMono NFM",
     "JetBrains Mono",
     "Maple Mono NF",
     "Maple Mono",
