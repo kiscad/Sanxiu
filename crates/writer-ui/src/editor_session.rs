@@ -114,6 +114,42 @@ impl EditorSession {
                 }
             }
         }
+        // Fallback for drag points above, below, or in gaps between paragraphs:
+        // pick the vertically nearest rendered paragraph so drag-selection stays smooth.
+        let mut nearest: Option<(f32, usize, &LeafGeometry)> = None;
+        for block in &proj.blocks {
+            if let Some(geom) = self.hit_map.leaves.get(&block.leaf_key) {
+                let bounds = geom.bounds();
+                let top = f32::from(bounds.origin.y);
+                let bottom = f32::from(bounds.origin.y + bounds.size.height);
+                let py = f32::from(point.y);
+                let dist = if py < top {
+                    top - py
+                } else if py > bottom {
+                    py - bottom
+                } else {
+                    0.0
+                };
+                if nearest.is_none_or(|(best, _, _)| dist < best) {
+                    nearest = Some((dist, block.block_index, geom));
+                }
+            }
+        }
+        if let Some((_, block_idx, geom)) = nearest {
+            let bounds = geom.bounds();
+            let clamped_y = if point.y < bounds.origin.y {
+                bounds.origin.y + px(1.0)
+            } else if point.y > bounds.origin.y + bounds.size.height {
+                bounds.origin.y + bounds.size.height - px(1.0)
+            } else {
+                point.y
+            };
+            let clamped_pt = Point::new(point.x, clamped_y);
+            let display_idx = geom.index_for_position(clamped_pt);
+            let src = proj.display_to_source(block_idx, display_idx);
+            let obj = proj.object_at_display(block_idx, display_idx);
+            return Some((src, obj));
+        }
         None
     }
 

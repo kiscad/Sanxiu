@@ -227,11 +227,8 @@ pub fn render_dashboard_panel(
     }
 
     div()
-        .w(px(288.0))
-        .h_full()
+        .size_full()
         .bg(bg)
-        .border_l_1()
-        .border_color(border)
         .p(px(12.0))
         .flex()
         .flex_col()

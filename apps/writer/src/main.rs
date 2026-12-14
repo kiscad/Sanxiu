@@ -2,8 +2,9 @@
 //! with live SQLite WAL persistence, new/split/trash sheet, inline find, quick open, and Markdown export.
 
 use gpui_kit::{
-    AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, Render, Window,
-    WindowBounds, WindowOptions, div, prelude::*, px, rgb, size,
+    AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent,
+    MouseUpEvent, Render, Window, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*,
+    px, rgb, size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -29,6 +30,13 @@ use writer_ui::{
     editor_session::EditorSession,
     split_view::InterfaceVisibility,
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActiveResizeDivider {
+    Library,
+    SheetList,
+    Dashboard,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusPane {
@@ -72,6 +80,10 @@ struct WriterWorkspace {
     show_library: bool,
     show_sheet_list: bool,
     show_dashboard: bool,
+    library_width: f32,
+    sheet_list_width: f32,
+    dashboard_width: f32,
+    resizing: Option<(ActiveResizeDivider, f32, f32)>,
     dashboard_tab: DashboardTab,
     show_toolbar: bool,
     hidden_restore_stack: Option<InterfaceVisibility>,
@@ -167,6 +179,10 @@ impl WriterWorkspace {
             show_library: saved.show_library,
             show_sheet_list: saved.show_sheet_list,
             show_dashboard: true,
+            library_width: 212.0,
+            sheet_list_width: 276.0,
+            dashboard_width: 288.0,
+            resizing: None,
             dashboard_tab: DashboardTab::Overview,
             show_toolbar: true,
             hidden_restore_stack: None,
@@ -374,6 +390,17 @@ impl WriterWorkspace {
         // Ctrl+Alt+L: Dark / Light Theme toggle (UI05)
         if ctrl && alt && key == "l" {
             self.dark_theme = !self.dark_theme;
+            let dark = self.dark_theme;
+            self.editor_view.update(cx, |v, cx| {
+                v.dark_theme = dark;
+                cx.notify();
+            });
+            if let Some(sec) = &self.secondary_view {
+                sec.update(cx, |v, cx| {
+                    v.dark_theme = dark;
+                    cx.notify();
+                });
+            }
             self.status_banner = format!(
                 "Theme: {} ({} shortcuts loaded)",
                 if self.dark_theme { "Dark" } else { "Light" },
@@ -478,6 +505,42 @@ impl WriterWorkspace {
             cx.notify();
         }
     }
+    fn handle_shell_mouse_move(
+        &mut self,
+        event: &MouseMoveEvent,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((divider, start_x, start_width)) = self.resizing else {
+            return;
+        };
+        if event.pressed_button != Some(MouseButton::Left) {
+            self.resizing = None;
+            return;
+        }
+        let dx = f32::from(event.position.x) - start_x;
+        match divider {
+            ActiveResizeDivider::Library => {
+                self.library_width = (start_width + dx).clamp(140.0, 420.0);
+            }
+            ActiveResizeDivider::SheetList => {
+                self.sheet_list_width = (start_width + dx).clamp(180.0, 480.0);
+            }
+            ActiveResizeDivider::Dashboard => {
+                self.dashboard_width = (start_width - dx).clamp(200.0, 480.0);
+            }
+        }
+        cx.notify();
+    }
+
+    fn handle_shell_mouse_up(
+        &mut self,
+        _event: &MouseUpEvent,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) {
+        self.resizing = None;
+    }
 }
 
 impl Render for WriterWorkspace {
@@ -485,9 +548,10 @@ impl Render for WriterWorkspace {
         let active_gid = self.active_group_id.clone();
         let active_sid = self.active_sheet_id.clone();
 
-        // Top toolbar
+        // Top toolbar / custom Wayland CSD titlebar (draggable via WindowControlArea::Drag + start_window_move)
         let toolbar = div()
-            .h(px(40.0))
+            .id("writer-titlebar")
+            .h(px(42.0))
             .px(px(14.0))
             .bg(rgb(0xf0efe9))
             .border_b_1()
@@ -495,6 +559,10 @@ impl Render for WriterWorkspace {
             .flex()
             .items_center()
             .justify_between()
+            .window_control_area(WindowControlArea::Drag)
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.start_window_move();
+            })
             .child(
                 div()
                     .flex()
@@ -510,7 +578,10 @@ impl Render for WriterWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.create_new_sheet(cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.create_new_sheet(cx);
+                                }),
                             )
                             .child("+ New Sheet"),
                     )
@@ -524,7 +595,10 @@ impl Render for WriterWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.split_active_sheet(cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.split_active_sheet(cx);
+                                }),
                             )
                             .child("Split Sheet"),
                     )
@@ -539,6 +613,7 @@ impl Render for WriterWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
                                     this.editor_session.update(cx, |s, cx| {
                                         s.insert_footnote();
                                         cx.notify();
@@ -557,7 +632,10 @@ impl Render for WriterWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_split_editor(cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_split_editor(cx);
+                                }),
                             )
                             .child("Split View"),
                     )
@@ -571,16 +649,39 @@ impl Render for WriterWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.toggle_export_preview(cx)),
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_export_preview(cx);
+                                }),
                             )
                             .child("Export"),
                     ),
             )
             .child(
                 div()
-                    .text_xs()
-                    .text_color(rgb(0x57606a))
-                    .child(self.status_banner.clone()),
+                    .flex()
+                    .items_center()
+                    .gap(px(12.0))
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(rgb(0x57606a))
+                            .child(self.status_banner.clone()),
+                    )
+                    .child(
+                        div()
+                            .id("btn-win-close")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0xe5e3db))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                cx.stop_propagation();
+                                window.remove_window();
+                            })
+                            .child("✕"),
+                    ),
             );
 
         // Main 3-pane row
@@ -588,11 +689,10 @@ impl Render for WriterWorkspace {
 
         if self.show_library {
             let mut lib_col = div()
-                .w(px(212.0))
+                .w(px(self.library_width))
+                .flex_shrink_0()
                 .h_full()
                 .bg(rgb(0xf4f3ee))
-                .border_r_1()
-                .border_color(rgb(0xdedcd4))
                 .p(px(12.0))
                 .flex()
                 .flex_col()
@@ -621,16 +721,33 @@ impl Render for WriterWorkspace {
                         .child(format!("{} ({})", g.name, g.sheet_count)),
                 );
             }
-            panes = panes.child(lib_col);
+            panes = panes.child(lib_col).child(
+                div()
+                    .id("divider-library")
+                    .w(px(5.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .bg(rgb(0xdedcd4))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, _| {
+                            this.resizing = Some((
+                                ActiveResizeDivider::Library,
+                                f32::from(ev.position.x),
+                                this.library_width,
+                            ));
+                        }),
+                    ),
+            );
         }
 
         if self.show_sheet_list {
             let mut list_col = div()
-                .w(px(276.0))
+                .w(px(self.sheet_list_width))
+                .flex_shrink_0()
                 .h_full()
                 .bg(rgb(0xf8f7f3))
-                .border_r_1()
-                .border_color(rgb(0xdedcd4))
                 .p(px(10.0))
                 .flex()
                 .flex_col()
@@ -678,7 +795,25 @@ impl Render for WriterWorkspace {
                         ),
                 );
             }
-            panes = panes.child(list_col);
+            panes = panes.child(list_col).child(
+                div()
+                    .id("divider-sheets")
+                    .w(px(5.0))
+                    .flex_shrink_0()
+                    .h_full()
+                    .bg(rgb(0xdedcd4))
+                    .cursor_col_resize()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, _| {
+                            this.resizing = Some((
+                                ActiveResizeDivider::SheetList,
+                                f32::from(ev.position.x),
+                                this.sheet_list_width,
+                            ));
+                        }),
+                    ),
+            );
         }
 
         let multi_proj = project_multi_selection(&self.selected_sheets);
@@ -716,28 +851,56 @@ impl Render for WriterWorkspace {
                 .keywords_for_sheet(&self.active_sheet_id)
                 .unwrap_or_default();
             let ws_entity = cx.entity().clone();
-            panes = panes.child(render_dashboard_panel(
-                DashboardProps {
-                    active_tab: self.dashboard_tab,
-                    snapshot: &snap,
-                    selection: sel,
-                    keywords: &kws,
-                    suggestions: &[],
-                    dark_theme: self.dark_theme,
-                },
-                move |tab, _w, cx| {
-                    ws_entity.update(cx, |ws, cx| {
-                        ws.dashboard_tab = tab;
-                        cx.notify();
-                    });
-                },
-            ));
+            panes = panes
+                .child(
+                    div()
+                        .id("divider-dashboard")
+                        .w(px(5.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .bg(rgb(0xdedcd4))
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, _| {
+                                this.resizing = Some((
+                                    ActiveResizeDivider::Dashboard,
+                                    f32::from(ev.position.x),
+                                    this.dashboard_width,
+                                ));
+                            }),
+                        ),
+                )
+                .child(
+                    div()
+                        .w(px(self.dashboard_width))
+                        .flex_shrink_0()
+                        .h_full()
+                        .child(render_dashboard_panel(
+                            DashboardProps {
+                                active_tab: self.dashboard_tab,
+                                snapshot: &snap,
+                                selection: sel,
+                                keywords: &kws,
+                                suggestions: &[],
+                                dark_theme: self.dark_theme,
+                            },
+                            move |tab, _w, cx| {
+                                ws_entity.update(cx, |ws, cx| {
+                                    ws.dashboard_tab = tab;
+                                    cx.notify();
+                                });
+                            },
+                        )),
+                );
         }
 
         let mut root = div()
             .id("writer-workspace-shell")
             .track_focus(&self.shell_focus)
             .on_key_down(cx.listener(Self::handle_shell_key_down))
+            .on_mouse_move(cx.listener(Self::handle_shell_mouse_move))
+            .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_shell_mouse_up))
             .flex()
             .flex_col()
             .size_full()
@@ -939,7 +1102,7 @@ fn now_secs() -> i64 {
 
 fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot {
     let demo_id = SheetId("demo-m03".into());
-    let text = "# 雨天手记\n中A🙂尾：雨(fn)停之后，清晨的船靠了岸。\n第二段用于测试跨段选择、中文 Fcitx5 输入、拆张胶合、撤销重做与重启恢复。";
+    let text = "# 雨天手记\n## 清晨靠岸\n中A🙂尾：雨(fn)停之后，**清晨的船**靠了岸，海风里带着 _微凉的盐味_ 与 ::柔和的光::。\n> 引用一段航行日志，以及 `inline_code`、[内部链接] 与 ++内部评论++。\n第二段用于测试鼠标按住拖拽选择文字、中文 Fcitx5 输入、拆张胶合与重启恢复。";
     let fn_start = text.find("(fn)").expect("demo marker");
     let mut snap = SheetSnapshot::new(demo_id, group_id.clone(), text);
     snap.objects.push(InlineObject {
