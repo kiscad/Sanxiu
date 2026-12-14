@@ -1186,6 +1186,162 @@ impl Render for EditorView {
                 Some(BlockKind::Heading { level, .. }) => Some(*level),
                 _ => None,
             };
+            let is_list_item = parsed
+                .blocks
+                .get(idx)
+                .and_then(|b| list_item_indent(&b.kind))
+                .is_some();
+
+            // Group consecutive visible list items into a compact list container (gap 4px)
+            // so list items sit tightly together instead of inheriting paragraph-sized spacing.
+            if is_list_item {
+                let mut list_col = div().w_full().flex().flex_col().gap(px(4.0));
+                while idx < block_nodes.len() {
+                    if !visible_blocks.get(idx).copied().unwrap_or(true) {
+                        idx += 1;
+                        continue;
+                    }
+                    let Some(raw_indent) = parsed
+                        .blocks
+                        .get(idx)
+                        .and_then(|b| list_item_indent(&b.kind))
+                    else {
+                        break;
+                    };
+
+                    let item_elem = block_nodes[idx].render_with_id(
+                        ElementId::Name(format!("para-{idx}").into()),
+                        FlowPosition::at(&refs, idx, true).first(true),
+                        &render_ctx,
+                        window,
+                        cx,
+                    );
+                    let depth = (raw_indent / 2).min(8);
+                    let is_unordered = matches!(
+                        parsed.blocks.get(idx).map(|b| &b.kind),
+                        Some(BlockKind::UnorderedList { .. })
+                    );
+                    let can_fold = has_sublist(&parsed.blocks, idx);
+                    let is_folded = self.folded_headings.contains(&idx);
+                    let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
+                    let group_name: gpui_kit::SharedString = format!("list-row-{idx}").into();
+
+                    let mut item_wrap = div().flex_1().min_w_0().flex().items_start().gap(px(6.0));
+                    if depth > 0 {
+                        item_wrap = item_wrap
+                            .ml(px(depth as f32 * 16.0))
+                            .pl(px(10.0))
+                            .border_l_1()
+                            .border_color(palette.list_guide);
+                    }
+                    if is_unordered {
+                        item_wrap = item_wrap.child(
+                            div()
+                                .w(px(14.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .pt(px(2.0))
+                                .text_sm()
+                                .text_color(palette.list_marker)
+                                .child(unordered_bullet_glyph(depth)),
+                        );
+                    }
+                    item_wrap = item_wrap.child(div().flex_1().min_w_0().child(item_elem));
+
+                    let mut row = div()
+                        .group(group_name.clone())
+                        .ml(px(-28.0))
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .child(
+                            div()
+                                .w(px(28.0))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .when(can_fold, |slot| {
+                                    slot.child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("list-fold-btn-{idx}").into(),
+                                            ))
+                                            .w(px(20.0))
+                                            .h(px(20.0))
+                                            .flex()
+                                            .items_center()
+                                            .justify_center()
+                                            .rounded(px(5.0))
+                                            .border_1()
+                                            .border_color(if is_folded {
+                                                fold_btn_border
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .bg(if is_folded {
+                                                fold_btn_bg
+                                            } else {
+                                                rgba(0x00000000)
+                                            })
+                                            .text_xs()
+                                            .text_color(fold_btn_color)
+                                            .cursor_pointer()
+                                            .opacity(if is_folded { 1.0 } else { 0.0 })
+                                            .group_hover(group_name, move |s| {
+                                                s.opacity(1.0)
+                                                    .bg(fold_btn_bg)
+                                                    .border_color(fold_btn_border)
+                                            })
+                                            .hover(move |s| s.bg(fold_btn_hover_bg))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.toggle_heading_fold(idx);
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(if is_folded { "▸" } else { "▾" }),
+                                    )
+                                }),
+                        )
+                        .child(item_wrap);
+
+                    if can_fold && is_folded && hidden_n > 0 {
+                        row = row.child(
+                            div()
+                                .id(ElementId::Name(format!("list-fold-pill-{idx}").into()))
+                                .ml(px(8.0))
+                                .px(px(7.0))
+                                .py(px(2.0))
+                                .rounded(px(10.0))
+                                .border_1()
+                                .border_color(fold_btn_border)
+                                .bg(fold_pill_bg)
+                                .text_xs()
+                                .text_color(fold_btn_color)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_heading_fold(idx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(format!("··· {hidden_n}")),
+                        );
+                    }
+
+                    list_col = list_col.child(row);
+                    idx += 1;
+                }
+                content_col = content_col.child(list_col);
+                continue;
+            }
 
             // Pass `.first(true)` on headings so `editor_host` does NOT inject asymmetric top spacing
             // inside the heading element; we apply heading top margin on the outer `row` instead,
@@ -1278,130 +1434,6 @@ impl Render for EditorView {
                     row = row.child(
                         div()
                             .id(ElementId::Name(format!("fold-pill-{idx}").into()))
-                            .ml(px(8.0))
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(10.0))
-                            .border_1()
-                            .border_color(fold_btn_border)
-                            .bg(fold_pill_bg)
-                            .text_xs()
-                            .text_color(fold_btn_color)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_heading_fold(idx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(format!("··· {hidden_n}")),
-                    );
-                }
-
-                content_col = content_col.child(row);
-            } else if let Some(raw_indent) = parsed
-                .blocks
-                .get(idx)
-                .and_then(|b| list_item_indent(&b.kind))
-            {
-                let depth = (raw_indent / 2).min(8);
-                let is_unordered = matches!(
-                    parsed.blocks.get(idx).map(|b| &b.kind),
-                    Some(BlockKind::UnorderedList { .. })
-                );
-                let can_fold = has_sublist(&parsed.blocks, idx);
-                let is_folded = self.folded_headings.contains(&idx);
-                let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
-                let group_name: gpui_kit::SharedString = format!("list-row-{idx}").into();
-
-                let mut item_wrap = div().flex_1().min_w_0().flex().items_start().gap(px(6.0));
-                if depth > 0 {
-                    item_wrap = item_wrap
-                        .ml(px(depth as f32 * 16.0))
-                        .pl(px(10.0))
-                        .border_l_1()
-                        .border_color(palette.list_guide);
-                }
-                if is_unordered {
-                    item_wrap = item_wrap.child(
-                        div()
-                            .w(px(14.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .pt(px(2.0))
-                            .text_sm()
-                            .text_color(palette.list_marker)
-                            .child(unordered_bullet_glyph(depth)),
-                    );
-                }
-                item_wrap = item_wrap.child(div().flex_1().min_w_0().child(elem));
-
-                let mut row = div()
-                    .group(group_name.clone())
-                    .ml(px(-28.0))
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .child(
-                        div()
-                            .w(px(28.0))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .when(can_fold, |slot| {
-                                slot.child(
-                                    div()
-                                        .id(ElementId::Name(format!("list-fold-btn-{idx}").into()))
-                                        .w(px(20.0))
-                                        .h(px(20.0))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .rounded(px(5.0))
-                                        .border_1()
-                                        .border_color(if is_folded {
-                                            fold_btn_border
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .bg(if is_folded {
-                                            fold_btn_bg
-                                        } else {
-                                            rgba(0x00000000)
-                                        })
-                                        .text_xs()
-                                        .text_color(fold_btn_color)
-                                        .cursor_pointer()
-                                        .opacity(if is_folded { 1.0 } else { 0.0 })
-                                        .group_hover(group_name, move |s| {
-                                            s.opacity(1.0)
-                                                .bg(fold_btn_bg)
-                                                .border_color(fold_btn_border)
-                                        })
-                                        .hover(move |s| s.bg(fold_btn_hover_bg))
-                                        .on_mouse_down(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_heading_fold(idx);
-                                                cx.notify();
-                                            }),
-                                        )
-                                        .child(if is_folded { "▸" } else { "▾" }),
-                                )
-                            }),
-                    )
-                    .child(item_wrap);
-
-                if can_fold && is_folded && hidden_n > 0 {
-                    row = row.child(
-                        div()
-                            .id(ElementId::Name(format!("list-fold-pill-{idx}").into()))
                             .ml(px(8.0))
                             .px(px(7.0))
                             .py(px(2.0))
