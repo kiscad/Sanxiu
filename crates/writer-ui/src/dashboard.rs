@@ -227,7 +227,10 @@ pub fn render_dashboard_panel(
     }
 
     div()
+        .id("pane-dashboard-scroll")
         .size_full()
+        .min_h_0()
+        .overflow_y_scroll()
         .bg(bg)
         .p(px(12.0))
         .flex()

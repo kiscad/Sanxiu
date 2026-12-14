@@ -617,9 +617,13 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .size_full()
+            .min_h_0()
+            .overflow_y_scroll()
             .bg(bg_color)
             .text_color(text_color)
-            .p(px(28.0))
+            .px(px(28.0))
+            .pt(px(24.0))
+            .pb(px(160.0))
             .gap(px(16.0))
             .child(div().text_sm().text_color(muted_color).child(format!(
                 "Editor | rev={} | sel={}..{} | IME={}",

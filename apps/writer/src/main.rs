@@ -35,6 +35,7 @@ use writer_ui::{
 enum ActiveResizeDivider {
     Library,
     SheetList,
+    SplitEditor,
     Dashboard,
 }
 
@@ -83,6 +84,7 @@ struct WriterWorkspace {
     library_width: f32,
     sheet_list_width: f32,
     dashboard_width: f32,
+    split_ratio: f32,
     resizing: Option<(ActiveResizeDivider, f32, f32)>,
     dashboard_tab: DashboardTab,
     show_toolbar: bool,
@@ -178,10 +180,11 @@ impl WriterWorkspace {
             focus_pane: FocusPane::Editor,
             show_library: saved.show_library,
             show_sheet_list: saved.show_sheet_list,
-            show_dashboard: true,
+            show_dashboard: false,
             library_width: 212.0,
             sheet_list_width: 276.0,
             dashboard_width: 288.0,
+            split_ratio: 0.5,
             resizing: None,
             dashboard_tab: DashboardTab::Overview,
             show_toolbar: true,
@@ -508,10 +511,10 @@ impl WriterWorkspace {
     fn handle_shell_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some((divider, start_x, start_width)) = self.resizing else {
+        let Some((divider, start_x, start_val)) = self.resizing else {
             return;
         };
         if event.pressed_button != Some(MouseButton::Left) {
@@ -521,13 +524,31 @@ impl WriterWorkspace {
         let dx = f32::from(event.position.x) - start_x;
         match divider {
             ActiveResizeDivider::Library => {
-                self.library_width = (start_width + dx).clamp(140.0, 420.0);
+                self.library_width = (start_val + dx).clamp(140.0, 420.0);
             }
             ActiveResizeDivider::SheetList => {
-                self.sheet_list_width = (start_width + dx).clamp(180.0, 480.0);
+                self.sheet_list_width = (start_val + dx).clamp(180.0, 480.0);
+            }
+            ActiveResizeDivider::SplitEditor => {
+                let win_w = f32::from(window.viewport_size().width);
+                let used = if self.show_library {
+                    self.library_width
+                } else {
+                    0.0
+                } + if self.show_sheet_list {
+                    self.sheet_list_width
+                } else {
+                    0.0
+                } + if self.show_dashboard {
+                    self.dashboard_width
+                } else {
+                    0.0
+                };
+                let editor_total = (win_w - used).max(320.0);
+                self.split_ratio = (start_val + dx / editor_total).clamp(0.2, 0.8);
             }
             ActiveResizeDivider::Dashboard => {
-                self.dashboard_width = (start_width - dx).clamp(200.0, 480.0);
+                self.dashboard_width = (start_val - dx).clamp(200.0, 480.0);
             }
         }
         cx.notify();
@@ -655,6 +676,28 @@ impl Render for WriterWorkspace {
                                 }),
                             )
                             .child("Export"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-dashboard")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if self.show_dashboard {
+                                rgb(0xdbeafe)
+                            } else {
+                                rgb(0xe5e3db)
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.show_dashboard = !this.show_dashboard;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Dashboard"),
                     ),
             )
             .child(
@@ -687,11 +730,20 @@ impl Render for WriterWorkspace {
         // Main 3-pane row
         let mut panes = div().flex().flex_1().min_h_0().w_full();
 
+        let hairline_color = if self.dark_theme {
+            rgb(0x363b47)
+        } else {
+            rgb(0xe2e0d8)
+        };
+
         if self.show_library {
             let mut lib_col = div()
+                .id("pane-library-scroll")
                 .w(px(self.library_width))
                 .flex_shrink_0()
                 .h_full()
+                .min_h_0()
+                .overflow_y_scroll()
                 .bg(rgb(0xf4f3ee))
                 .p(px(12.0))
                 .flex()
@@ -727,7 +779,8 @@ impl Render for WriterWorkspace {
                     .w(px(5.0))
                     .flex_shrink_0()
                     .h_full()
-                    .bg(rgb(0xdedcd4))
+                    .flex()
+                    .justify_center()
                     .cursor_col_resize()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -738,15 +791,19 @@ impl Render for WriterWorkspace {
                                 this.library_width,
                             ));
                         }),
-                    ),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(hairline_color)),
             );
         }
 
         if self.show_sheet_list {
             let mut list_col = div()
+                .id("pane-sheets-scroll")
                 .w(px(self.sheet_list_width))
                 .flex_shrink_0()
                 .h_full()
+                .min_h_0()
+                .overflow_y_scroll()
                 .bg(rgb(0xf8f7f3))
                 .p(px(10.0))
                 .flex()
@@ -801,7 +858,8 @@ impl Render for WriterWorkspace {
                     .w(px(5.0))
                     .flex_shrink_0()
                     .h_full()
-                    .bg(rgb(0xdedcd4))
+                    .flex()
+                    .justify_center()
                     .cursor_col_resize()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -812,7 +870,8 @@ impl Render for WriterWorkspace {
                                 this.sheet_list_width,
                             ));
                         }),
-                    ),
+                    )
+                    .child(div().w(px(1.0)).h_full().bg(hairline_color)),
             );
         }
 
@@ -823,22 +882,78 @@ impl Render for WriterWorkspace {
             rgb(0xfaf9f5)
         };
 
-        let mut editor_area = div()
-            .flex()
-            .flex_1()
-            .h_full()
-            .bg(editor_bg)
-            .child(div().flex_1().h_full().child(self.editor_view.clone()));
-        if let Some(sec_view) = &self.secondary_view {
-            editor_area = editor_area.child(
-                div()
-                    .flex_1()
-                    .h_full()
-                    .border_l_1()
-                    .border_color(rgb(0xd0d7de))
-                    .child(sec_view.clone()),
-            );
-        }
+        let editor_area = if let Some(sec_view) = &self.secondary_view {
+            let left_pct = self.split_ratio;
+            let right_pct = 1.0 - self.split_ratio;
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .bg(editor_bg)
+                .child(
+                    div()
+                        .flex_grow(left_pct)
+                        .flex_basis(px(0.0))
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .child(self.editor_view.clone()),
+                )
+                .child(
+                    div()
+                        .id("divider-split-editor")
+                        .w(px(5.0))
+                        .flex_shrink_0()
+                        .h_full()
+                        .flex()
+                        .justify_center()
+                        .cursor_col_resize()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                if ev.click_count >= 2 {
+                                    this.split_ratio = 0.5;
+                                    this.resizing = None;
+                                    cx.notify();
+                                } else {
+                                    this.resizing = Some((
+                                        ActiveResizeDivider::SplitEditor,
+                                        f32::from(ev.position.x),
+                                        this.split_ratio,
+                                    ));
+                                }
+                            }),
+                        )
+                        .child(div().w(px(1.0)).h_full().bg(hairline_color)),
+                )
+                .child(
+                    div()
+                        .flex_grow(right_pct)
+                        .flex_basis(px(0.0))
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .child(sec_view.clone()),
+                )
+        } else {
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .bg(editor_bg)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .min_h_0()
+                        .h_full()
+                        .child(self.editor_view.clone()),
+                )
+        };
         panes = panes.child(editor_area);
 
         if self.show_dashboard {
@@ -858,7 +973,8 @@ impl Render for WriterWorkspace {
                         .w(px(5.0))
                         .flex_shrink_0()
                         .h_full()
-                        .bg(rgb(0xdedcd4))
+                        .flex()
+                        .justify_center()
                         .cursor_col_resize()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -869,7 +985,8 @@ impl Render for WriterWorkspace {
                                     this.dashboard_width,
                                 ));
                             }),
-                        ),
+                        )
+                        .child(div().w(px(1.0)).h_full().bg(hairline_color)),
                 )
                 .child(
                     div()
@@ -988,6 +1105,9 @@ impl Render for WriterWorkspace {
                 };
                 root = root.child(
                     div()
+                        .id("export-preview-scroll")
+                        .max_h(px(260.0))
+                        .overflow_y_scroll()
                         .p(px(12.0))
                         .bg(rgb(0xf6f8fa))
                         .border_t_1()
