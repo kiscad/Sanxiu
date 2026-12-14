@@ -43,6 +43,17 @@ impl DashboardTab {
             Self::Suggestions => "Suggestions",
         }
     }
+
+    pub fn icon(self) -> &'static str {
+        match self {
+            Self::Overview => "◉",
+            Self::Progress => "◔",
+            Self::Outline => "≡",
+            Self::Attachments => "📎",
+            Self::Annotations => "✎",
+            Self::Suggestions => "✓",
+        }
+    }
 }
 
 /// Interactive actions triggered from inside the Dashboard panel.
@@ -52,8 +63,10 @@ pub enum DashboardAction {
     ToggleFavorite,
     ToggleMaterial,
     AddQuickKeyword(String),
+    RemoveKeyword(String),
     JumpToOffset(ByteOffset),
     AdjustGoalWords(isize),
+    CycleGoalDirection,
 }
 
 /// Snapshot of data rendered in the right-hand Dashboard.
@@ -64,6 +77,7 @@ pub struct DashboardProps<'a> {
     pub keywords: &'a [String],
     pub suggestions: &'a [ProofreadSuggestion],
     pub goal_words: usize,
+    pub goal_direction: GoalDirection,
     pub dark_theme: bool,
 }
 
@@ -71,32 +85,19 @@ pub fn render_dashboard_panel(
     props: DashboardProps<'_>,
     on_action: impl Fn(DashboardAction, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
-    let bg = if props.dark_theme {
-        rgb(0x252a34)
-    } else {
-        rgb(0xf4f3ee)
-    };
-    let border = if props.dark_theme {
-        rgb(0x3b4252)
-    } else {
-        rgb(0xdedcd4)
-    };
-    let muted = if props.dark_theme {
-        rgb(0x9ca3af)
-    } else {
-        rgb(0x6e7781)
-    };
-    let chip_bg = if props.dark_theme {
-        rgb(0x323846)
-    } else {
-        rgb(0xe7e5dd)
-    };
+    let theme = crate::theme::WriterTheme::for_mode(props.dark_theme);
+    let bg = theme.bg_dashboard;
+    let border = theme.hairline;
+    let muted = theme.fg_muted;
+    let chip_bg = theme.bg_button;
 
+    // D01: Single-row compact icon tab bar with active tab title below (never wraps into 2 messy lines)
     let cb = Rc::new(on_action);
     let mut tab_bar = div()
         .flex()
-        .flex_wrap()
-        .gap(px(4.0))
+        .items_center()
+        .justify_between()
+        .gap(px(2.0))
         .pb(px(8.0))
         .border_b_1()
         .border_color(border);
@@ -108,17 +109,28 @@ pub fn render_dashboard_panel(
                 .id(gpui_kit::ElementId::Name(
                     format!("dash-tab-{:?}", tab).into(),
                 ))
-                .px(px(6.0))
-                .py(px(3.0))
-                .rounded(px(4.0))
-                .text_xs()
-                .bg(if is_active { rgb(0x3b82f6) } else { bg })
-                .text_color(if is_active { rgb(0xffffff) } else { muted })
+                .flex_1()
+                .py(px(4.0))
+                .rounded(px(5.0))
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_sm()
+                .bg(if is_active {
+                    theme.active_selection_bg
+                } else {
+                    bg
+                })
+                .text_color(if is_active {
+                    theme.active_selection_fg
+                } else {
+                    muted
+                })
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
                     cb_tab(DashboardAction::SelectTab(tab), window, cx);
                 })
-                .child(tab.label()),
+                .child(tab.icon()),
         );
     }
 
@@ -150,12 +162,12 @@ pub fn render_dashboard_panel(
                                 .py(px(3.0))
                                 .rounded(px(4.0))
                                 .bg(if props.snapshot.favorite {
-                                    rgb(0xfef08a)
+                                    rgb(0xfef08a).into()
                                 } else {
                                     chip_bg
                                 })
                                 .text_color(if props.snapshot.favorite {
-                                    rgb(0x854d0e)
+                                    rgb(0x854d0e).into()
                                 } else {
                                     muted
                                 })
@@ -176,12 +188,12 @@ pub fn render_dashboard_panel(
                                 .py(px(3.0))
                                 .rounded(px(4.0))
                                 .bg(if props.snapshot.material {
-                                    rgb(0xdbeafe)
+                                    rgb(0xdbeafe).into()
                                 } else {
                                     chip_bg
                                 })
                                 .text_color(if props.snapshot.material {
-                                    rgb(0x1d4ed8)
+                                    rgb(0x1d4ed8).into()
                                 } else {
                                     muted
                                 })
@@ -230,8 +242,13 @@ pub fn render_dashboard_panel(
             let goal = WritingGoal {
                 unit: GoalUnit::Words,
                 target: props.goal_words,
-                direction: GoalDirection::AtLeast,
+                direction: props.goal_direction,
                 remaining_writing_days: 1,
+            };
+            let dir_label = match props.goal_direction {
+                GoalDirection::About => "About",
+                GoalDirection::AtLeast => "At least",
+                GoalDirection::AtMost => "At most",
             };
             let pct = (stats.words * 100)
                 .checked_div(props.goal_words)
@@ -247,13 +264,26 @@ pub fn render_dashboard_panel(
             };
             let cb_minus = cb.clone();
             let cb_plus = cb.clone();
+            let cb_dir = cb.clone();
             body = body
                 .child(
                     div()
                         .flex()
                         .items_center()
                         .justify_between()
-                        .child(format!("Goal: {} words", props.goal_words))
+                        .child(
+                            div()
+                                .id("goal-dir-cycle")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(4.0))
+                                .bg(chip_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cb_dir(DashboardAction::CycleGoalDirection, w, cx);
+                                })
+                                .child(format!("{dir_label}: {} words", props.goal_words)),
+                        )
                         .child(
                             div()
                                 .flex()
@@ -284,6 +314,20 @@ pub fn render_dashboard_panel(
                                         })
                                         .child("+100"),
                                 ),
+                        ),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(6.0))
+                        .rounded(px(3.0))
+                        .bg(chip_bg)
+                        .child(
+                            div()
+                                .h(px(6.0))
+                                .rounded(px(3.0))
+                                .w(px((pct as f32 * 2.1).max(4.0)))
+                                .bg(theme.accent),
                         ),
                 )
                 .child(goal_status)
@@ -359,14 +403,44 @@ pub fn render_dashboard_panel(
                         InlineSpanKind::Annotation | InlineSpanKind::InlineComment
                     ) {
                         count += 1;
-                        body = body.child(format!("#{count} {}", &src[span.content_range.clone()]));
+                        let jump_off = ByteOffset(span.full_range.start);
+                        let cb_jump = cb.clone();
+                        body = body.child(
+                            div()
+                                .id(gpui_kit::ElementId::Name(
+                                    format!("dash-ann-{count}").into(),
+                                ))
+                                .px(px(4.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cb_jump(DashboardAction::JumpToOffset(jump_off), w, cx);
+                                })
+                                .child(format!("#{count} {}", &src[span.content_range.clone()])),
+                        );
                     }
                 }
             }
             for obj in &props.snapshot.objects {
                 if let ObjectKind::Footnote { body: sub } = &obj.kind {
                     count += 1;
-                    body = body.child(format!("#{count} [Footnote] {}", sub.source));
+                    let jump_off = obj.start;
+                    let cb_jump = cb.clone();
+                    body = body.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(
+                                format!("dash-ann-fn-{count}").into(),
+                            ))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cb_jump(DashboardAction::JumpToOffset(jump_off), w, cx);
+                            })
+                            .child(format!("#{count} [Footnote] {}", sub.source)),
+                    );
                 }
             }
             if count == 0 {
@@ -374,7 +448,14 @@ pub fn render_dashboard_panel(
             }
         }
         DashboardTab::Suggestions => {
-            body = body.child("Local offline mode (no automatic uploads)");
+            body = body.child(
+                div()
+                    .p(px(8.0))
+                    .rounded(px(5.0))
+                    .bg(chip_bg)
+                    .text_color(muted)
+                    .child("Offline Mode · No external grammar checker configured"),
+            );
             let applicable: Vec<_> = props
                 .suggestions
                 .iter()
@@ -401,14 +482,15 @@ pub fn render_dashboard_panel(
         .p(px(12.0))
         .flex()
         .flex_col()
+        .child(tab_bar)
         .child(
             div()
                 .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(muted)
-                .pb(px(6.0))
-                .child("DASHBOARD"),
+                .pt(px(8.0))
+                .child(props.active_tab.label().to_uppercase()),
         )
-        .child(tab_bar)
         .child(body)
         .overflow_y_scrollbar()
 }

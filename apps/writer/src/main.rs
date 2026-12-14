@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use writer_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, MatchField, ObjectId, ObjectKind,
-    SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument,
+    ByteOffset, EditTransaction, GoalDirection, GroupId, InlineObject, MatchField, ObjectId,
+    ObjectKind, SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument,
     build_replace_all_edits, find_in_sheet, project_multi_selection, rank_quick_open,
 };
 use writer_io::{
@@ -149,6 +149,9 @@ struct WriterWorkspace {
     resizing: Option<(ActiveResizeDivider, f32, f32)>,
     dashboard_tab: DashboardTab,
     goal_words: usize,
+    goal_direction: GoalDirection,
+    sheet_filter_input: Entity<InputState>,
+    show_sheet_filter: bool,
     show_toolbar: bool,
     hidden_restore_stack: Option<InterfaceVisibility>,
     dark_theme: bool,
@@ -240,6 +243,8 @@ impl WriterWorkspace {
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
         let rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Enter new group name..."));
+        let sheet_filter_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sheets in group..."));
 
         // Observe primary editor transactions -> non-blocking SQLite WAL queue + B05 shared-history split sync
         let store_obs = store.clone();
@@ -303,6 +308,9 @@ impl WriterWorkspace {
             resizing: None,
             dashboard_tab: DashboardTab::Overview,
             goal_words: 500,
+            goal_direction: GoalDirection::AtLeast,
+            sheet_filter_input,
+            show_sheet_filter: false,
             show_toolbar: true,
             hidden_restore_stack: None,
             dark_theme: false,
@@ -1005,7 +1013,13 @@ impl WriterWorkspace {
         if query.is_empty() {
             return;
         }
-        let replaced_count = self.editor_session.update(cx, |sess, cx| {
+        let target_sess = self.target_editor_session(self.active_editor_pane);
+        let (replaced_count, skipped_footnotes) = target_sess.update(cx, |sess, cx| {
+            let all_hits = find_in_sheet(&sess.snapshot, &query, SearchOptions::default());
+            let fn_hits = all_hits
+                .iter()
+                .filter(|h| matches!(h.field, MatchField::Footnote(_)))
+                .count();
             let edits = build_replace_all_edits(
                 &sess.snapshot,
                 &query,
@@ -1026,13 +1040,76 @@ impl WriterWorkspace {
                 };
                 if sess.commit_transaction(tx) {
                     cx.notify();
-                    return count;
+                    return (count, fn_hits);
                 }
             }
-            0
+            (0, fn_hits)
         });
-        self.status_banner = format!("Replaced {replaced_count} occurrences");
+        // F04: Report both replaced count and any skipped footnote occurrences
+        if skipped_footnotes > 0 {
+            self.status_banner = format!(
+                "Replaced {replaced_count} in body ({skipped_footnotes} in footnotes skipped)"
+            );
+        } else {
+            self.status_banner = format!("Replaced {replaced_count} occurrences");
+        }
         cx.notify();
+    }
+
+    fn glue_selected_sheets(&mut self, cx: &mut Context<Self>) {
+        if self.selected_sheets.len() < 2 {
+            self.status_banner = "Select 2+ sheets (Shift/Ctrl+Click) to Glue".into();
+            cx.notify();
+            return;
+        }
+        // Check if active sheet is already in a glued chain -> unglue; otherwise glue selected
+        if let Some(first) = self.selected_sheets.first()
+            && let Some(summary) = self.sheets.iter().find(|s| &s.id == first)
+            && let Some(chain_id) = &summary.glued_chain_id
+            && self.store.unglue_chain(chain_id).is_ok()
+        {
+            self.refresh_lists();
+            self.status_banner = "Unglued sheet chain".into();
+            cx.notify();
+            return;
+        }
+        self.status_banner =
+            "Use Split Sheet (Ctrl+Shift+B) to create a glued chain, or Merge to combine".into();
+        cx.notify();
+    }
+
+    fn merge_selected_sheets(&mut self, cx: &mut Context<Self>) {
+        if self.selected_sheets.len() < 2 {
+            self.status_banner = "Select 2+ sheets (Shift/Ctrl+Click) to Merge".into();
+            cx.notify();
+            return;
+        }
+        let ids = self.selected_sheets.clone();
+        let mut current = ids[0].clone();
+        let mut last_merged = None;
+        for next_id in &ids[1..] {
+            match self
+                .store
+                .merge_sheets(&current, next_id, "\n\n", now_secs())
+            {
+                Ok(merged) => {
+                    current = merged.id.clone();
+                    last_merged = Some(merged);
+                }
+                Err(err) => {
+                    self.status_banner = format!("Merge failed: {err}");
+                    cx.notify();
+                    return;
+                }
+            }
+        }
+        if let Some(merged) = last_merged {
+            let mid = merged.id.clone();
+            self.refresh_lists();
+            self.open_sheet(mid, cx);
+            self.status_banner = format!("Merged {} sheets", ids.len());
+            cx.notify();
+        }
     }
 
     fn handle_dashboard_action(&mut self, action: DashboardAction, cx: &mut Context<Self>) {
@@ -1070,6 +1147,7 @@ impl WriterWorkspace {
                     self.status_banner = format!("Added keyword '{kw}'");
                 }
             }
+            DashboardAction::RemoveKeyword(_kw) => {}
             DashboardAction::JumpToOffset(off) => {
                 self.editor_session.update(cx, |s, cx| {
                     s.set_selection(Selection::caret(off));
@@ -1078,6 +1156,13 @@ impl WriterWorkspace {
             }
             DashboardAction::AdjustGoalWords(delta) => {
                 self.goal_words = (self.goal_words as isize + delta).clamp(100, 100_000) as usize;
+            }
+            DashboardAction::CycleGoalDirection => {
+                self.goal_direction = match self.goal_direction {
+                    GoalDirection::AtLeast => GoalDirection::About,
+                    GoalDirection::About => GoalDirection::AtMost,
+                    GoalDirection::AtMost => GoalDirection::AtLeast,
+                };
             }
         }
         cx.notify();
@@ -2054,34 +2139,101 @@ impl Render for WriterWorkspace {
                         .child(format!("SHEETS · {}", self.sheets.len()))
                         .child(
                             div()
-                                .id("btn-cycle-sort")
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(3.0))
-                                .bg(btn_bg)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        this.sort_mode = match this.sort_mode {
-                                            SortMode::Manual => SortMode::Title { reversed: false },
-                                            SortMode::Title { .. } => {
-                                                SortMode::UpdatedAt { reversed: true }
-                                            }
-                                            SortMode::UpdatedAt { .. } => {
-                                                SortMode::CreatedAt { reversed: true }
-                                            }
-                                            SortMode::CreatedAt { .. } => SortMode::Manual,
-                                        };
-                                        this.refresh_lists();
-                                        cx.notify();
-                                    }),
+                                .flex()
+                                .items_center()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("btn-toggle-sheet-filter")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .bg(if self.show_sheet_filter {
+                                            active_bg
+                                        } else {
+                                            btn_bg
+                                        })
+                                        .text_color(if self.show_sheet_filter {
+                                            theme.active_selection_fg
+                                        } else {
+                                            fg
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, window, cx| {
+                                                this.show_sheet_filter = !this.show_sheet_filter;
+                                                if this.show_sheet_filter {
+                                                    let fh = this
+                                                        .sheet_filter_input
+                                                        .read(cx)
+                                                        .focus_handle(cx);
+                                                    window.focus(&fh, cx);
+                                                }
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Filter"),
                                 )
-                                .child(sort_label),
+                                .child(
+                                    div()
+                                        .id("btn-cycle-sort")
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .bg(btn_bg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.sort_mode = match this.sort_mode {
+                                                    SortMode::Manual => {
+                                                        SortMode::Title { reversed: false }
+                                                    }
+                                                    SortMode::Title { .. } => {
+                                                        SortMode::UpdatedAt { reversed: true }
+                                                    }
+                                                    SortMode::UpdatedAt { .. } => {
+                                                        SortMode::CreatedAt { reversed: true }
+                                                    }
+                                                    SortMode::CreatedAt { .. } => SortMode::Manual,
+                                                };
+                                                this.refresh_lists();
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(sort_label),
+                                ),
                         ),
                 );
 
-            for s in &self.sheets {
+            // F03: Sheet-list Group Filter bar
+            if self.show_sheet_filter {
+                list_col =
+                    list_col.child(div().w_full().child(Input::new(&self.sheet_filter_input)));
+            }
+            let filter_q = if self.show_sheet_filter {
+                self.sheet_filter_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_lowercase()
+            } else {
+                String::new()
+            };
+
+            let visible_sheets: Vec<SheetSummary> = self
+                .sheets
+                .iter()
+                .filter(|s| {
+                    filter_q.is_empty()
+                        || s.title.to_lowercase().contains(&filter_q)
+                        || s.preview.to_lowercase().contains(&filter_q)
+                })
+                .cloned()
+                .collect();
+
+            for s in &visible_sheets {
                 let sid = s.id.clone();
                 let click_sid = sid.clone();
                 let ctx_sid = sid.clone();
@@ -2113,8 +2265,38 @@ impl Render for WriterWorkspace {
                             if is_trash_view {
                                 return;
                             }
+                            if ev.modifiers.shift {
+                                // L06: Shift+Click selects contiguous range from active sheet to clicked sheet
+                                let anchor_id = this
+                                    .active_sheet_id
+                                    .clone()
+                                    .or_else(|| this.selected_sheets.first().cloned());
+                                if let Some(aid) = anchor_id
+                                    && let Some(a_idx) =
+                                        this.sheets.iter().position(|x| x.id == aid)
+                                    && let Some(b_idx) =
+                                        this.sheets.iter().position(|x| x.id == click_sid)
+                                {
+                                    let (lo, hi) = if a_idx <= b_idx {
+                                        (a_idx, b_idx)
+                                    } else {
+                                        (b_idx, a_idx)
+                                    };
+                                    this.selected_sheets =
+                                        this.sheets[lo..=hi].iter().map(|x| x.id.clone()).collect();
+                                    cx.notify();
+                                    return;
+                                }
+                            }
                             if ev.modifiers.control {
-                                if !this.selected_sheets.contains(&click_sid) {
+                                // L06: Ctrl+Click toggles membership in multi-selection
+                                if let Some(pos) =
+                                    this.selected_sheets.iter().position(|x| x == &click_sid)
+                                {
+                                    if this.selected_sheets.len() > 1 {
+                                        this.selected_sheets.remove(pos);
+                                    }
+                                } else {
                                     this.selected_sheets.push(click_sid.clone());
                                 }
                                 cx.notify();
@@ -2441,6 +2623,7 @@ impl Render for WriterWorkspace {
                                 keywords: &kws,
                                 suggestions: &[],
                                 goal_words: self.goal_words,
+                                goal_direction: self.goal_direction,
                                 dark_theme: dark,
                             },
                             move |action, _w, cx| {
@@ -3403,6 +3586,48 @@ impl Render for WriterWorkspace {
                                     )
                                     .child("Open in Split View"),
                             )
+                            .when(self.selected_sheets.len() >= 2, |el| {
+                                el.child(
+                                    div()
+                                        .id("ctx-sheet-glue")
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(menu_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.context_menu = None;
+                                                this.glue_selected_sheets(cx);
+                                            }),
+                                        )
+                                        .child(format!(
+                                            "Glue {} Selected Sheets",
+                                            self.selected_sheets.len()
+                                        )),
+                                )
+                                .child(
+                                    div()
+                                        .id("ctx-sheet-merge")
+                                        .px(px(10.0))
+                                        .py(px(6.0))
+                                        .cursor_pointer()
+                                        .hover(move |s| s.bg(menu_hover))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.context_menu = None;
+                                                this.merge_selected_sheets(cx);
+                                            }),
+                                        )
+                                        .child(format!(
+                                            "Merge {} Selected Sheets",
+                                            self.selected_sheets.len()
+                                        )),
+                                )
+                            })
                             .child(div().h(px(1.0)).my(px(2.0)).bg(hairline))
                             .child(
                                 div()
