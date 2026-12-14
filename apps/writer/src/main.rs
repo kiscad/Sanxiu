@@ -189,7 +189,7 @@ impl WriterWorkspace {
             s.set_selection(Selection::caret(ByteOffset(saved.caret_byte)));
             s
         });
-        let editor_view = cx.new(|_| EditorView::new(editor_session.clone(), 680.0));
+        let editor_view = cx.new(|cx| EditorView::new_observing(editor_session.clone(), 680.0, cx));
 
         let quick_open_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type title or text to Quick Open...")
@@ -198,25 +198,25 @@ impl WriterWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("Find in current sheet..."));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
 
-        // Observe editor transactions -> SQLite WAL + secondary split sync
+        // Observe primary editor transactions -> SQLite WAL + secondary split sync
         let store_obs = store.clone();
         cx.observe(&editor_session, move |this: &mut Self, sess, cx| {
             let (pending_tx, snap_copy, caret) = sess.update(cx, |s, _| {
                 (s.last_tx.take(), s.snapshot.clone(), s.selection.head.0)
             });
             if let Some(tx) = pending_tx {
+                if let Some(sec) = &this.secondary_session {
+                    sec.update(cx, |s, cx| {
+                        if s.snapshot.id == snap_copy.id && s.snapshot.rev < snap_copy.rev {
+                            let prev_sel = s.selection;
+                            s.snapshot = snap_copy.clone();
+                            s.set_selection(prev_sel);
+                            cx.notify();
+                        }
+                    });
+                }
                 match store_obs.commit_transaction(snap_copy.id.clone(), tx, now_secs()) {
                     Ok(_) => {
-                        if let Some(sec) = &this.secondary_session {
-                            sec.update(cx, |s, cx| {
-                                if s.snapshot.id == snap_copy.id && s.snapshot.rev < snap_copy.rev {
-                                    let prev_sel = s.selection;
-                                    s.snapshot = snap_copy.clone();
-                                    s.set_selection(prev_sel);
-                                    cx.notify();
-                                }
-                            });
-                        }
                         this.refresh_lists();
                         this.save_state(caret);
                         cx.notify();
@@ -459,14 +459,45 @@ impl WriterWorkspace {
         let snap = self.editor_session.read(cx).snapshot.clone();
         let dark = self.dark_theme;
         let sec_session = cx.new(|cx| EditorSession::new(snap, cx));
-        let sec_view = cx.new(|_| {
-            let mut v = EditorView::new(sec_session.clone(), 520.0);
+        let sec_view = cx.new(|cx| {
+            let mut v = EditorView::new_observing(sec_session.clone(), 520.0, cx);
             v.dark_theme = dark;
             v
         });
+
+        // Bidirectional sync: observe secondary editor edits -> persist to SQLite + sync back to primary
+        let store_sec = self.store.clone();
+        cx.observe(&sec_session, move |this: &mut Self, sess, cx| {
+            let (pending_tx, snap_copy, caret) = sess.update(cx, |s, _| {
+                (s.last_tx.take(), s.snapshot.clone(), s.selection.head.0)
+            });
+            if let Some(tx) = pending_tx {
+                this.editor_session.update(cx, |p, cx| {
+                    if p.snapshot.id == snap_copy.id && p.snapshot.rev < snap_copy.rev {
+                        let prev_sel = p.selection;
+                        p.snapshot = snap_copy.clone();
+                        p.set_selection(prev_sel);
+                        cx.notify();
+                    }
+                });
+                match store_sec.commit_transaction(snap_copy.id.clone(), tx, now_secs()) {
+                    Ok(_) => {
+                        this.refresh_lists();
+                        this.save_state(caret);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        this.status_banner = format!("Save blocked (read-only or fault): {err}");
+                        cx.notify();
+                    }
+                }
+            }
+        })
+        .detach();
+
         self.secondary_session = Some(sec_session);
         self.secondary_view = Some(sec_view);
-        self.status_banner = "Opened Split View".into();
+        self.status_banner = "Opened Split View (live bidirectional sync)".into();
         cx.notify();
     }
 

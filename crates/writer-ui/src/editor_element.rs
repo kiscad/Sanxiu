@@ -202,6 +202,20 @@ impl EditorView {
         }
     }
 
+    /// Create an `EditorView` that automatically re-renders whenever its `EditorSession` notifies
+    /// (required for Split View peer synchronization).
+    pub fn new_observing(
+        session: Entity<EditorSession>,
+        editor_width_px: f32,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(&session, |_, _, cx| {
+            cx.notify();
+        })
+        .detach();
+        Self::new(session, editor_width_px)
+    }
+
     pub fn toggle_heading_fold(&mut self, block_index: usize) {
         if !self.folded_headings.remove(&block_index) {
             self.folded_headings.insert(block_index);
