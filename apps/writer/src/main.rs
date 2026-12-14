@@ -13,7 +13,12 @@ use writer_core::{
     Selection, SheetId, SheetSnapshot, SubDocument, find_in_sheet, project_multi_selection,
     rank_quick_open,
 };
-use writer_io::{ExportMode, ExportScope, build_export_plan, render_export_ir};
+use writer_io::{
+    ExportScope, build_export_plan,
+    html_rtf::render_html,
+    render_export_ir,
+    styles::{ExportStyleIr, PreviewPageLayout},
+};
 use writer_store::{
     library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
     writer_queue::WriterStore,
@@ -35,9 +40,19 @@ enum FocusPane {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum OverlayMode {
     None,
-    QuickOpen { query: String },
-    FindInSheet { query: String, hit_count: usize },
-    ExportPreview { markdown: String },
+    QuickOpen {
+        query: String,
+    },
+    FindInSheet {
+        query: String,
+        hit_count: usize,
+    },
+    ExportPreview {
+        format: String,
+        style_name: String,
+        page_layout: PreviewPageLayout,
+        content: String,
+    },
 }
 
 struct WriterWorkspace {
@@ -284,6 +299,21 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
+        self.open_export_preview_with(
+            "Markdown",
+            ExportStyleIr::manuscript(),
+            PreviewPageLayout::Auto,
+            cx,
+        );
+    }
+
+    fn open_export_preview_with(
+        &mut self,
+        format: &str,
+        style: ExportStyleIr,
+        page_layout: PreviewPageLayout,
+        cx: &mut Context<Self>,
+    ) {
         let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
         let all_sheets: Vec<SheetSnapshot> = all_pairs.into_iter().map(|(s, _)| s).collect();
         let glued = self.repo.list_all_glued_chains().unwrap_or_default();
@@ -292,12 +322,22 @@ impl WriterWorkspace {
             &all_sheets,
             &glued,
             ExportScope::SingleSheet,
-            "markdown",
-            "final",
+            format,
+            &style.id,
         );
-        let ir = render_export_ir(plan, &all_sheets, ExportMode::Final);
+        let ir = render_export_ir(plan, &all_sheets, style.mode.into());
+        let content = if format == "HTML" {
+            render_html(&ir, false, "Export").content
+        } else if format == "Plain Text" {
+            ir.plain_text
+        } else {
+            ir.markdown
+        };
         self.overlay = OverlayMode::ExportPreview {
-            markdown: ir.markdown,
+            format: format.to_string(),
+            style_name: style.name,
+            page_layout,
+            content,
         };
         cx.notify();
     }
@@ -413,6 +453,15 @@ impl WriterWorkspace {
                 hit_count: hits.len(),
             };
             cx.notify();
+            return;
+        }
+        if ctrl && key == "6" {
+            self.open_export_preview_with(
+                "Markdown",
+                ExportStyleIr::manuscript(),
+                PreviewPageLayout::Auto,
+                cx,
+            );
             return;
         }
         if ctrl && shift && key == "p" {
@@ -763,7 +812,17 @@ impl Render for WriterWorkspace {
                         )),
                 );
             }
-            OverlayMode::ExportPreview { markdown } => {
+            OverlayMode::ExportPreview {
+                format,
+                style_name,
+                page_layout,
+                content,
+            } => {
+                let layout_label = match page_layout {
+                    PreviewPageLayout::Auto => "Auto",
+                    PreviewPageLayout::SinglePage => "Single Page",
+                    PreviewPageLayout::TwoPageSpread => "Two-Page Spread",
+                };
                 root = root.child(
                     div()
                         .p(px(12.0))
@@ -772,9 +831,85 @@ impl Render for WriterWorkspace {
                         .border_color(rgb(0x8b949e))
                         .flex()
                         .flex_col()
-                        .gap(px(4.0))
-                        .child("Export Preview · Markdown (glued sheets merged, material/comments excluded, Esc to close):")
-                        .child(markdown.clone()),
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(format!(
+                                    "Export Preview · {format} · Style: {style_name} · Layout: {layout_label} (Esc to close)"
+                                ))
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("exp-fmt-md")
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0xe5e3db))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.open_export_preview_with(
+                                                            "Markdown",
+                                                            ExportStyleIr::manuscript(),
+                                                            PreviewPageLayout::Auto,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("Markdown"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-fmt-html")
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0xe5e3db))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.open_export_preview_with(
+                                                            "HTML",
+                                                            ExportStyleIr::book(),
+                                                            PreviewPageLayout::SinglePage,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("HTML · Book"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-fmt-rev")
+                                                .px(px(6.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0xe5e3db))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.open_export_preview_with(
+                                                            "Markdown",
+                                                            ExportStyleIr::revision(),
+                                                            PreviewPageLayout::TwoPageSpread,
+                                                            cx,
+                                                        );
+                                                    }),
+                                                )
+                                                .child("Revision"),
+                                        ),
+                                ),
+                        )
+                        .child(content.clone()),
                 );
             }
         }

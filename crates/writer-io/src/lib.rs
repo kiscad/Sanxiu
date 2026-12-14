@@ -5,6 +5,8 @@
 pub mod exchange;
 pub mod external_folder;
 pub mod html_rtf;
+pub mod publish;
+pub mod styles;
 
 use writer_core::{
     BlockKind, ExportExclusion, ExportPlan, GroupId, InlineSpanKind, ObjectKind, SheetId,
