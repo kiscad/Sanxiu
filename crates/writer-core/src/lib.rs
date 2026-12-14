@@ -3,7 +3,9 @@
 
 pub mod coords;
 pub mod model;
+pub mod search;
 pub mod transaction;
+pub mod xl;
 
 pub use coords::{
     Anchor, AnchorBias, ByteOffset, CaretAffinity, GraphemeIndex, Utf16Offset, byte_to_utf16,
@@ -14,7 +16,15 @@ pub use model::{
     ActionId, AssetHash, ExportExclusion, ExportPlan, GroupId, HeadingId, InlineObject, ObjectId,
     ObjectKind, Revision, Selection, SheetId, SheetSnapshot, SpaceId, SubDocument,
 };
+pub use search::{
+    MatchField, QuickOpenCandidate, SearchHit, SearchOptions, build_replace_all_edits,
+    find_in_sheet, rank_quick_open,
+};
 pub use transaction::{
     CoreError, EditTransaction, HistoryStack, MergePlan, ObjectOp, SplitResult, TextEdit,
     TransactionId, apply_transaction, merge_sheets, split_sheet,
+};
+pub use xl::{
+    BlockKind, ExtractedHeading, InlineSpanKind, ParsedBlock, ParsedDocument, SemanticSpan,
+    parse_xl, parse_xl_str, wrap_selection_text,
 };
