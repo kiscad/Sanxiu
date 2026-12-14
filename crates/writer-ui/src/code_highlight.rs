@@ -7,7 +7,7 @@
 //! statically linked Tree-sitter grammar.
 
 use gpui_kit::{
-    FontStyle, FontWeight, Hsla,
+    FontFeatures, FontStyle, FontWeight, Hsla,
     component::{
         Rope,
         highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter},
@@ -16,6 +16,7 @@ use gpui_kit::{
 };
 use std::collections::HashMap;
 use std::ops::Range;
+use std::sync::Arc;
 use std::sync::LazyLock;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
@@ -39,6 +40,16 @@ const PREFERRED_CODE_FONTS: &[&str] = &[
     "Ubuntu Mono",
     "monospace",
 ];
+
+/// OpenType font features enabling programming ligatures (`calt`, `liga`, `dlig`)
+/// for fonts such as JetBrains Mono, Maple Mono, Fira Code, Cascadia Code, etc.
+pub fn code_ligature_features() -> FontFeatures {
+    FontFeatures(Arc::new(vec![
+        ("calt".to_string(), 1),
+        ("liga".to_string(), 1),
+        ("dlig".to_string(), 1),
+    ]))
+}
 
 /// Detect the best installed programming monospace font family on the current system.
 pub fn resolve_code_font_family() -> &'static str {

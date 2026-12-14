@@ -1,5 +1,6 @@
 use crate::code_highlight::{
-    StyledCodeSpan, display_language_name, highlight_code_lines_styled, resolve_code_font_family,
+    StyledCodeSpan, code_ligature_features, display_language_name, highlight_code_lines_styled,
+    resolve_code_font_family,
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::projection::ProjectedSegment;
@@ -748,7 +749,18 @@ impl Render for EditorView {
         let dark = self.dark_theme;
         let palette = XlPalette::for_theme(dark);
 
-        let mut render_ctx = RenderContext::from_app(cx).with_body_font_size(px(self.font_size_px));
+        let code_font: gpui_kit::SharedString = resolve_code_font_family().into();
+        let code_ligatures = code_ligature_features();
+        let mut inline_code_refinement = gpui_kit::StyleRefinement::default();
+        inline_code_refinement.text.font_family = Some(code_font.clone());
+        inline_code_refinement.text.font_features = Some(code_ligatures.clone());
+        let base_style = RenderContext::from_app(cx)
+            .style()
+            .clone()
+            .with_inline_code_style(inline_code_refinement);
+        let mut render_ctx = RenderContext::from_app(cx)
+            .with_style(base_style)
+            .with_body_font_size(px(self.font_size_px));
         let mut block_nodes: Vec<BlockNode> = Vec::with_capacity(proj.blocks.len());
 
         // Pre-compute multi-line Tree-sitter (primary) / syntect (fallback) syntax highlighting
@@ -1046,7 +1058,6 @@ impl Render for EditorView {
         let code_badge_bg = if dark { rgb(0x21262d) } else { rgb(0xe7e5dc) };
         let code_badge_fg = if dark { rgb(0x9ca3af) } else { rgb(0x57606a) };
         let code_fg = if dark { rgb(0xe6edf3) } else { rgb(0x24292f) };
-        let code_font: gpui_kit::SharedString = resolve_code_font_family().into();
         let code_font_size = px((self.font_size_px - 2.0).max(12.5));
 
         let mut idx = 0usize;
@@ -1072,6 +1083,7 @@ impl Render for EditorView {
                     .border_color(code_border)
                     .bg(code_bg)
                     .font_family(code_font.clone())
+                    .font_features(code_ligatures.clone())
                     .text_size(code_font_size)
                     .text_color(code_fg)
                     .py(px(8.0))
