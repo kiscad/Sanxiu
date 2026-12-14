@@ -1,9 +1,9 @@
 use crate::editor_session::EditorSession;
 use crate::projection::ProjectedSegment;
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Element, ElementId, ElementInputHandler, Entity,
-    GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
-    MouseMoveEvent, MouseUpEvent, Pixels, Render, Window,
+    AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
+    Entity, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Window,
     base::text::editor_host::{
         BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
@@ -174,11 +174,13 @@ impl Element for EditorElement {
     }
 }
 
-/// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, and Ulysses XL styling.
+/// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard, and Ulysses XL styling.
 pub struct EditorView {
     pub session: Entity<EditorSession>,
     pub editor_width_px: f32,
+    pub font_size_px: f32,
     pub dark_theme: bool,
+    pub show_markup_bar: bool,
     dragging_selection: bool,
 }
 
@@ -187,7 +189,9 @@ impl EditorView {
         Self {
             session,
             editor_width_px,
+            font_size_px: 16.5,
             dark_theme: false,
+            show_markup_bar: true,
             dragging_selection: false,
         }
     }
@@ -202,8 +206,10 @@ impl EditorView {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
 
-        self.session.update(cx, |sess, cx| {
-            if sess.active_footnote.is_some() {
+        // If Footnote popover is open, allow typing directly into draft_body, Backspace, Ctrl+Enter Save, Esc Cancel.
+        let footnote_open = self.session.read(cx).active_footnote.is_some();
+        if footnote_open {
+            self.session.update(cx, |sess, cx| {
                 if key == "escape" {
                     sess.close_footnote(false);
                     cx.notify();
@@ -214,9 +220,58 @@ impl EditorView {
                     cx.notify();
                     return;
                 }
-                return;
-            }
+                if key == "backspace" {
+                    if let Some(pop) = &mut sess.active_footnote {
+                        pop.draft_body.pop();
+                    }
+                    cx.notify();
+                    return;
+                }
+                if !ctrl
+                    && let Some(ch) = &event.keystroke.key_char
+                    && !ch.is_empty()
+                    && let Some(pop) = &mut sess.active_footnote
+                {
+                    pop.draft_body.push_str(ch);
+                    cx.notify();
+                }
+            });
+            return;
+        }
 
+        // System Clipboard: Ctrl+C, Ctrl+X, Ctrl+V
+        if ctrl && key == "c" {
+            let selected = self.session.read(cx).selected_text();
+            if !selected.is_empty() {
+                cx.write_to_clipboard(ClipboardItem::new_string(selected));
+            }
+            return;
+        }
+        if ctrl && key == "x" {
+            let cut = self.session.update(cx, |sess, cx| {
+                let res = sess.cut_selection();
+                if res.is_some() {
+                    cx.notify();
+                }
+                res
+            });
+            if let Some(text) = cut {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            return;
+        }
+        if ctrl && key == "v" {
+            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                self.session.update(cx, |sess, cx| {
+                    if sess.insert_text_plain(&text, "paste") {
+                        cx.notify();
+                    }
+                });
+            }
+            return;
+        }
+
+        self.session.update(cx, |sess, cx| {
             if ctrl && key == "z" {
                 if shift {
                     sess.redo();
@@ -244,14 +299,35 @@ impl EditorView {
                 cx.notify();
                 return;
             }
+            if ctrl && key == "k" {
+                sess.toggle_inline_wrapper("[", "]", "toggle link");
+                cx.notify();
+                return;
+            }
 
             match key {
                 "left" => {
-                    sess.move_left(shift);
+                    if ctrl {
+                        sess.move_word(false, shift);
+                    } else {
+                        sess.move_left(shift);
+                    }
                     cx.notify();
                 }
                 "right" => {
-                    sess.move_right(shift);
+                    if ctrl {
+                        sess.move_word(true, shift);
+                    } else {
+                        sess.move_right(shift);
+                    }
+                    cx.notify();
+                }
+                "home" => {
+                    sess.move_line_boundary(false, shift);
+                    cx.notify();
+                }
+                "end" => {
+                    sess.move_line_boundary(true, shift);
                     cx.notify();
                 }
                 "up" => {
@@ -262,12 +338,20 @@ impl EditorView {
                     sess.move_vertical(1, shift);
                     cx.notify();
                 }
+                "tab" => {
+                    sess.indent_current_line(shift);
+                    cx.notify();
+                }
                 "enter" => {
                     sess.insert_newline();
                     cx.notify();
                 }
                 "backspace" => {
                     sess.backspace();
+                    cx.notify();
+                }
+                "delete" => {
+                    sess.delete_forward();
                     cx.notify();
                 }
                 "escape" => {
@@ -296,10 +380,17 @@ impl EditorView {
         self.session.update(cx, |sess, cx| {
             let gen_id = sess.hit_map.generation;
             if let Some((offset, hit_obj)) = sess.hit_test(gen_id, pos) {
-                if click_count >= 2
-                    && let Some(obj_id) = hit_obj
-                {
-                    sess.open_footnote(&obj_id);
+                if click_count == 2 {
+                    if let Some(obj_id) = hit_obj {
+                        sess.open_footnote(&obj_id);
+                    } else {
+                        sess.select_word_at(offset);
+                    }
+                    cx.notify();
+                    return;
+                }
+                if click_count >= 3 {
+                    sess.select_paragraph_at(offset);
                     cx.notify();
                     return;
                 }
@@ -416,18 +507,16 @@ impl Render for EditorView {
         let focus_handle = session_ref.focus_handle.clone();
         let proj = session_ref.projection();
         let parsed = parse_xl(&session_ref.snapshot);
-        let status_rev = session_ref.snapshot.rev.0;
-        let status_sel = session_ref.selection;
-        let ime_active = session_ref
-            .ime_state
-            .as_ref()
-            .map(|s| s.overlay.text.clone());
+        let stats = writer_core::compute_sheet_statistics(
+            &session_ref.snapshot,
+            writer_core::StandardPageConfig::default(),
+        );
         let footnote_popover = session_ref.active_footnote.clone();
         let width_px = self.editor_width_px;
         let dark = self.dark_theme;
         let palette = XlPalette::for_theme(dark);
 
-        let mut render_ctx = RenderContext::from_app(cx).with_body_font_size(px(16.0));
+        let mut render_ctx = RenderContext::from_app(cx).with_body_font_size(px(self.font_size_px));
         let mut block_nodes: Vec<BlockNode> = Vec::with_capacity(proj.blocks.len());
 
         for (idx, block) in proj.blocks.iter().enumerate() {
@@ -584,7 +673,12 @@ impl Render for EditorView {
         }
 
         let refs: Vec<&BlockNode> = block_nodes.iter().collect();
-        let mut content_col = div().flex().flex_col().gap(px(10.0)).w(px(width_px));
+        let mut content_col = div()
+            .flex()
+            .flex_col()
+            .gap(px(11.0))
+            .w_full()
+            .max_w(px(width_px));
 
         for (idx, block) in block_nodes.iter().enumerate() {
             let elem = block.render_with_id(
@@ -605,7 +699,48 @@ impl Render for EditorView {
 
         let bg_color = if dark { rgb(0x1e222a) } else { rgb(0xfaf9f5) };
         let text_color = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
-        let muted_color = if dark { rgb(0x9ca3af) } else { rgb(0x57606a) };
+        let muted_color = if dark { rgb(0x7d8590) } else { rgb(0x8c959f) };
+        let chip_bg = if dark { rgb(0x2b313c) } else { rgb(0xeeece4) };
+
+        let mut page_col = div()
+            .w_full()
+            .max_w(px(width_px))
+            .flex()
+            .flex_col()
+            .gap(px(14.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .justify_end()
+                    .text_xs()
+                    .text_color(muted_color)
+                    .child(format!(
+                        "{} words · {} chars",
+                        stats.words, stats.chars_with_spaces
+                    )),
+            )
+            .child(editor_elem);
+
+        if let Some(pop) = footnote_popover {
+            page_col = page_col.child(
+                div()
+                    .p(px(12.0))
+                    .bg(if dark { rgb(0x2e2a1f) } else { rgb(0xfff8c5) })
+                    .text_color(text_color)
+                    .border_1()
+                    .border_color(rgb(0xd4a72c))
+                    .rounded(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(div().text_xs().text_color(muted_color).child(format!(
+                        "Footnote [{}] · Type directly to edit · Ctrl+Enter Save · Esc Cancel",
+                        pop.object_id.0
+                    )))
+                    .child(format!("{}|", pop.draft_body)),
+            );
+        }
 
         let mut root = div()
             .id("writer-editor-root")
@@ -618,35 +753,137 @@ impl Render for EditorView {
             .flex_col()
             .size_full()
             .min_h_0()
-            .overflow_y_scroll()
             .bg(bg_color)
             .text_color(text_color)
-            .px(px(28.0))
-            .pt(px(24.0))
-            .pb(px(160.0))
-            .gap(px(16.0))
-            .child(div().text_sm().text_color(muted_color).child(format!(
-                "Editor | rev={} | sel={}..{} | IME={}",
-                status_rev,
-                status_sel.anchor.0,
-                status_sel.head.0,
-                ime_active.as_deref().unwrap_or("idle"),
-            )))
-            .child(editor_elem);
+            .child(
+                div()
+                    .id("writer-editor-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .items_center()
+                    .px(px(36.0))
+                    .pt(px(20.0))
+                    .pb(px(180.0))
+                    .child(page_col),
+            );
 
-        if let Some(pop) = footnote_popover {
+        // Ulysses-style subtle bottom Markup Bar
+        if self.show_markup_bar {
             root = root.child(
                 div()
-                    .p(px(12.0))
-                    .bg(rgb(0xfff8c5))
-                    .text_color(rgb(0x1f2328))
-                    .border_1()
-                    .border_color(rgb(0xd4a72c))
-                    .rounded(px(6.0))
-                    .child(format!(
-                        "Footnote [{}] (Ctrl+Enter Save / Esc Cancel): {}",
-                        pop.object_id.0, pop.draft_body
-                    )),
+                    .h(px(30.0))
+                    .px(px(16.0))
+                    .border_t_1()
+                    .border_color(if dark { rgb(0x30363d) } else { rgb(0xe5e3db) })
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .child(
+                        div()
+                            .id("mb-h2")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(chip_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session.update(cx, |s, cx| {
+                                        s.insert_text_plain("## ", "insert heading");
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child("## Heading"),
+                    )
+                    .child(
+                        div()
+                            .id("mb-bold")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(chip_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session.update(cx, |s, cx| {
+                                        s.toggle_inline_wrapper("**", "**", "toggle bold");
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child("**Strong**"),
+                    )
+                    .child(
+                        div()
+                            .id("mb-em")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(chip_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session.update(cx, |s, cx| {
+                                        s.toggle_inline_wrapper("_", "_", "toggle emphasis");
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child("_Emphasis_"),
+                    )
+                    .child(
+                        div()
+                            .id("mb-link")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(chip_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session.update(cx, |s, cx| {
+                                        s.toggle_inline_wrapper("[", "]", "toggle link");
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child("[Link]"),
+                    )
+                    .child(
+                        div()
+                            .id("mb-fn")
+                            .px(px(8.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(chip_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session.update(cx, |s, cx| {
+                                        s.insert_footnote();
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child("(fn) Footnote"),
+                    ),
             );
         }
 

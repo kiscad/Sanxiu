@@ -220,22 +220,310 @@ impl EditorSession {
         self.commit_transaction(tx)
     }
 
-    /// Insert a literal newline (`\n`) at the current selection (Enter key).
+    /// Delete one grapheme or inline object forward of the caret (`Delete` key).
+    pub fn delete_forward(&mut self) -> bool {
+        if self.ime_state.is_some() {
+            return false;
+        }
+        let len = self.snapshot.len_bytes();
+        let (start, end) = if !self.selection.is_collapsed() {
+            let r = self.selection.ordered_range();
+            (r.start, r.end)
+        } else {
+            if self.selection.head.0 >= len {
+                return false;
+            }
+            if let Some(obj) = self
+                .snapshot
+                .objects
+                .iter()
+                .find(|o| o.start == self.selection.head)
+            {
+                (obj.start, obj.end)
+            } else {
+                let text = self.snapshot.text_string();
+                let next = next_grapheme_boundary(&text, self.selection.head.0);
+                (self.selection.head, ByteOffset(next))
+            }
+        };
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::delete(start, end),
+            self.selection,
+            Selection::caret(start),
+            false,
+            "delete forward",
+        );
+        self.commit_transaction(tx)
+    }
+
+    /// Return the currently selected plain text (empty if caret collapsed).
+    pub fn selected_text(&self) -> String {
+        if self.selection.is_collapsed() {
+            return String::new();
+        }
+        let src = self.snapshot.text_string();
+        let r = self.selection.ordered_usize();
+        src[r].to_string()
+    }
+
+    /// Replace current selection with `text` (used by clipboard Paste).
+    pub fn insert_text_plain(&mut self, text: &str, label: &str) -> bool {
+        if self.ime_state.is_some() {
+            self.cancel_ime_composition();
+        }
+        let normalized = text.replace("\r\n", "\n");
+        let r = self.selection.ordered_range();
+        let after = ByteOffset(r.start.0 + normalized.len());
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::replace(r.start, r.end, normalized),
+            self.selection,
+            Selection::caret(after),
+            false,
+            label,
+        );
+        self.commit_transaction(tx)
+    }
+
+    /// Cut current selection and return the cut text.
+    pub fn cut_selection(&mut self) -> Option<String> {
+        if self.selection.is_collapsed() {
+            return None;
+        }
+        let text = self.selected_text();
+        let r = self.selection.ordered_range();
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::delete(r.start, r.end),
+            self.selection,
+            Selection::caret(r.start),
+            false,
+            "cut",
+        );
+        if self.commit_transaction(tx) {
+            Some(text)
+        } else {
+            None
+        }
+    }
+
+    /// Move caret to start or end of current paragraph (`Home` / `End`).
+    pub fn move_line_boundary(&mut self, to_end: bool, extend_selection: bool) {
+        let src = self.snapshot.text_string();
+        let pos = self.selection.head.0;
+        let target = if to_end {
+            src[pos..].find('\n').map_or(src.len(), |rel| pos + rel)
+        } else {
+            src[..pos].rfind('\n').map_or(0, |idx| idx + 1)
+        };
+        if extend_selection {
+            self.selection.head = ByteOffset(target);
+        } else {
+            self.selection = Selection::caret(ByteOffset(target));
+        }
+    }
+
+    /// Move caret by word (`Ctrl+Left` / `Ctrl+Right`).
+    pub fn move_word(&mut self, forward: bool, extend_selection: bool) {
+        let src = self.snapshot.text_string();
+        let mut pos = self.selection.head.0;
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        if forward {
+            while pos < src.len() {
+                let ch = src[pos..].chars().next().unwrap();
+                if is_word(ch) {
+                    break;
+                }
+                pos = next_grapheme_boundary(&src, pos);
+            }
+            while pos < src.len() {
+                let ch = src[pos..].chars().next().unwrap();
+                if !is_word(ch) {
+                    break;
+                }
+                pos = next_grapheme_boundary(&src, pos);
+            }
+        } else {
+            while pos > 0 {
+                let prev = prev_grapheme_boundary(&src, pos);
+                let ch = src[prev..pos].chars().next().unwrap();
+                pos = prev;
+                if is_word(ch) {
+                    break;
+                }
+            }
+            while pos > 0 {
+                let prev = prev_grapheme_boundary(&src, pos);
+                let ch = src[prev..pos].chars().next().unwrap();
+                if !is_word(ch) {
+                    break;
+                }
+                pos = prev;
+            }
+        }
+        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(pos)) {
+            pos = if forward { obj.end.0 } else { obj.start.0 };
+        }
+        if extend_selection {
+            self.selection.head = ByteOffset(pos);
+        } else {
+            self.selection = Selection::caret(ByteOffset(pos));
+        }
+    }
+
+    /// Select the word surrounding `offset` (double-click).
+    pub fn select_word_at(&mut self, offset: ByteOffset) {
+        let src = self.snapshot.text_string();
+        let pos = clamp_to_grapheme_boundary(&src, offset.0);
+        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(pos)) {
+            self.selection = Selection::range(obj.start, obj.end);
+            return;
+        }
+        let is_word = |c: char| c.is_alphanumeric() || c == '_';
+        let mut start = pos;
+        while start > 0 {
+            let prev = prev_grapheme_boundary(&src, start);
+            let ch = src[prev..start].chars().next().unwrap();
+            if !is_word(ch) {
+                break;
+            }
+            start = prev;
+        }
+        let mut end = pos;
+        while end < src.len() {
+            let ch = src[end..].chars().next().unwrap();
+            if !is_word(ch) {
+                break;
+            }
+            end = next_grapheme_boundary(&src, end);
+        }
+        if start == end && end < src.len() {
+            end = next_grapheme_boundary(&src, end);
+        }
+        self.selection = Selection::range(ByteOffset(start), ByteOffset(end));
+    }
+
+    /// Select the entire paragraph containing `offset` (triple-click).
+    pub fn select_paragraph_at(&mut self, offset: ByteOffset) {
+        let src = self.snapshot.text_string();
+        let pos = offset.0.min(src.len());
+        let start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let end = src[pos..].find('\n').map_or(src.len(), |r| pos + r);
+        self.selection = Selection::range(ByteOffset(start), ByteOffset(end));
+    }
+
+    /// Smart Enter: continues unordered (`- `, `* `) and ordered (`1. `) lists automatically,
+    /// or clears an empty list item; otherwise inserts a plain `\n`.
     pub fn insert_newline(&mut self) -> bool {
         if self.ime_state.is_some() {
             return false;
         }
         let r = self.selection.ordered_range();
-        let after = ByteOffset(r.start.0 + 1);
+        let src = self.snapshot.text_string();
+        let line_start = src[..r.start.0].rfind('\n').map_or(0, |i| i + 1);
+        let line_prefix = &src[line_start..r.start.0];
+
+        let indent_len = line_prefix
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        let indent = &line_prefix[..indent_len];
+        let rest = &line_prefix[indent_len..];
+
+        let continuation = if rest == "- " || rest == "* " {
+            // Empty list item -> exit list
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::delete(ByteOffset(line_start), r.end),
+                self.selection,
+                Selection::caret(ByteOffset(line_start)),
+                false,
+                "exit list",
+            );
+            return self.commit_transaction(tx);
+        } else if let Some(marker) = rest
+            .strip_prefix("- ")
+            .map(|_| "- ")
+            .or_else(|| rest.strip_prefix("* ").map(|_| "* "))
+        {
+            format!("\n{indent}{marker}")
+        } else {
+            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+            if digits > 0 && rest[digits..].starts_with(". ") {
+                if rest.len() == digits + 2 {
+                    let tx = EditTransaction::simple_text(
+                        self.snapshot.rev,
+                        TextEdit::delete(ByteOffset(line_start), r.end),
+                        self.selection,
+                        Selection::caret(ByteOffset(line_start)),
+                        false,
+                        "exit ordered list",
+                    );
+                    return self.commit_transaction(tx);
+                }
+                if let Ok(num) = rest[..digits].parse::<u32>() {
+                    format!("\n{indent}{}. ", num + 1)
+                } else {
+                    "\n".to_string()
+                }
+            } else {
+                "\n".to_string()
+            }
+        };
+
+        let after = ByteOffset(r.start.0 + continuation.len());
         let tx = EditTransaction::simple_text(
             self.snapshot.rev,
-            TextEdit::replace(r.start, r.end, "\n"),
+            TextEdit::replace(r.start, r.end, continuation),
             self.selection,
             Selection::caret(after),
             false,
             "insert newline",
         );
         self.commit_transaction(tx)
+    }
+
+    /// Indent or outdent the current line (`Tab` / `Shift+Tab`).
+    pub fn indent_current_line(&mut self, outdent: bool) -> bool {
+        if self.ime_state.is_some() {
+            return false;
+        }
+        let src = self.snapshot.text_string();
+        let pos = self.selection.head.0;
+        let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+        if outdent {
+            let remove_len = if src[line_start..].starts_with("  ") {
+                2
+            } else if src[line_start..].starts_with('\t') || src[line_start..].starts_with(' ') {
+                1
+            } else {
+                0
+            };
+            if remove_len == 0 {
+                return false;
+            }
+            let new_head = pos.saturating_sub(remove_len).max(line_start);
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::delete(ByteOffset(line_start), ByteOffset(line_start + remove_len)),
+                self.selection,
+                Selection::caret(ByteOffset(new_head)),
+                false,
+                "outdent line",
+            );
+            self.commit_transaction(tx)
+        } else {
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::insert(ByteOffset(line_start), "  "),
+                self.selection,
+                Selection::caret(ByteOffset(pos + 2)),
+                false,
+                "indent line",
+            );
+            self.commit_transaction(tx)
+        }
     }
 
     /// Wrap/toggle the current selection with Markdown XL delimiters (e.g. `**` or `_`).
