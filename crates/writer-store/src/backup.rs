@@ -213,7 +213,8 @@ impl BackupManager {
     }
 
     /// B03 read-only single-sheet restore: reads from backup without mutating backup,
-    /// returns a copy targeting `inbox` (or caller-specified group) with a fresh SheetId.
+    /// returns a copy targeting `inbox` (or caller-specified group) with fresh `SheetId`
+    /// and freshly minted `ObjectId`s (B06/B07: prevents UNIQUE constraint failures on restore).
     pub fn restore_sheet_as_copy(
         &self,
         backup_id: &str,
@@ -228,6 +229,9 @@ impl BackupManager {
         snap.id = SheetId::generate();
         snap.group_id = target_group;
         snap.rev = writer_core::Revision(0);
+        for obj in &mut snap.objects {
+            obj.id = writer_core::ObjectId::generate();
+        }
         Ok(snap)
     }
 

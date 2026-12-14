@@ -239,13 +239,70 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
     // Rotation retains <= 26 weekly + monthly + locked, strictly fewer than all 36 created
     assert!(remaining.len() < 36);
 
-    // B03: Single-sheet read-only restore as copy into inbox
+    // B03: Single-sheet read-only restore as copy into inbox (and B06/B07: remaps ObjectIds & writes back cleanly)
     let latest_id = remaining.last().unwrap().id.clone();
     let copied = backups
         .restore_sheet_as_copy(&latest_id, &sheet_id, GroupId("inbox".into()))
         .unwrap();
     assert_ne!(copied.id, sheet_id);
     assert_eq!(copied.text_string(), "第一版正文");
+    let copied_id = copied.id.clone();
+    store.create_sheet(copied, 1_700_000_040).unwrap();
+    // Edit the restored copy and verify both original and restored copy persist cleanly
+    let copy_tx = EditTransaction::simple_text(
+        Revision(0),
+        TextEdit::insert(ByteOffset(0), "副本:"),
+        Selection::caret(ByteOffset(0)),
+        Selection::caret(ByteOffset("副本:".len())),
+        false,
+        "edit restored copy",
+    );
+    store
+        .commit_transaction(copied_id.clone(), copy_tx, 1_700_000_050)
+        .unwrap();
+    assert_eq!(
+        store.load_sheet(&copied_id).unwrap().text_string(),
+        "副本:第一版正文"
+    );
+
+    // B06: Duplicate a sheet WITH a footnote object, edit the duplicate, and verify zero UNIQUE constraint error
+    let mut with_fn = SheetSnapshot::new(
+        SheetId("b06-orig".into()),
+        GroupId("inbox".into()),
+        "原稿(fn)内容",
+    );
+    let fn_pos = "原稿".len();
+    with_fn.objects.push(writer_core::InlineObject {
+        id: writer_core::ObjectId("b06-fn-1".into()),
+        start: ByteOffset(fn_pos),
+        end: ByteOffset(fn_pos + 4),
+        kind: writer_core::ObjectKind::Footnote {
+            body: writer_core::SubDocument::new("脚注正文"),
+        },
+    });
+    store.create_sheet(with_fn, 1_700_000_060).unwrap();
+    let repo = writer_store::library::LibraryRepository::new(store.db_path());
+    let dup_id = repo
+        .duplicate_sheet(&SheetId("b06-orig".into()), 1_700_000_070)
+        .unwrap();
+    let dup_loaded = store.load_sheet(&dup_id).unwrap();
+    assert_eq!(dup_loaded.objects.len(), 1);
+    assert_ne!(dup_loaded.objects[0].id.0, "b06-fn-1");
+    let dup_tx = EditTransaction::simple_text(
+        Revision(0),
+        TextEdit::insert(ByteOffset(0), "a"),
+        Selection::caret(ByteOffset(0)),
+        Selection::caret(ByteOffset(1)),
+        false,
+        "edit duplicate before footnote",
+    );
+    store
+        .commit_transaction(dup_id.clone(), dup_tx, 1_700_000_080)
+        .unwrap();
+    let dup_after = store.load_sheet(&dup_id).unwrap();
+    assert_eq!(dup_after.text_string(), "a原稿(fn)内容");
+    assert_eq!(dup_after.objects.len(), 1);
+    assert_eq!(dup_after.objects[0].start, ByteOffset(fn_pos + 1));
 
     // B03: Isolated full-library restore into a clean directory, including assets
     let restored_store = backups

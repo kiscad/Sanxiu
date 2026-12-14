@@ -907,6 +907,8 @@ impl EditorSession {
     }
 
     /// Wrap/toggle the current selection with Markdown XL delimiters (e.g. `**` or `_`).
+    /// Preserves all existing inline objects inside the selection by inserting/removing delimiters
+    /// at the selection boundaries instead of replacing the selected slice (B04 / E06).
     pub fn toggle_inline_wrapper(&mut self, prefix: &str, suffix: &str, label: &str) -> bool {
         if self.ime_state.is_some() {
             return false;
@@ -914,17 +916,102 @@ impl EditorSession {
         let r = self.selection.ordered_range();
         let src = self.snapshot.text_string();
         let selected = &src[r.start.0..r.end.0];
-        let wrapped = writer_core::wrap_selection_text(selected, prefix, suffix);
-        let new_end = ByteOffset(r.start.0 + wrapped.len());
-        let tx = EditTransaction::simple_text(
-            self.snapshot.rev,
-            TextEdit::replace(r.start, r.end, wrapped),
-            self.selection,
-            Selection::range(r.start, new_end),
-            false,
-            label,
-        );
+
+        // Collapsed caret: insert `prefix + suffix` and place caret between delimiters (E06)
+        if r.start == r.end {
+            let pair = format!("{prefix}{suffix}");
+            let caret_mid = ByteOffset(r.start.0 + prefix.len());
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::insert(r.start, pair),
+                self.selection,
+                Selection::caret(caret_mid),
+                false,
+                label,
+            );
+            return self.commit_transaction(tx);
+        }
+
+        // Unwrap if selection is already wrapped with `prefix`..`suffix` (preserving inner objects!)
+        let min_wrapped = prefix.len() + suffix.len();
+        if selected.len() >= min_wrapped
+            && selected.starts_with(prefix)
+            && selected.ends_with(suffix)
+        {
+            let prefix_end = ByteOffset(r.start.0 + prefix.len());
+            let suffix_start = ByteOffset(r.end.0 - suffix.len());
+            let new_end = ByteOffset(r.end.0 - min_wrapped);
+            let tx = EditTransaction {
+                id: writer_core::TransactionId::generate(),
+                base_rev: self.snapshot.rev,
+                edits: vec![
+                    TextEdit::delete(r.start, prefix_end),
+                    TextEdit::delete(suffix_start, r.end),
+                ],
+                object_ops: Vec::new(),
+                selection_before: self.selection,
+                selection_after: Selection::range(r.start, new_end),
+                mergeable: false,
+                label: label.to_string(),
+            };
+            return self.commit_transaction(tx);
+        }
+
+        // Wrap by inserting `prefix` before `r.start` and `suffix` after `r.end`:
+        // zero bytes inside `[r.start, r.end)` are deleted, so all inline objects (footnotes,
+        // tables, images, links) are relocated intact with zero data loss!
+        let new_end = ByteOffset(r.end.0 + prefix.len() + suffix.len());
+        let tx = EditTransaction {
+            id: writer_core::TransactionId::generate(),
+            base_rev: self.snapshot.rev,
+            edits: vec![
+                TextEdit::insert(r.start, prefix),
+                TextEdit::insert(r.end, suffix),
+            ],
+            object_ops: Vec::new(),
+            selection_before: self.selection,
+            selection_after: Selection::range(r.start, new_end),
+            mergeable: false,
+            label: label.to_string(),
+        };
         self.commit_transaction(tx)
+    }
+
+    /// Toggle a Markdown block-level prefix (e.g. `"## "`, `"> "`, `"- "`) at the start of
+    /// the current line without replacing selected text or destroying inline objects (B04 / E06).
+    pub fn toggle_line_prefix(&mut self, prefix: &str, label: &str) -> bool {
+        if self.ime_state.is_some() {
+            return false;
+        }
+        let src = self.snapshot.text_string();
+        let pos = self.selection.head.0.min(src.len());
+        let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let line_rest = &src[line_start..];
+        if line_rest.starts_with(prefix) {
+            let new_pos = pos.saturating_sub(prefix.len()).max(line_start);
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::delete(
+                    ByteOffset(line_start),
+                    ByteOffset(line_start + prefix.len()),
+                ),
+                self.selection,
+                Selection::caret(ByteOffset(new_pos)),
+                false,
+                label,
+            );
+            self.commit_transaction(tx)
+        } else {
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::insert(ByteOffset(line_start), prefix),
+                self.selection,
+                Selection::caret(ByteOffset(pos + prefix.len())),
+                false,
+                label,
+            );
+            self.commit_transaction(tx)
+        }
     }
 
     /// Insert a new footnote `(fn)` at caret and immediately open its popover.
@@ -1088,9 +1175,17 @@ impl EditorSession {
     }
 
     /// Commit footnote edits into the parent sheet's transaction/undo stack and restore focus.
+    /// Per B02 / 9.1:
+    /// - `commit == true` (Ctrl+Enter): commits draft body and places caret immediately AFTER the footnote object.
+    /// - `commit == false` (Esc): discards draft without mutating parent sheet and leaves the footnote object selected.
     pub fn close_footnote(&mut self, commit: bool) {
         let Some(popover) = self.active_footnote.take() else {
             return;
+        };
+        let after_sel = if commit {
+            Selection::caret(popover.return_selection.ordered_range().end)
+        } else {
+            popover.return_selection
         };
         if commit {
             let tx = EditTransaction {
@@ -1102,13 +1197,13 @@ impl EditorSession {
                     body: SubDocument::new(popover.draft_body),
                 }],
                 selection_before: self.selection,
-                selection_after: popover.return_selection,
+                selection_after: after_sel,
                 mergeable: false,
                 label: "edit footnote".to_string(),
             };
             let _ = self.commit_transaction(tx);
         }
-        self.selection = popover.return_selection;
+        self.selection = after_sel;
         self.focus_generation += 1;
     }
 
@@ -1303,6 +1398,17 @@ impl EntityInputHandler for EditorSession {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // When a footnote popover is open, route direct text input (and IME commits) exclusively
+        // into the popover's draft_body so nothing leaks into the parent sheet body (B02).
+        if let Some(pop) = &mut self.active_footnote {
+            let _ = self.ime_state.take();
+            if !new_text.is_empty() {
+                pop.draft_body.push_str(new_text);
+            }
+            cx.notify();
+            return;
+        }
+
         let active_ime = self.ime_state.take();
 
         // Reject stale IME commit if sheet/focus/rev changed mid-composition.
@@ -1318,17 +1424,49 @@ impl EntityInputHandler for EditorSession {
         // Direct IME commit dismisses any open `/` picker.
         self.slash_menu = None;
 
-        // Empty replacement during an active composition with no explicit range means cancellation:
-        // restore original selection and do NOT mutate document or push undo history.
+        // Handling active IME composition commit or cancellation (B03):
+        // Wayland/X11 backends may cancel preedit by passing either `range_utf16 = None` OR
+        // `range_utf16 = Some(marked_range)` with `new_text = ""`. In both cases, map the
+        // marked range back to `state.overlay.replace_source_range`; if `new_text` is empty
+        // and the original replace range was collapsed (caret), treat it as pure cancellation
+        // (restore original selection, zero snapshot mutation, zero undo history).
         if let Some(state) = active_ime {
-            if new_text.is_empty() && range_utf16.is_none() {
+            let base_u16 = byte_to_utf16(
+                &self.snapshot.rope,
+                ByteOffset(state.overlay.replace_source_range.start),
+            )
+            .0;
+            let marked_u16_end = base_u16 + state.overlay.text.encode_utf16().count();
+            let marked_u16 = base_u16..marked_u16_end;
+
+            let matches_marked = range_utf16.is_none() || range_utf16.as_ref() == Some(&marked_u16);
+            if new_text.is_empty() && matches_marked {
+                // Pure cancellation of preedit (even if original selection was non-empty, canceling
+                // composition restores original selection without deleting underlying source text).
                 self.selection = state.original_selection;
                 cx.notify();
                 return;
             }
-            let byte_range = match range_utf16 {
-                Some(r) => self.utf16_range_to_source_bytes(r),
-                None => state.overlay.replace_source_range,
+            let byte_range = if matches_marked {
+                state.overlay.replace_source_range
+            } else {
+                let r = range_utf16.unwrap();
+                // Translate coordinates past the temporary preedit overlay back to source UTF-16
+                let preedit_len = marked_u16.end - marked_u16.start;
+                let orig_u16 =
+                    self.source_bytes_to_utf16_range(state.overlay.replace_source_range.clone());
+                let orig_len = orig_u16.end - orig_u16.start;
+                let remap = |u: usize| -> usize {
+                    if u <= marked_u16.start {
+                        u
+                    } else if u >= marked_u16.end {
+                        orig_u16.end + (u - marked_u16.end)
+                    } else {
+                        orig_u16.start + (u - marked_u16.start).min(orig_len)
+                    }
+                };
+                let _ = preedit_len;
+                self.utf16_range_to_source_bytes(remap(r.start)..remap(r.end))
             };
             let start = ByteOffset(byte_range.start);
             let end = ByteOffset(byte_range.end);

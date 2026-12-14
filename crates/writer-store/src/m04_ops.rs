@@ -231,7 +231,11 @@ impl LibraryRepository {
                 for old_sid in sids {
                     let snap = load_sheet_from_conn(&conn, &old_sid)?;
                     let new_sid = SheetId::generate();
-                    let objects_json = serde_json::to_string(&snap.objects)?;
+                    let mut remapped_objects = snap.objects.clone();
+                    for obj in &mut remapped_objects {
+                        obj.id = writer_core::ObjectId::generate();
+                    }
+                    let objects_json = serde_json::to_string(&remapped_objects)?;
                     let src_text = snap.text_string();
                     let checksum = sha256_pair(&src_text, &objects_json);
                     conn.execute(
@@ -251,6 +255,30 @@ impl LibraryRepository {
                          VALUES (?1, 0, ?2, ?3, ?4)",
                         params![new_sid.0, src_text, objects_json, checksum],
                     )?;
+                    for obj in &remapped_objects {
+                        let kind_str = match obj.kind {
+                            writer_core::ObjectKind::Footnote { .. } => "footnote",
+                            writer_core::ObjectKind::Annotation { .. } => "annotation",
+                            writer_core::ObjectKind::Image { .. } => "image",
+                            writer_core::ObjectKind::Video { .. } => "video",
+                            writer_core::ObjectKind::Link { .. } => "link",
+                            writer_core::ObjectKind::Equation { .. } => "equation",
+                            writer_core::ObjectKind::Table { .. } => "table",
+                        };
+                        let payload = serde_json::to_string(&obj.kind)?;
+                        conn.execute(
+                            "INSERT INTO objects (id, sheet_id, kind, start_byte, end_byte, payload_json)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                            params![
+                                obj.id.0,
+                                new_sid.0,
+                                kind_str,
+                                obj.start.0 as i64,
+                                obj.end.0 as i64,
+                                payload
+                            ],
+                        )?;
+                    }
                     sheet_id_map.insert(old_sid, new_sid);
                 }
             }

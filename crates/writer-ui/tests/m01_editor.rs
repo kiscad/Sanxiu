@@ -173,16 +173,26 @@ fn t04_stale_layout_generation_and_footnote_focus_roundtrip(cx: &mut TestAppCont
             assert!(sess.hit_test(gen1, pt).is_none());
             assert!(sess.hit_test(gen2, pt).is_some());
 
-            // Open footnote, edit draft, commit -> updates object in same undo stack & restores selection
+            // Open footnote, edit draft, commit -> updates object in same undo stack & places caret AFTER footnote (B02 / 9.1)
             assert!(sess.open_footnote(&fn_id));
             sess.active_footnote.as_mut().unwrap().draft_body = "雨后的清晨".to_string();
             sess.close_footnote(true);
             assert!(sess.active_footnote.is_none());
+            assert_eq!(sess.selection, Selection::caret(ByteOffset(7)));
+
+            match &sess.snapshot.object_by_id(&fn_id).unwrap().kind {
+                ObjectKind::Footnote { body } => assert_eq!(body.source, "雨后的清晨"),
+                _ => panic!("expected footnote"),
+            }
+
+            // Re-open footnote, edit draft, Esc cancel -> leaves footnote selected and parent unchanged
+            assert!(sess.open_footnote(&fn_id));
+            sess.active_footnote.as_mut().unwrap().draft_body = "丢弃的草稿".to_string();
+            sess.close_footnote(false);
             assert_eq!(
                 sess.selection,
                 Selection::range(ByteOffset(3), ByteOffset(7))
             );
-
             match &sess.snapshot.object_by_id(&fn_id).unwrap().kind {
                 ObjectKind::Footnote { body } => assert_eq!(body.source, "雨后的清晨"),
                 _ => panic!("expected footnote"),
@@ -780,6 +790,88 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
             // and will render in Preview mode immediately.
             let line1_start = sess.snapshot.text_string().find("Line 1").unwrap();
             assert_eq!(sess.selection.head, ByteOffset(line1_start));
+        });
+    });
+}
+
+/// P0 Regression B02 + B03 + B04:
+/// - B02: Typing into open footnote popover routes text ONLY to `draft_body` (never leaks to parent sheet).
+/// - B03: Explicit-range IME cancellation `replace_text_in_range(marked_range, "")` restores original text with 0 undo history.
+/// - B04: Ctrl+A -> Ctrl+B wraps selection by boundary insertion without deleting inline objects.
+#[gpui_kit::test]
+fn p0_b02_b03_b04_footnote_isolation_ime_cancel_and_bold_preserves_objects(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+    });
+
+    // B03: Explicit marked-range cancellation (`review_cancel.rs` probe)
+    let snap_b03 = SheetSnapshot::new(SheetId("b03".into()), GroupId("g1".into()), "ABC");
+    let sess_b03 = cx.new(|cx| EditorSession::new(snap_b03, cx));
+    let (_, vcx_b03) = cx.add_window_view(|_, _| EditorView::new(sess_b03.clone(), 420.0));
+    vcx_b03.run_until_parked();
+    vcx_b03.update(|w, c| {
+        sess_b03.update(c, |s, c| {
+            s.set_selection(Selection::caret(ByteOffset(1)));
+            s.replace_and_mark_text_in_range(None, "ni", Some(2..2), w, c);
+            let mark = s.marked_text_range(w, c);
+            assert_eq!(mark, Some(1..3));
+            s.replace_text_in_range(mark, "", w, c);
+            assert_eq!(
+                (s.snapshot.text_string(), s.history.undo_len()),
+                ("ABC".into(), 0)
+            );
+        });
+    });
+
+    // B02 + B04: Sheet with footnote
+    let mut snap = SheetSnapshot::new(
+        SheetId("b02-b04".into()),
+        GroupId("g1".into()),
+        "正文(fn)结尾",
+    );
+    let fn_id = ObjectId("fn-p0".into());
+    let fn_start = "正文".len();
+    snap.objects.push(InlineObject {
+        id: fn_id.clone(),
+        start: ByteOffset(fn_start),
+        end: ByteOffset(fn_start + 4),
+        kind: ObjectKind::Footnote {
+            body: SubDocument::new("旧注"),
+        },
+    });
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
+    vcx.run_until_parked();
+
+    vcx.update(|w, c| {
+        session.update(c, |s, c| {
+            // B02: Open footnote and send text via EntityInputHandler -> goes ONLY to draft_body
+            assert!(s.open_footnote(&fn_id));
+            s.replace_text_in_range(None, "ab", w, c);
+            assert_eq!(s.active_footnote.as_ref().unwrap().draft_body, "旧注ab");
+            assert_eq!(s.snapshot.text_string(), "正文(fn)结尾");
+            // Cancel with Esc -> parent sheet untouched, footnote object still intact
+            s.close_footnote(false);
+            assert_eq!(s.snapshot.text_string(), "正文(fn)结尾");
+            assert_eq!(s.snapshot.objects.len(), 1);
+
+            // B04: Select all -> Bold -> wraps with `**...**` AND preserves footnote object relocated by +2 bytes!
+            let len = s.snapshot.len_bytes();
+            s.set_selection(Selection::range(ByteOffset(0), ByteOffset(len)));
+            assert!(s.toggle_inline_wrapper("**", "**", "toggle bold"));
+            assert_eq!(s.snapshot.text_string(), "**正文(fn)结尾**");
+            assert_eq!(s.snapshot.objects.len(), 1);
+            assert_eq!(s.snapshot.objects[0].start, ByteOffset(fn_start + 2));
+            assert_eq!(s.snapshot.objects[0].end, ByteOffset(fn_start + 6));
+
+            // Toggle bold off -> unwraps AND preserves footnote object back at original offset!
+            assert!(s.toggle_inline_wrapper("**", "**", "toggle bold"));
+            assert_eq!(s.snapshot.text_string(), "正文(fn)结尾");
+            assert_eq!(s.snapshot.objects.len(), 1);
+            assert_eq!(s.snapshot.objects[0].start, ByteOffset(fn_start));
         });
     });
 }

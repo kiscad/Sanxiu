@@ -290,9 +290,23 @@ impl EditorView {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
 
-        // If Footnote popover is open, allow typing directly into draft_body, Backspace, Ctrl+Enter Save, Esc Cancel.
+        // If Footnote popover is open, route Escape / Ctrl+Enter / Backspace / Ctrl+V here
+        // and let `EntityInputHandler::replace_text_in_range` handle ordinary & IME characters
+        // exclusively into `draft_body` (no double-write into both draft and parent sheet! B02).
         let footnote_open = self.session.read(cx).active_footnote.is_some();
         if footnote_open {
+            cx.stop_propagation();
+            if ctrl && !shift && key == "v" {
+                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
+                    self.session.update(cx, |sess, cx| {
+                        if let Some(pop) = &mut sess.active_footnote {
+                            pop.draft_body.push_str(&text);
+                        }
+                        cx.notify();
+                    });
+                }
+                return;
+            }
             self.session.update(cx, |sess, cx| {
                 if key == "escape" {
                     sess.close_footnote(false);
@@ -308,15 +322,6 @@ impl EditorView {
                     if let Some(pop) = &mut sess.active_footnote {
                         pop.draft_body.pop();
                     }
-                    cx.notify();
-                    return;
-                }
-                if !ctrl
-                    && let Some(ch) = &event.keystroke.key_char
-                    && !ch.is_empty()
-                    && let Some(pop) = &mut sess.active_footnote
-                {
-                    pop.draft_body.push_str(ch);
                     cx.notify();
                 }
             });
@@ -1838,7 +1843,7 @@ impl Render for EditorView {
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.session.update(cx, |s, cx| {
-                                        s.insert_text_plain("## ", "insert heading");
+                                        s.toggle_line_prefix("## ", "toggle heading");
                                         cx.notify();
                                     });
                                 }),

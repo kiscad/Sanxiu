@@ -2438,20 +2438,44 @@ impl Render for WriterWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            if let Ok(copy) = this.backups.restore_sheet_as_copy(
+                                            match this.backups.restore_sheet_as_copy(
                                                 &bk_id,
                                                 &this.active_sheet_id,
                                                 GroupId("inbox".into()),
                                             ) {
-                                                let cid = copy.id.clone();
-                                                let _ = this.store.create_sheet(copy, now_secs());
-                                                this.refresh_lists();
-                                                this.open_sheet(cid, cx);
-                                                this.status_banner =
-                                                    "Restored sheet copy into Inbox".into();
-                                                this.overlay = OverlayMode::None;
-                                                cx.notify();
+                                                Ok(copy) => {
+                                                    let cid = copy.id.clone();
+                                                    match this.store.create_sheet(copy, now_secs()) {
+                                                        Ok(_) => {
+                                                            // B07: Verify read-back before reporting success
+                                                            match this.store.load_sheet(&cid) {
+                                                                Ok(_) => {
+                                                                    this.refresh_lists();
+                                                                    this.open_sheet(cid, cx);
+                                                                    this.status_banner =
+                                                                        "Restored sheet copy into Inbox".into();
+                                                                    this.overlay = OverlayMode::None;
+                                                                }
+                                                                Err(err) => {
+                                                                    this.status_banner = format!(
+                                                                        "Restore read-back failed: {err}"
+                                                                    );
+                                                                }
+                                                            }
+                                                        }
+                                                        Err(err) => {
+                                                            this.status_banner = format!(
+                                                                "Restore copy failed: {err}"
+                                                            );
+                                                        }
+                                                    }
+                                                }
+                                                Err(err) => {
+                                                    this.status_banner =
+                                                        format!("Backup restore failed: {err}");
+                                                }
                                             }
+                                            cx.notify();
                                         }),
                                     )
                                     .child("Restore Copy to Inbox"),

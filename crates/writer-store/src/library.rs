@@ -208,7 +208,8 @@ impl LibraryRepository {
         }
     }
 
-    /// Duplicate a sheet within the same group, preserving text and inline objects with a fresh SheetId.
+    /// Duplicate a sheet within the same group, preserving text and inline objects with fresh
+    /// `SheetId` and freshly minted `ObjectId`s (B06: prevents `objects.id` UNIQUE collisions).
     pub fn duplicate_sheet(
         &self,
         sheet_id: &SheetId,
@@ -218,7 +219,11 @@ impl LibraryRepository {
         let orig = load_sheet_from_conn(&conn, sheet_id)?;
         let new_id = SheetId::generate();
         let source = orig.text_string();
-        let objects_json = serde_json::to_string(&orig.objects)?;
+        let mut remapped_objects = orig.objects.clone();
+        for obj in &mut remapped_objects {
+            obj.id = writer_core::ObjectId::generate();
+        }
+        let objects_json = serde_json::to_string(&remapped_objects)?;
         let mut h = sha2::Sha256::new();
         use sha2::Digest;
         h.update(source.as_bytes());
@@ -245,6 +250,30 @@ impl LibraryRepository {
                  VALUES (?1, 0, ?2, ?3, ?4)",
                 params![new_id.0, source, objects_json, checksum],
             )?;
+            for obj in &remapped_objects {
+                let kind_str = match obj.kind {
+                    writer_core::ObjectKind::Footnote { .. } => "footnote",
+                    writer_core::ObjectKind::Annotation { .. } => "annotation",
+                    writer_core::ObjectKind::Image { .. } => "image",
+                    writer_core::ObjectKind::Video { .. } => "video",
+                    writer_core::ObjectKind::Link { .. } => "link",
+                    writer_core::ObjectKind::Equation { .. } => "equation",
+                    writer_core::ObjectKind::Table { .. } => "table",
+                };
+                let payload = serde_json::to_string(&obj.kind)?;
+                conn.execute(
+                    "INSERT INTO objects (id, sheet_id, kind, start_byte, end_byte, payload_json)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    params![
+                        obj.id.0,
+                        new_id.0,
+                        kind_str,
+                        obj.start.0 as i64,
+                        obj.end.0 as i64,
+                        payload
+                    ],
+                )?;
+            }
             Ok::<(), StoreError>(())
         })();
         match res {

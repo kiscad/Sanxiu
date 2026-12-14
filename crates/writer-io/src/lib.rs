@@ -112,6 +112,121 @@ pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: Export
         let mut sheet_plain_lines = Vec::new();
         let mut sheet_md_lines = Vec::new();
 
+        // Helper to render nested inline XL inside formatted spans (e.g. `**正文++内部意见++**` B09).
+        let render_inline_slice = |slice: &str,
+                                   slice_base: usize,
+                                   sheet: &SheetSnapshot,
+                                   mode: ExportMode,
+                                   footnotes: &mut Vec<(usize, String)>|
+         -> (String, String) {
+            let nested = writer_core::parse_xl_str(slice, &sheet.objects);
+            let mut p_out = String::new();
+            let mut m_out = String::new();
+            if let Some(blk) = nested.blocks.first() {
+                let mut cur = 0usize;
+                for sp in &blk.spans {
+                    if sp.full_range.start < cur {
+                        continue;
+                    }
+                    if sp.full_range.start > cur {
+                        let seg = &slice[cur..sp.full_range.start];
+                        p_out.push_str(seg);
+                        m_out.push_str(seg);
+                    }
+                    let sub = &slice[sp.content_range.clone()];
+                    let abs_start = slice_base + sp.full_range.start;
+                    match &sp.kind {
+                        InlineSpanKind::InlineComment => {
+                            if mode == ExportMode::Revision {
+                                p_out.push_str(sub);
+                                m_out.push_str("<!-- ");
+                                m_out.push_str(sub);
+                                m_out.push_str(" -->");
+                            }
+                        }
+                        InlineSpanKind::Deletion => {
+                            if mode == ExportMode::Revision {
+                                p_out.push_str(sub);
+                                m_out.push_str("~~");
+                                m_out.push_str(sub);
+                                m_out.push_str("~~");
+                            }
+                        }
+                        InlineSpanKind::Bold => {
+                            p_out.push_str(sub);
+                            m_out.push_str("**");
+                            m_out.push_str(sub);
+                            m_out.push_str("**");
+                        }
+                        InlineSpanKind::Emphasis => {
+                            p_out.push_str(sub);
+                            m_out.push('*');
+                            m_out.push_str(sub);
+                            m_out.push('*');
+                        }
+                        InlineSpanKind::FootnoteRef { .. } => {
+                            if let Some(obj) = sheet.objects.iter().find(|o| {
+                                o.start.0 == abs_start
+                                    && matches!(o.kind, ObjectKind::Footnote { .. })
+                            }) && let ObjectKind::Footnote { body } = &obj.kind
+                            {
+                                let num = footnotes.len() + 1;
+                                footnotes.push((num, body.source.clone()));
+                                p_out.push_str(&format!("[{num}]"));
+                                m_out.push_str(&format!("[^{num}]"));
+                            } else {
+                                // B09: literal `(fn)` with no attached Footnote object is preserved verbatim
+                                p_out.push_str(&slice[sp.full_range.clone()]);
+                                m_out.push_str(&slice[sp.full_range.clone()]);
+                            }
+                        }
+                        InlineSpanKind::TableRef => {
+                            if let Some(obj) = sheet.objects.iter().find(|o| {
+                                o.start.0 == abs_start && matches!(o.kind, ObjectKind::Table { .. })
+                            }) && let ObjectKind::Table { rows, .. } = &obj.kind
+                            {
+                                for row in rows {
+                                    let cells: Vec<&str> = row
+                                        .iter()
+                                        .map(|c| {
+                                            if c.is_placeholder {
+                                                ""
+                                            } else {
+                                                c.text.as_str()
+                                            }
+                                        })
+                                        .collect();
+                                    if cells.iter().any(|c| !c.is_empty()) {
+                                        let line_str = format!("| {} |\n", cells.join(" | "));
+                                        p_out.push_str(&line_str);
+                                        m_out.push_str(&line_str);
+                                    }
+                                }
+                            } else {
+                                // B09: literal `(tbl)` with no attached Table object is preserved verbatim
+                                p_out.push_str(&slice[sp.full_range.clone()]);
+                                m_out.push_str(&slice[sp.full_range.clone()]);
+                            }
+                        }
+                        _ => {
+                            p_out.push_str(sub);
+                            m_out.push_str(sub);
+                        }
+                    }
+                    cur = sp.full_range.end;
+                }
+                if cur < slice.len() {
+                    let tail = &slice[cur..];
+                    p_out.push_str(tail);
+                    m_out.push_str(tail);
+                }
+            } else {
+                p_out.push_str(slice);
+                m_out.push_str(slice);
+            }
+            (p_out, m_out)
+        };
+
         for block in &parsed.blocks {
             let line = &src[block.source_range.clone()];
             if line.trim() == "(toc)" {
@@ -152,26 +267,54 @@ pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: Export
                 let inner = &src[span.content_range.clone()];
                 match &span.kind {
                     InlineSpanKind::Bold => {
-                        plain_line.push_str(inner);
+                        let (ip, im) = render_inline_slice(
+                            inner,
+                            span.content_range.start,
+                            sheet,
+                            mode,
+                            &mut footnotes,
+                        );
+                        plain_line.push_str(&ip);
                         md_line.push_str("**");
-                        md_line.push_str(inner);
+                        md_line.push_str(&im);
                         md_line.push_str("**");
                     }
                     InlineSpanKind::Emphasis => {
-                        plain_line.push_str(inner);
+                        let (ip, im) = render_inline_slice(
+                            inner,
+                            span.content_range.start,
+                            sheet,
+                            mode,
+                            &mut footnotes,
+                        );
+                        plain_line.push_str(&ip);
                         md_line.push('*');
-                        md_line.push_str(inner);
+                        md_line.push_str(&im);
                         md_line.push('*');
                     }
                     InlineSpanKind::Highlight => {
-                        plain_line.push_str(inner);
-                        md_line.push_str(inner);
+                        let (ip, im) = render_inline_slice(
+                            inner,
+                            span.content_range.start,
+                            sheet,
+                            mode,
+                            &mut footnotes,
+                        );
+                        plain_line.push_str(&ip);
+                        md_line.push_str(&im);
                     }
                     InlineSpanKind::Deletion => {
                         if mode == ExportMode::Revision {
-                            plain_line.push_str(inner);
+                            let (ip, im) = render_inline_slice(
+                                inner,
+                                span.content_range.start,
+                                sheet,
+                                mode,
+                                &mut footnotes,
+                            );
+                            plain_line.push_str(&ip);
                             md_line.push_str("~~");
-                            md_line.push_str(inner);
+                            md_line.push_str(&im);
                             md_line.push_str("~~");
                         }
                     }
@@ -190,15 +333,29 @@ pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: Export
                         md_line.push('`');
                     }
                     InlineSpanKind::Link { .. } => {
-                        plain_line.push_str(inner);
+                        let (ip, im) = render_inline_slice(
+                            inner,
+                            span.content_range.start,
+                            sheet,
+                            mode,
+                            &mut footnotes,
+                        );
+                        plain_line.push_str(&ip);
                         md_line.push('[');
-                        md_line.push_str(inner);
+                        md_line.push_str(&im);
                         md_line.push(']');
                     }
                     InlineSpanKind::Annotation => {
                         // X33: Annotated body text is always retained in final output.
-                        plain_line.push_str(inner);
-                        md_line.push_str(inner);
+                        let (ip, im) = render_inline_slice(
+                            inner,
+                            span.content_range.start,
+                            sheet,
+                            mode,
+                            &mut footnotes,
+                        );
+                        plain_line.push_str(&ip);
+                        md_line.push_str(&im);
                     }
                     InlineSpanKind::EquationInline => {
                         plain_line.push_str(inner);
@@ -212,11 +369,11 @@ pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: Export
                     }
                     InlineSpanKind::TableRef => {
                         // X20: Placeholder table cells are excluded from export.
-                        if let Some(obj) = sheet
-                            .objects
-                            .iter()
-                            .find(|o| o.start.0 == span.full_range.start)
-                            && let ObjectKind::Table { rows, .. } = &obj.kind
+                        // B09: Literal `(tbl)` without an attached Table object is preserved verbatim.
+                        if let Some(obj) = sheet.objects.iter().find(|o| {
+                            o.start.0 == span.full_range.start
+                                && matches!(o.kind, ObjectKind::Table { .. })
+                        }) && let ObjectKind::Table { rows, .. } = &obj.kind
                         {
                             for row in rows {
                                 let cells: Vec<&str> = row
@@ -235,9 +392,14 @@ pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: Export
                                     md_line.push_str(&line_str);
                                 }
                             }
+                        } else {
+                            let literal = &src[span.full_range.clone()];
+                            plain_line.push_str(literal);
+                            md_line.push_str(literal);
                         }
                     }
                     InlineSpanKind::FootnoteRef { object_id } => {
+                        // B09: Literal `(fn)` without an attached Footnote object is preserved verbatim.
                         if let Some(oid) = object_id
                             && let Some(obj) = sheet.object_by_id(oid)
                             && let ObjectKind::Footnote { body } = &obj.kind
@@ -246,6 +408,10 @@ pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: Export
                             footnotes.push((num, body.source.clone()));
                             plain_line.push_str(&format!("[{num}]"));
                             md_line.push_str(&format!("[^{num}]"));
+                        } else {
+                            let literal = &src[span.full_range.clone()];
+                            plain_line.push_str(literal);
+                            md_line.push_str(literal);
                         }
                     }
                 }
@@ -379,5 +545,33 @@ mod tests {
             "final",
         );
         assert_eq!(plan_m.included_ids, vec![SheetId("M".into())]);
+    }
+
+    /// P0 Regression B09 (`review_final.rs` probe):
+    /// Final Markdown must strip inline comments nested inside bold/emphasis AND preserve
+    /// literal `(fn)` / `(tbl)` strings when no attached object exists.
+    #[test]
+    fn p0_b09_final_strips_nested_comments_and_keeps_literal_markers() {
+        let s = SheetSnapshot::new(
+            SheetId("b09".into()),
+            GroupId("g".into()),
+            "**正文++内部意见++**\nA(fn)B\nA(tbl)B",
+        );
+        let plan = build_export_plan(
+            std::slice::from_ref(&s.id),
+            std::slice::from_ref(&s),
+            &[],
+            ExportScope::SingleSheet,
+            "markdown",
+            "final",
+        );
+        let md = render_export_ir(plan, &[s], ExportMode::Final).markdown;
+        assert!(
+            !md.contains("内部意见")
+                && md.contains("**正文**")
+                && md.contains("A(fn)B")
+                && md.contains("A(tbl)B"),
+            "unexpected final markdown: {md:?}"
+        );
     }
 }
