@@ -1,0 +1,480 @@
+//! Preview-mode parsing & rendering helpers for Math Equations (`$$...$$`) and Images
+//! (`![alt](path)` / `(img)` inline objects).
+//!
+//! When the editor caret/selection is NOT inside a math or image block, `EditorView` renders
+//! a clean preview card; clicking the preview places the caret inside that block to immediately
+//! switch back to raw Markdown XL editing.
+
+use std::path::PathBuf;
+
+/// Parsed Markdown image syntax `![alt](src)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedImageLine {
+    pub alt: String,
+    pub src: String,
+}
+
+/// Detect a standalone Markdown image line `![alt](src)`.
+pub fn parse_markdown_image_line(line: &str) -> Option<ParsedImageLine> {
+    let trimmed = line.trim();
+    let rest = trimmed.strip_prefix("![")?;
+    let close_bracket = rest.find("](")?;
+    let alt = rest[..close_bracket].trim().to_string();
+    let after = &rest[close_bracket + 2..];
+    let close_paren = after.rfind(')')?;
+    if !after[close_paren + 1..].trim().is_empty() {
+        return None;
+    }
+    let src = after[..close_paren].trim().to_string();
+    if src.is_empty() {
+        return None;
+    }
+    Some(ParsedImageLine { alt, src })
+}
+
+/// Detect a standalone display math equation line `$$latex$$` (trimmed).
+pub fn parse_display_equation_line(line: &str) -> Option<String> {
+    let trimmed = line.trim();
+    let inner = trimmed.strip_prefix("$$")?.strip_suffix("$$")?;
+    let latex = inner.trim();
+    if latex.is_empty() || latex.contains("$$") {
+        return None;
+    }
+    Some(latex.to_string())
+}
+
+/// Resolve an image `src` string into a local `PathBuf` (expanding `~/` and `file://` if present).
+pub fn resolve_image_path(src: &str) -> Option<PathBuf> {
+    let s = src.trim();
+    if s.is_empty() || s.starts_with("http://") || s.starts_with("https://") {
+        return None;
+    }
+    let path = if let Some(rest) = s.strip_prefix("file://") {
+        PathBuf::from(rest)
+    } else if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(s)
+        }
+    } else {
+        PathBuf::from(s)
+    };
+    if path.exists() && path.is_file() {
+        Some(path)
+    } else {
+        None
+    }
+}
+
+/// Structured math expression piece for preview rendering.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MathNode {
+    /// Ordinary mathematical text / symbols.
+    Text(String),
+    /// Fraction `\frac{num}{den}` rendered vertically with a horizontal bar.
+    Frac { num: String, den: String },
+    /// Square root `\sqrt{body}` rendered with radical sign + overline.
+    Sqrt(String),
+}
+
+/// Convert a LaTeX math expression into structured preview nodes with rich Unicode math
+/// typography (Greek letters, operators, arrows, superscripts, subscripts, `\frac`, `\sqrt`).
+pub fn parse_latex_preview(latex: &str) -> Vec<MathNode> {
+    let mut nodes = Vec::new();
+    let mut buf = String::new();
+    let chars: Vec<char> = latex.chars().collect();
+    let mut i = 0usize;
+
+    while i < chars.len() {
+        if chars[i] == '\\' {
+            // Read command name
+            let mut j = i + 1;
+            while j < chars.len() && chars[j].is_ascii_alphabetic() {
+                j += 1;
+            }
+            if j == i + 1 && j < chars.len() {
+                // Single-char escaped symbol like \{ \} \, \; \! \\
+                match chars[j] {
+                    '{' | '}' | '%' | '#' | '&' | '_' => buf.push(chars[j]),
+                    ',' | ';' | ':' | ' ' => buf.push(' '),
+                    '!' => {}
+                    '\\' => buf.push_str("  "),
+                    other => buf.push(other),
+                }
+                i = j + 1;
+                continue;
+            }
+            let cmd: String = chars[i + 1..j].iter().collect();
+
+            if cmd == "frac" || cmd == "dfrac" || cmd == "tfrac" {
+                let mut k = skip_ws(&chars, j);
+                if let Some((num_raw, next_k)) = take_group(&chars, k) {
+                    k = skip_ws(&chars, next_k);
+                    if let Some((den_raw, end_k)) = take_group(&chars, k) {
+                        flush_text(&mut nodes, &mut buf);
+                        nodes.push(MathNode::Frac {
+                            num: render_latex_unicode(&num_raw),
+                            den: render_latex_unicode(&den_raw),
+                        });
+                        i = end_k;
+                        continue;
+                    }
+                }
+            }
+
+            if cmd == "sqrt" {
+                let k = skip_ws(&chars, j);
+                if let Some((body_raw, end_k)) = take_group(&chars, k) {
+                    flush_text(&mut nodes, &mut buf);
+                    nodes.push(MathNode::Sqrt(render_latex_unicode(&body_raw)));
+                    i = end_k;
+                    continue;
+                }
+            }
+
+            if matches!(
+                cmd.as_str(),
+                "text" | "mathrm" | "mathbf" | "mathit" | "mathbb" | "mathcal" | "operatorname"
+            ) {
+                let k = skip_ws(&chars, j);
+                if let Some((inner, end_k)) = take_group(&chars, k) {
+                    if cmd == "mathbb" {
+                        buf.push_str(&to_blackboard_bold(&inner));
+                    } else {
+                        buf.push_str(&inner);
+                    }
+                    i = end_k;
+                    continue;
+                }
+            }
+
+            if matches!(cmd.as_str(), "left" | "right" | "big" | "Big" | "bigg") {
+                i = j;
+                continue;
+            }
+
+            if let Some(sym) = latex_command_to_unicode(&cmd) {
+                buf.push_str(sym);
+            } else {
+                buf.push_str(&cmd);
+            }
+            i = j;
+            continue;
+        }
+
+        // Superscript `^` and subscript `_`
+        if chars[i] == '^' || chars[i] == '_' {
+            let is_sup = chars[i] == '^';
+            let k = skip_ws(&chars, i + 1);
+            if let Some((group, end_k)) = take_group(&chars, k) {
+                let expanded = render_latex_unicode(&group);
+                if is_sup {
+                    buf.push_str(&to_superscript(&expanded));
+                } else {
+                    buf.push_str(&to_subscript(&expanded));
+                }
+                i = end_k;
+                continue;
+            }
+        }
+
+        // Skip bare grouping braces `{` `}`
+        if chars[i] == '{' || chars[i] == '}' {
+            i += 1;
+            continue;
+        }
+
+        buf.push(chars[i]);
+        i += 1;
+    }
+
+    flush_text(&mut nodes, &mut buf);
+    nodes
+}
+
+/// Render a LaTeX expression into a flat Unicode math string (useful for inline preview,
+/// fraction numerators/denominators, and tests).
+pub fn render_latex_unicode(latex: &str) -> String {
+    let nodes = parse_latex_preview(latex);
+    let mut out = String::new();
+    for node in nodes {
+        match node {
+            MathNode::Text(t) => out.push_str(&t),
+            MathNode::Frac { num, den } => {
+                out.push('(');
+                out.push_str(&num);
+                out.push_str(")/(");
+                out.push_str(&den);
+                out.push(')');
+            }
+            MathNode::Sqrt(body) => {
+                out.push('√');
+                out.push('(');
+                out.push_str(&body);
+                out.push(')');
+            }
+        }
+    }
+    out
+}
+
+fn flush_text(nodes: &mut Vec<MathNode>, buf: &mut String) {
+    if !buf.is_empty() {
+        nodes.push(MathNode::Text(std::mem::take(buf)));
+    }
+}
+
+fn skip_ws(chars: &[char], mut i: usize) -> usize {
+    while i < chars.len() && chars[i].is_whitespace() {
+        i += 1;
+    }
+    i
+}
+
+/// Take either a `{...}` braced group (respecting nested braces) or a single token/command.
+fn take_group(chars: &[char], i: usize) -> Option<(String, usize)> {
+    if i >= chars.len() {
+        return None;
+    }
+    if chars[i] == '{' {
+        let mut depth = 1usize;
+        let mut j = i + 1;
+        while j < chars.len() && depth > 0 {
+            if chars[j] == '{' {
+                depth += 1;
+            } else if chars[j] == '}' {
+                depth -= 1;
+                if depth == 0 {
+                    let s: String = chars[i + 1..j].iter().collect();
+                    return Some((s, j + 1));
+                }
+            }
+            j += 1;
+        }
+        let s: String = chars[i + 1..].iter().collect();
+        return Some((s, chars.len()));
+    }
+    if chars[i] == '\\' {
+        let mut j = i + 1;
+        while j < chars.len() && chars[j].is_ascii_alphabetic() {
+            j += 1;
+        }
+        let s: String = chars[i..j].iter().collect();
+        return Some((s, j));
+    }
+    Some((chars[i].to_string(), i + 1))
+}
+
+fn to_superscript(s: &str) -> String {
+    let mut out = String::new();
+    let mut all_mapped = true;
+    for ch in s.chars() {
+        if let Some(m) = match ch {
+            '0' => Some('⁰'),
+            '1' => Some('¹'),
+            '2' => Some('²'),
+            '3' => Some('³'),
+            '4' => Some('⁴'),
+            '5' => Some('⁵'),
+            '6' => Some('⁶'),
+            '7' => Some('⁷'),
+            '8' => Some('⁸'),
+            '9' => Some('⁹'),
+            '+' => Some('⁺'),
+            '-' | '−' => Some('⁻'),
+            '=' => Some('⁼'),
+            '(' => Some('⁽'),
+            ')' => Some('⁾'),
+            'n' => Some('ⁿ'),
+            'i' => Some('ⁱ'),
+            'x' => Some('ˣ'),
+            'y' => Some('ʸ'),
+            't' => Some('ᵗ'),
+            'k' => Some('ᵏ'),
+            'a' => Some('ᵃ'),
+            'b' => Some('ᵇ'),
+            'c' => Some('ᶜ'),
+            'd' => Some('ᵈ'),
+            'e' => Some('ᵉ'),
+            'm' => Some('ᵐ'),
+            'p' => Some('ᵖ'),
+            'r' => Some('ʳ'),
+            's' => Some('ˢ'),
+            ' ' => Some(' '),
+            _ => None,
+        } {
+            out.push(m);
+        } else {
+            all_mapped = false;
+            break;
+        }
+    }
+    if all_mapped { out } else { format!("^({s})") }
+}
+
+fn to_subscript(s: &str) -> String {
+    let mut out = String::new();
+    let mut all_mapped = true;
+    for ch in s.chars() {
+        if let Some(m) = match ch {
+            '0' => Some('₀'),
+            '1' => Some('₁'),
+            '2' => Some('₂'),
+            '3' => Some('₃'),
+            '4' => Some('₄'),
+            '5' => Some('₅'),
+            '6' => Some('₆'),
+            '7' => Some('₇'),
+            '8' => Some('₈'),
+            '9' => Some('₉'),
+            '+' => Some('₊'),
+            '-' | '−' => Some('₋'),
+            '=' => Some('₌'),
+            '(' => Some('₍'),
+            ')' => Some('₎'),
+            'a' => Some('ₐ'),
+            'e' => Some('ₑ'),
+            'i' => Some('ᵢ'),
+            'j' => Some('ⱼ'),
+            'k' => Some('ₖ'),
+            'm' => Some('ₘ'),
+            'n' => Some('ₙ'),
+            'o' => Some('ₒ'),
+            'p' => Some('ₚ'),
+            'r' => Some('ᵣ'),
+            's' => Some('ₛ'),
+            't' => Some('ₜ'),
+            'u' => Some('ᵤ'),
+            'v' => Some('ᵥ'),
+            'x' => Some('ₓ'),
+            ' ' => Some(' '),
+            _ => None,
+        } {
+            out.push(m);
+        } else {
+            all_mapped = false;
+            break;
+        }
+    }
+    if all_mapped { out } else { format!("_({s})") }
+}
+
+fn to_blackboard_bold(s: &str) -> String {
+    s.chars()
+        .map(|c| match c {
+            'R' => 'ℝ',
+            'N' => 'ℕ',
+            'Z' => 'ℤ',
+            'Q' => 'ℚ',
+            'C' => 'ℂ',
+            'P' => 'ℙ',
+            'E' => '𝔼',
+            other => other,
+        })
+        .collect()
+}
+
+fn latex_command_to_unicode(cmd: &str) -> Option<&'static str> {
+    Some(match cmd {
+        // Greek lowercase
+        "alpha" => "α",
+        "beta" => "β",
+        "gamma" => "γ",
+        "delta" => "δ",
+        "epsilon" | "varepsilon" => "ε",
+        "zeta" => "ζ",
+        "eta" => "η",
+        "theta" | "vartheta" => "θ",
+        "iota" => "ι",
+        "kappa" => "κ",
+        "lambda" => "λ",
+        "mu" => "μ",
+        "nu" => "ν",
+        "xi" => "ξ",
+        "pi" | "varpi" => "π",
+        "rho" | "varrho" => "ρ",
+        "sigma" | "varsigma" => "σ",
+        "tau" => "τ",
+        "upsilon" => "υ",
+        "phi" | "varphi" => "φ",
+        "chi" => "χ",
+        "psi" => "ψ",
+        "omega" => "ω",
+        // Greek uppercase
+        "Gamma" => "Γ",
+        "Delta" => "Δ",
+        "Theta" => "Θ",
+        "Lambda" => "Λ",
+        "Xi" => "Ξ",
+        "Pi" => "Π",
+        "Sigma" => "Σ",
+        "Phi" => "Φ",
+        "Psi" => "Ψ",
+        "Omega" => "Ω",
+        // Calculus & big operators
+        "sum" => "∑",
+        "prod" => "∏",
+        "int" => "∫",
+        "iint" => "∬",
+        "iiint" => "∭",
+        "oint" => "∮",
+        "partial" => "∂",
+        "nabla" => "∇",
+        "infty" => "∞",
+        // Relations & logic
+        "pm" => "±",
+        "mp" => "∓",
+        "times" => "×",
+        "cdot" | "centerdot" => "·",
+        "div" => "÷",
+        "neq" | "ne" => "≠",
+        "leq" | "le" => "≤",
+        "geq" | "ge" => "≥",
+        "approx" => "≈",
+        "equiv" => "≡",
+        "sim" => "∼",
+        "propto" => "∝",
+        "ll" => "≪",
+        "gg" => "≫",
+        "in" => "∈",
+        "notin" => "∉",
+        "subset" => "⊂",
+        "subseteq" => "⊆",
+        "supset" => "⊃",
+        "supseteq" => "⊇",
+        "cup" => "∪",
+        "cap" => "∩",
+        "emptyset" | "varnothing" => "∅",
+        "forall" => "∀",
+        "exists" => "∃",
+        "neg" | "lnot" => "¬",
+        "land" | "wedge" => "∧",
+        "lor" | "vee" => "∨",
+        "implies" | "Rightarrow" => "⇒",
+        "iff" | "Leftrightarrow" => "⇔",
+        "to" | "rightarrow" => "→",
+        "leftarrow" => "←",
+        "leftrightarrow" => "↔",
+        "mapsto" => "↦",
+        "dots" | "ldots" => "…",
+        "cdots" => "⋯",
+        "vdots" => "⋮",
+        "quad" => "  ",
+        "qquad" => "    ",
+        // Common functions
+        "sin" => "sin",
+        "cos" => "cos",
+        "tan" => "tan",
+        "log" => "log",
+        "ln" => "ln",
+        "exp" => "exp",
+        "lim" => "lim",
+        "max" => "max",
+        "min" => "min",
+        "sup" => "sup",
+        "inf" => "inf",
+        "det" => "det",
+        _ => return None,
+    })
+}

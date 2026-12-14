@@ -657,3 +657,57 @@ fn list_bullet_shapes_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
         });
     });
 }
+
+/// Regression test for preview-mode rendering of Math Equations (`$$...$$`) and Images (`![alt](src)`):
+/// 1. LaTeX parser converts fractions, square roots, Greek symbols, superscripts/subscripts cleanly.
+/// 2. Image parser extracts alt text and path from `![alt](src)`.
+/// 3. When caret is outside the math/image blocks, EditorView renders them in Preview mode (not raw text leaves);
+///    when caret moves into the math block, it switches back to raw editable text leaf.
+#[gpui_kit::test]
+fn math_and_image_preview_mode_toggles_with_edit_state(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+    });
+
+    // 1. LaTeX preview parsing
+    let nodes = writer_ui::preview::parse_latex_preview(r"E = mc^2 + \frac{\alpha}{\sqrt{x_1}}");
+    assert!(matches!(&nodes[0], writer_ui::preview::MathNode::Text(t) if t.contains("mc²")));
+    assert!(matches!(
+        &nodes[1],
+        writer_ui::preview::MathNode::Frac { num, den } if num == "α" && den == "√(x₁)"
+    ));
+
+    // 2. Markdown image parsing
+    let img = writer_ui::preview::parse_markdown_image_line("![Sunset](/tmp/nonexistent.png)")
+        .expect("should parse markdown image line");
+    assert_eq!(img.alt, "Sunset");
+    assert_eq!(img.src, "/tmp/nonexistent.png");
+
+    // 3. Preview vs Edit mode leaf toggling in EditorView
+    let src = "Intro\n$$E = mc^2$$\n![Demo](/tmp/nonexistent.png)\nOutro";
+    let snap = SheetSnapshot::new(SheetId("prev-test".into()), GroupId("g1".into()), src);
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 460.0));
+    vcx.run_until_parked();
+
+    // Caret at byte 0 ("Intro"): both math (block 1) and image (block 2) render as preview cards,
+    // so only 2 editable text leaves ("Intro" and "Outro") are in hit_map.
+    vcx.update(|w, c| w.draw(c).clear(c));
+    vcx.run_until_parked();
+    let preview_leaves = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
+    assert_eq!(preview_leaves, 2);
+
+    // Move caret into `$$E = mc^2$$`: block 1 switches to raw editable text -> 3 text leaves.
+    let math_pos = src.find("E = mc^2").unwrap();
+    vcx.update(|w, cx| {
+        session.update(cx, |sess, cx| {
+            sess.set_selection(Selection::caret(ByteOffset(math_pos)));
+            cx.notify();
+        });
+        w.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+    let editing_math_leaves = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
+    assert_eq!(editing_math_leaves, 3);
+}

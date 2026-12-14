@@ -4,5 +4,6 @@ pub mod code_highlight;
 pub mod dashboard;
 pub mod editor_element;
 pub mod editor_session;
+pub mod preview;
 pub mod projection;
 pub mod split_view;

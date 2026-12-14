@@ -44,6 +44,7 @@ pub enum SlashCommandKind {
     Heading2,
     CodeBlock,
     MathEquation,
+    Image,
     Table,
     Footnote,
     BlockQuote,
@@ -54,11 +55,12 @@ pub enum SlashCommandKind {
 }
 
 impl SlashCommandKind {
-    pub const ALL: [Self; 11] = [
+    pub const ALL: [Self; 12] = [
         Self::Heading1,
         Self::Heading2,
         Self::CodeBlock,
         Self::MathEquation,
+        Self::Image,
         Self::Table,
         Self::Footnote,
         Self::BlockQuote,
@@ -74,6 +76,7 @@ impl SlashCommandKind {
             Self::Heading2 => "Heading 2",
             Self::CodeBlock => "Code Block",
             Self::MathEquation => "Math Equation",
+            Self::Image => "Image",
             Self::Table => "Table",
             Self::Footnote => "Footnote",
             Self::BlockQuote => "Blockquote",
@@ -90,6 +93,7 @@ impl SlashCommandKind {
             Self::Heading2 => "## Section",
             Self::CodeBlock => "```lang",
             Self::MathEquation => "$$ LaTeX $$",
+            Self::Image => "![alt](path)",
             Self::Table => "(tbl) 3×4",
             Self::Footnote => "(fn)",
             Self::BlockQuote => "> Quote",
@@ -236,6 +240,7 @@ impl EditorSession {
                     SlashCommandKind::Heading2 => ("## ", 3),
                     SlashCommandKind::CodeBlock => ("```rust\n\n```", 7),
                     SlashCommandKind::MathEquation => ("$$$$", 2),
+                    SlashCommandKind::Image => ("![](path/to/image.png)", 4),
                     SlashCommandKind::BlockQuote => ("> ", 2),
                     SlashCommandKind::Divider => ("----\n", 5),
                     SlashCommandKind::Toc => ("(toc)\n", 6),

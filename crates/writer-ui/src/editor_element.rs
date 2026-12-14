@@ -3,17 +3,22 @@ use crate::code_highlight::{
     resolve_code_font_family,
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
+use crate::preview::{
+    MathNode, parse_display_equation_line, parse_latex_preview, parse_markdown_image_line,
+    resolve_image_path,
+};
 use crate::projection::ProjectedSegment;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
     Entity, GlobalElementId, Hsla, InspectorElementId, KeyBinding, KeyDownEvent, LayoutId,
-    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Window, actions,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, Window,
+    actions,
     base::text::editor_host::{
         BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
     },
     component::scroll::ScrollableElement,
-    div, fill,
+    div, fill, img,
     prelude::*,
     px, rgb, rgba, size,
 };
@@ -734,6 +739,7 @@ impl Render for EditorView {
 
         let session_ref = self.session.read(cx);
         let focus_handle = session_ref.focus_handle.clone();
+        let active_sel = session_ref.selection.ordered_usize();
         let proj = session_ref.projection();
         let parsed = parse_xl(&session_ref.snapshot);
         let (visible_blocks, hidden_counts) =
@@ -1059,12 +1065,194 @@ impl Render for EditorView {
         let code_badge_fg = if dark { rgb(0x9ca3af) } else { rgb(0x57606a) };
         let code_fg = if dark { rgb(0xe6edf3) } else { rgb(0x24292f) };
         let code_font_size = px((self.font_size_px - 2.0).max(12.5));
+        let preview_bg = if dark { rgb(0x1b2028) } else { rgb(0xf6f5f0) };
+        let preview_border = if dark { rgb(0x30363d) } else { rgb(0xe2dfd5) };
+        let preview_fg = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
+        let preview_muted = if dark { rgb(0x8b949e) } else { rgb(0x6e7781) };
 
         let mut idx = 0usize;
         while idx < block_nodes.len() {
             if !visible_blocks.get(idx).copied().unwrap_or(true) {
                 idx += 1;
                 continue;
+            }
+
+            // Preview mode for standalone Math Equation (`$$...$$`) and Image (`![alt](src)`)
+            // blocks when the caret/selection is NOT currently editing that block.
+            if let Some(pb) = parsed.blocks.get(idx)
+                && matches!(pb.kind, BlockKind::Paragraph)
+            {
+                let blk_range = &pb.source_range;
+                let is_editing_block =
+                    active_sel.start <= blk_range.end && active_sel.end >= blk_range.start;
+
+                if !is_editing_block
+                    && let Some(disp) = proj.blocks.get(idx).map(|b| b.display_text.as_str())
+                {
+                    if let Some(latex) = parse_display_equation_line(disp) {
+                        let nodes = parse_latex_preview(&latex);
+                        let edit_offset = ByteOffset(blk_range.start + 2.min(blk_range.len()));
+                        let math_size = px((self.font_size_px + 3.0).min(24.0));
+                        let frac_size = px((self.font_size_px - 1.5).max(12.0));
+
+                        let mut formula_row = div()
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(4.0))
+                            .text_size(math_size)
+                            .text_color(preview_fg);
+
+                        for node in nodes {
+                            match node {
+                                MathNode::Text(t) => {
+                                    formula_row = formula_row.child(div().child(t));
+                                }
+                                MathNode::Frac { num, den } => {
+                                    formula_row = formula_row.child(
+                                        div()
+                                            .mx(px(3.0))
+                                            .flex()
+                                            .flex_col()
+                                            .items_center()
+                                            .text_size(frac_size)
+                                            .child(div().px(px(4.0)).pb(px(1.0)).child(num))
+                                            .child(div().w_full().h(px(1.0)).bg(preview_fg))
+                                            .child(div().px(px(4.0)).pt(px(1.0)).child(den)),
+                                    );
+                                }
+                                MathNode::Sqrt(body) => {
+                                    formula_row = formula_row.child(
+                                        div()
+                                            .mx(px(2.0))
+                                            .flex()
+                                            .items_center()
+                                            .child(div().child("√"))
+                                            .child(
+                                                div()
+                                                    .border_t_1()
+                                                    .border_color(preview_fg)
+                                                    .px(px(3.0))
+                                                    .child(body),
+                                            ),
+                                    );
+                                }
+                            }
+                        }
+
+                        let card = div()
+                            .id(ElementId::Name(format!("math-preview-{idx}").into()))
+                            .w_full()
+                            .my(px(2.0))
+                            .px(px(16.0))
+                            .py(px(12.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(preview_border)
+                            .bg(preview_bg)
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(4.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let focus = this.session.read(cx).focus_handle.clone();
+                                    window.focus(&focus, cx);
+                                    this.session.update(cx, |sess, cx| {
+                                        sess.set_selection(Selection::caret(edit_offset));
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(formula_row)
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(preview_muted)
+                                    .child("Math Preview · Click to edit"),
+                            );
+
+                        content_col = content_col.child(card);
+                        idx += 1;
+                        continue;
+                    }
+
+                    if let Some(parsed_img) = parse_markdown_image_line(disp) {
+                        let edit_offset = ByteOffset(blk_range.start);
+                        let resolved_path = resolve_image_path(&parsed_img.src);
+                        let is_remote = parsed_img.src.starts_with("http://")
+                            || parsed_img.src.starts_with("https://");
+
+                        let mut card = div()
+                            .id(ElementId::Name(format!("img-preview-{idx}").into()))
+                            .w_full()
+                            .my(px(2.0))
+                            .p(px(10.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(preview_border)
+                            .bg(preview_bg)
+                            .cursor_pointer()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    let focus = this.session.read(cx).focus_handle.clone();
+                                    window.focus(&focus, cx);
+                                    this.session.update(cx, |sess, cx| {
+                                        sess.set_selection(Selection::caret(edit_offset));
+                                        cx.notify();
+                                    });
+                                }),
+                            );
+
+                        if let Some(path) = resolved_path {
+                            card = card.child(
+                                img(path)
+                                    .max_w_full()
+                                    .max_h(px(360.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(4.0)),
+                            );
+                        } else if is_remote {
+                            card = card.child(
+                                img(parsed_img.src.clone())
+                                    .max_w_full()
+                                    .max_h(px(360.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(4.0)),
+                            );
+                        } else {
+                            card = card.child(
+                                div()
+                                    .px(px(12.0))
+                                    .py(px(18.0))
+                                    .text_xs()
+                                    .text_color(preview_muted)
+                                    .child(format!("Image not found: {}", parsed_img.src)),
+                            );
+                        }
+
+                        let caption = if parsed_img.alt.is_empty() {
+                            format!("{} · Click to edit", parsed_img.src)
+                        } else {
+                            format!("{} · Click to edit", parsed_img.alt)
+                        };
+                        card = card.child(div().text_xs().text_color(preview_muted).child(caption));
+
+                        content_col = content_col.child(card);
+                        idx += 1;
+                        continue;
+                    }
+                }
             }
 
             // Fenced code block card: group FenceOpen + Body* + FenceClose into a single
