@@ -68,20 +68,58 @@ impl SubDocument {
     }
 }
 
+/// Table cell distinguishing real user text from placeholder sample text (X20: placeholders never export).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TableCell {
+    pub text: String,
+    pub is_placeholder: bool,
+}
+
+impl TableCell {
+    pub fn placeholder(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_placeholder: true,
+        }
+    }
+
+    pub fn value(text: impl Into<String>) -> Self {
+        Self {
+            text: text.into(),
+            is_placeholder: false,
+        }
+    }
+}
+
 /// Structured payload for an inline object attached to a source byte range.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ObjectKind {
     Footnote {
         body: SubDocument,
     },
+    Annotation {
+        note: SubDocument,
+    },
     Image {
         asset: Option<AssetHash>,
+        caption: String,
+    },
+    Video {
+        url: String,
         caption: String,
     },
     Link {
         target_heading: Option<HeadingId>,
         url: Option<String>,
         fallback_label: String,
+    },
+    Equation {
+        latex: String,
+        is_block: bool,
+    },
+    Table {
+        caption: String,
+        rows: Vec<Vec<TableCell>>,
     },
 }
 
@@ -102,8 +140,32 @@ impl InlineObject {
     pub fn display_badge(&self) -> &'static str {
         match &self.kind {
             ObjectKind::Footnote { .. } => "〔脚注〕",
+            ObjectKind::Annotation { .. } => "〔批注〕",
             ObjectKind::Image { .. } => "〔图片〕",
+            ObjectKind::Video { .. } => "〔视频〕",
             ObjectKind::Link { .. } => "〔链接〕",
+            ObjectKind::Equation { .. } => "〔公式〕",
+            ObjectKind::Table { .. } => "〔表格〕",
+        }
+    }
+
+    /// X20: Construct a default 3-column x 4-row table filled with non-exporting placeholder cells.
+    pub fn default_table(id: ObjectId, start: ByteOffset, end: ByteOffset) -> Self {
+        let rows = (0..4)
+            .map(|r| {
+                (0..3)
+                    .map(|c| TableCell::placeholder(format!("示例{}-{}", r + 1, c + 1)))
+                    .collect()
+            })
+            .collect();
+        Self {
+            id,
+            start,
+            end,
+            kind: ObjectKind::Table {
+                caption: String::new(),
+                rows,
+            },
         }
     }
 }

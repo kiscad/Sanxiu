@@ -305,7 +305,11 @@ impl LibraryRepository {
     }
 
     /// L02: Update a group's sort mode (`Manual`, `Title`, `CreatedAt`, `UpdatedAt`).
-    pub fn set_group_sort_mode(&self, group_id: &GroupId, mode: SortMode) -> Result<(), StoreError> {
+    pub fn set_group_sort_mode(
+        &self,
+        group_id: &GroupId,
+        mode: SortMode,
+    ) -> Result<(), StoreError> {
         let conn = self.open_m04_conn()?;
         conn.execute(
             "UPDATE nodes SET sort_mode = ?1 WHERE id = ?2",
@@ -404,9 +408,8 @@ impl LibraryRepository {
                 let mut queue = vec![root_gid.0.clone()];
                 while let Some(gid) = queue.pop() {
                     if set.insert(gid.clone()) {
-                        let mut stmt = conn.prepare(
-                            "SELECT id FROM nodes WHERE parent_id = ?1 AND deleted = 0",
-                        )?;
+                        let mut stmt = conn
+                            .prepare("SELECT id FROM nodes WHERE parent_id = ?1 AND deleted = 0")?;
                         let children: Vec<String> = stmt
                             .query_map([&gid], |r| r.get(0))?
                             .collect::<Result<Vec<_>, _>>()?;

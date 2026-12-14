@@ -70,7 +70,11 @@ pub struct MultiSelectProjection {
 
 pub fn project_multi_selection(selected: &[SheetId]) -> MultiSelectProjection {
     let total_selected = selected.len();
-    let visible_ids: Vec<SheetId> = selected.iter().take(MULTI_SELECT_VIEW_CAP).cloned().collect();
+    let visible_ids: Vec<SheetId> = selected
+        .iter()
+        .take(MULTI_SELECT_VIEW_CAP)
+        .cloned()
+        .collect();
     let banner = if total_selected > MULTI_SELECT_VIEW_CAP {
         Some(format!(
             "正在查看 {} / {}",

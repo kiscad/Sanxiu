@@ -88,11 +88,7 @@ pub struct ExportIr {
 }
 
 /// Render an `ExportPlan` into `ExportIr` (E01: Plain Text + Markdown with footnote numbering & TOC).
-pub fn render_export_ir(
-    plan: ExportPlan,
-    sheets: &[SheetSnapshot],
-    mode: ExportMode,
-) -> ExportIr {
+pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: ExportMode) -> ExportIr {
     let mut toc_titles = Vec::new();
     let mut footnotes: Vec<(usize, String)> = Vec::new();
     let mut plain_parts = Vec::new();
@@ -191,6 +187,42 @@ pub fn render_export_ir(
                         md_line.push('[');
                         md_line.push_str(inner);
                         md_line.push(']');
+                    }
+                    InlineSpanKind::Annotation => {
+                        // X33: Annotated body text is always retained in final output.
+                        plain_line.push_str(inner);
+                        md_line.push_str(inner);
+                    }
+                    InlineSpanKind::EquationInline => {
+                        plain_line.push_str(inner);
+                        md_line.push_str("$$");
+                        md_line.push_str(inner);
+                        md_line.push_str("$$");
+                    }
+                    InlineSpanKind::RawSourceInline => {
+                        plain_line.push_str(inner);
+                        md_line.push_str(inner);
+                    }
+                    InlineSpanKind::TableRef => {
+                        // X20: Placeholder table cells are excluded from export.
+                        if let Some(obj) = sheet
+                            .objects
+                            .iter()
+                            .find(|o| o.start.0 == span.full_range.start)
+                            && let ObjectKind::Table { rows, .. } = &obj.kind
+                        {
+                            for row in rows {
+                                let cells: Vec<&str> = row
+                                    .iter()
+                                    .map(|c| if c.is_placeholder { "" } else { c.text.as_str() })
+                                    .collect();
+                                if cells.iter().any(|c| !c.is_empty()) {
+                                    let line_str = format!("| {} |\n", cells.join(" | "));
+                                    plain_line.push_str(&line_str);
+                                    md_line.push_str(&line_str);
+                                }
+                            }
+                        }
                     }
                     InlineSpanKind::FootnoteRef { object_id } => {
                         if let Some(oid) = object_id
@@ -293,18 +325,28 @@ mod tests {
             "markdown",
             "final",
         );
-        assert_eq!(plan_a.included_ids, vec![SheetId("A".into()), SheetId("B".into())]);
+        assert_eq!(
+            plan_a.included_ids,
+            vec![SheetId("A".into()), SheetId("B".into())]
+        );
 
         // 2. Selecting group G (A, B, M) excludes Material M
         let plan_g = build_export_plan(
-            &[SheetId("A".into()), SheetId("B".into()), SheetId("M".into())],
+            &[
+                SheetId("A".into()),
+                SheetId("B".into()),
+                SheetId("M".into()),
+            ],
             &all,
             &glued,
             ExportScope::Collection,
             "markdown",
             "final",
         );
-        assert_eq!(plan_g.included_ids, vec![SheetId("A".into()), SheetId("B".into())]);
+        assert_eq!(
+            plan_g.included_ids,
+            vec![SheetId("A".into()), SheetId("B".into())]
+        );
         assert_eq!(plan_g.excluded.len(), 1);
         assert_eq!(plan_g.excluded[0].id, SheetId("M".into()));
         assert_eq!(plan_g.excluded[0].reason, "material");

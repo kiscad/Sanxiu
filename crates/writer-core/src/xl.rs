@@ -25,6 +25,7 @@ pub enum BlockKind {
     CodeBlock {
         fence_lang: String,
     },
+    RawSourceBlock,
     LineComment,
 }
 
@@ -37,6 +38,10 @@ pub enum InlineSpanKind {
     Deletion,
     InlineComment,
     InlineCode,
+    RawSourceInline,
+    Annotation,
+    EquationInline,
+    TableRef,
     Link { label_range: Range<usize> },
     FootnoteRef { object_id: Option<ObjectId> },
 }
@@ -155,6 +160,11 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
         };
     }
 
+    // X28: Raw source block starting with ~~
+    if line.starts_with("~~") {
+        return BlockKind::RawSourceBlock;
+    }
+
     // X24: Line comment starting with %%
     if line.starts_with("%%") {
         return BlockKind::LineComment;
@@ -236,7 +246,7 @@ fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<
             continue;
         }
 
-        // X18: (fn) footnote marker (only recognized outside code/escapes).
+        // X18: (fn) footnote marker, X20: (tbl) table marker (only outside code/escapes).
         if line[i..].starts_with("(fn)") {
             let abs_start = base + i;
             let abs_end = abs_start + 4;
@@ -254,6 +264,69 @@ fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<
                 kind: InlineSpanKind::FootnoteRef { object_id: obj_id },
             });
             i += 4;
+            continue;
+        }
+        if line[i..].starts_with("(tbl)") {
+            let abs_start = base + i;
+            let abs_end = abs_start + 5;
+            spans.push(SemanticSpan {
+                full_range: abs_start..abs_end,
+                content_range: abs_start..abs_end,
+                kind: InlineSpanKind::TableRef,
+            });
+            i += 5;
+            continue;
+        }
+
+        // X19: $$latex$$ equation
+        if line[i..].starts_with("$$")
+            && let Some(close_rel) = find_unescaped(&line[i + 2..], "$$")
+            && close_rel > 0
+        {
+            let content_start = base + i + 2;
+            let content_end = base + i + 2 + close_rel;
+            let full_end = content_end + 2;
+            spans.push(SemanticSpan {
+                full_range: (base + i)..full_end,
+                content_range: content_start..content_end,
+                kind: InlineSpanKind::EquationInline,
+            });
+            i += 2 + close_rel + 2;
+            continue;
+        }
+
+        // X22: {annotated text}
+        if bytes[i] == b'{'
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "}")
+            && close_rel > 0
+        {
+            let content_start = base + i + 1;
+            let content_end = base + i + 1 + close_rel;
+            let full_end = content_end + 1;
+            spans.push(SemanticSpan {
+                full_range: (base + i)..full_end,
+                content_range: content_start..content_end,
+                kind: InlineSpanKind::Annotation,
+            });
+            i += 1 + close_rel + 1;
+            continue;
+        }
+
+        // X27: ~raw inline~
+        if bytes[i] == b'~'
+            && !line[i..].starts_with("~~")
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "~")
+            && close_rel > 0
+        {
+            let content_start = base + i + 1;
+            let content_end = base + i + 1 + close_rel;
+            let full_end = content_end + 1;
+            spans.push(SemanticSpan {
+                full_range: (base + i)..full_end,
+                content_range: content_start..content_end,
+                kind: InlineSpanKind::RawSourceInline,
+            });
+            i += 1 + close_rel + 1;
             continue;
         }
 

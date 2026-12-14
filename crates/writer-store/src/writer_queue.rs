@@ -490,8 +490,12 @@ fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Result<(), Stor
         let payload = serde_json::to_string(&obj.kind)?;
         let kind_name = match obj.kind {
             writer_core::ObjectKind::Footnote { .. } => "footnote",
+            writer_core::ObjectKind::Annotation { .. } => "annotation",
             writer_core::ObjectKind::Image { .. } => "image",
+            writer_core::ObjectKind::Video { .. } => "video",
             writer_core::ObjectKind::Link { .. } => "link",
+            writer_core::ObjectKind::Equation { .. } => "equation",
+            writer_core::ObjectKind::Table { .. } => "table",
         };
         conn.execute(
             "INSERT INTO objects (id, sheet_id, start_byte, end_byte, kind, payload_json)

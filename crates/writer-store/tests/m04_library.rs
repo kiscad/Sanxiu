@@ -3,11 +3,7 @@ use writer_core::{
     ByteOffset, EditTransaction, FilterCombinator, FilterCondition, FilterDefinition, GroupId,
     Selection, SheetId, SheetSnapshot, SortMode, TextEdit, TextFieldScope, project_multi_selection,
 };
-use writer_store::{
-    library::LibraryRepository,
-    schema::StoreError,
-    writer_queue::WriterStore,
-};
+use writer_store::{library::LibraryRepository, schema::StoreError, writer_queue::WriterStore};
 
 /// T09: On F1 layout (旅行 -> N1, 东岸 -> N2, 其他 -> N3), create a persistent "城市" filter
 /// under 旅行 (matches N1 & N2, excludes N3), move filter into 东岸 (matches only N2),
@@ -37,16 +33,10 @@ fn t09_persistent_filter_scoping_move_and_short_cjk_search() {
         )
         .unwrap();
     store
-        .create_sheet(
-            SheetSnapshot::new(n2_id.clone(), east.clone(), "海风"),
-            now,
-        )
+        .create_sheet(SheetSnapshot::new(n2_id.clone(), east.clone(), "海风"), now)
         .unwrap();
     store
-        .create_sheet(
-            SheetSnapshot::new(n3_id.clone(), other.clone(), "雨"),
-            now,
-        )
+        .create_sheet(SheetSnapshot::new(n3_id.clone(), other.clone(), "雨"), now)
         .unwrap();
 
     repo.add_keyword_to_sheet("notes", &n1_id, "雨", "#3b82f6")
@@ -133,7 +123,9 @@ fn t10_projects_templates_copy_duplication_and_archive_readonly() {
         1
     );
     assert_eq!(
-        repo.list_sheets_in_group(&proj.main_group_id).unwrap().len(),
+        repo.list_sheets_in_group(&proj.main_group_id)
+            .unwrap()
+            .len(),
         1
     );
 
