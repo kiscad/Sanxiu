@@ -332,7 +332,7 @@ impl Render for EditorView {
             .p(px(28.0))
             .gap(px(16.0))
             .child(div().text_sm().text_color(rgb(0x57606a)).child(format!(
-                "writer M01 原型 | rev={} | sel={}..{} | IME={}",
+                "Editor | rev={} | sel={}..{} | IME={}",
                 status_rev,
                 status_sel.anchor.0,
                 status_sel.head.0,
@@ -349,7 +349,7 @@ impl Render for EditorView {
                     .border_color(rgb(0xd4a72c))
                     .rounded(px(6.0))
                     .child(format!(
-                        "脚注编辑器 [{}] (Ctrl+Enter 保存 / Esc 取消): {}",
+                        "Footnote [{}] (Ctrl+Enter Save / Esc Cancel): {}",
                         pop.object_id.0, pop.draft_body
                     )),
             );

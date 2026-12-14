@@ -1,4 +1,4 @@
-//! D01-D06 Right-hand Dashboard panel model and GPUI renderer.
+//! D01-D06 Right-hand Dashboard panel model and GPUI renderer (Ulysses English UI chrome).
 //! Tabs: Overview (D01), Progress (D02), Outline (D03), Attachments (D04),
 //! Annotations (D05), and Suggestions (D06, strictly offline by default).
 
@@ -31,12 +31,12 @@ impl DashboardTab {
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::Overview => "概览",
-            Self::Progress => "进度",
-            Self::Outline => "大纲",
-            Self::Attachments => "附件",
-            Self::Annotations => "批注",
-            Self::Suggestions => "建议",
+            Self::Overview => "Overview",
+            Self::Progress => "Progress",
+            Self::Outline => "Outline",
+            Self::Attachments => "Attachments",
+            Self::Annotations => "Annotations",
+            Self::Suggestions => "Suggestions",
         }
     }
 }
@@ -110,29 +110,29 @@ pub fn render_dashboard_panel(
     match props.active_tab {
         DashboardTab::Overview => {
             let kw_line = if props.keywords.is_empty() {
-                "无关键词".to_string()
+                "None".to_string()
             } else {
                 props.keywords.join(" · ")
             };
             body = body
-                .child(format!("文稿 ID：{}", props.snapshot.id.0))
-                .child(format!("版本：rev {}", props.snapshot.rev.0))
+                .child(format!("Sheet ID: {}", props.snapshot.id.0))
+                .child(format!("Revision: rev {}", props.snapshot.rev.0))
                 .child(format!(
-                    "属性：{}{}",
+                    "Type: {}{}",
                     if props.snapshot.favorite {
-                        "★收藏 "
+                        "★ Favorite "
                     } else {
                         ""
                     },
                     if props.snapshot.material {
-                        "[素材]"
+                        "[Material]"
                     } else {
-                        "正文张"
+                        "Sheet"
                     }
                 ))
-                .child(format!("关键词：{kw_line}"))
+                .child(format!("Keywords: {kw_line}"))
                 .child(format!(
-                    "词数：{} · 字符：{}",
+                    "Words: {} · Characters: {}",
                     stats.words, stats.chars_with_spaces
                 ));
         }
@@ -141,27 +141,33 @@ pub fn render_dashboard_panel(
                 let r = props.selection.ordered_usize();
                 let sel_stats = compute_text_statistics(&src[r], StandardPageConfig::default());
                 body = body.child(format!(
-                    "选区：{} 词 / {} 字符",
+                    "Selection: {} words / {} chars",
                     sel_stats.words, sel_stats.chars_with_spaces
                 ));
             }
             body = body
-                .child(format!("字符（含空格）：{}", stats.chars_with_spaces))
-                .child(format!("字符（不含空格）：{}", stats.chars_without_spaces))
-                .child(format!("词数：{}", stats.words))
                 .child(format!(
-                    "句子：{} · 段落：{}",
+                    "Characters (with spaces): {}",
+                    stats.chars_with_spaces
+                ))
+                .child(format!(
+                    "Characters (without spaces): {}",
+                    stats.chars_without_spaces
+                ))
+                .child(format!("Words: {}", stats.words))
+                .child(format!(
+                    "Sentences: {} · Paragraphs: {}",
                     stats.sentences, stats.paragraphs
                 ))
-                .child(format!("标准页（60×30）：{} 页", stats.standard_pages))
+                .child(format!("Standard Pages (60×30): {}", stats.standard_pages))
                 .child(format!(
-                    "阅读时长：常速 {}s / 朗读 {}s",
+                    "Reading Time: avg {}s / aloud {}s",
                     stats.reading_avg_secs, stats.reading_aloud_secs
                 ));
         }
         DashboardTab::Outline => {
             if parsed.headings.is_empty() && props.snapshot.objects.is_empty() {
-                body = body.child("当前文稿尚无标题或对象");
+                body = body.child("No headings or objects in this sheet");
             } else {
                 for h in &parsed.headings {
                     let indent = "  ".repeat(h.level.saturating_sub(1) as usize);
@@ -174,8 +180,8 @@ pub fn render_dashboard_panel(
         }
         DashboardTab::Attachments => {
             body = body
-                .child(format!("内联对象数：{}", props.snapshot.objects.len()))
-                .child("便笺附件永不进入成稿正文（X33）");
+                .child(format!("Inline objects: {}", props.snapshot.objects.len()))
+                .child("Notes never appear in exported text");
         }
         DashboardTab::Annotations => {
             let mut count = 0usize;
@@ -193,22 +199,22 @@ pub fn render_dashboard_panel(
             for obj in &props.snapshot.objects {
                 if let ObjectKind::Footnote { body: sub } = &obj.kind {
                     count += 1;
-                    body = body.child(format!("#{count} [脚注] {}", sub.source));
+                    body = body.child(format!("#{count} [Footnote] {}", sub.source));
                 }
             }
             if count == 0 {
-                body = body.child("当前文稿无批注、评论或脚注");
+                body = body.child("No annotations, comments, or footnotes");
             }
         }
         DashboardTab::Suggestions => {
-            body = body.child("本地离线校对模式（未联网，正文不会自动上传）");
+            body = body.child("Local offline mode (no automatic uploads)");
             let applicable: Vec<_> = props
                 .suggestions
                 .iter()
                 .filter(|s| s.is_applicable(props.snapshot))
                 .collect();
             if applicable.is_empty() {
-                body = body.child("当前版本无待处理建议");
+                body = body.child("No pending suggestions for this revision");
             } else {
                 for s in applicable {
                     body = body.child(format!(
@@ -234,7 +240,7 @@ pub fn render_dashboard_panel(
                 .text_xs()
                 .text_color(muted)
                 .pb(px(6.0))
-                .child("仪表板 · DASHBOARD"),
+                .child("DASHBOARD"),
         )
         .child(tab_bar)
         .child(body)

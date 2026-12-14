@@ -127,7 +127,7 @@ impl WriterWorkspace {
                         cx.notify();
                     }
                     Err(err) => {
-                        this.status_banner = format!("保存受阻（只读或故障）：{err}");
+                        this.status_banner = format!("Save blocked (read-only or fault): {err}");
                         cx.notify();
                     }
                 }
@@ -158,7 +158,7 @@ impl WriterWorkspace {
             dark_theme: false,
             keybindings: KeybindingRegistry::default(),
             overlay: OverlayMode::None,
-            status_banner: "就绪 · Ctrl+N 新张 · Ctrl+Alt+3 分屏 · Ctrl+. 隐藏界面 · Ctrl+Alt+L 深浅色 · Ctrl+O 快开 · Ctrl+Shift+P 导出".into(),
+            status_banner: "Ready · Ctrl+N New Sheet · Ctrl+Alt+3 Split View · Ctrl+. Hide Interface · Ctrl+Alt+L Theme · Ctrl+O Quick Open · Ctrl+Shift+P Export".into(),
         }
     }
 
@@ -207,11 +207,11 @@ impl WriterWorkspace {
 
     fn create_new_sheet(&mut self, cx: &mut Context<Self>) {
         let new_id = SheetId::generate();
-        let snap = SheetSnapshot::new(new_id.clone(), self.active_group_id.clone(), "# 新文稿\n");
+        let snap = SheetSnapshot::new(new_id.clone(), self.active_group_id.clone(), "# Untitled\n");
         if self.store.create_sheet(snap, now_secs()).is_ok() {
             self.refresh_lists();
             self.open_sheet(new_id, cx);
-            self.status_banner = "已新建文稿并持久化到当前组".into();
+            self.status_banner = "Created new sheet in current group".into();
         }
     }
 
@@ -228,14 +228,14 @@ impl WriterWorkspace {
                     cx.notify();
                 });
                 self.status_banner = format!(
-                    "已拆张并自动胶合：新张 {} (链={})",
+                    "Split & glued sheet: {} (chain={})",
                     &right.id.0[..8.min(right.id.0.len())],
                     chain.as_deref().unwrap_or("none")
                 );
                 cx.notify();
             }
             Err(err) => {
-                self.status_banner = format!("拆张失败：{err}");
+                self.status_banner = format!("Split failed: {err}");
                 cx.notify();
             }
         }
@@ -245,7 +245,7 @@ impl WriterWorkspace {
         if self.secondary_session.is_some() {
             self.secondary_session = None;
             self.secondary_view = None;
-            self.status_banner = "已关闭副编辑器分屏".into();
+            self.status_banner = "Closed secondary editor".into();
             cx.notify();
             return;
         }
@@ -254,7 +254,7 @@ impl WriterWorkspace {
         let sec_view = cx.new(|_| EditorView::new(sec_session.clone(), 460.0));
         self.secondary_session = Some(sec_session);
         self.secondary_view = Some(sec_view);
-        self.status_banner = "已开启双编辑器分屏（同张同步、独立光标）".into();
+        self.status_banner = "Opened Split View (live synced, independent carets)".into();
         cx.notify();
     }
 
@@ -263,7 +263,7 @@ impl WriterWorkspace {
             self.show_library = saved.show_library;
             self.show_sheet_list = saved.show_sheet_list;
             self.show_toolbar = saved.show_toolbar;
-            self.status_banner = "已恢复界面布局".into();
+            self.status_banner = "Restored interface layout".into();
         } else {
             self.hidden_restore_stack = Some(InterfaceVisibility {
                 show_library: self.show_library,
@@ -335,8 +335,8 @@ impl WriterWorkspace {
         if ctrl && alt && key == "l" {
             self.dark_theme = !self.dark_theme;
             self.status_banner = format!(
-                "已切换主题：{}（已加载 {} 条快捷键）",
-                if self.dark_theme { "深色" } else { "浅色" },
+                "Theme: {} ({} shortcuts loaded)",
+                if self.dark_theme { "Dark" } else { "Light" },
                 self.keybindings.bindings.len()
             );
             cx.notify();
@@ -425,7 +425,7 @@ impl WriterWorkspace {
                 .store
                 .create_version(&self.active_sheet_id, "manual", now_secs())
         {
-            self.status_banner = format!("已建立显式版本快照: {}", &ver[..12.min(ver.len())]);
+            self.status_banner = format!("Saved version snapshot: {}", &ver[..12.min(ver.len())]);
             cx.notify();
         }
     }
@@ -463,7 +463,7 @@ impl Render for WriterWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.create_new_sheet(cx)),
                             )
-                            .child("+ 新张"),
+                            .child("+ New Sheet"),
                     )
                     .child(
                         div()
@@ -477,7 +477,7 @@ impl Render for WriterWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.split_active_sheet(cx)),
                             )
-                            .child("拆张"),
+                            .child("Split Sheet"),
                     )
                     .child(
                         div()
@@ -496,7 +496,7 @@ impl Render for WriterWorkspace {
                                     });
                                 }),
                             )
-                            .child("插脚注"),
+                            .child("Footnote"),
                     )
                     .child(
                         div()
@@ -510,7 +510,7 @@ impl Render for WriterWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.toggle_split_editor(cx)),
                             )
-                            .child("分屏"),
+                            .child("Split View"),
                     )
                     .child(
                         div()
@@ -524,7 +524,7 @@ impl Render for WriterWorkspace {
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| this.toggle_export_preview(cx)),
                             )
-                            .child("导出预览"),
+                            .child("Export"),
                     ),
             )
             .child(
@@ -548,12 +548,7 @@ impl Render for WriterWorkspace {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(
-                    div()
-                        .text_xs()
-                        .text_color(rgb(0x6e7781))
-                        .child("文库 · NOTES"),
-                );
+                .child(div().text_xs().text_color(rgb(0x6e7781)).child("LIBRARY"));
 
             for g in &self.groups {
                 let gid = g.id.clone();
@@ -595,7 +590,7 @@ impl Render for WriterWorkspace {
                     div()
                         .text_xs()
                         .text_color(rgb(0x6e7781))
-                        .child(format!("张列表 · {} 张", self.sheets.len())),
+                        .child(format!("SHEETS · {}", self.sheets.len())),
                 );
 
             for s in &self.sheets {
@@ -733,7 +728,7 @@ impl Render for WriterWorkspace {
                     .flex_col()
                     .gap(px(4.0))
                     .child(format!(
-                        "快速打开 (Esc 关闭) · 匹配 {} 张",
+                        "Quick Open (Esc to close) · {} matches",
                         candidates.len()
                     ));
                 for c in candidates.into_iter().take(6) {
@@ -764,7 +759,7 @@ impl Render for WriterWorkspace {
                         .border_t_1()
                         .border_color(rgb(0xd97706))
                         .child(format!(
-                            "当前张查找: \"{query}\" · 命中 {hit_count} 处（含脚注）· Esc 关闭"
+                            "Find in Sheet: \"{query}\" · {hit_count} matches (incl. footnotes) · Esc to close"
                         )),
                 );
             }
@@ -778,7 +773,7 @@ impl Render for WriterWorkspace {
                         .flex()
                         .flex_col()
                         .gap(px(4.0))
-                        .child("Markdown 导出预览（自动合并胶合张、排除素材与评论，Esc 关闭）：")
+                        .child("Export Preview · Markdown (glued sheets merged, material/comments excluded, Esc to close):")
                         .child(markdown.clone()),
                 );
             }
