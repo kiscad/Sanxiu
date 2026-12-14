@@ -84,6 +84,7 @@ pub enum ObjectOp {
     Insert(InlineObject),
     Remove(ObjectId),
     UpdateFootnoteBody { id: ObjectId, body: SubDocument },
+    UpdateKind { id: ObjectId, kind: ObjectKind },
 }
 
 /// Atomic edit transaction representing a single user intent.
@@ -300,6 +301,18 @@ pub fn apply_transaction(
                 } else {
                     return Err(CoreError::ObjectNotFound(id.clone()));
                 }
+            }
+            ObjectOp::UpdateKind { id, kind } => {
+                let target = next_objects
+                    .iter_mut()
+                    .find(|o| &o.id == id)
+                    .ok_or_else(|| CoreError::ObjectNotFound(id.clone()))?;
+                let prev = target.kind.clone();
+                target.kind = kind.clone();
+                inverse_object_ops.push(ObjectOp::UpdateKind {
+                    id: id.clone(),
+                    kind: prev,
+                });
             }
         }
     }

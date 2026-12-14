@@ -112,6 +112,17 @@ pub struct SlashMenuState {
     pub selected_index: usize,
 }
 
+/// Active interactive Table editor popover state (O04).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveTableEditor {
+    pub object_id: ObjectId,
+    pub caption: String,
+    pub rows: Vec<Vec<writer_core::TableCell>>,
+    pub active_row: usize,
+    pub active_col: usize,
+    pub return_selection: Selection,
+}
+
 /// Core interactive GPUI entity for the writing editor.
 pub struct EditorSession {
     pub snapshot: SheetSnapshot,
@@ -124,6 +135,7 @@ pub struct EditorSession {
     pub desired_x_px: Option<f32>,
     pub ime_state: Option<ImeSessionState>,
     pub active_footnote: Option<ActiveFootnotePopover>,
+    pub active_table: Option<ActiveTableEditor>,
     pub slash_menu: Option<SlashMenuState>,
     pub last_tx: Option<EditTransaction>,
 }
@@ -141,6 +153,7 @@ impl EditorSession {
             desired_x_px: None,
             ime_state: None,
             active_footnote: None,
+            active_table: None,
             slash_menu: None,
             last_tx: None,
         }
@@ -221,7 +234,7 @@ impl EditorSession {
             SlashCommandKind::Table => {
                 let obj_id = ObjectId::generate();
                 let tbl_end = ByteOffset(slash_start + 5);
-                let obj = writer_core::InlineObject::default_table(obj_id, s, tbl_end);
+                let obj = writer_core::InlineObject::default_table(obj_id.clone(), s, tbl_end);
                 let tx = EditTransaction {
                     id: writer_core::TransactionId::generate(),
                     base_rev: self.snapshot.rev,
@@ -232,7 +245,12 @@ impl EditorSession {
                     mergeable: false,
                     label: "slash table".into(),
                 };
-                self.commit_transaction(tx)
+                if self.commit_transaction(tx) {
+                    self.open_table(&obj_id);
+                    true
+                } else {
+                    false
+                }
             }
             _ => {
                 let (replacement, caret_rel) = match kind {
@@ -849,6 +867,64 @@ impl EditorSession {
             return false;
         }
         let src = self.snapshot.text_string();
+        let ordered = self.selection.ordered_range();
+
+        // Multi-line selection: indent or outdent every line intersecting the selection (E07)
+        if !self.selection.is_collapsed() && src[ordered.start.0..ordered.end.0].contains('\n') {
+            let first_line_start = src[..ordered.start.0].rfind('\n').map_or(0, |i| i + 1);
+            let mut edits = Vec::new();
+            let mut cursor = first_line_start;
+            let mut total_delta: isize = 0;
+            while cursor < ordered.end.0 {
+                if outdent {
+                    let remove_len = if src[cursor..].starts_with("  ") {
+                        2
+                    } else if src[cursor..].starts_with('\t') || src[cursor..].starts_with(' ') {
+                        1
+                    } else {
+                        0
+                    };
+                    if remove_len > 0 {
+                        edits.push(TextEdit::delete(
+                            ByteOffset(cursor),
+                            ByteOffset(cursor + remove_len),
+                        ));
+                        total_delta -= remove_len as isize;
+                    }
+                } else {
+                    edits.push(TextEdit::insert(ByteOffset(cursor), "  "));
+                    total_delta += 2;
+                }
+                match src[cursor..].find('\n') {
+                    Some(rel) => cursor += rel + 1,
+                    None => break,
+                }
+            }
+            if edits.is_empty() {
+                return false;
+            }
+            let new_end =
+                (ordered.end.0 as isize + total_delta).max(first_line_start as isize) as usize;
+            let tx = EditTransaction {
+                id: writer_core::TransactionId::generate(),
+                base_rev: self.snapshot.rev,
+                edits,
+                object_ops: Vec::new(),
+                selection_before: self.selection,
+                selection_after: Selection::range(
+                    ByteOffset(first_line_start),
+                    ByteOffset(new_end),
+                ),
+                mergeable: false,
+                label: if outdent {
+                    "outdent selection".to_string()
+                } else {
+                    "indent selection".to_string()
+                },
+            };
+            return self.commit_transaction(tx);
+        }
+
         let pos = self.selection.head.0.min(src.len());
         let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
         let line_end = src[pos..].find('\n').map_or(src.len(), |r| pos + r);
@@ -1207,10 +1283,177 @@ impl EditorSession {
         self.focus_generation += 1;
     }
 
+    /// Open interactive Table editor popover for a `(tbl)` object (O04).
+    pub fn open_table(&mut self, object_id: &ObjectId) -> bool {
+        let Some((id, start, end, caption, rows)) =
+            self.snapshot.object_by_id(object_id).and_then(|obj| {
+                if let ObjectKind::Table { caption, rows } = &obj.kind {
+                    Some((
+                        obj.id.clone(),
+                        obj.start,
+                        obj.end,
+                        caption.clone(),
+                        rows.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+        else {
+            return false;
+        };
+        self.cancel_ime_composition();
+        self.active_footnote = None;
+        self.slash_menu = None;
+        self.active_table = Some(ActiveTableEditor {
+            object_id: id,
+            caption,
+            rows,
+            active_row: 0,
+            active_col: 0,
+            return_selection: Selection::range(start, end),
+        });
+        self.focus_generation += 1;
+        true
+    }
+
+    /// Close interactive Table editor; `commit == true` persists cells into an atomic undoable transaction.
+    pub fn close_table(&mut self, commit: bool) {
+        let Some(tbl) = self.active_table.take() else {
+            return;
+        };
+        let after_sel = if commit {
+            Selection::caret(tbl.return_selection.ordered_range().end)
+        } else {
+            tbl.return_selection
+        };
+        if commit {
+            let tx = EditTransaction {
+                id: writer_core::TransactionId::generate(),
+                base_rev: self.snapshot.rev,
+                edits: Vec::new(),
+                object_ops: vec![ObjectOp::UpdateKind {
+                    id: tbl.object_id,
+                    kind: ObjectKind::Table {
+                        caption: tbl.caption,
+                        rows: tbl.rows,
+                    },
+                }],
+                selection_before: self.selection,
+                selection_after: after_sel,
+                mergeable: false,
+                label: "edit table".to_string(),
+            };
+            let _ = self.commit_transaction(tx);
+        }
+        self.selection = after_sel;
+        self.focus_generation += 1;
+    }
+
+    /// Type text into the currently active cell of the open Table editor (clears placeholder on first edit).
+    pub fn table_input_text(&mut self, text: &str) -> bool {
+        let Some(tbl) = &mut self.active_table else {
+            return false;
+        };
+        if let Some(row) = tbl.rows.get_mut(tbl.active_row)
+            && let Some(cell) = row.get_mut(tbl.active_col)
+        {
+            if cell.is_placeholder {
+                cell.text.clear();
+                cell.is_placeholder = false;
+            }
+            cell.text.push_str(text);
+            return true;
+        }
+        false
+    }
+
+    pub fn table_backspace(&mut self) -> bool {
+        let Some(tbl) = &mut self.active_table else {
+            return false;
+        };
+        if let Some(row) = tbl.rows.get_mut(tbl.active_row)
+            && let Some(cell) = row.get_mut(tbl.active_col)
+        {
+            if cell.is_placeholder {
+                cell.text.clear();
+                cell.is_placeholder = false;
+            } else {
+                cell.text.pop();
+            }
+            return true;
+        }
+        false
+    }
+
+    pub fn table_move_cell(&mut self, d_row: isize, d_col: isize) -> bool {
+        let Some(tbl) = &mut self.active_table else {
+            return false;
+        };
+        let n_rows = tbl.rows.len();
+        let n_cols = tbl.rows.first().map_or(0, Vec::len);
+        if n_rows == 0 || n_cols == 0 {
+            return false;
+        }
+        tbl.active_row = (tbl.active_row as isize + d_row).clamp(0, n_rows as isize - 1) as usize;
+        tbl.active_col = (tbl.active_col as isize + d_col).clamp(0, n_cols as isize - 1) as usize;
+        true
+    }
+
+    pub fn table_add_row(&mut self) {
+        if let Some(tbl) = &mut self.active_table {
+            let cols = tbl.rows.first().map_or(3, Vec::len);
+            let r_idx = tbl.rows.len() + 1;
+            tbl.rows.push(
+                (0..cols)
+                    .map(|c| writer_core::TableCell::placeholder(format!("Cell {r_idx}-{}", c + 1)))
+                    .collect(),
+            );
+            tbl.active_row = tbl.rows.len() - 1;
+        }
+    }
+
+    pub fn table_add_col(&mut self) {
+        if let Some(tbl) = &mut self.active_table {
+            for (r, row) in tbl.rows.iter_mut().enumerate() {
+                let c = row.len() + 1;
+                row.push(writer_core::TableCell::placeholder(format!(
+                    "Cell {}-{c}",
+                    r + 1
+                )));
+            }
+        }
+    }
+
+    /// Resolve a heading anchor target by title substring inside the current sheet (O02).
+    pub fn jump_to_internal_heading(&mut self, query: &str) -> bool {
+        let q = query.trim().to_lowercase();
+        if q.is_empty() {
+            return false;
+        }
+        let parsed = writer_core::parse_xl(&self.snapshot);
+        let src = self.snapshot.text_string();
+        for blk in &parsed.blocks {
+            if let writer_core::BlockKind::Heading { title_range, .. } = &blk.kind {
+                let title = src
+                    .get(title_range.clone())
+                    .unwrap_or("")
+                    .trim()
+                    .to_lowercase();
+                if title == q || title.contains(&q) {
+                    self.set_selection(Selection::caret(ByteOffset(blk.source_range.start)));
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
     /// Switch active sheet safely: converge any active IME session first so late events cannot leak.
     pub fn switch_sheet(&mut self, next: SheetSnapshot) {
         self.cancel_ime_composition();
         self.active_footnote = None;
+        self.active_table = None;
         self.slash_menu = None;
         self.snapshot = next;
         self.history = HistoryStack::new();
@@ -1442,6 +1685,16 @@ impl EntityInputHandler for EditorSession {
             let _ = self.ime_state.take();
             if !new_text.is_empty() {
                 pop.draft_body.push_str(new_text);
+            }
+            cx.notify();
+            return;
+        }
+
+        // O04: When an interactive Table editor popover is open, route text into the active cell.
+        if self.active_table.is_some() {
+            let _ = self.ime_state.take();
+            if !new_text.is_empty() {
+                self.table_input_text(new_text);
             }
             cx.notify();
             return;

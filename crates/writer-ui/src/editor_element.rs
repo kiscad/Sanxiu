@@ -226,7 +226,11 @@ pub struct EditorView {
     pub font_size_px: f32,
     pub dark_theme: bool,
     pub show_markup_bar: bool,
+    /// E08: Paragraph focus dimming mode (dims non-active blocks while writing).
+    pub focus_mode_dimming: bool,
     pub folded_headings: HashSet<usize>,
+    /// E07: Stable fold keys `(heading_or_list_line_text)` so inserting blocks above preserves folds.
+    folded_keys: HashSet<String>,
     folded_sheet_id: Option<SheetId>,
     dragging_selection: bool,
     /// Block index (`0..=blocks.len()`) where an externally dragged image will be inserted.
@@ -242,7 +246,9 @@ impl EditorView {
             font_size_px: 16.5,
             dark_theme: false,
             show_markup_bar: true,
+            focus_mode_dimming: false,
             folded_headings: HashSet::new(),
+            folded_keys: HashSet::new(),
             folded_sheet_id: None,
             dragging_selection: false,
             drag_drop_target_block: None,
@@ -270,7 +276,42 @@ impl EditorView {
         }
     }
 
+    pub fn toggle_fold_with_key(&mut self, block_index: usize, key: String) {
+        if self.folded_headings.remove(&block_index) {
+            self.folded_keys.remove(&key);
+        } else {
+            self.folded_headings.insert(block_index);
+            self.folded_keys.insert(key);
+        }
+    }
+
     fn handle_tab_action(&mut self, outdent: bool, cx: &mut Context<Self>) {
+        // O04: If Table editor popover is open, Tab / Shift+Tab moves between cells
+        if self.session.read(cx).active_table.is_some() {
+            self.session.update(cx, |sess, cx| {
+                if let Some(tbl) = &mut sess.active_table {
+                    let n_rows = tbl.rows.len();
+                    let n_cols = tbl.rows.first().map_or(0, Vec::len);
+                    if n_rows > 0 && n_cols > 0 {
+                        if outdent {
+                            if tbl.active_col > 0 {
+                                tbl.active_col -= 1;
+                            } else if tbl.active_row > 0 {
+                                tbl.active_row -= 1;
+                                tbl.active_col = n_cols - 1;
+                            }
+                        } else if tbl.active_col + 1 < n_cols {
+                            tbl.active_col += 1;
+                        } else if tbl.active_row + 1 < n_rows {
+                            tbl.active_row += 1;
+                            tbl.active_col = 0;
+                        }
+                    }
+                    cx.notify();
+                }
+            });
+            return;
+        }
         // If `/` Slash Picker is open, plain Tab confirms the selected command.
         if !outdent && self.session.read(cx).slash_menu.is_some() {
             self.session.update(cx, |sess, cx| {
@@ -299,6 +340,38 @@ impl EditorView {
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
+
+        // O04: If interactive Table editor popover is open, route navigation/commit/cancel here.
+        if self.session.read(cx).active_table.is_some() {
+            cx.stop_propagation();
+            self.session.update(cx, |sess, cx| {
+                match key {
+                    "escape" => sess.close_table(false),
+                    "enter" if ctrl => sess.close_table(true),
+                    "enter" => {
+                        sess.table_move_cell(1, 0);
+                    }
+                    "up" => {
+                        sess.table_move_cell(-1, 0);
+                    }
+                    "down" => {
+                        sess.table_move_cell(1, 0);
+                    }
+                    "left" => {
+                        sess.table_move_cell(0, -1);
+                    }
+                    "right" => {
+                        sess.table_move_cell(0, 1);
+                    }
+                    "backspace" => {
+                        sess.table_backspace();
+                    }
+                    _ => {}
+                }
+                cx.notify();
+            });
+            return;
+        }
 
         // If Footnote popover is open, route Escape / Ctrl+Enter / Backspace / Ctrl+V here
         // and let `EntityInputHandler::replace_text_in_range` handle ordinary & IME characters
@@ -544,6 +617,7 @@ impl EditorView {
         window.focus(&focus, cx);
 
         let shift = event.modifiers.shift;
+        let ctrl = event.modifiers.control;
         let click_count = event.click_count;
         let pos = event.position;
         let mut started_drag = false;
@@ -551,9 +625,31 @@ impl EditorView {
         self.session.update(cx, |sess, cx| {
             let gen_id = sess.hit_map.generation;
             if let Some((offset, hit_obj)) = sess.hit_test(gen_id, pos) {
+                // O02: Ctrl+Click on an internal link `[label]` jumps to matching heading in current sheet
+                if ctrl && !shift {
+                    let parsed = parse_xl(&sess.snapshot);
+                    let src = sess.snapshot.text_string();
+                    for blk in &parsed.blocks {
+                        for span in &blk.spans {
+                            if matches!(span.kind, InlineSpanKind::Link { .. })
+                                && offset.0 >= span.full_range.start
+                                && offset.0 <= span.full_range.end
+                            {
+                                let target =
+                                    src.get(span.content_range.clone()).unwrap_or("").trim();
+                                if sess.jump_to_internal_heading(target) {
+                                    cx.notify();
+                                    return;
+                                }
+                            }
+                        }
+                    }
+                }
                 if click_count == 2 {
                     if let Some(obj_id) = hit_obj {
-                        sess.open_footnote(&obj_id);
+                        if !sess.open_footnote(&obj_id) {
+                            let _ = sess.open_table(&obj_id);
+                        }
                     } else {
                         sess.select_word_at(offset);
                     }
@@ -789,6 +885,7 @@ impl Render for EditorView {
         let current_sheet_id = self.session.read(cx).snapshot.id.clone();
         if self.folded_sheet_id.as_ref() != Some(&current_sheet_id) {
             self.folded_headings.clear();
+            self.folded_keys.clear();
             self.folded_sheet_id = Some(current_sheet_id);
         }
 
@@ -811,6 +908,17 @@ impl Render for EditorView {
                 &session_ref.snapshot,
                 writer_core::StandardPageConfig::default(),
             );
+            // E07: Re-sync folded block indices from stable fold keys whenever lines shift above
+            if !self.folded_keys.is_empty() {
+                let mut synced = HashSet::new();
+                for (b_idx, pb) in proj.blocks.iter().enumerate() {
+                    let key = pb.display_text.trim().to_string();
+                    if self.folded_keys.contains(&key) {
+                        synced.insert(b_idx);
+                    }
+                }
+                self.folded_headings = synced;
+            }
             self.cached_analysis = Some(CachedRenderAnalysis {
                 sheet_id: snap_id,
                 rev: snap_rev,
@@ -824,6 +932,7 @@ impl Render for EditorView {
         let (visible_blocks, hidden_counts) =
             compute_folded_visibility(&parsed.blocks, &self.folded_headings);
         let footnote_popover = session_ref.active_footnote.clone();
+        let table_popover = session_ref.active_table.clone();
         let slash_menu = session_ref.slash_menu.clone();
         let slash_anchor = session_ref.slash_menu_anchor_point();
         let width_px = self.editor_width_px;
@@ -1497,6 +1606,12 @@ impl Render for EditorView {
                         parsed.blocks.get(idx).map(|b| &b.kind),
                         Some(BlockKind::UnorderedList { .. })
                     );
+                    let list_fold_key = proj
+                        .blocks
+                        .get(idx)
+                        .map(|b| b.display_text.trim().to_string())
+                        .unwrap_or_default();
+                    let list_fold_key_pill = list_fold_key.clone();
                     let can_fold = has_sublist(&parsed.blocks, idx);
                     let is_folded = self.folded_headings.contains(&idx);
                     let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
@@ -1576,7 +1691,10 @@ impl Render for EditorView {
                                                 MouseButton::Left,
                                                 cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
-                                                    this.toggle_heading_fold(idx);
+                                                    this.toggle_fold_with_key(
+                                                        idx,
+                                                        list_fold_key.clone(),
+                                                    );
                                                     cx.notify();
                                                 }),
                                             )
@@ -1604,7 +1722,7 @@ impl Render for EditorView {
                                     MouseButton::Left,
                                     cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
-                                        this.toggle_heading_fold(idx);
+                                        this.toggle_fold_with_key(idx, list_fold_key_pill.clone());
                                         cx.notify();
                                     }),
                                 )
@@ -1636,6 +1754,12 @@ impl Render for EditorView {
             );
 
             if let Some(level) = heading_level {
+                let heading_fold_key = proj
+                    .blocks
+                    .get(idx)
+                    .map(|b| b.display_text.trim().to_string())
+                    .unwrap_or_default();
+                let heading_fold_key_pill = heading_fold_key.clone();
                 let is_folded = self.folded_headings.contains(&idx);
                 let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
                 let group_name: gpui_kit::SharedString = format!("heading-row-{idx}").into();
@@ -1649,12 +1773,16 @@ impl Render for EditorView {
                         _ => px(4.0),
                     }
                 };
+                // E01: Outdent `#` heading markers slightly into the left gutter so heading title text
+                // aligns cleanly with body prose left edge (just like Ulysses).
+                let hash_outdent = (level as f32 * 8.5 + 4.0).min(48.0);
 
-                // Pull row left by 28px so the gutter button sits INSIDE the group's hover hitbox!
+                // Pull row left by 28px + hash_outdent so the fold button stays outside the hashes
+                // and inside the group's hover hitbox!
                 let mut row = div()
                     .group(group_name.clone())
                     .mt(row_mt)
-                    .ml(px(-28.0))
+                    .ml(px(-28.0 - hash_outdent))
                     .w_full()
                     .flex()
                     .items_center()
@@ -1697,7 +1825,10 @@ impl Render for EditorView {
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
-                                            this.toggle_heading_fold(idx);
+                                            this.toggle_fold_with_key(
+                                                idx,
+                                                heading_fold_key.clone(),
+                                            );
                                             cx.notify();
                                         }),
                                     )
@@ -1724,7 +1855,7 @@ impl Render for EditorView {
                                 MouseButton::Left,
                                 cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_heading_fold(idx);
+                                    this.toggle_fold_with_key(idx, heading_fold_key_pill.clone());
                                     cx.notify();
                                 }),
                             )
@@ -1734,7 +1865,15 @@ impl Render for EditorView {
 
                 content_col = content_col.child(row);
             } else {
-                content_col = content_col.child(elem);
+                // E08: Paragraph focus dimming when enabled
+                let is_active_block = proj.blocks.get(idx).is_some_and(|b| {
+                    active_sel.start <= b.source_range.end && active_sel.end >= b.source_range.start
+                });
+                if self.focus_mode_dimming && !is_active_block {
+                    content_col = content_col.child(div().opacity(0.35).child(elem));
+                } else {
+                    content_col = content_col.child(elem);
+                }
             }
             idx += 1;
         }
@@ -1754,7 +1893,7 @@ impl Render for EditorView {
         let muted_color = ui_theme.fg_muted;
         let chip_bg = ui_theme.bg_button;
 
-        let mut page_col = div()
+        let page_col = div()
             .w_full()
             .max_w(px(width_px))
             .flex()
@@ -1764,35 +1903,43 @@ impl Render for EditorView {
                 div()
                     .w_full()
                     .flex()
+                    .items_center()
                     .justify_end()
+                    .gap(px(10.0))
                     .text_xs()
                     .text_color(muted_color)
+                    .child(
+                        div()
+                            .id("btn-focus-mode")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(if self.focus_mode_dimming {
+                                ui_theme.bg_button
+                            } else {
+                                bg_color
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.focus_mode_dimming = !this.focus_mode_dimming;
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if self.focus_mode_dimming {
+                                "Focus: On"
+                            } else {
+                                "Focus"
+                            }),
+                    )
                     .child(format!(
                         "{} words · {} chars",
                         stats.words, stats.chars_with_spaces
                     )),
             )
             .child(editor_elem);
-
-        if let Some(pop) = footnote_popover {
-            page_col = page_col.child(
-                div()
-                    .p(px(12.0))
-                    .bg(if dark { rgb(0x2e2a1f) } else { rgb(0xfff8c5) })
-                    .text_color(text_color)
-                    .border_1()
-                    .border_color(rgb(0xd4a72c))
-                    .rounded(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(div().text_xs().text_color(muted_color).child(format!(
-                        "Footnote [{}] · Type directly to edit · Ctrl+Enter Save · Esc Cancel",
-                        pop.object_id.0
-                    )))
-                    .child(format!("{}|", pop.draft_body)),
-            );
-        }
 
         let mut root = div()
             .id("writer-editor-root")
@@ -1967,6 +2114,263 @@ impl Render for EditorView {
                                 }),
                             )
                             .child("(fn) Footnote"),
+                    ),
+            );
+        }
+
+        // O01: Floating Footnote popover (no internal UUID exposed; Save/Cancel buttons + shortcuts)
+        if let Some(pop) = footnote_popover {
+            root = root.child(
+                div()
+                    .id("floating-footnote-popover")
+                    .absolute()
+                    .top(px(56.0))
+                    .right(px(28.0))
+                    .w(px(340.0))
+                    .p(px(12.0))
+                    .bg(ui_theme.bg_popover)
+                    .text_color(text_color)
+                    .border_1()
+                    .border_color(ui_theme.border_popover)
+                    .rounded(px(8.0))
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .text_color(muted_color)
+                            .child("Footnote")
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("fn-pop-cancel")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(chip_bg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.session.update(cx, |s, cx| {
+                                                        s.close_footnote(false);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child("Cancel"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("fn-pop-save")
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(ui_theme.active_selection_bg)
+                                            .text_color(ui_theme.active_selection_fg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.session.update(cx, |s, cx| {
+                                                        s.close_footnote(true);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child("Save"),
+                                    ),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .p(px(8.0))
+                            .rounded(px(5.0))
+                            .bg(bg_color)
+                            .border_1()
+                            .border_color(ui_theme.hairline)
+                            .text_sm()
+                            .child(if pop.draft_body.is_empty() {
+                                "Type footnote text…|".to_string()
+                            } else {
+                                format!("{}|", pop.draft_body)
+                            }),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_color)
+                            .child("Ctrl+Enter Save · Esc Cancel"),
+                    ),
+            );
+        }
+
+        // O04: Floating interactive Table editor popover
+        if let Some(tbl) = table_popover {
+            let mut grid = div().flex().flex_col().gap(px(4.0));
+            for (r_idx, row) in tbl.rows.iter().enumerate() {
+                let mut row_el = div().flex().gap(px(4.0));
+                for (c_idx, cell) in row.iter().enumerate() {
+                    let is_active = r_idx == tbl.active_row && c_idx == tbl.active_col;
+                    let cell_text = if is_active {
+                        format!("{}|", if cell.is_placeholder { "" } else { &cell.text })
+                    } else {
+                        cell.text.clone()
+                    };
+                    row_el = row_el.child(
+                        div()
+                            .id(ElementId::Name(format!("tbl-cell-{r_idx}-{c_idx}").into()))
+                            .flex_1()
+                            .min_w(px(72.0))
+                            .px(px(6.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .border_1()
+                            .border_color(if is_active {
+                                ui_theme.accent
+                            } else {
+                                ui_theme.hairline
+                            })
+                            .bg(bg_color)
+                            .text_xs()
+                            .text_color(if cell.is_placeholder && !is_active {
+                                muted_color
+                            } else {
+                                text_color
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.session.update(cx, |s, cx| {
+                                        if let Some(t) = &mut s.active_table {
+                                            t.active_row = r_idx;
+                                            t.active_col = c_idx;
+                                        }
+                                        cx.notify();
+                                    });
+                                }),
+                            )
+                            .child(cell_text),
+                    );
+                }
+                grid = grid.child(row_el);
+            }
+
+            root = root.child(
+                div()
+                    .id("floating-table-popover")
+                    .absolute()
+                    .top(px(56.0))
+                    .right(px(28.0))
+                    .w(px(400.0))
+                    .p(px(12.0))
+                    .bg(ui_theme.bg_popover)
+                    .text_color(text_color)
+                    .border_1()
+                    .border_color(ui_theme.border_popover)
+                    .rounded(px(8.0))
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .text_xs()
+                            .child(div().text_color(muted_color).child("Table Editor"))
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(4.0))
+                                    .child(
+                                        div()
+                                            .id("tbl-add-row")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(chip_bg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.session.update(cx, |s, cx| {
+                                                        s.table_add_row();
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child("+ Row"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tbl-add-col")
+                                            .px(px(6.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(chip_bg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.session.update(cx, |s, cx| {
+                                                        s.table_add_col();
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child("+ Col"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("tbl-save")
+                                            .px(px(8.0))
+                                            .py(px(2.0))
+                                            .rounded(px(4.0))
+                                            .bg(ui_theme.active_selection_bg)
+                                            .text_color(ui_theme.active_selection_fg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    this.session.update(cx, |s, cx| {
+                                                        s.close_table(true);
+                                                        cx.notify();
+                                                    });
+                                                }),
+                                            )
+                                            .child("Save"),
+                                    ),
+                            ),
+                    )
+                    .child(grid)
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(muted_color)
+                            .child("Tab/Arrows move · Ctrl+Enter Save · Esc Cancel"),
                     ),
             );
         }

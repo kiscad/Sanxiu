@@ -944,3 +944,71 @@ fn p0_b05_b12_split_shared_undo_and_exact_shortcut_modifiers(cx: &mut TestAppCon
         assert_eq!(sess_left.read(cx).snapshot.text_string(), "yabx");
     });
 }
+
+/// Regression test for Batch A2 (E07 multi-line Tab indent/outdent, O02 internal heading jump,
+/// O04 interactive table editor popover with undoable commit).
+#[gpui_kit::test]
+fn batch_a2_multiline_indent_table_editor_and_internal_link_jump(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let snap = SheetSnapshot::new(
+        SheetId("a2".into()),
+        GroupId("g1".into()),
+        "# Intro\nSee [Details]\nline1\nline2\n## Details\nBody",
+    );
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        session.update(cx, |sess, cx| {
+            // 1. O02: Internal link jump to matching heading
+            assert!(sess.jump_to_internal_heading("Details"));
+            let details_off = sess.snapshot.text_string().find("## Details").unwrap();
+            assert_eq!(sess.selection.head, ByteOffset(details_off));
+
+            // 2. E07: Multi-line selection indent & outdent
+            let l1 = sess.snapshot.text_string().find("line1").unwrap();
+            let l2_end = sess.snapshot.text_string().find("line2").unwrap() + 5;
+            sess.set_selection(Selection::range(ByteOffset(l1), ByteOffset(l2_end)));
+            assert!(sess.indent_current_line(false));
+            assert!(sess.snapshot.text_string().contains("  line1\n  line2"));
+            assert!(sess.indent_current_line(true));
+            assert!(sess.snapshot.text_string().contains("\nline1\nline2\n"));
+
+            // 3. O04: Slash Table opens interactive table editor; typing updates cell & commits undoably
+            let end = sess.snapshot.len_bytes();
+            sess.set_selection(Selection::caret(ByteOffset(end)));
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::Table));
+            assert!(sess.active_table.is_some());
+            sess.replace_text_in_range(None, "Revenue", window, cx);
+            sess.table_move_cell(0, 1);
+            sess.replace_text_in_range(None, "42", window, cx);
+            sess.close_table(true);
+            assert!(sess.active_table.is_none());
+
+            let tbl_obj = sess
+                .snapshot
+                .objects
+                .iter()
+                .find(|o| matches!(o.kind, writer_core::ObjectKind::Table { .. }))
+                .expect("table object exists");
+            if let writer_core::ObjectKind::Table { rows, .. } = &tbl_obj.kind {
+                assert_eq!(rows[0][0].text, "Revenue");
+                assert!(!rows[0][0].is_placeholder);
+                assert_eq!(rows[0][1].text, "42");
+            }
+            // Undo reverts table edit cleanly
+            assert!(sess.undo());
+            let tbl_reverted = sess
+                .snapshot
+                .objects
+                .iter()
+                .find(|o| matches!(o.kind, writer_core::ObjectKind::Table { .. }))
+                .unwrap();
+            if let writer_core::ObjectKind::Table { rows, .. } = &tbl_reverted.kind {
+                assert!(rows[0][0].is_placeholder);
+            }
+        });
+    });
+}
