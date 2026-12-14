@@ -1,31 +1,43 @@
-//! M03 Desktop Workspace: 3-pane Ulysses-style shell (Library | Sheet List | Editor)
-//! with live SQLite WAL persistence, new/split/trash sheet, inline find, quick open, and Markdown export.
+//! Ulysses-style Linux Desktop Workspace (GPUI + Rust)
+//! Features:
+//! - Full Library sidebar (All, Last 7 Days, Favorites, Projects, Notes, Trash) + New Group / Project
+//! - Sheet List with Sort modes, Multi-select, Glued chains, Favorite/Material/Trash/Put Back actions
+//! - Centered Ulysses Markdown XL Editor with IME, Clipboard, Drag-select, Split View & Markup Bar
+//! - Real interactive Find & Replace (`Ctrl+F`) and Quick Open (`Ctrl+O`) using GPUI Kit `Input`
+//! - Interactive 6-tab Dashboard (`Ctrl+4`) with Favorite/Material/Keywords/Goals/Outline jump
+//! - Export Preview & Save to Disk (Markdown / HTML / RTF / EPUB 3) + Versions & Online Backups UI
 
 use gpui_kit::{
-    AppContext, Bounds, Context, Entity, FocusHandle, KeyDownEvent, MouseButton, MouseMoveEvent,
-    MouseUpEvent, Render, Window, WindowBounds, WindowControlArea, WindowOptions, div, prelude::*,
+    AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Render, ResizeEdge, Window, WindowBounds,
+    WindowControlArea, WindowOptions,
+    component::input::{Input, InputState},
+    div,
+    prelude::*,
     px, rgb, size,
 };
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use writer_core::{
-    ByteOffset, GroupId, InlineObject, KeybindingRegistry, ObjectId, ObjectKind, SearchOptions,
-    Selection, SheetId, SheetSnapshot, SubDocument, find_in_sheet, project_multi_selection,
-    rank_quick_open,
+    ByteOffset, EditTransaction, GroupId, InlineObject, KeybindingRegistry, MatchField, ObjectId,
+    ObjectKind, SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument,
+    build_replace_all_edits, find_in_sheet, project_multi_selection, rank_quick_open,
 };
 use writer_io::{
-    ExportScope, build_export_plan,
-    html_rtf::render_html,
+    ExportMode, ExportScope, build_export_plan,
+    html_rtf::{render_html, render_rtf},
+    publish::write_epub3,
     render_export_ir,
-    styles::{ExportStyleIr, PreviewPageLayout},
+    styles::ExportStyleIr,
 };
 use writer_store::{
+    backup::{BackupManager, BackupManifest},
     library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
     writer_queue::WriterStore,
 };
 use writer_ui::{
-    dashboard::{DashboardProps, DashboardTab, render_dashboard_panel},
+    dashboard::{DashboardAction, DashboardProps, DashboardTab, render_dashboard_panel},
     editor_element::EditorView,
     editor_session::EditorSession,
     split_view::InterfaceVisibility,
@@ -39,45 +51,70 @@ enum ActiveResizeDivider {
     Dashboard,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FocusPane {
-    Library,
-    SheetList,
-    Editor,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum LibraryFilterView {
+    All,
+    Last7Days,
+    Favorites,
+    Trash,
+    Group(GroupId),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayMode {
     None,
-    QuickOpen {
-        query: String,
-    },
-    FindInSheet {
-        query: String,
-        hit_count: usize,
-    },
-    ExportPreview {
-        format: String,
-        style_name: String,
-        page_layout: PreviewPageLayout,
-        content: String,
-    },
+    QuickOpen,
+    FindReplace,
+    ExportDialog,
+    VersionsBackups,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExportFormatKind {
+    Markdown,
+    Html,
+    Rtf,
+    Epub3,
+}
+
+impl ExportFormatKind {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Markdown => "Markdown",
+            Self::Html => "HTML",
+            Self::Rtf => "RTF",
+            Self::Epub3 => "EPUB 3",
+        }
+    }
+
+    fn ext(self) -> &'static str {
+        match self {
+            Self::Markdown => "md",
+            Self::Html => "html",
+            Self::Rtf => "rtf",
+            Self::Epub3 => "epub",
+        }
+    }
 }
 
 struct WriterWorkspace {
     store: Arc<WriterStore>,
     repo: LibraryRepository,
+    backups: BackupManager,
+    data_root: PathBuf,
     groups: Vec<GroupNode>,
+    projects: Vec<GroupNode>,
     sheets: Vec<SheetSummary>,
+    library_view: LibraryFilterView,
     active_group_id: GroupId,
     active_sheet_id: SheetId,
+    sort_mode: SortMode,
     editor_session: Entity<EditorSession>,
     editor_view: Entity<EditorView>,
     secondary_session: Option<Entity<EditorSession>>,
     secondary_view: Option<Entity<EditorView>>,
     selected_sheets: Vec<SheetId>,
     shell_focus: FocusHandle,
-    focus_pane: FocusPane,
     show_library: bool,
     show_sheet_list: bool,
     show_dashboard: bool,
@@ -87,18 +124,38 @@ struct WriterWorkspace {
     split_ratio: f32,
     resizing: Option<(ActiveResizeDivider, f32, f32)>,
     dashboard_tab: DashboardTab,
+    goal_words: usize,
     show_toolbar: bool,
     hidden_restore_stack: Option<InterfaceVisibility>,
     dark_theme: bool,
     keybindings: KeybindingRegistry,
     overlay: OverlayMode,
+    // Real interactive GPUI Kit InputState controls
+    quick_open_input: Entity<InputState>,
+    find_input: Entity<InputState>,
+    replace_input: Entity<InputState>,
+    find_hit_index: usize,
+    // Export dialog state
+    export_format: ExportFormatKind,
+    export_style_idx: usize,
+    // Versions & Backups cache
+    cached_versions: Vec<(String, u64, String, i64)>,
+    cached_backups: Vec<BackupManifest>,
     status_banner: String,
 }
 
 impl WriterWorkspace {
-    fn new(store: Arc<WriterStore>, repo: LibraryRepository, cx: &mut Context<Self>) -> Self {
+    fn new(
+        store: Arc<WriterStore>,
+        repo: LibraryRepository,
+        backups: BackupManager,
+        data_root: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let saved = repo.load_workspace_state().unwrap_or_default();
         let groups = repo.list_groups().unwrap_or_default();
+        let projects = repo.list_projects().unwrap_or_default();
         let active_group_id = if groups.iter().any(|g| g.id == saved.active_group_id) {
             saved.active_group_id
         } else {
@@ -109,8 +166,7 @@ impl WriterWorkspace {
             .list_sheets_in_group(&active_group_id)
             .unwrap_or_default();
         if sheets.is_empty() {
-            let seeded = seed_initial_sheet(&store, &active_group_id);
-            let _ = seeded;
+            let _ = seed_initial_sheet(&store, &active_group_id);
             sheets = repo
                 .list_sheets_in_group(&active_group_id)
                 .unwrap_or_default();
@@ -130,9 +186,16 @@ impl WriterWorkspace {
             s.set_selection(Selection::caret(ByteOffset(saved.caret_byte)));
             s
         });
-        let editor_view = cx.new(|_| EditorView::new(editor_session.clone(), 660.0));
+        let editor_view = cx.new(|_| EditorView::new(editor_session.clone(), 680.0));
 
-        // Observe editor transactions and commit them to SQLite WAL + sync secondary split pane.
+        let quick_open_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Type title or text to Quick Open...")
+        });
+        let find_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in current sheet..."));
+        let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
+
+        // Observe editor transactions -> SQLite WAL + secondary split sync
         let store_obs = store.clone();
         cx.observe(&editor_session, move |this: &mut Self, sess, cx| {
             let (pending_tx, snap_copy, caret) = sess.update(cx, |s, _| {
@@ -167,17 +230,21 @@ impl WriterWorkspace {
         Self {
             store,
             repo,
+            backups,
+            data_root,
             groups,
+            projects,
             sheets,
+            library_view: LibraryFilterView::Group(active_group_id.clone()),
             active_group_id,
             active_sheet_id: active_sheet_id.clone(),
+            sort_mode: SortMode::Manual,
             editor_session,
             editor_view,
             secondary_session: None,
             secondary_view: None,
             selected_sheets: vec![active_sheet_id],
             shell_focus: cx.focus_handle(),
-            focus_pane: FocusPane::Editor,
             show_library: saved.show_library,
             show_sheet_list: saved.show_sheet_list,
             show_dashboard: false,
@@ -187,21 +254,72 @@ impl WriterWorkspace {
             split_ratio: 0.5,
             resizing: None,
             dashboard_tab: DashboardTab::Overview,
+            goal_words: 500,
             show_toolbar: true,
             hidden_restore_stack: None,
             dark_theme: false,
             keybindings: KeybindingRegistry::default(),
             overlay: OverlayMode::None,
-            status_banner: "Ready · Ctrl+N New Sheet · Ctrl+Alt+3 Split View · Ctrl+. Hide Interface · Ctrl+Alt+L Theme · Ctrl+O Quick Open · Ctrl+Shift+P Export".into(),
+            quick_open_input,
+            find_input,
+            replace_input,
+            find_hit_index: 0,
+            export_format: ExportFormatKind::Markdown,
+            export_style_idx: 0,
+            cached_versions: Vec::new(),
+            cached_backups: Vec::new(),
+            status_banner: "Ready".into(),
         }
     }
 
     fn refresh_lists(&mut self) {
         self.groups = self.repo.list_groups().unwrap_or_default();
-        self.sheets = self
-            .repo
-            .list_sheets_in_group(&self.active_group_id)
-            .unwrap_or_default();
+        self.projects = self.repo.list_projects().unwrap_or_default();
+        let now = now_secs();
+        let mut list = match &self.library_view {
+            LibraryFilterView::All => self.repo.list_all_sheet_summaries().unwrap_or_default(),
+            LibraryFilterView::Last7Days => self
+                .repo
+                .list_all_sheet_summaries()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.created_at >= now - 7 * 86_400)
+                .collect(),
+            LibraryFilterView::Favorites => self
+                .repo
+                .list_all_sheet_summaries()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|s| s.favorite)
+                .collect(),
+            LibraryFilterView::Trash => self.repo.list_trashed_sheets().unwrap_or_default(),
+            LibraryFilterView::Group(gid) => {
+                self.repo.list_sheets_in_group(gid).unwrap_or_default()
+            }
+        };
+
+        match self.sort_mode {
+            SortMode::Manual => {}
+            SortMode::Title { reversed } => {
+                list.sort_by(|a, b| {
+                    let ord = a.title.to_lowercase().cmp(&b.title.to_lowercase());
+                    if reversed { ord.reverse() } else { ord }
+                });
+            }
+            SortMode::CreatedAt { reversed } => {
+                list.sort_by(|a, b| {
+                    let ord = a.created_at.cmp(&b.created_at);
+                    if reversed { ord.reverse() } else { ord }
+                });
+            }
+            SortMode::UpdatedAt { reversed } => {
+                list.sort_by(|a, b| {
+                    let ord = a.updated_at.cmp(&b.updated_at);
+                    if reversed { ord.reverse() } else { ord }
+                });
+            }
+        }
+        self.sheets = list;
     }
 
     fn save_state(&self, caret_byte: usize) {
@@ -215,21 +333,26 @@ impl WriterWorkspace {
         let _ = self.repo.save_workspace_state(&state);
     }
 
-    fn select_group(&mut self, gid: GroupId, cx: &mut Context<Self>) {
-        self.active_group_id = gid;
+    fn select_library_view(&mut self, view: LibraryFilterView, cx: &mut Context<Self>) {
+        if let LibraryFilterView::Group(ref gid) = view {
+            self.active_group_id = gid.clone();
+        }
+        self.library_view = view;
         self.refresh_lists();
-        if let Some(first) = self.sheets.first() {
+        if self.library_view != LibraryFilterView::Trash
+            && let Some(first) = self.sheets.first()
+        {
             let sid = first.id.clone();
             self.open_sheet(sid, cx);
-        } else {
-            self.save_state(0);
-            cx.notify();
+            return;
         }
+        cx.notify();
     }
 
     fn open_sheet(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
         if let Ok(snap) = self.store.load_sheet(&sheet_id) {
-            self.active_sheet_id = sheet_id;
+            self.active_sheet_id = sheet_id.clone();
+            self.selected_sheets = vec![sheet_id];
             self.editor_session.update(cx, |sess, cx| {
                 sess.switch_sheet(snap);
                 cx.notify();
@@ -243,9 +366,57 @@ impl WriterWorkspace {
         let new_id = SheetId::generate();
         let snap = SheetSnapshot::new(new_id.clone(), self.active_group_id.clone(), "# Untitled\n");
         if self.store.create_sheet(snap, now_secs()).is_ok() {
+            if matches!(
+                self.library_view,
+                LibraryFilterView::Trash | LibraryFilterView::Favorites
+            ) {
+                self.library_view = LibraryFilterView::Group(self.active_group_id.clone());
+            }
             self.refresh_lists();
             self.open_sheet(new_id, cx);
-            self.status_banner = "Created new sheet in current group".into();
+            self.status_banner = "Created new sheet".into();
+        }
+    }
+
+    fn create_new_group(&mut self, cx: &mut Context<Self>) {
+        let idx = self.groups.len() + 1;
+        let gid = GroupId(format!("grp-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        let name = format!("Group {idx}");
+        if self.repo.create_group(gid.clone(), &name, None).is_ok() {
+            self.status_banner = format!("Created group '{name}'");
+            self.select_library_view(LibraryFilterView::Group(gid), cx);
+        }
+    }
+
+    fn create_new_project(&mut self, cx: &mut Context<Self>) {
+        let idx = self.projects.len() + 1;
+        let pid = GroupId(format!("proj-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        let name = format!("Project {idx}");
+        if let Ok(layout) = self.repo.create_project(pid, &name) {
+            self.status_banner = format!("Created project '{name}' (Main + Pending + Templates)");
+            self.select_library_view(LibraryFilterView::Group(layout.main_group_id), cx);
+        }
+    }
+
+    fn trash_active_sheet(&mut self, cx: &mut Context<Self>) {
+        let target = self.active_sheet_id.clone();
+        if self.repo.trash_sheet(&target, now_secs()).is_ok() {
+            self.status_banner = "Moved sheet to Trash".into();
+            self.refresh_lists();
+            if let Some(next) = self.sheets.first() {
+                let sid = next.id.clone();
+                self.open_sheet(sid, cx);
+            } else {
+                cx.notify();
+            }
+        }
+    }
+
+    fn put_back_trashed_sheet(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
+        if let Ok(target_group) = self.repo.restore_trashed_sheet(&sheet_id, now_secs()) {
+            self.status_banner = format!("Restored sheet to '{}'", target_group.0);
+            self.refresh_lists();
+            cx.notify();
         }
     }
 
@@ -255,16 +426,15 @@ impl WriterWorkspace {
             .store
             .split_sheet(&self.active_sheet_id, split_byte, true, now_secs())
         {
-            Ok((left, right, chain)) => {
+            Ok((left, right, _chain)) => {
                 self.refresh_lists();
                 self.editor_session.update(cx, |sess, cx| {
                     sess.switch_sheet(left);
                     cx.notify();
                 });
                 self.status_banner = format!(
-                    "Split & glued sheet: {} (chain={})",
-                    &right.id.0[..8.min(right.id.0.len())],
-                    chain.as_deref().unwrap_or("none")
+                    "Split & glued sheet ({})",
+                    &right.id.0[..8.min(right.id.0.len())]
                 );
                 cx.notify();
             }
@@ -279,16 +449,21 @@ impl WriterWorkspace {
         if self.secondary_session.is_some() {
             self.secondary_session = None;
             self.secondary_view = None;
-            self.status_banner = "Closed secondary editor".into();
+            self.status_banner = "Closed Split View".into();
             cx.notify();
             return;
         }
         let snap = self.editor_session.read(cx).snapshot.clone();
+        let dark = self.dark_theme;
         let sec_session = cx.new(|cx| EditorSession::new(snap, cx));
-        let sec_view = cx.new(|_| EditorView::new(sec_session.clone(), 460.0));
+        let sec_view = cx.new(|_| {
+            let mut v = EditorView::new(sec_session.clone(), 520.0);
+            v.dark_theme = dark;
+            v
+        });
         self.secondary_session = Some(sec_session);
         self.secondary_view = Some(sec_view);
-        self.status_banner = "Opened Split View (live synced, independent carets)".into();
+        self.status_banner = "Opened Split View".into();
         cx.notify();
     }
 
@@ -297,7 +472,7 @@ impl WriterWorkspace {
             self.show_library = saved.show_library;
             self.show_sheet_list = saved.show_sheet_list;
             self.show_toolbar = saved.show_toolbar;
-            self.status_banner = "Restored interface layout".into();
+            self.status_banner = "Restored interface".into();
         } else {
             self.hidden_restore_stack = Some(InterfaceVisibility {
                 show_library: self.show_library,
@@ -312,52 +487,211 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn toggle_export_preview(&mut self, cx: &mut Context<Self>) {
-        if matches!(self.overlay, OverlayMode::ExportPreview { .. }) {
-            self.overlay = OverlayMode::None;
-            cx.notify();
-            return;
-        }
-        self.open_export_preview_with(
-            "Markdown",
-            ExportStyleIr::manuscript(),
-            PreviewPageLayout::Auto,
-            cx,
-        );
+    fn current_export_style(&self) -> ExportStyleIr {
+        let styles = ExportStyleIr::builtins();
+        styles[self.export_style_idx % styles.len()].clone()
     }
 
-    fn open_export_preview_with(
-        &mut self,
-        format: &str,
-        style: ExportStyleIr,
-        page_layout: PreviewPageLayout,
-        cx: &mut Context<Self>,
-    ) {
+    fn build_current_export_preview(&self) -> (writer_io::ExportIr, String, Vec<String>) {
         let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
         let all_sheets: Vec<SheetSnapshot> = all_pairs.into_iter().map(|(s, _)| s).collect();
         let glued = self.repo.list_all_glued_chains().unwrap_or_default();
+        let style = self.current_export_style();
+        let targets = if self.selected_sheets.is_empty() {
+            vec![self.active_sheet_id.clone()]
+        } else {
+            self.selected_sheets.clone()
+        };
+        let scope = if targets.len() == 1 {
+            ExportScope::SingleSheet
+        } else {
+            ExportScope::Collection
+        };
         let plan = build_export_plan(
-            std::slice::from_ref(&self.active_sheet_id),
+            &targets,
             &all_sheets,
             &glued,
-            ExportScope::SingleSheet,
-            format,
+            scope,
+            self.export_format.label(),
             &style.id,
         );
         let ir = render_export_ir(plan, &all_sheets, style.mode.into());
-        let content = if format == "HTML" {
-            render_html(&ir, false, "Export").content
-        } else if format == "Plain Text" {
-            ir.plain_text
-        } else {
-            ir.markdown
+        match self.export_format {
+            ExportFormatKind::Markdown => (ir.clone(), ir.markdown, Vec::new()),
+            ExportFormatKind::Html => {
+                let res = render_html(&ir, true, "Export");
+                (ir, res.content, res.warnings)
+            }
+            ExportFormatKind::Rtf => {
+                let res = render_rtf(&ir, &all_sheets);
+                (ir, res.content, res.warnings)
+            }
+            ExportFormatKind::Epub3 => {
+                let summary = format!(
+                    "[EPUB 3 Package Ready]\nTitle: Export\nStyle: {}\nIncluded sheets: {}\nTOC items: {}\nFootnotes: {}\n\nClick 'Save to File' to write .epub archive.",
+                    style.name,
+                    ir.plan.included_ids.len(),
+                    ir.toc_titles.len(),
+                    ir.footnotes.len()
+                );
+                (ir, summary, Vec::new())
+            }
+        }
+    }
+
+    fn save_export_to_disk(&mut self, cx: &mut Context<Self>) {
+        let (ir, content, _) = self.build_current_export_preview();
+        let style = self.current_export_style();
+        let export_dir = std::env::var("HOME")
+            .map(|h| PathBuf::from(h).join("Downloads"))
+            .ok()
+            .filter(|p| p.is_dir())
+            .unwrap_or_else(|| self.data_root.join("exports"));
+        let _ = std::fs::create_dir_all(&export_dir);
+        let filename = format!("writer-export-{}.{}", now_secs(), self.export_format.ext());
+        let out_path = export_dir.join(filename);
+
+        let res = match self.export_format {
+            ExportFormatKind::Epub3 => {
+                write_epub3(&out_path, "Writer Export", "Author", &ir, &style, None)
+                    .map_err(|e| e.to_string())
+            }
+            _ => std::fs::write(&out_path, content.as_bytes()).map_err(|e| e.to_string()),
         };
-        self.overlay = OverlayMode::ExportPreview {
-            format: format.to_string(),
-            style_name: style.name,
-            page_layout,
-            content,
-        };
+
+        match res {
+            Ok(()) => {
+                self.status_banner = format!("Saved export to {}", out_path.display());
+            }
+            Err(e) => {
+                self.status_banner = format!("Export failed: {e}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn open_versions_backups(&mut self, cx: &mut Context<Self>) {
+        self.cached_versions = self
+            .repo
+            .list_versions(&self.active_sheet_id)
+            .unwrap_or_default();
+        self.cached_backups = self.backups.list_backups().unwrap_or_default();
+        self.overlay = OverlayMode::VersionsBackups;
+        cx.notify();
+    }
+
+    fn jump_to_find_hit(&mut self, delta: isize, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let snap = self.editor_session.read(cx).snapshot.clone();
+        let hits = find_in_sheet(&snap, &query, SearchOptions::default());
+        if hits.is_empty() {
+            self.status_banner = format!("No matches for '{query}'");
+            cx.notify();
+            return;
+        }
+        let len = hits.len() as isize;
+        let next = (self.find_hit_index as isize + delta).rem_euclid(len) as usize;
+        self.find_hit_index = next;
+        let hit = &hits[next];
+        self.editor_session.update(cx, |sess, cx| match &hit.field {
+            MatchField::Body => {
+                sess.set_selection(Selection::range(
+                    ByteOffset(hit.byte_range.start),
+                    ByteOffset(hit.byte_range.end),
+                ));
+                cx.notify();
+            }
+            MatchField::Footnote(oid) => {
+                sess.open_footnote(oid);
+                cx.notify();
+            }
+        });
+        self.status_banner = format!("Match {} / {}", next + 1, hits.len());
+        cx.notify();
+    }
+
+    fn replace_all_in_sheet(&mut self, cx: &mut Context<Self>) {
+        let query = self.find_input.read(cx).value().to_string();
+        let replacement = self.replace_input.read(cx).value().to_string();
+        if query.is_empty() {
+            return;
+        }
+        let replaced_count = self.editor_session.update(cx, |sess, cx| {
+            let edits = build_replace_all_edits(
+                &sess.snapshot,
+                &query,
+                &replacement,
+                SearchOptions::default(),
+            );
+            let count = edits.len();
+            if count > 0 {
+                let tx = EditTransaction {
+                    id: writer_core::TransactionId::generate(),
+                    base_rev: sess.snapshot.rev,
+                    edits,
+                    object_ops: Vec::new(),
+                    selection_before: sess.selection,
+                    selection_after: Selection::caret(ByteOffset::ZERO),
+                    mergeable: false,
+                    label: "replace all".into(),
+                };
+                if sess.commit_transaction(tx) {
+                    cx.notify();
+                    return count;
+                }
+            }
+            0
+        });
+        self.status_banner = format!("Replaced {replaced_count} occurrences");
+        cx.notify();
+    }
+
+    fn handle_dashboard_action(&mut self, action: DashboardAction, cx: &mut Context<Self>) {
+        match action {
+            DashboardAction::SelectTab(tab) => {
+                self.dashboard_tab = tab;
+            }
+            DashboardAction::ToggleFavorite => {
+                let next = !self.editor_session.read(cx).snapshot.favorite;
+                let _ = self
+                    .repo
+                    .set_sheet_flags(&self.active_sheet_id, Some(next), None);
+                self.editor_session.update(cx, |s, cx| {
+                    s.snapshot.favorite = next;
+                    cx.notify();
+                });
+                self.refresh_lists();
+            }
+            DashboardAction::ToggleMaterial => {
+                let next = !self.editor_session.read(cx).snapshot.material;
+                let _ = self
+                    .repo
+                    .set_sheet_flags(&self.active_sheet_id, None, Some(next));
+                self.editor_session.update(cx, |s, cx| {
+                    s.snapshot.material = next;
+                    cx.notify();
+                });
+                self.refresh_lists();
+            }
+            DashboardAction::AddQuickKeyword(kw) => {
+                let _ =
+                    self.repo
+                        .add_keyword_to_sheet("notes", &self.active_sheet_id, &kw, "#3b82f6");
+                self.status_banner = format!("Added keyword '{kw}'");
+            }
+            DashboardAction::JumpToOffset(off) => {
+                self.editor_session.update(cx, |s, cx| {
+                    s.set_selection(Selection::caret(off));
+                    cx.notify();
+                });
+            }
+            DashboardAction::AdjustGoalWords(delta) => {
+                self.goal_words = (self.goal_words as isize + delta).clamp(100, 100_000) as usize;
+            }
+        }
         cx.notify();
     }
 
@@ -380,17 +714,14 @@ impl WriterWorkspace {
             return;
         }
 
-        // Ctrl+Alt+3: Split Editor (UI03)
         if ctrl && alt && key == "3" {
             self.toggle_split_editor(cx);
             return;
         }
-        // Ctrl+. : Hide Interface (UI01)
         if ctrl && key == "." {
             self.toggle_hide_interface(cx);
             return;
         }
-        // Ctrl+Alt+L: Dark / Light Theme toggle (UI05)
         if ctrl && alt && key == "l" {
             self.dark_theme = !self.dark_theme;
             let dark = self.dark_theme;
@@ -405,31 +736,26 @@ impl WriterWorkspace {
                 });
             }
             self.status_banner = format!(
-                "Theme: {} ({} shortcuts loaded)",
-                if self.dark_theme { "Dark" } else { "Light" },
+                "Theme: {} ({} shortcuts)",
+                if dark { "Dark" } else { "Light" },
                 self.keybindings.bindings.len()
             );
             cx.notify();
             return;
         }
-
-        // Ctrl+1 / Ctrl+2 / Ctrl+3 pane toggles & focus (Section 6.2)
         if ctrl && key == "1" {
             self.show_library = !self.show_library;
-            self.focus_pane = FocusPane::Library;
             self.save_state(self.editor_session.read(cx).selection.head.0);
             cx.notify();
             return;
         }
         if ctrl && key == "2" {
             self.show_sheet_list = !self.show_sheet_list;
-            self.focus_pane = FocusPane::SheetList;
             self.save_state(self.editor_session.read(cx).selection.head.0);
             cx.notify();
             return;
         }
         if ctrl && key == "3" {
-            self.focus_pane = FocusPane::Editor;
             let focus = self.editor_session.read(cx).focus_handle.clone();
             window.focus(&focus, cx);
             cx.notify();
@@ -466,36 +792,38 @@ impl WriterWorkspace {
             return;
         }
         if ctrl && key == "o" {
-            self.overlay = match self.overlay {
-                OverlayMode::QuickOpen { .. } => OverlayMode::None,
-                _ => OverlayMode::QuickOpen {
-                    query: String::new(),
-                },
+            if self.overlay == OverlayMode::QuickOpen {
+                self.overlay = OverlayMode::None;
+            } else {
+                self.overlay = OverlayMode::QuickOpen;
+                let fh = self.quick_open_input.read(cx).focus_handle(cx);
+                window.focus(&fh, cx);
+            }
+            cx.notify();
+            return;
+        }
+        if ctrl && (key == "f" || key == "h") {
+            self.overlay = OverlayMode::FindReplace;
+            let fh = self.find_input.read(cx).focus_handle(cx);
+            window.focus(&fh, cx);
+            cx.notify();
+            return;
+        }
+        if ctrl && key == "g" {
+            self.jump_to_find_hit(if shift { -1 } else { 1 }, cx);
+            return;
+        }
+        if (ctrl && key == "6") || (ctrl && shift && key == "p") {
+            self.overlay = if self.overlay == OverlayMode::ExportDialog {
+                OverlayMode::None
+            } else {
+                OverlayMode::ExportDialog
             };
             cx.notify();
             return;
         }
-        if ctrl && key == "f" {
-            let snap = self.editor_session.read(cx).snapshot.clone();
-            let hits = find_in_sheet(&snap, "雨", SearchOptions::default());
-            self.overlay = OverlayMode::FindInSheet {
-                query: "雨".into(),
-                hit_count: hits.len(),
-            };
-            cx.notify();
-            return;
-        }
-        if ctrl && key == "6" {
-            self.open_export_preview_with(
-                "Markdown",
-                ExportStyleIr::manuscript(),
-                PreviewPageLayout::Auto,
-                cx,
-            );
-            return;
-        }
-        if ctrl && shift && key == "p" {
-            self.toggle_export_preview(cx);
+        if ctrl && shift && key == "v" {
+            self.open_versions_backups(cx);
             return;
         }
         if ctrl
@@ -504,10 +832,11 @@ impl WriterWorkspace {
                 .store
                 .create_version(&self.active_sheet_id, "manual", now_secs())
         {
-            self.status_banner = format!("Saved version snapshot: {}", &ver[..12.min(ver.len())]);
+            self.status_banner = format!("Saved version snapshot {}", &ver[..12.min(ver.len())]);
             cx.notify();
         }
     }
+
     fn handle_shell_mouse_move(
         &mut self,
         event: &MouseMoveEvent,
@@ -524,10 +853,10 @@ impl WriterWorkspace {
         let dx = f32::from(event.position.x) - start_x;
         match divider {
             ActiveResizeDivider::Library => {
-                self.library_width = (start_val + dx).clamp(140.0, 420.0);
+                self.library_width = (start_val + dx).clamp(150.0, 420.0);
             }
             ActiveResizeDivider::SheetList => {
-                self.sheet_list_width = (start_val + dx).clamp(180.0, 480.0);
+                self.sheet_list_width = (start_val + dx).clamp(190.0, 480.0);
             }
             ActiveResizeDivider::SplitEditor => {
                 let win_w = f32::from(window.viewport_size().width);
@@ -548,7 +877,7 @@ impl WriterWorkspace {
                 self.split_ratio = (start_val + dx / editor_total).clamp(0.2, 0.8);
             }
             ActiveResizeDivider::Dashboard => {
-                self.dashboard_width = (start_val - dx).clamp(200.0, 480.0);
+                self.dashboard_width = (start_val - dx).clamp(210.0, 480.0);
             }
         }
         cx.notify();
@@ -566,36 +895,51 @@ impl WriterWorkspace {
 
 impl Render for WriterWorkspace {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let active_gid = self.active_group_id.clone();
+        let dark = self.dark_theme;
+        let bg_chrome = if dark { rgb(0x252a34) } else { rgb(0xf0efe9) };
+        let bg_lib = if dark { rgb(0x20242c) } else { rgb(0xf4f3ee) };
+        let bg_list = if dark { rgb(0x232830) } else { rgb(0xf8f7f3) };
+        let bg_editor = if dark { rgb(0x1e222a) } else { rgb(0xfaf9f5) };
+        let btn_bg = if dark { rgb(0x323846) } else { rgb(0xe5e3db) };
+        let active_bg = if dark { rgb(0x2b3d59) } else { rgb(0xdbeafe) };
+        let hairline = if dark { rgb(0x363b47) } else { rgb(0xe2e0d8) };
+        let muted = if dark { rgb(0x9ca3af) } else { rgb(0x6e7781) };
+        let fg = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
+
         let active_sid = self.active_sheet_id.clone();
 
-        // Top toolbar / custom Wayland CSD titlebar (draggable via WindowControlArea::Drag + start_window_move)
+        // Top toolbar / Wayland CSD titlebar (draggable + min/max/close)
         let toolbar = div()
             .id("writer-titlebar")
-            .h(px(42.0))
-            .px(px(14.0))
-            .bg(rgb(0xf0efe9))
+            .h(px(40.0))
+            .px(px(12.0))
+            .bg(bg_chrome)
             .border_b_1()
-            .border_color(rgb(0xd8d6ce))
+            .border_color(hairline)
             .flex()
             .items_center()
             .justify_between()
             .window_control_area(WindowControlArea::Drag)
-            .on_mouse_down(MouseButton::Left, |_, window, _| {
-                window.start_window_move();
+            .on_mouse_down(MouseButton::Left, |ev, window, _| {
+                if ev.click_count >= 2 {
+                    window.zoom_window();
+                } else {
+                    window.start_window_move();
+                }
             })
             .child(
                 div()
                     .flex()
-                    .gap(px(10.0))
+                    .gap(px(6.0))
                     .items_center()
+                    .text_xs()
                     .child(
                         div()
                             .id("btn-new-sheet")
                             .px(px(8.0))
-                            .py(px(3.0))
+                            .py(px(4.0))
                             .rounded(px(4.0))
-                            .bg(rgb(0xe5e3db))
+                            .bg(btn_bg)
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -604,15 +948,15 @@ impl Render for WriterWorkspace {
                                     this.create_new_sheet(cx);
                                 }),
                             )
-                            .child("+ New Sheet"),
+                            .child("+ Sheet"),
                     )
                     .child(
                         div()
                             .id("btn-split-sheet")
                             .px(px(8.0))
-                            .py(px(3.0))
+                            .py(px(4.0))
                             .rounded(px(4.0))
-                            .bg(rgb(0xe5e3db))
+                            .bg(btn_bg)
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -621,35 +965,59 @@ impl Render for WriterWorkspace {
                                     this.split_active_sheet(cx);
                                 }),
                             )
-                            .child("Split Sheet"),
+                            .child("Split"),
                     )
                     .child(
                         div()
-                            .id("btn-insert-fn")
+                            .id("btn-quick-open")
                             .px(px(8.0))
-                            .py(px(3.0))
+                            .py(px(4.0))
                             .rounded(px(4.0))
-                            .bg(rgb(0xe5e3db))
+                            .bg(btn_bg)
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
-                                    this.editor_session.update(cx, |s, cx| {
-                                        s.insert_footnote();
-                                        cx.notify();
-                                    });
+                                    this.overlay = OverlayMode::QuickOpen;
+                                    let fh = this.quick_open_input.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
+                                    cx.notify();
                                 }),
                             )
-                            .child("Footnote"),
+                            .child("Quick Open"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-find")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(btn_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.overlay = OverlayMode::FindReplace;
+                                    let fh = this.find_input.read(cx).focus_handle(cx);
+                                    window.focus(&fh, cx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Find"),
                     )
                     .child(
                         div()
                             .id("btn-split-view")
                             .px(px(8.0))
-                            .py(px(3.0))
+                            .py(px(4.0))
                             .rounded(px(4.0))
-                            .bg(rgb(0xe5e3db))
+                            .bg(if self.secondary_view.is_some() {
+                                active_bg
+                            } else {
+                                btn_bg
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -662,17 +1030,39 @@ impl Render for WriterWorkspace {
                     )
                     .child(
                         div()
-                            .id("btn-export")
+                            .id("btn-history")
                             .px(px(8.0))
-                            .py(px(3.0))
+                            .py(px(4.0))
                             .rounded(px(4.0))
-                            .bg(rgb(0xe5e3db))
+                            .bg(btn_bg)
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
-                                    this.toggle_export_preview(cx);
+                                    this.open_versions_backups(cx);
+                                }),
+                            )
+                            .child("Backups"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-export")
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(btn_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.overlay = if this.overlay == OverlayMode::ExportDialog {
+                                        OverlayMode::None
+                                    } else {
+                                        OverlayMode::ExportDialog
+                                    };
+                                    cx.notify();
                                 }),
                             )
                             .child("Export"),
@@ -681,12 +1071,12 @@ impl Render for WriterWorkspace {
                         div()
                             .id("btn-dashboard")
                             .px(px(8.0))
-                            .py(px(3.0))
+                            .py(px(4.0))
                             .rounded(px(4.0))
                             .bg(if self.show_dashboard {
-                                rgb(0xdbeafe)
+                                active_bg
                             } else {
-                                rgb(0xe5e3db)
+                                btn_bg
                             })
                             .cursor_pointer()
                             .on_mouse_down(
@@ -704,20 +1094,51 @@ impl Render for WriterWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(12.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .text_xs()
-                            .text_color(rgb(0x57606a))
+                            .text_color(muted)
                             .child(self.status_banner.clone()),
                     )
                     .child(
                         div()
-                            .id("btn-win-close")
-                            .px(px(8.0))
+                            .id("btn-win-min")
+                            .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .bg(rgb(0xe5e3db))
+                            .bg(btn_bg)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                cx.stop_propagation();
+                                window.minimize_window();
+                            })
+                            .child("─"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-win-max")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(btn_bg)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                cx.stop_propagation();
+                                window.zoom_window();
+                            })
+                            .child("□"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-win-close")
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(btn_bg)
+                            .text_xs()
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                                 cx.stop_propagation();
@@ -727,15 +1148,9 @@ impl Render for WriterWorkspace {
                     ),
             );
 
-        // Main 3-pane row
         let mut panes = div().flex().flex_1().min_h_0().w_full();
 
-        let hairline_color = if self.dark_theme {
-            rgb(0x363b47)
-        } else {
-            rgb(0xe2e0d8)
-        };
-
+        // 1. LIBRARY PANE (All, Last 7 Days, Favorites, Projects, Notes, Trash)
         if self.show_library {
             let mut lib_col = div()
                 .id("pane-library-scroll")
@@ -744,35 +1159,155 @@ impl Render for WriterWorkspace {
                 .h_full()
                 .min_h_0()
                 .overflow_y_scroll()
-                .bg(rgb(0xf4f3ee))
-                .p(px(12.0))
+                .bg(bg_lib)
+                .p(px(10.0))
                 .flex()
                 .flex_col()
-                .gap(px(6.0))
-                .child(div().text_xs().text_color(rgb(0x6e7781)).child("LIBRARY"));
+                .gap(px(4.0))
+                .text_sm();
 
+            let smart_items = [
+                ("lib-all", "All", LibraryFilterView::All),
+                ("lib-7d", "Last 7 Days", LibraryFilterView::Last7Days),
+                ("lib-fav", "Favorites", LibraryFilterView::Favorites),
+            ];
+            for (id, label, view) in smart_items {
+                let is_active = self.library_view == view;
+                lib_col = lib_col.child(
+                    div()
+                        .id(id)
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(if is_active { active_bg } else { bg_lib })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_library_view(view.clone(), cx);
+                            }),
+                        )
+                        .child(label),
+                );
+            }
+
+            // PROJECTS section
+            lib_col = lib_col.child(
+                div()
+                    .pt(px(10.0))
+                    .pb(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("PROJECTS")
+                    .child(
+                        div()
+                            .id("btn-add-project")
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.create_new_project(cx)),
+                            )
+                            .child("+"),
+                    ),
+            );
+            for p in &self.projects {
+                let main_gid = GroupId(format!("{}-main", p.id.0));
+                let is_active = self.library_view == LibraryFilterView::Group(main_gid.clone());
+                lib_col = lib_col.child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(format!("proj-{}", p.id.0).into()))
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(if is_active { active_bg } else { bg_lib })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_library_view(
+                                    LibraryFilterView::Group(main_gid.clone()),
+                                    cx,
+                                );
+                            }),
+                        )
+                        .child(format!("📘 {} ({})", p.name, p.sheet_count)),
+                );
+            }
+
+            // NOTES section
+            lib_col = lib_col.child(
+                div()
+                    .pt(px(10.0))
+                    .pb(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("NOTES")
+                    .child(
+                        div()
+                            .id("btn-add-group")
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.create_new_group(cx)),
+                            )
+                            .child("+"),
+                    ),
+            );
             for g in &self.groups {
+                if g.space_id != "notes" {
+                    continue;
+                }
                 let gid = g.id.clone();
-                let is_active = gid == active_gid;
+                let is_active = self.library_view == LibraryFilterView::Group(gid.clone());
                 lib_col = lib_col.child(
                     div()
                         .id(gpui_kit::ElementId::Name(format!("grp-{}", gid.0).into()))
                         .px(px(8.0))
-                        .py(px(5.0))
+                        .py(px(4.0))
                         .rounded(px(5.0))
-                        .bg(if is_active {
-                            rgb(0xdbeafe)
-                        } else {
-                            rgb(0xf4f3ee)
-                        })
+                        .bg(if is_active { active_bg } else { bg_lib })
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| this.select_group(gid.clone(), cx)),
+                            cx.listener(move |this, _, _, cx| {
+                                this.select_library_view(LibraryFilterView::Group(gid.clone()), cx);
+                            }),
                         )
                         .child(format!("{} ({})", g.name, g.sheet_count)),
                 );
             }
+
+            // TRASH
+            let trash_active = self.library_view == LibraryFilterView::Trash;
+            lib_col = lib_col.child(
+                div()
+                    .id("lib-trash")
+                    .mt(px(12.0))
+                    .px(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if trash_active { active_bg } else { bg_lib })
+                    .text_color(muted)
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.select_library_view(LibraryFilterView::Trash, cx);
+                        }),
+                    )
+                    .child("Trash"),
+            );
+
             panes = panes.child(lib_col).child(
                 div()
                     .id("divider-library")
@@ -792,11 +1327,20 @@ impl Render for WriterWorkspace {
                             ));
                         }),
                     )
-                    .child(div().w(px(1.0)).h_full().bg(hairline_color)),
+                    .child(div().w(px(1.0)).h_full().bg(hairline)),
             );
         }
 
+        // 2. SHEETS LIST PANE
         if self.show_sheet_list {
+            let sort_label = match self.sort_mode {
+                SortMode::Manual => "Sort: Manual",
+                SortMode::Title { .. } => "Sort: Title",
+                SortMode::CreatedAt { .. } => "Sort: Created",
+                SortMode::UpdatedAt { .. } => "Sort: Modified",
+            };
+            let is_trash_view = self.library_view == LibraryFilterView::Trash;
+
             let mut list_col = div()
                 .id("pane-sheets-scroll")
                 .w(px(self.sheet_list_width))
@@ -804,54 +1348,141 @@ impl Render for WriterWorkspace {
                 .h_full()
                 .min_h_0()
                 .overflow_y_scroll()
-                .bg(rgb(0xf8f7f3))
+                .bg(bg_list)
                 .p(px(10.0))
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
                 .child(
                     div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
                         .text_xs()
-                        .text_color(rgb(0x6e7781))
-                        .child(format!("SHEETS · {}", self.sheets.len())),
+                        .text_color(muted)
+                        .child(format!("SHEETS · {}", self.sheets.len()))
+                        .child(
+                            div()
+                                .id("btn-cycle-sort")
+                                .px(px(6.0))
+                                .py(px(2.0))
+                                .rounded(px(3.0))
+                                .bg(btn_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.sort_mode = match this.sort_mode {
+                                            SortMode::Manual => SortMode::Title { reversed: false },
+                                            SortMode::Title { .. } => {
+                                                SortMode::UpdatedAt { reversed: true }
+                                            }
+                                            SortMode::UpdatedAt { .. } => {
+                                                SortMode::CreatedAt { reversed: true }
+                                            }
+                                            SortMode::CreatedAt { .. } => SortMode::Manual,
+                                        };
+                                        this.refresh_lists();
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(sort_label),
+                        ),
                 );
 
             for s in &self.sheets {
                 let sid = s.id.clone();
-                let is_active = sid == active_sid;
-                let glue_bar = if s.glued_chain_id.is_some() {
+                let click_sid = sid.clone();
+                let is_selected = self.selected_sheets.contains(&sid) || sid == active_sid;
+                let glue_bar = if s.glued_chain_id.is_some() && self.sort_mode.shows_glue_lines() {
                     "┃ "
                 } else {
                     ""
                 };
-                list_col = list_col.child(
-                    div()
-                        .id(gpui_kit::ElementId::Name(format!("sheet-{}", sid.0).into()))
-                        .px(px(8.0))
-                        .py(px(6.0))
-                        .rounded(px(5.0))
-                        .bg(if is_active {
-                            rgb(0xe0ecff)
-                        } else {
-                            rgb(0xf8f7f3)
-                        })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| this.open_sheet(sid.clone(), cx)),
-                        )
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(format!("{glue_bar}{}", s.title))
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(0x6e7781))
-                                .child(format!("rev {} · {}", s.head_rev, s.preview)),
-                        ),
+                let badges = format!(
+                    "{}{}",
+                    if s.favorite { "★ " } else { "" },
+                    if s.material { "[Material] " } else { "" }
                 );
+
+                let mut card = div()
+                    .id(gpui_kit::ElementId::Name(format!("sheet-{}", sid.0).into()))
+                    .px(px(8.0))
+                    .py(px(6.0))
+                    .rounded(px(5.0))
+                    .bg(if is_selected { active_bg } else { bg_list })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            if is_trash_view {
+                                return;
+                            }
+                            if ev.modifiers.control {
+                                if !this.selected_sheets.contains(&click_sid) {
+                                    this.selected_sheets.push(click_sid.clone());
+                                }
+                                cx.notify();
+                            } else {
+                                this.open_sheet(click_sid.clone(), cx);
+                            }
+                        }),
+                    )
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0))
+                    .child(format!("{glue_bar}{badges}{}", s.title))
+                    .child(div().text_xs().text_color(muted).child(s.preview.clone()));
+
+                if is_trash_view {
+                    let restore_sid = s.id.clone();
+                    card = card.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(
+                                format!("putback-{}", restore_sid.0).into(),
+                            ))
+                            .mt(px(4.0))
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .bg(btn_bg)
+                            .text_xs()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.put_back_trashed_sheet(restore_sid.clone(), cx);
+                                }),
+                            )
+                            .child("Put Back"),
+                    );
+                } else if sid == active_sid {
+                    card = card.child(
+                        div().pt(px(4.0)).flex().gap(px(6.0)).text_xs().child(
+                            div()
+                                .id("card-trash-active")
+                                .px(px(5.0))
+                                .py(px(1.0))
+                                .rounded(px(3.0))
+                                .bg(btn_bg)
+                                .text_color(muted)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.trash_active_sheet(cx);
+                                    }),
+                                )
+                                .child("Move to Trash"),
+                        ),
+                    );
+                }
+
+                list_col = list_col.child(card);
             }
+
             panes = panes.child(list_col).child(
                 div()
                     .id("divider-sheets")
@@ -871,17 +1502,12 @@ impl Render for WriterWorkspace {
                             ));
                         }),
                     )
-                    .child(div().w(px(1.0)).h_full().bg(hairline_color)),
+                    .child(div().w(px(1.0)).h_full().bg(hairline)),
             );
         }
 
+        // 3. EDITOR AREA (Single or Resizable Split View)
         let multi_proj = project_multi_selection(&self.selected_sheets);
-        let editor_bg = if self.dark_theme {
-            rgb(0x1e222a)
-        } else {
-            rgb(0xfaf9f5)
-        };
-
         let editor_area = if let Some(sec_view) = &self.secondary_view {
             let left_pct = self.split_ratio;
             let right_pct = 1.0 - self.split_ratio;
@@ -891,7 +1517,7 @@ impl Render for WriterWorkspace {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .bg(editor_bg)
+                .bg(bg_editor)
                 .child(
                     div()
                         .flex_grow(left_pct)
@@ -926,7 +1552,7 @@ impl Render for WriterWorkspace {
                                 }
                             }),
                         )
-                        .child(div().w(px(1.0)).h_full().bg(hairline_color)),
+                        .child(div().w(px(1.0)).h_full().bg(hairline)),
                 )
                 .child(
                     div()
@@ -944,7 +1570,7 @@ impl Render for WriterWorkspace {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .bg(editor_bg)
+                .bg(bg_editor)
                 .child(
                     div()
                         .flex_1()
@@ -956,6 +1582,7 @@ impl Render for WriterWorkspace {
         };
         panes = panes.child(editor_area);
 
+        // 4. INTERACTIVE DASHBOARD PANE (Hidden by default)
         if self.show_dashboard {
             let (snap, sel) = {
                 let s = self.editor_session.read(cx);
@@ -986,7 +1613,7 @@ impl Render for WriterWorkspace {
                                 ));
                             }),
                         )
-                        .child(div().w(px(1.0)).h_full().bg(hairline_color)),
+                        .child(div().w(px(1.0)).h_full().bg(hairline)),
                 )
                 .child(
                     div()
@@ -1000,12 +1627,12 @@ impl Render for WriterWorkspace {
                                 selection: sel,
                                 keywords: &kws,
                                 suggestions: &[],
-                                dark_theme: self.dark_theme,
+                                goal_words: self.goal_words,
+                                dark_theme: dark,
                             },
-                            move |tab, _w, cx| {
+                            move |action, _w, cx| {
                                 ws_entity.update(cx, |ws, cx| {
-                                    ws.dashboard_tab = tab;
-                                    cx.notify();
+                                    ws.handle_dashboard_action(action, cx);
                                 });
                             },
                         )),
@@ -1021,11 +1648,8 @@ impl Render for WriterWorkspace {
             .flex()
             .flex_col()
             .size_full()
-            .text_color(if self.dark_theme {
-                rgb(0xe6edf3)
-            } else {
-                rgb(0x1f2328)
-            });
+            .text_color(fg)
+            .bg(bg_editor);
 
         if self.show_toolbar {
             root = root.child(toolbar);
@@ -1035,38 +1659,49 @@ impl Render for WriterWorkspace {
                 div()
                     .px(px(12.0))
                     .py(px(4.0))
-                    .bg(rgb(0xdbeafe))
+                    .bg(active_bg)
                     .text_xs()
                     .child(banner),
             );
         }
-        root = root.child(panes);
 
-        // Modal / bottom overlay for QuickOpen, Find, or ExportPreview
-        match &self.overlay {
+        // INTERACTIVE OVERLAYS (Quick Open / Find & Replace / Export / Versions & Backups)
+        match self.overlay {
             OverlayMode::None => {}
-            OverlayMode::QuickOpen { query } => {
+            OverlayMode::QuickOpen => {
+                let query = self.quick_open_input.read(cx).value().to_string();
                 let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
-                let candidates = rank_quick_open(&all_pairs, query);
+                let candidates = rank_quick_open(&all_pairs, &query);
                 let mut box_el = div()
                     .p(px(12.0))
-                    .bg(rgb(0xffffff))
-                    .border_t_1()
+                    .bg(bg_chrome)
+                    .border_b_1()
                     .border_color(rgb(0x3b82f6))
                     .flex()
                     .flex_col()
-                    .gap(px(4.0))
-                    .child(format!(
-                        "Quick Open (Esc to close) · {} matches",
-                        candidates.len()
-                    ));
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(Input::new(&self.quick_open_input)))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(muted)
+                                    .child(format!("{} matches · Esc close", candidates.len())),
+                            ),
+                    );
                 for c in candidates.into_iter().take(6) {
                     let sid = c.sheet_id.clone();
                     box_el = box_el.child(
                         div()
                             .id(gpui_kit::ElementId::Name(format!("qo-{}", sid.0).into()))
-                            .px(px(6.0))
-                            .py(px(3.0))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(4.0))
+                            .bg(bg_list)
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1080,122 +1715,457 @@ impl Render for WriterWorkspace {
                 }
                 root = root.child(box_el);
             }
-            OverlayMode::FindInSheet { query, hit_count } => {
+            OverlayMode::FindReplace => {
+                let query = self.find_input.read(cx).value().to_string();
+                let snap = self.editor_session.read(cx).snapshot.clone();
+                let hits = find_in_sheet(&snap, &query, SearchOptions::default());
                 root = root.child(
                     div()
                         .p(px(10.0))
-                        .bg(rgb(0xfffbeb))
-                        .border_t_1()
+                        .bg(bg_chrome)
+                        .border_b_1()
                         .border_color(rgb(0xd97706))
-                        .child(format!(
-                            "Find in Sheet: \"{query}\" · {hit_count} matches (incl. footnotes) · Esc to close"
-                        )),
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .text_xs()
+                        .child(div().w(px(220.0)).child(Input::new(&self.find_input)))
+                        .child(div().w(px(200.0)).child(Input::new(&self.replace_input)))
+                        .child(
+                            div()
+                                .id("btn-find-prev")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(btn_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.jump_to_find_hit(-1, cx)),
+                                )
+                                .child("Prev"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-find-next")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(btn_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.jump_to_find_hit(1, cx)),
+                                )
+                                .child("Next"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-replace-all")
+                                .px(px(8.0))
+                                .py(px(4.0))
+                                .rounded(px(4.0))
+                                .bg(btn_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.replace_all_in_sheet(cx)),
+                                )
+                                .child("Replace All"),
+                        )
+                        .child(
+                            div()
+                                .text_color(muted)
+                                .child(format!("{} matches · Esc close", hits.len())),
+                        ),
                 );
             }
-            OverlayMode::ExportPreview {
-                format,
-                style_name,
-                page_layout,
-                content,
-            } => {
-                let layout_label = match page_layout {
-                    PreviewPageLayout::Auto => "Auto",
-                    PreviewPageLayout::SinglePage => "Single Page",
-                    PreviewPageLayout::TwoPageSpread => "Two-Page Spread",
-                };
+            OverlayMode::ExportDialog => {
+                let (_ir, preview, warnings) = self.build_current_export_preview();
+                let style = self.current_export_style();
+                let copy_text = preview.clone();
                 root = root.child(
                     div()
-                        .id("export-preview-scroll")
-                        .max_h(px(260.0))
+                        .id("export-dialog-scroll")
+                        .max_h(px(280.0))
                         .overflow_y_scroll()
                         .p(px(12.0))
-                        .bg(rgb(0xf6f8fa))
-                        .border_t_1()
-                        .border_color(rgb(0x8b949e))
+                        .bg(bg_chrome)
+                        .border_b_1()
+                        .border_color(hairline)
                         .flex()
                         .flex_col()
-                        .gap(px(6.0))
+                        .gap(px(8.0))
+                        .text_xs()
                         .child(
                             div()
                                 .flex()
                                 .items_center()
                                 .justify_between()
-                                .child(format!(
-                                    "Export Preview · {format} · Style: {style_name} · Layout: {layout_label} (Esc to close)"
-                                ))
                                 .child(
                                     div()
                                         .flex()
                                         .gap(px(6.0))
                                         .child(
                                             div()
-                                                .id("exp-fmt-md")
-                                                .px(px(6.0))
-                                                .py(px(2.0))
+                                                .id("exp-md")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
                                                 .rounded(px(4.0))
-                                                .bg(rgb(0xe5e3db))
+                                                .bg(
+                                                    if self.export_format
+                                                        == ExportFormatKind::Markdown
+                                                    {
+                                                        active_bg
+                                                    } else {
+                                                        btn_bg
+                                                    },
+                                                )
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
-                                                        this.open_export_preview_with(
-                                                            "Markdown",
-                                                            ExportStyleIr::manuscript(),
-                                                            PreviewPageLayout::Auto,
-                                                            cx,
-                                                        );
+                                                        this.export_format =
+                                                            ExportFormatKind::Markdown;
+                                                        cx.notify();
                                                     }),
                                                 )
                                                 .child("Markdown"),
                                         )
                                         .child(
                                             div()
-                                                .id("exp-fmt-html")
-                                                .px(px(6.0))
-                                                .py(px(2.0))
+                                                .id("exp-html")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
                                                 .rounded(px(4.0))
-                                                .bg(rgb(0xe5e3db))
+                                                .bg(
+                                                    if self.export_format == ExportFormatKind::Html
+                                                    {
+                                                        active_bg
+                                                    } else {
+                                                        btn_bg
+                                                    },
+                                                )
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
-                                                        this.open_export_preview_with(
-                                                            "HTML",
-                                                            ExportStyleIr::book(),
-                                                            PreviewPageLayout::SinglePage,
-                                                            cx,
-                                                        );
+                                                        this.export_format = ExportFormatKind::Html;
+                                                        cx.notify();
                                                     }),
                                                 )
-                                                .child("HTML · Book"),
+                                                .child("HTML"),
                                         )
                                         .child(
                                             div()
-                                                .id("exp-fmt-rev")
-                                                .px(px(6.0))
-                                                .py(px(2.0))
+                                                .id("exp-rtf")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
                                                 .rounded(px(4.0))
-                                                .bg(rgb(0xe5e3db))
+                                                .bg(
+                                                    if self.export_format == ExportFormatKind::Rtf {
+                                                        active_bg
+                                                    } else {
+                                                        btn_bg
+                                                    },
+                                                )
                                                 .cursor_pointer()
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
-                                                        this.open_export_preview_with(
-                                                            "Markdown",
-                                                            ExportStyleIr::revision(),
-                                                            PreviewPageLayout::TwoPageSpread,
-                                                            cx,
-                                                        );
+                                                        this.export_format = ExportFormatKind::Rtf;
+                                                        cx.notify();
                                                     }),
                                                 )
-                                                .child("Revision"),
+                                                .child("RTF"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-epub")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(
+                                                    if self.export_format == ExportFormatKind::Epub3
+                                                    {
+                                                        active_bg
+                                                    } else {
+                                                        btn_bg
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.export_format =
+                                                            ExportFormatKind::Epub3;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("EPUB 3"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-style-cycle")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.export_style_idx =
+                                                            (this.export_style_idx + 1) % 3;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child(format!("Style: {}", style.name)),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("exp-copy")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.write_to_clipboard(
+                                                            ClipboardItem::new_string(
+                                                                copy_text.clone(),
+                                                            ),
+                                                        );
+                                                        this.status_banner =
+                                                            "Copied export to clipboard".into();
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("Copy"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-save")
+                                                .px(px(10.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(rgb(0x2563eb))
+                                                .text_color(rgb(0xffffff))
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.save_export_to_disk(cx);
+                                                    }),
+                                                )
+                                                .child("Save to File"),
                                         ),
                                 ),
                         )
-                        .child(content.clone()),
+                        .when(!warnings.is_empty(), |el| {
+                            el.child(
+                                div()
+                                    .text_color(rgb(0xd97706))
+                                    .child(format!("Warnings: {}", warnings.join("; "))),
+                            )
+                        })
+                        .child(
+                            div()
+                                .p(px(8.0))
+                                .rounded(px(4.0))
+                                .bg(bg_editor)
+                                .child(preview),
+                        ),
                 );
             }
+            OverlayMode::VersionsBackups => {
+                let mut panel = div()
+                    .id("backups-dialog-scroll")
+                    .max_h(px(260.0))
+                    .overflow_y_scroll()
+                    .p(px(12.0))
+                    .bg(if dark { rgb(0x2e2a1f) } else { rgb(0xfffbeb) })
+                    .border_b_2()
+                    .border_color(rgb(0xd97706))
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child("READ-ONLY BACKUPS & VERSIONS (B01-B03 · Esc to close)")
+                            .child(
+                                div()
+                                    .flex()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("btn-save-version-now")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(btn_bg)
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    let _ = this.store.create_version(
+                                                        &this.active_sheet_id,
+                                                        "manual",
+                                                        now_secs(),
+                                                    );
+                                                    this.open_versions_backups(cx);
+                                                }),
+                                            )
+                                            .child("+ Save Version"),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("btn-backup-now")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(rgb(0xd97706))
+                                            .text_color(rgb(0xffffff))
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    if let Ok(m) = this.backups.create_backup(
+                                                        &this.store,
+                                                        now_secs(),
+                                                        true,
+                                                    ) {
+                                                        this.status_banner = format!(
+                                                            "Created locked backup {}",
+                                                            m.id
+                                                        );
+                                                    }
+                                                    this.open_versions_backups(cx);
+                                                }),
+                                            )
+                                            .child("+ Create Backup Now"),
+                                    ),
+                            ),
+                    );
+
+                for (ver_id, rev, label, _) in &self.cached_versions {
+                    let vid = ver_id.clone();
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(format!(
+                                "Version rev {rev} ({label}) · {}",
+                                &vid[..12.min(vid.len())]
+                            ))
+                            .child(
+                                div()
+                                    .id(gpui_kit::ElementId::Name(format!("rest-ver-{vid}").into()))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(btn_bg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Ok(restored) = this.store.restore_version(
+                                                &this.active_sheet_id,
+                                                &vid,
+                                                now_secs(),
+                                            ) {
+                                                this.editor_session.update(cx, |s, cx| {
+                                                    s.switch_sheet(restored);
+                                                    cx.notify();
+                                                });
+                                                this.status_banner =
+                                                    "Restored version to new revision".into();
+                                                this.overlay = OverlayMode::None;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child("Restore"),
+                            ),
+                    );
+                }
+
+                for bk in &self.cached_backups {
+                    let bk_id = bk.id.clone();
+                    panel = panel.child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(format!("Backup {} (locked={})", bk.id, bk.manual_locked))
+                            .child(
+                                div()
+                                    .id(gpui_kit::ElementId::Name(
+                                        format!("rest-bk-{bk_id}").into(),
+                                    ))
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(btn_bg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            if let Ok(copy) = this.backups.restore_sheet_as_copy(
+                                                &bk_id,
+                                                &this.active_sheet_id,
+                                                GroupId("inbox".into()),
+                                            ) {
+                                                let cid = copy.id.clone();
+                                                let _ = this.store.create_sheet(copy, now_secs());
+                                                this.refresh_lists();
+                                                this.open_sheet(cid, cx);
+                                                this.status_banner =
+                                                    "Restored sheet copy into Inbox".into();
+                                                this.overlay = OverlayMode::None;
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child("Restore Copy to Inbox"),
+                            ),
+                    );
+                }
+                root = root.child(panel);
+            }
         }
+
+        // Main panes + bottom-right Wayland window resize handle
+        root = root.child(panes).child(
+            div()
+                .h(px(6.0))
+                .w_full()
+                .flex()
+                .justify_end()
+                .bg(bg_editor)
+                .child(
+                    div()
+                        .id("win-resize-se")
+                        .w(px(14.0))
+                        .h(px(6.0))
+                        .cursor_nwse_resize()
+                        .on_mouse_down(MouseButton::Left, |_, window, _| {
+                            window.start_window_resize(ResizeEdge::BottomRight);
+                        }),
+                ),
+        );
 
         root
     }
@@ -1222,7 +2192,7 @@ fn now_secs() -> i64 {
 
 fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot {
     let demo_id = SheetId("demo-m03".into());
-    let text = "# 雨天手记\n## 清晨靠岸\n中A🙂尾：雨(fn)停之后，**清晨的船**靠了岸，海风里带着 _微凉的盐味_ 与 ::柔和的光::。\n> 引用一段航行日志，以及 `inline_code`、[内部链接] 与 ++内部评论++。\n第二段用于测试鼠标按住拖拽选择文字、中文 Fcitx5 输入、拆张胶合与重启恢复。";
+    let text = "# 雨天手记\n## 清晨靠岸\n中A🙂尾：雨(fn)停之后，**清晨的船**靠了岸，海风里带着 _微凉的盐味_ 与 ::柔和的光::。\n> 引用一段航行日志，以及 `inline_code`、[内部链接] 与 ++内部评论++。\n- 试试按 Enter 自动延续列表项\n- 试试双击脚注徽标直接打字编辑\n第二段用于测试鼠标按住拖拽选择文字、Ctrl+C/V 剪贴板、Ctrl+F 查找替换与 Ctrl+O 快速打开。";
     let fn_start = text.find("(fn)").expect("demo marker");
     let mut snap = SheetSnapshot::new(demo_id, group_id.clone(), text);
     snap.objects.push(InlineObject {
@@ -1315,7 +2285,7 @@ fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32>
                 "markdown",
                 "manuscript",
             );
-            let ir = render_export_ir(plan, &all_sheets, writer_io::ExportMode::Final);
+            let ir = render_export_ir(plan, &all_sheets, ExportMode::Final);
             println!("{}", ir.markdown);
             Some(0)
         }
@@ -1354,6 +2324,7 @@ fn main() {
 
     let store = Arc::new(WriterStore::open(&root).expect("open writer SQLite store"));
     let repo = LibraryRepository::new(store.db_path());
+    let backups = BackupManager::new(root.join("backups")).expect("init backups dir");
 
     if let Some(code) = handle_cli_args(&store, &repo) {
         std::process::exit(code);
@@ -1364,18 +2335,23 @@ fn main() {
         root.display()
     );
 
-    gpui_kit::application().run(move |cx| {
-        gpui_kit::init(cx);
-        let bounds = Bounds::centered(None, size(px(1280.0), px(800.0)), cx);
-        let window_opts = WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(bounds)),
-            ..Default::default()
-        };
+    gpui_kit::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
+            let window_opts = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(bounds)),
+                ..Default::default()
+            };
 
-        let store_ref = store.clone();
-        gpui_kit::open_window(window_opts, cx, move |_window, cx| {
-            cx.new(|cx| WriterWorkspace::new(store_ref.clone(), repo, cx))
-        })
-        .detach();
-    });
+            let store_ref = store.clone();
+            let root_ref = root.clone();
+            gpui_kit::open_window(window_opts, cx, move |window, cx| {
+                cx.new(|cx| {
+                    WriterWorkspace::new(store_ref.clone(), repo, backups, root_ref, window, cx)
+                })
+            })
+            .detach();
+        });
 }

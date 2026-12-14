@@ -1,10 +1,12 @@
-//! D01-D06 Right-hand Dashboard panel model and GPUI renderer (Ulysses English UI chrome).
-//! Tabs: Overview (D01), Progress (D02), Outline (D03), Attachments (D04),
-//! Annotations (D05), and Suggestions (D06, strictly offline by default).
+//! D01-D06 Right-hand Dashboard panel model and interactive GPUI renderer.
+//! Supports toggling Favorite/Material, adding Keywords, clicking Outline headings to jump caret,
+//! setting Writing Goals (Progress), and inspecting Annotations/Suggestions.
 
 use gpui_kit::{IntoElement, MouseButton, div, prelude::*, px, rgb};
+use std::rc::Rc;
 use writer_core::{
-    InlineSpanKind, ObjectKind, ProofreadSuggestion, Selection, SheetSnapshot, StandardPageConfig,
+    ByteOffset, GoalDirection, GoalProgress, GoalUnit, InlineSpanKind, ObjectKind,
+    ProofreadSuggestion, Selection, SheetSnapshot, StandardPageConfig, WritingGoal,
     compute_sheet_statistics, compute_text_statistics, parse_xl,
 };
 
@@ -41,19 +43,31 @@ impl DashboardTab {
     }
 }
 
-/// Snapshot of data rendered in the right-hand Dashboard (288px baseline width).
+/// Interactive actions triggered from inside the Dashboard panel.
+#[derive(Debug, Clone)]
+pub enum DashboardAction {
+    SelectTab(DashboardTab),
+    ToggleFavorite,
+    ToggleMaterial,
+    AddQuickKeyword(String),
+    JumpToOffset(ByteOffset),
+    AdjustGoalWords(isize),
+}
+
+/// Snapshot of data rendered in the right-hand Dashboard.
 pub struct DashboardProps<'a> {
     pub active_tab: DashboardTab,
     pub snapshot: &'a SheetSnapshot,
     pub selection: Selection,
     pub keywords: &'a [String],
     pub suggestions: &'a [ProofreadSuggestion],
+    pub goal_words: usize,
     pub dark_theme: bool,
 }
 
 pub fn render_dashboard_panel(
     props: DashboardProps<'_>,
-    on_select_tab: impl Fn(DashboardTab, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
+    on_action: impl Fn(DashboardAction, &mut gpui_kit::Window, &mut gpui_kit::App) + 'static,
 ) -> impl IntoElement {
     let bg = if props.dark_theme {
         rgb(0x252a34)
@@ -70,8 +84,13 @@ pub fn render_dashboard_panel(
     } else {
         rgb(0x6e7781)
     };
+    let chip_bg = if props.dark_theme {
+        rgb(0x323846)
+    } else {
+        rgb(0xe7e5dd)
+    };
 
-    let tab_cb = std::rc::Rc::new(on_select_tab);
+    let cb = Rc::new(on_action);
     let mut tab_bar = div()
         .flex()
         .flex_wrap()
@@ -81,7 +100,7 @@ pub fn render_dashboard_panel(
         .border_color(border);
     for tab in DashboardTab::ALL {
         let is_active = tab == props.active_tab;
-        let cb = tab_cb.clone();
+        let cb_tab = cb.clone();
         tab_bar = tab_bar.child(
             div()
                 .id(gpui_kit::ElementId::Name(
@@ -95,7 +114,7 @@ pub fn render_dashboard_panel(
                 .text_color(if is_active { rgb(0xffffff) } else { muted })
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                    cb(tab, window, cx);
+                    cb_tab(DashboardAction::SelectTab(tab), window, cx);
                 })
                 .child(tab.label()),
         );
@@ -109,32 +128,93 @@ pub fn render_dashboard_panel(
 
     match props.active_tab {
         DashboardTab::Overview => {
+            let cb_fav = cb.clone();
+            let cb_mat = cb.clone();
+            let cb_kw = cb.clone();
             let kw_line = if props.keywords.is_empty() {
                 "None".to_string()
             } else {
                 props.keywords.join(" · ")
             };
             body = body
-                .child(format!("Sheet ID: {}", props.snapshot.id.0))
-                .child(format!("Revision: rev {}", props.snapshot.rev.0))
-                .child(format!(
-                    "Type: {}{}",
-                    if props.snapshot.favorite {
-                        "★ Favorite "
-                    } else {
-                        ""
-                    },
-                    if props.snapshot.material {
-                        "[Material]"
-                    } else {
-                        "Sheet"
-                    }
-                ))
+                .child(
+                    div()
+                        .flex()
+                        .gap(px(6.0))
+                        .child(
+                            div()
+                                .id("dash-toggle-fav")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if props.snapshot.favorite {
+                                    rgb(0xfef08a)
+                                } else {
+                                    chip_bg
+                                })
+                                .text_color(if props.snapshot.favorite {
+                                    rgb(0x854d0e)
+                                } else {
+                                    muted
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cb_fav(DashboardAction::ToggleFavorite, w, cx);
+                                })
+                                .child(if props.snapshot.favorite {
+                                    "★ Favorited"
+                                } else {
+                                    "☆ Favorite"
+                                }),
+                        )
+                        .child(
+                            div()
+                                .id("dash-toggle-mat")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if props.snapshot.material {
+                                    rgb(0xdbeafe)
+                                } else {
+                                    chip_bg
+                                })
+                                .text_color(if props.snapshot.material {
+                                    rgb(0x1d4ed8)
+                                } else {
+                                    muted
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                    cb_mat(DashboardAction::ToggleMaterial, w, cx);
+                                })
+                                .child(if props.snapshot.material {
+                                    "Material ✓"
+                                } else {
+                                    "Mark Material"
+                                }),
+                        ),
+                )
                 .child(format!("Keywords: {kw_line}"))
+                .child(
+                    div().flex().gap(px(4.0)).child(
+                        div()
+                            .id("dash-kw-draft")
+                            .px(px(6.0))
+                            .py(px(2.0))
+                            .rounded(px(4.0))
+                            .bg(chip_bg)
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cb_kw(DashboardAction::AddQuickKeyword("Draft".into()), w, cx);
+                            })
+                            .child("+ Draft"),
+                    ),
+                )
                 .child(format!(
                     "Words: {} · Characters: {}",
                     stats.words, stats.chars_with_spaces
-                ));
+                ))
+                .child(format!("Revision: rev {}", props.snapshot.rev.0));
         }
         DashboardTab::Progress => {
             if !props.selection.is_collapsed() {
@@ -145,7 +225,66 @@ pub fn render_dashboard_panel(
                     sel_stats.words, sel_stats.chars_with_spaces
                 ));
             }
+            let goal = WritingGoal {
+                unit: GoalUnit::Words,
+                target: props.goal_words,
+                direction: GoalDirection::AtLeast,
+                remaining_writing_days: 1,
+            };
+            let pct = (stats.words * 100)
+                .checked_div(props.goal_words)
+                .unwrap_or(0)
+                .min(100);
+            let goal_status = match goal.evaluate(stats.words) {
+                GoalProgress::DailyTarget { remaining: 0, .. } => "Goal reached!".to_string(),
+                GoalProgress::DailyTarget { remaining, .. } => {
+                    format!("{remaining} words remaining ({pct}%)")
+                }
+                GoalProgress::Due { remaining } => format!("Due · {remaining} remaining"),
+                GoalProgress::RemainingQuota { quota_left } => format!("Quota left: {quota_left}"),
+            };
+            let cb_minus = cb.clone();
+            let cb_plus = cb.clone();
             body = body
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(format!("Goal: {} words", props.goal_words))
+                        .child(
+                            div()
+                                .flex()
+                                .gap(px(4.0))
+                                .child(
+                                    div()
+                                        .id("goal-minus")
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(chip_bg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cb_minus(DashboardAction::AdjustGoalWords(-100), w, cx);
+                                        })
+                                        .child("-100"),
+                                )
+                                .child(
+                                    div()
+                                        .id("goal-plus")
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(3.0))
+                                        .bg(chip_bg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                            cb_plus(DashboardAction::AdjustGoalWords(100), w, cx);
+                                        })
+                                        .child("+100"),
+                                ),
+                        ),
+                )
+                .child(goal_status)
                 .child(format!(
                     "Characters (with spaces): {}",
                     stats.chars_with_spaces
@@ -169,19 +308,45 @@ pub fn render_dashboard_panel(
             if parsed.headings.is_empty() && props.snapshot.objects.is_empty() {
                 body = body.child("No headings or objects in this sheet");
             } else {
-                for h in &parsed.headings {
+                for (i, h) in parsed.headings.iter().enumerate() {
                     let indent = "  ".repeat(h.level.saturating_sub(1) as usize);
-                    body = body.child(format!("{indent}H{} {}", h.level, h.title));
+                    let jump_off = ByteOffset(h.byte_range.start);
+                    let cb_jump = cb.clone();
+                    body = body.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(format!("outline-h-{i}").into()))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cb_jump(DashboardAction::JumpToOffset(jump_off), w, cx);
+                            })
+                            .child(format!("{indent}H{} {}", h.level, h.title)),
+                    );
                 }
-                for obj in &props.snapshot.objects {
-                    body = body.child(format!("{} [{}]", obj.display_badge(), obj.id.0));
+                for (i, obj) in props.snapshot.objects.iter().enumerate() {
+                    let jump_off = obj.start;
+                    let cb_jump = cb.clone();
+                    body = body.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(format!("outline-obj-{i}").into()))
+                            .px(px(4.0))
+                            .py(px(2.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+                                cb_jump(DashboardAction::JumpToOffset(jump_off), w, cx);
+                            })
+                            .child(format!("{} [{}]", obj.display_badge(), obj.id.0)),
+                    );
                 }
             }
         }
         DashboardTab::Attachments => {
             body = body
                 .child(format!("Inline objects: {}", props.snapshot.objects.len()))
-                .child("Notes never appear in exported text");
+                .child("Sheet notes never appear in exported text");
         }
         DashboardTab::Annotations => {
             let mut count = 0usize;

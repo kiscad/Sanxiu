@@ -8793,6 +8793,7 @@ dependencies = [
  "gpui-kit",
  "tracing",
  "tracing-subscriber",
+ "uuid",
  "writer-core",
  "writer-io",
  "writer-store",

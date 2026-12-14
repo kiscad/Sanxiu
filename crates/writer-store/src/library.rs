@@ -333,6 +333,209 @@ impl LibraryRepository {
         }
     }
 
+    /// List all trashed sheets so the Trash view can show and restore them.
+    pub fn list_trashed_sheets(&self) -> Result<Vec<SheetSummary>, StoreError> {
+        let conn = self.open_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.group_id, s.manual_order, s.material, s.favorite, s.head_rev,
+                    s.created_at, s.updated_at
+             FROM sheets s
+             WHERE s.deleted = 1
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    SheetId(r.get(0)?),
+                    GroupId(r.get(1)?),
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut out = Vec::with_capacity(rows.len());
+        for (id, gid, order, material, favorite, head_rev, created_at, updated_at) in rows {
+            let (src, _): (String, String) = conn
+                .query_row(
+                    "SELECT source, objects_json FROM checkpoints WHERE sheet_id = ?1 ORDER BY rev DESC LIMIT 1",
+                    [&id.0],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .unwrap_or_else(|_| (String::new(), "[]".into()));
+            let title = src
+                .lines()
+                .find(|l| !l.trim().is_empty())
+                .map(|l| l.trim_start_matches('#').trim())
+                .unwrap_or("Untitled")
+                .to_string();
+            let preview = src
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            out.push(SheetSummary {
+                id,
+                group_id: gid,
+                title,
+                preview,
+                manual_order: order,
+                material,
+                favorite,
+                glued_chain_id: None,
+                head_rev,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(out)
+    }
+
+    /// List summaries across ALL active sheets (supports All, Favorites, Last 7 Days virtual views).
+    pub fn list_all_sheet_summaries(&self) -> Result<Vec<SheetSummary>, StoreError> {
+        let conn = self.open_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT s.id, s.group_id, s.manual_order, s.material, s.favorite, s.head_rev,
+                    s.created_at, s.updated_at, g.chain_id
+             FROM sheets s
+             LEFT JOIN glue_members g ON g.sheet_id = s.id
+             WHERE s.deleted = 0
+             ORDER BY s.updated_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok((
+                    SheetId(r.get(0)?),
+                    GroupId(r.get(1)?),
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, i64>(3)? != 0,
+                    r.get::<_, i64>(4)? != 0,
+                    r.get::<_, i64>(5)? as u64,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, i64>(7)?,
+                    r.get::<_, Option<String>>(8)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut summaries = Vec::with_capacity(rows.len());
+        for (
+            id,
+            gid,
+            order,
+            material,
+            favorite,
+            head_rev,
+            created_at,
+            updated_at,
+            glued_chain_id,
+        ) in rows
+        {
+            let snap = load_sheet_from_conn(&conn, &id)?;
+            let src = snap.text_string();
+            let parsed = parse_xl(&snap);
+            let title = parsed.derived_title(&src).to_string();
+            let preview = src
+                .lines()
+                .filter(|l| !l.trim().is_empty())
+                .take(2)
+                .collect::<Vec<_>>()
+                .join(" ");
+            summaries.push(SheetSummary {
+                id,
+                group_id: gid,
+                title,
+                preview,
+                manual_order: order,
+                material,
+                favorite,
+                glued_chain_id,
+                head_rev,
+                created_at,
+                updated_at,
+            });
+        }
+        Ok(summaries)
+    }
+
+    /// Toggle `favorite` or `material` flag on a sheet.
+    pub fn set_sheet_flags(
+        &self,
+        sheet_id: &SheetId,
+        favorite: Option<bool>,
+        material: Option<bool>,
+    ) -> Result<(), StoreError> {
+        let conn = self.open_conn()?;
+        if let Some(fav) = favorite {
+            conn.execute(
+                "UPDATE sheets SET favorite = ?1 WHERE id = ?2",
+                params![fav as i64, sheet_id.0],
+            )?;
+        }
+        if let Some(mat) = material {
+            conn.execute(
+                "UPDATE sheets SET material = ?1 WHERE id = ?2",
+                params![mat as i64, sheet_id.0],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// List explicit versions saved for a sheet (B01).
+    pub fn list_versions(
+        &self,
+        sheet_id: &SheetId,
+    ) -> Result<Vec<(String, u64, String, i64)>, StoreError> {
+        let conn = self.open_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, rev, label, created_at FROM versions WHERE sheet_id = ?1 ORDER BY created_at DESC",
+        )?;
+        let rows = stmt
+            .query_map([&sheet_id.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)? as u64,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    /// List all Projects (root project nodes).
+    pub fn list_projects(&self) -> Result<Vec<GroupNode>, StoreError> {
+        let conn = self.open_conn()?;
+        let mut stmt = conn.prepare(
+            "SELECT n.id, n.space_id, n.parent_id, n.name, n.manual_order, n.sort_mode,
+                    (SELECT COUNT(*) FROM sheets s
+                     JOIN nodes cn ON cn.id = s.group_id
+                     WHERE (cn.id = n.id OR cn.parent_id = n.id) AND s.deleted = 0)
+             FROM nodes n
+             WHERE n.deleted = 0 AND n.kind = 'project'
+             ORDER BY n.manual_order ASC, n.name ASC",
+        )?;
+        let rows = stmt
+            .query_map([], |r| {
+                Ok(GroupNode {
+                    id: GroupId(r.get(0)?),
+                    space_id: r.get(1)?,
+                    parent_id: r.get::<_, Option<String>>(2)?.map(GroupId),
+                    name: r.get(3)?,
+                    manual_order: r.get(4)?,
+                    sort_mode: r.get(5)?,
+                    sheet_count: r.get::<_, i64>(6)? as usize,
+                })
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn save_workspace_state(&self, state: &WorkspaceState) -> Result<(), StoreError> {
         let conn = self.open_conn()?;
         let payload = serde_json::to_string(state)?;
