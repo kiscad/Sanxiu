@@ -63,6 +63,19 @@ enum LibraryFilterView {
     Group(GroupId),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ContextMenuTarget {
+    Group(GroupId),
+    Sheet { id: SheetId, trashed: bool },
+    Editor,
+}
+
+#[derive(Debug, Clone)]
+struct ContextMenuState {
+    position: gpui_kit::Point<gpui_kit::Pixels>,
+    target: ContextMenuTarget,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OverlayMode {
     None,
@@ -137,6 +150,10 @@ struct WriterWorkspace {
     quick_open_input: Entity<InputState>,
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
+    rename_input: Entity<InputState>,
+    renaming_group: Option<GroupId>,
+    collapsed_groups: std::collections::HashSet<GroupId>,
+    context_menu: Option<ContextMenuState>,
     find_hit_index: usize,
     // Export dialog state
     export_format: ExportFormatKind,
@@ -197,6 +214,8 @@ impl WriterWorkspace {
         let find_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Find in current sheet..."));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
+        let rename_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Enter new group name..."));
 
         // Observe primary editor transactions -> SQLite WAL + secondary split sync
         let store_obs = store.clone();
@@ -266,6 +285,10 @@ impl WriterWorkspace {
             quick_open_input,
             find_input,
             replace_input,
+            rename_input,
+            renaming_group: None,
+            collapsed_groups: std::collections::HashSet::new(),
+            context_menu: None,
             find_hit_index: 0,
             export_format: ExportFormatKind::Markdown,
             export_style_idx: 0,
@@ -381,14 +404,125 @@ impl WriterWorkspace {
         }
     }
 
-    fn create_new_group(&mut self, cx: &mut Context<Self>) {
+    fn create_new_group(
+        &mut self,
+        parent: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let idx = self.groups.len() + 1;
         let gid = GroupId(format!("grp-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-        let name = format!("Group {idx}");
-        if self.repo.create_group(gid.clone(), &name, None).is_ok() {
-            self.status_banner = format!("Created group '{name}'");
-            self.select_library_view(LibraryFilterView::Group(gid), cx);
+        let name = if parent.is_some() {
+            format!("Subgroup {idx}")
+        } else {
+            format!("Group {idx}")
+        };
+        if self
+            .repo
+            .create_group(gid.clone(), &name, parent.clone())
+            .is_ok()
+        {
+            if let Some(pid) = parent {
+                self.collapsed_groups.remove(&pid);
+            }
+            self.status_banner = format!("Created '{name}' — type name & press Enter");
+            self.select_library_view(LibraryFilterView::Group(gid.clone()), cx);
+            self.begin_rename_group(gid, &name, window, cx);
         }
+    }
+
+    fn begin_rename_group(
+        &mut self,
+        gid: GroupId,
+        current_name: &str,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        self.renaming_group = Some(gid);
+        let name_owned = current_name.to_string();
+        self.rename_input.update(cx, |inp, cx| {
+            inp.set_value(name_owned, window, cx);
+        });
+        let fh = self.rename_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn commit_rename_group(&mut self, cx: &mut Context<Self>) {
+        let Some(gid) = self.renaming_group.take() else {
+            return;
+        };
+        let new_name = self.rename_input.read(cx).value().to_string();
+        match self.repo.rename_group(&gid, &new_name) {
+            Ok(()) => {
+                self.refresh_lists();
+                self.status_banner = format!("Renamed group to '{}'", new_name.trim());
+            }
+            Err(err) => {
+                self.status_banner = format!("Rename failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn delete_group_node(&mut self, gid: GroupId, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        match self.repo.delete_group(&gid, now_secs()) {
+            Ok(()) => {
+                self.status_banner = "Deleted group (sheets moved to Trash)".into();
+                if self.active_group_id == gid {
+                    self.active_group_id = GroupId("inbox".into());
+                    self.library_view = LibraryFilterView::Group(GroupId("inbox".into()));
+                }
+                self.refresh_lists();
+                cx.notify();
+            }
+            Err(err) => {
+                self.status_banner = format!("Cannot delete group: {err}");
+                cx.notify();
+            }
+        }
+    }
+
+    fn duplicate_sheet_action(&mut self, sid: SheetId, cx: &mut Context<Self>) {
+        self.context_menu = None;
+        if let Ok(new_id) = self.repo.duplicate_sheet(&sid, now_secs()) {
+            self.refresh_lists();
+            self.open_sheet(new_id, cx);
+            self.status_banner = "Duplicated sheet".into();
+        }
+    }
+
+    /// Build depth-first flattened list of Notes groups `(GroupNode, depth, has_children)` respecting `collapsed_groups`.
+    fn flattened_notes_tree(&self) -> Vec<(GroupNode, usize, bool)> {
+        let notes: Vec<&GroupNode> = self
+            .groups
+            .iter()
+            .filter(|g| g.space_id == "notes")
+            .collect();
+        let mut out = Vec::new();
+        fn walk(
+            notes: &[&GroupNode],
+            parent: Option<&GroupId>,
+            depth: usize,
+            collapsed: &std::collections::HashSet<GroupId>,
+            out: &mut Vec<(GroupNode, usize, bool)>,
+        ) {
+            for &g in notes {
+                if g.parent_id.as_ref() == parent {
+                    let has_children = notes
+                        .iter()
+                        .any(|child| child.parent_id.as_ref() == Some(&g.id));
+                    out.push((g.clone(), depth, has_children));
+                    if has_children && !collapsed.contains(&g.id) {
+                        walk(notes, Some(&g.id), depth + 1, collapsed, out);
+                    }
+                }
+            }
+        }
+        walk(&notes, None, 0, &self.collapsed_groups, &mut out);
+        out
     }
 
     fn create_new_project(&mut self, cx: &mut Context<Self>) {
@@ -739,6 +873,23 @@ impl WriterWorkspace {
         let ctrl = event.keystroke.modifiers.control;
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
+
+        if key == "escape" && self.context_menu.is_some() {
+            self.context_menu = None;
+            cx.notify();
+            return;
+        }
+        if self.renaming_group.is_some() {
+            if key == "enter" {
+                self.commit_rename_group(cx);
+                return;
+            }
+            if key == "escape" {
+                self.renaming_group = None;
+                cx.notify();
+                return;
+            }
+        }
 
         if key == "escape" && self.overlay != OverlayMode::None {
             self.overlay = OverlayMode::None;
@@ -1291,33 +1442,116 @@ impl Render for WriterWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.create_new_group(cx)),
+                                cx.listener(|this, _, window, cx| {
+                                    this.create_new_group(None, window, cx)
+                                }),
                             )
                             .child("+"),
                     ),
             );
-            for g in &self.groups {
-                if g.space_id != "notes" {
+            for (g, depth, has_children) in self.flattened_notes_tree() {
+                let gid = g.id.clone();
+                let gid_ctx = g.id.clone();
+                let gid_dbl = g.id.clone();
+                let gid_toggle = g.id.clone();
+                let gname_dbl = g.name.clone();
+                let is_active = self.library_view == LibraryFilterView::Group(gid.clone());
+                let is_collapsed = self.collapsed_groups.contains(&gid);
+                let is_renaming = self.renaming_group.as_ref() == Some(&gid);
+                let indent_px = 8.0 + (depth as f32) * 14.0;
+
+                if is_renaming {
+                    lib_col = lib_col.child(
+                        div()
+                            .pl(px(indent_px))
+                            .pr(px(4.0))
+                            .py(px(2.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(div().flex_1().child(Input::new(&self.rename_input)))
+                            .child(
+                                div()
+                                    .id("btn-rename-ok")
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(rgb(0x2563eb))
+                                    .text_color(rgb(0xffffff))
+                                    .text_xs()
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.commit_rename_group(cx);
+                                        }),
+                                    )
+                                    .child("OK"),
+                            ),
+                    );
                     continue;
                 }
-                let gid = g.id.clone();
-                let is_active = self.library_view == LibraryFilterView::Group(gid.clone());
-                lib_col = lib_col.child(
-                    div()
-                        .id(gpui_kit::ElementId::Name(format!("grp-{}", gid.0).into()))
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .bg(if is_active { active_bg } else { bg_lib })
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
+
+                let mut row = div()
+                    .id(gpui_kit::ElementId::Name(format!("grp-{}", gid.0).into()))
+                    .pl(px(indent_px))
+                    .pr(px(8.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if is_active { active_bg } else { bg_lib })
+                    .flex()
+                    .items_center()
+                    .gap(px(4.0))
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, window, cx| {
+                            this.context_menu = None;
+                            if ev.click_count >= 2 && gid_dbl.0 != "inbox" {
+                                this.begin_rename_group(gid_dbl.clone(), &gname_dbl, window, cx);
+                            } else {
                                 this.select_library_view(LibraryFilterView::Group(gid.clone()), cx);
-                            }),
-                        )
-                        .child(format!("{} ({})", g.name, g.sheet_count)),
-                );
+                            }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = Some(ContextMenuState {
+                                position: ev.position,
+                                target: ContextMenuTarget::Group(gid_ctx.clone()),
+                            });
+                            cx.notify();
+                        }),
+                    );
+
+                if has_children {
+                    row = row.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(
+                                format!("grp-exp-{}", gid_toggle.0).into(),
+                            ))
+                            .w(px(14.0))
+                            .text_xs()
+                            .text_color(muted)
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    if !this.collapsed_groups.remove(&gid_toggle) {
+                                        this.collapsed_groups.insert(gid_toggle.clone());
+                                    }
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if is_collapsed { "▸" } else { "▾" }),
+                    );
+                }
+
+                row = row.child(format!("{} ({})", g.name, g.sheet_count));
+                lib_col = lib_col.child(row);
             }
 
             // TRASH
@@ -1425,6 +1659,7 @@ impl Render for WriterWorkspace {
             for s in &self.sheets {
                 let sid = s.id.clone();
                 let click_sid = sid.clone();
+                let ctx_sid = sid.clone();
                 let is_selected = self.selected_sheets.contains(&sid) || sid == active_sid;
                 let glue_bar = if s.glued_chain_id.is_some() && self.sort_mode.shows_glue_lines() {
                     "┃ "
@@ -1447,6 +1682,7 @@ impl Render for WriterWorkspace {
                     .on_mouse_down(
                         MouseButton::Left,
                         cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            this.context_menu = None;
                             if is_trash_view {
                                 return;
                             }
@@ -1458,6 +1694,20 @@ impl Render for WriterWorkspace {
                             } else {
                                 this.open_sheet(click_sid.clone(), cx);
                             }
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(move |this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                            cx.stop_propagation();
+                            this.context_menu = Some(ContextMenuState {
+                                position: ev.position,
+                                target: ContextMenuTarget::Sheet {
+                                    id: ctx_sid.clone(),
+                                    trashed: is_trash_view,
+                                },
+                            });
+                            cx.notify();
                         }),
                     )
                     .flex()
@@ -1612,7 +1862,26 @@ impl Render for WriterWorkspace {
                         .child(self.editor_view.clone()),
                 )
         };
-        panes = panes.child(editor_area);
+        panes = panes.child(
+            div()
+                .flex()
+                .flex_1()
+                .min_w_0()
+                .min_h_0()
+                .h_full()
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.context_menu = Some(ContextMenuState {
+                            position: ev.position,
+                            target: ContextMenuTarget::Editor,
+                        });
+                        cx.notify();
+                    }),
+                )
+                .child(editor_area),
+        );
 
         // 4. INTERACTIVE DASHBOARD PANE (Hidden by default)
         if self.show_dashboard {
@@ -2180,7 +2449,7 @@ impl Render for WriterWorkspace {
         }
 
         // Main panes + bottom-right Wayland window resize handle
-        root = root.child(panes).child(
+        root = root.relative().child(panes).child(
             div()
                 .h(px(6.0))
                 .w_full()
@@ -2198,6 +2467,454 @@ impl Render for WriterWorkspace {
                         }),
                 ),
         );
+
+        // Floating Right-Click Context Menu overlay (Group / Sheet / Editor)
+        if let Some(ctx_menu) = self.context_menu.clone() {
+            let menu_bg = if dark { rgb(0x282d37) } else { rgb(0xffffff) };
+            let menu_hover = if dark { rgb(0x363d4a) } else { rgb(0xeef2ff) };
+            let menu_border = if dark { rgb(0x404857) } else { rgb(0xd0d7de) };
+            let menu_x = f32::from(ctx_menu.position.x).max(8.0);
+            let menu_y = f32::from(ctx_menu.position.y).max(8.0);
+
+            let mut menu_box = div()
+                .id("floating-context-menu")
+                .absolute()
+                .left(px(menu_x))
+                .top(px(menu_y))
+                .w(px(196.0))
+                .py(px(4.0))
+                .rounded(px(6.0))
+                .bg(menu_bg)
+                .border_1()
+                .border_color(menu_border)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .text_xs()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                });
+
+            match ctx_menu.target {
+                ContextMenuTarget::Group(gid) => {
+                    let g_name = self
+                        .groups
+                        .iter()
+                        .find(|g| g.id == gid)
+                        .map(|g| g.name.clone())
+                        .unwrap_or_else(|| "Group".into());
+                    let is_inbox = gid.0 == "inbox";
+                    let gid_sub = gid.clone();
+                    let gid_sheet = gid.clone();
+                    let gid_ren = gid.clone();
+                    let gid_del = gid.clone();
+
+                    menu_box = menu_box
+                        .child(
+                            div()
+                                .id("ctx-grp-new-sheet")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        this.active_group_id = gid_sheet.clone();
+                                        this.create_new_sheet(cx);
+                                    }),
+                                )
+                                .child("New Sheet"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-grp-new-sub")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        this.create_new_group(Some(gid_sub.clone()), window, cx);
+                                    }),
+                                )
+                                .child("New Subgroup"),
+                        );
+
+                    if !is_inbox {
+                        menu_box = menu_box
+                            .child(
+                                div()
+                                    .id("ctx-grp-rename")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(menu_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.begin_rename_group(
+                                                gid_ren.clone(),
+                                                &g_name,
+                                                window,
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("Rename..."),
+                            )
+                            .child(div().h(px(1.0)).my(px(2.0)).bg(hairline))
+                            .child(
+                                div()
+                                    .id("ctx-grp-delete")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_color(rgb(0xdc2626))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(menu_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.delete_group_node(gid_del.clone(), cx);
+                                        }),
+                                    )
+                                    .child("Delete Group"),
+                            );
+                    }
+                }
+                ContextMenuTarget::Sheet { id, trashed } => {
+                    if trashed {
+                        menu_box = menu_box.child(
+                            div()
+                                .id("ctx-sheet-putback")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        this.put_back_trashed_sheet(id.clone(), cx);
+                                    }),
+                                )
+                                .child("Put Back"),
+                        );
+                    } else {
+                        let id_dup = id.clone();
+                        let id_fav = id.clone();
+                        let id_mat = id.clone();
+                        let id_split = id.clone();
+                        let id_trash = id.clone();
+                        let summary = self.sheets.iter().find(|s| s.id == id).cloned();
+                        let is_fav = summary.as_ref().is_some_and(|s| s.favorite);
+                        let is_mat = summary.as_ref().is_some_and(|s| s.material);
+
+                        menu_box = menu_box
+                            .child(
+                                div()
+                                    .id("ctx-sheet-dup")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(menu_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.duplicate_sheet_action(id_dup.clone(), cx);
+                                        }),
+                                    )
+                                    .child("Duplicate"),
+                            )
+                            .child(
+                                div()
+                                    .id("ctx-sheet-fav")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(menu_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.context_menu = None;
+                                            let _ = this.repo.set_sheet_flags(
+                                                &id_fav,
+                                                Some(!is_fav),
+                                                None,
+                                            );
+                                            if this.active_sheet_id == id_fav {
+                                                this.editor_session.update(cx, |s, cx| {
+                                                    s.snapshot.favorite = !is_fav;
+                                                    cx.notify();
+                                                });
+                                            }
+                                            this.refresh_lists();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_fav {
+                                        "Remove from Favorites"
+                                    } else {
+                                        "Mark as Favorite"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("ctx-sheet-mat")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(menu_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.context_menu = None;
+                                            let _ = this.repo.set_sheet_flags(
+                                                &id_mat,
+                                                None,
+                                                Some(!is_mat),
+                                            );
+                                            if this.active_sheet_id == id_mat {
+                                                this.editor_session.update(cx, |s, cx| {
+                                                    s.snapshot.material = !is_mat;
+                                                    cx.notify();
+                                                });
+                                            }
+                                            this.refresh_lists();
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_mat {
+                                        "Unmark Material"
+                                    } else {
+                                        "Mark as Material"
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("ctx-sheet-split")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(menu_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.context_menu = None;
+                                            if this.active_sheet_id != id_split {
+                                                this.open_sheet(id_split.clone(), cx);
+                                            }
+                                            this.toggle_split_editor(cx);
+                                        }),
+                                    )
+                                    .child("Open in Split View"),
+                            )
+                            .child(div().h(px(1.0)).my(px(2.0)).bg(hairline))
+                            .child(
+                                div()
+                                    .id("ctx-sheet-trash")
+                                    .px(px(10.0))
+                                    .py(px(6.0))
+                                    .text_color(rgb(0xdc2626))
+                                    .cursor_pointer()
+                                    .hover(move |s| s.bg(menu_hover))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.context_menu = None;
+                                            if this.repo.trash_sheet(&id_trash, now_secs()).is_ok()
+                                            {
+                                                this.refresh_lists();
+                                                if this.active_sheet_id == id_trash
+                                                    && let Some(first) = this.sheets.first()
+                                                {
+                                                    let next_id = first.id.clone();
+                                                    this.open_sheet(next_id, cx);
+                                                }
+                                                this.status_banner = "Moved sheet to Trash".into();
+                                                cx.notify();
+                                            }
+                                        }),
+                                    )
+                                    .child("Move to Trash"),
+                            );
+                    }
+                }
+                ContextMenuTarget::Editor => {
+                    menu_box = menu_box
+                        .child(
+                            div()
+                                .id("ctx-ed-cut")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        let cut = this.editor_session.update(cx, |s, cx| {
+                                            let r = s.cut_selection();
+                                            if r.is_some() {
+                                                cx.notify();
+                                            }
+                                            r
+                                        });
+                                        if let Some(t) = cut {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(t));
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Cut"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-ed-copy")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        let sel = this.editor_session.read(cx).selected_text();
+                                        if !sel.is_empty() {
+                                            cx.write_to_clipboard(ClipboardItem::new_string(sel));
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Copy"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-ed-paste")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        if let Some(t) =
+                                            cx.read_from_clipboard().and_then(|c| c.text())
+                                        {
+                                            this.editor_session.update(cx, |s, cx| {
+                                                if s.insert_text_plain(&t, "paste") {
+                                                    cx.notify();
+                                                }
+                                            });
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Paste"),
+                        )
+                        .child(div().h(px(1.0)).my(px(2.0)).bg(hairline))
+                        .child(
+                            div()
+                                .id("ctx-ed-bold")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        this.editor_session.update(cx, |s, cx| {
+                                            s.toggle_inline_wrapper("**", "**", "toggle bold");
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Strong (**text**)"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-ed-fn")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        this.editor_session.update(cx, |s, cx| {
+                                            s.insert_footnote();
+                                            cx.notify();
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Insert Footnote"),
+                        )
+                        .child(
+                            div()
+                                .id("ctx-ed-split")
+                                .px(px(10.0))
+                                .py(px(6.0))
+                                .cursor_pointer()
+                                .hover(move |s| s.bg(menu_hover))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.context_menu = None;
+                                        this.split_active_sheet(cx);
+                                    }),
+                                )
+                                .child("Split Sheet Here"),
+                        );
+                }
+            }
+
+            // Full-screen transparent backdrop to dismiss context menu when clicking outside
+            root = root.child(
+                div()
+                    .id("context-menu-backdrop")
+                    .absolute()
+                    .inset_0()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .on_mouse_down(
+                        MouseButton::Right,
+                        cx.listener(|this, _, _, cx| {
+                            this.context_menu = None;
+                            cx.notify();
+                        }),
+                    )
+                    .child(menu_box),
+            );
+        }
 
         root
     }

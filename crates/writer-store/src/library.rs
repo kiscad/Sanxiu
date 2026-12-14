@@ -133,6 +133,132 @@ impl LibraryRepository {
         })
     }
 
+    /// Rename an existing group or project node (rejects empty names).
+    pub fn rename_group(&self, group_id: &GroupId, new_name: &str) -> Result<(), StoreError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(StoreError::IntegrityFailed(
+                "group name cannot be empty".into(),
+            ));
+        }
+        let conn = self.open_conn()?;
+        conn.execute(
+            "UPDATE nodes SET name = ?1 WHERE id = ?2",
+            params![trimmed, group_id.0],
+        )?;
+        Ok(())
+    }
+
+    /// Soft-delete a group and all its descendant subgroups + sheets (moving sheets to Trash).
+    /// Protects built-in `inbox`.
+    pub fn delete_group(&self, group_id: &GroupId, now_secs: i64) -> Result<(), StoreError> {
+        if group_id.0 == "inbox" {
+            return Err(StoreError::ReadOnly);
+        }
+        let conn = self.open_conn()?;
+        // BFS collect group + all descendant subgroups
+        let mut to_delete = vec![group_id.0.clone()];
+        let mut idx = 0usize;
+        while idx < to_delete.len() {
+            let cur = to_delete[idx].clone();
+            idx += 1;
+            let mut stmt =
+                conn.prepare("SELECT id FROM nodes WHERE parent_id = ?1 AND deleted = 0")?;
+            let children: Vec<String> = stmt
+                .query_map([&cur], |r| r.get(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            to_delete.extend(children);
+        }
+
+        let batch_id = uuid::Uuid::new_v4().to_string();
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| {
+            for gid in &to_delete {
+                let mut sstmt = conn.prepare(
+                    "SELECT id, manual_order FROM sheets WHERE group_id = ?1 AND deleted = 0",
+                )?;
+                let sheets: Vec<(String, i64)> = sstmt
+                    .query_map([gid], |r| Ok((r.get(0)?, r.get(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                for (sid, order) in sheets {
+                    conn.execute(
+                        "UPDATE sheets SET deleted = 1, updated_at = ?1 WHERE id = ?2",
+                        params![now_secs, sid],
+                    )?;
+                    conn.execute("DELETE FROM glue_members WHERE sheet_id = ?1", [&sid])?;
+                    conn.execute(
+                        "INSERT OR REPLACE INTO trash (entity_id, entity_kind, original_parent_id, original_order, batch_id, deleted_at)
+                         VALUES (?1, 'sheet', ?2, ?3, ?4, ?5)",
+                        params![sid, gid, order, batch_id, now_secs],
+                    )?;
+                }
+                conn.execute("UPDATE nodes SET deleted = 1 WHERE id = ?1", [gid])?;
+            }
+            Ok::<(), StoreError>(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
+    /// Duplicate a sheet within the same group, preserving text and inline objects with a fresh SheetId.
+    pub fn duplicate_sheet(
+        &self,
+        sheet_id: &SheetId,
+        now_secs: i64,
+    ) -> Result<SheetId, StoreError> {
+        let conn = self.open_conn()?;
+        let orig = load_sheet_from_conn(&conn, sheet_id)?;
+        let new_id = SheetId::generate();
+        let source = orig.text_string();
+        let objects_json = serde_json::to_string(&orig.objects)?;
+        let mut h = sha2::Sha256::new();
+        use sha2::Digest;
+        h.update(source.as_bytes());
+        h.update(b"\0");
+        h.update(objects_json.as_bytes());
+        let checksum = format!("{:x}", h.finalize());
+
+        conn.execute_batch("BEGIN IMMEDIATE")?;
+        let res = (|| {
+            conn.execute(
+                "INSERT INTO sheets (id, group_id, manual_order, markup, material, favorite, created_at, updated_at, head_rev, checkpoint_rev, deleted)
+                 VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6, 0, 0, 0)",
+                params![
+                    new_id.0,
+                    orig.group_id.0,
+                    orig.markup,
+                    orig.material as i64,
+                    orig.favorite as i64,
+                    now_secs,
+                ],
+            )?;
+            conn.execute(
+                "INSERT INTO checkpoints (sheet_id, rev, source, objects_json, checksum)
+                 VALUES (?1, 0, ?2, ?3, ?4)",
+                params![new_id.0, source, objects_json, checksum],
+            )?;
+            Ok::<(), StoreError>(())
+        })();
+        match res {
+            Ok(()) => {
+                conn.execute_batch("COMMIT")?;
+                Ok(new_id)
+            }
+            Err(e) => {
+                let _ = conn.execute_batch("ROLLBACK");
+                Err(e)
+            }
+        }
+    }
+
     /// List sheet summaries inside a specific group, ordered by `manual_order`.
     pub fn list_sheets_in_group(
         &self,

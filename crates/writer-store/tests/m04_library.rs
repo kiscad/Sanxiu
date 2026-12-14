@@ -176,3 +176,56 @@ fn t10_projects_templates_copy_duplication_and_archive_readonly() {
     assert_eq!(multi.visible_ids.len(), 50);
     assert_eq!(multi.full_ids.len(), 51);
 }
+
+#[test]
+fn group_rename_subgroup_delete_and_sheet_duplicate() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+    let repo = LibraryRepository::new(store.db_path());
+
+    let parent_id = GroupId("g-parent".into());
+    let child_id = GroupId("g-child".into());
+    repo.create_group(parent_id.clone(), "Drafts", None)
+        .unwrap();
+    repo.create_group(child_id.clone(), "Sub 1", Some(parent_id.clone()))
+        .unwrap();
+
+    // Rename parent & child
+    repo.rename_group(&parent_id, "Essays").unwrap();
+    repo.rename_group(&child_id, "2026").unwrap();
+    assert!(repo.rename_group(&parent_id, "   ").is_err());
+
+    let groups = repo.list_groups().unwrap();
+    assert!(
+        groups
+            .iter()
+            .any(|g| g.id == parent_id && g.name == "Essays")
+    );
+    assert!(
+        groups.iter().any(|g| g.id == child_id
+            && g.name == "2026"
+            && g.parent_id == Some(parent_id.clone()))
+    );
+
+    // Seed sheet in subgroup & duplicate it
+    let sid = SheetId("s-sub".into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(sid.clone(), child_id.clone(), "# 2026 Note\nBody"),
+            1_700_000_000,
+        )
+        .unwrap();
+    let dup_id = repo.duplicate_sheet(&sid, 1_700_000_010).unwrap();
+    assert_ne!(dup_id, sid);
+    assert_eq!(repo.list_sheets_in_group(&child_id).unwrap().len(), 2);
+
+    // Built-in inbox cannot be deleted
+    assert!(matches!(
+        repo.delete_group(&GroupId("inbox".into()), 1_700_000_020),
+        Err(StoreError::ReadOnly)
+    ));
+
+    // Deleting parent deletes subgroup & moves both sheets to Trash
+    repo.delete_group(&parent_id, 1_700_000_030).unwrap();
+    assert_eq!(repo.list_trashed_sheets().unwrap().len(), 2);
+}
