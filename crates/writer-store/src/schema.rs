@@ -1,0 +1,198 @@
+use rusqlite::Connection;
+use thiserror::Error;
+
+pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("serialization error: {0}")]
+    Serde(#[from] serde_json::Error),
+    #[error("core error: {0}")]
+    Core(#[from] writer_core::CoreError),
+    #[error(
+        "database schema version {found} is newer than supported {supported}; opened read-only"
+    )]
+    NewerSchemaReadOnly { found: i64, supported: i64 },
+    #[error("store is read-only")]
+    ReadOnly,
+    #[error("injected fault at stage '{0}'")]
+    InjectedFault(String),
+    #[error("integrity verification failed: {0}")]
+    IntegrityFailed(String),
+    #[error("entity not found: {0}")]
+    NotFound(String),
+}
+
+pub fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+    conn.execute_batch(
+        "PRAGMA journal_mode = WAL;
+         PRAGMA foreign_keys = ON;
+         PRAGMA synchronous = FULL;
+         PRAGMA busy_timeout = 5000;",
+    )?;
+    Ok(())
+}
+
+pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
+    configure_connection(conn)?;
+
+    conn.execute_batch(
+        "CREATE TABLE IF NOT EXISTS schema_meta (
+            key TEXT PRIMARY KEY,
+            value TEXT NOT NULL
+        );",
+    )?;
+
+    let existing_version: Option<i64> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
+            [],
+            |row| {
+                let s: String = row.get(0)?;
+                Ok(s.parse::<i64>().unwrap_or(0))
+            },
+        )
+        .ok();
+
+    if let Some(found) = existing_version
+        && found > CURRENT_SCHEMA_VERSION
+    {
+        conn.execute_batch("PRAGMA query_only = ON;")?;
+        return Ok(true); // read-only mode
+    }
+
+    conn.execute_batch(
+        "
+        CREATE TABLE IF NOT EXISTS spaces (
+            id TEXT PRIMARY KEY,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            sort_order INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS nodes (
+            id TEXT PRIMARY KEY,
+            space_id TEXT NOT NULL REFERENCES spaces(id) ON DELETE CASCADE,
+            parent_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
+            kind TEXT NOT NULL,
+            name TEXT NOT NULL,
+            manual_order INTEGER NOT NULL DEFAULT 0,
+            sort_mode TEXT NOT NULL DEFAULT 'manual',
+            archived INTEGER NOT NULL DEFAULT 0,
+            deleted INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS sheets (
+            id TEXT PRIMARY KEY,
+            group_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            manual_order INTEGER NOT NULL DEFAULT 0,
+            markup TEXT NOT NULL DEFAULT 'xl-v1',
+            material INTEGER NOT NULL DEFAULT 0,
+            favorite INTEGER NOT NULL DEFAULT 0,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            head_rev INTEGER NOT NULL DEFAULT 0,
+            checkpoint_rev INTEGER NOT NULL DEFAULT 0,
+            deleted INTEGER NOT NULL DEFAULT 0
+        );
+
+        CREATE TABLE IF NOT EXISTS checkpoints (
+            sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            objects_json TEXT NOT NULL,
+            checksum TEXT NOT NULL,
+            PRIMARY KEY (sheet_id, rev)
+        );
+
+        CREATE TABLE IF NOT EXISTS changes (
+            sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            base_rev INTEGER NOT NULL,
+            tx_id TEXT NOT NULL UNIQUE,
+            tx_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            PRIMARY KEY (sheet_id, rev)
+        );
+
+        CREATE TABLE IF NOT EXISTS versions (
+            id TEXT PRIMARY KEY,
+            sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            label TEXT NOT NULL,
+            source TEXT NOT NULL,
+            objects_json TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS objects (
+            id TEXT PRIMARY KEY,
+            sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+            start_byte INTEGER NOT NULL,
+            end_byte INTEGER NOT NULL,
+            kind TEXT NOT NULL,
+            payload_json TEXT NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS assets (
+            sha256 TEXT PRIMARY KEY,
+            mime TEXT NOT NULL,
+            byte_len INTEGER NOT NULL,
+            original_name TEXT NOT NULL,
+            created_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS asset_refs (
+            sha256 TEXT NOT NULL REFERENCES assets(sha256) ON DELETE RESTRICT,
+            owner_kind TEXT NOT NULL,
+            owner_id TEXT NOT NULL,
+            role TEXT NOT NULL,
+            PRIMARY KEY (sha256, owner_kind, owner_id, role)
+        );
+
+        CREATE TABLE IF NOT EXISTS glue_members (
+            chain_id TEXT NOT NULL,
+            group_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            sheet_id TEXT NOT NULL UNIQUE REFERENCES sheets(id) ON DELETE CASCADE,
+            seq INTEGER NOT NULL,
+            PRIMARY KEY (chain_id, seq)
+        );
+
+        CREATE TABLE IF NOT EXISTS trash (
+            entity_id TEXT PRIMARY KEY,
+            entity_kind TEXT NOT NULL,
+            original_parent_id TEXT,
+            original_order INTEGER NOT NULL DEFAULT 0,
+            batch_id TEXT NOT NULL,
+            deleted_at INTEGER NOT NULL
+        );
+
+        CREATE TABLE IF NOT EXISTS workspace_state (
+            scope TEXT PRIMARY KEY,
+            payload_json TEXT NOT NULL
+        );
+        ",
+    )?;
+
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
+        [CURRENT_SCHEMA_VERSION.to_string()],
+    )?;
+
+    // Seed default local space + Inbox group if empty.
+    conn.execute(
+        "INSERT OR IGNORE INTO spaces (id, kind, name, sort_order) VALUES ('notes', 'local', 'Notes', 0)",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode)
+         VALUES ('inbox', 'notes', NULL, 'group', 'Inbox', 0, 'manual')",
+        [],
+    )?;
+
+    Ok(false)
+}

@@ -1,0 +1,8 @@
+[package]
+name = "writer-io"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+writer-core.workspace = true

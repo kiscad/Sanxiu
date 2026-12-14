@@ -1,0 +1,546 @@
+use crate::projection::{DocumentProjection, PreeditOverlay};
+use gpui_kit::{
+    Bounds, Context, EntityInputHandler, FocusHandle, Focusable, Pixels, Point, UTF16Selection,
+    Window, base::text::editor_host::LeafGeometry, px,
+};
+use std::collections::HashMap;
+use std::ops::Range;
+use writer_core::{
+    ByteOffset, EditTransaction, HistoryStack, ObjectId, ObjectKind, ObjectOp, Revision, Selection,
+    SheetId, SheetSnapshot, SubDocument, TextEdit, Utf16Offset, apply_transaction, byte_to_utf16,
+    clamp_to_grapheme_boundary, next_grapheme_boundary, prev_grapheme_boundary, utf16_to_byte,
+};
+
+/// Active IME composition state bound to `(sheet_id, focus_generation, base_rev)`.
+#[derive(Debug, Clone)]
+pub struct ImeSessionState {
+    pub sheet_id: SheetId,
+    pub focus_generation: u64,
+    pub base_rev: Revision,
+    pub original_selection: Selection,
+    pub overlay: PreeditOverlay,
+}
+
+/// Recorded layout geometry for a specific `layout_generation`.
+#[derive(Clone, Default)]
+pub struct HitMap {
+    pub generation: u64,
+    pub width_px: f32,
+    pub leaves: HashMap<u64, LeafGeometry>,
+}
+
+/// Footnote popover editing state (child focus, commits into the same sheet's undo stack).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ActiveFootnotePopover {
+    pub object_id: ObjectId,
+    pub draft_body: String,
+    pub return_selection: Selection,
+}
+
+/// Core interactive GPUI entity for the writing editor.
+pub struct EditorSession {
+    pub snapshot: SheetSnapshot,
+    pub history: HistoryStack,
+    pub selection: Selection,
+    pub focus_handle: FocusHandle,
+    pub focus_generation: u64,
+    pub layout_generation: u64,
+    pub hit_map: HitMap,
+    pub ime_state: Option<ImeSessionState>,
+    pub active_footnote: Option<ActiveFootnotePopover>,
+    pub last_tx: Option<EditTransaction>,
+}
+
+impl EditorSession {
+    pub fn new(snapshot: SheetSnapshot, cx: &mut Context<Self>) -> Self {
+        Self {
+            snapshot,
+            history: HistoryStack::new(),
+            selection: Selection::caret(ByteOffset::ZERO),
+            focus_handle: cx.focus_handle(),
+            focus_generation: 1,
+            layout_generation: 0,
+            hit_map: HitMap::default(),
+            ime_state: None,
+            active_footnote: None,
+            last_tx: None,
+        }
+    }
+
+    pub fn projection(&self) -> DocumentProjection {
+        let overlay = self.ime_state.as_ref().map(|s| &s.overlay);
+        DocumentProjection::build(&self.snapshot, overlay)
+    }
+
+    pub fn set_selection(&mut self, sel: Selection) {
+        let text = self.snapshot.text_string();
+        let anchor = ByteOffset(clamp_to_grapheme_boundary(&text, sel.anchor.0));
+        let head = ByteOffset(clamp_to_grapheme_boundary(&text, sel.head.0));
+        self.selection = Selection {
+            anchor,
+            head,
+            affinity: sel.affinity,
+        };
+    }
+
+    pub fn update_hit_map(&mut self, width_px: f32, leaves: HashMap<u64, LeafGeometry>) {
+        self.layout_generation += 1;
+        self.hit_map = HitMap {
+            generation: self.layout_generation,
+            width_px,
+            leaves,
+        };
+    }
+
+    /// Hit-test a window point ONLY if `expected_generation` matches the current `hit_map.generation`.
+    /// Stale layout generations are rejected (T04 invariant).
+    pub fn hit_test(
+        &self,
+        expected_generation: u64,
+        point: Point<Pixels>,
+    ) -> Option<(ByteOffset, Option<ObjectId>)> {
+        if expected_generation != self.hit_map.generation {
+            return None;
+        }
+        let proj = self.projection();
+        for block in &proj.blocks {
+            if let Some(geom) = self.hit_map.leaves.get(&block.leaf_key) {
+                let bounds = geom.bounds();
+                if point.y >= bounds.origin.y && point.y <= bounds.origin.y + bounds.size.height {
+                    let display_idx = geom.index_for_position(point);
+                    let src = proj.display_to_source(block.block_index, display_idx);
+                    let obj = proj.object_at_display(block.block_index, display_idx);
+                    return Some((src, obj));
+                }
+            }
+        }
+        None
+    }
+
+    /// Move caret left by one grapheme or jump across an inline object atomically.
+    pub fn move_left(&mut self, extend_selection: bool) {
+        let text = self.snapshot.text_string();
+        let mut target = prev_grapheme_boundary(&text, self.selection.head.0);
+        // Never land inside an inline object.
+        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(target)) {
+            target = obj.start.0;
+        }
+        if extend_selection {
+            self.selection.head = ByteOffset(target);
+        } else {
+            self.selection = Selection::caret(ByteOffset(target));
+        }
+    }
+
+    /// Move caret right by one grapheme or jump across an inline object atomically.
+    pub fn move_right(&mut self, extend_selection: bool) {
+        let text = self.snapshot.text_string();
+        let mut target = next_grapheme_boundary(&text, self.selection.head.0);
+        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(target)) {
+            target = obj.end.0;
+        }
+        if extend_selection {
+            self.selection.head = ByteOffset(target);
+        } else {
+            self.selection = Selection::caret(ByteOffset(target));
+        }
+    }
+
+    /// Backspace one grapheme or an entire inline object atomically (T03).
+    pub fn backspace(&mut self) -> bool {
+        if self.ime_state.is_some() {
+            return false;
+        }
+        let (start, end) = if !self.selection.is_collapsed() {
+            let r = self.selection.ordered_range();
+            (r.start, r.end)
+        } else {
+            if self.selection.head.0 == 0 {
+                return false;
+            }
+            // If caret is immediately after an object, delete the entire object atomically.
+            if let Some(obj) = self
+                .snapshot
+                .objects
+                .iter()
+                .find(|o| o.end == self.selection.head)
+            {
+                (obj.start, obj.end)
+            } else {
+                let text = self.snapshot.text_string();
+                let prev = prev_grapheme_boundary(&text, self.selection.head.0);
+                (ByteOffset(prev), self.selection.head)
+            }
+        };
+
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::delete(start, end),
+            self.selection,
+            Selection::caret(start),
+            false,
+            "backspace",
+        );
+        self.commit_transaction(tx)
+    }
+
+    /// Open a footnote popover for `object_id` while saving the return selection.
+    pub fn open_footnote(&mut self, object_id: &ObjectId) -> bool {
+        if self.ime_state.is_some() {
+            self.cancel_ime_composition();
+        }
+        let Some(obj) = self.snapshot.object_by_id(object_id) else {
+            return false;
+        };
+        if let ObjectKind::Footnote { body } = &obj.kind {
+            self.active_footnote = Some(ActiveFootnotePopover {
+                object_id: obj.id.clone(),
+                draft_body: body.source.clone(),
+                return_selection: Selection::range(obj.start, obj.end),
+            });
+            self.focus_generation += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Commit footnote edits into the parent sheet's transaction/undo stack and restore focus.
+    pub fn close_footnote(&mut self, commit: bool) {
+        let Some(popover) = self.active_footnote.take() else {
+            return;
+        };
+        if commit {
+            let tx = EditTransaction {
+                id: writer_core::TransactionId::generate(),
+                base_rev: self.snapshot.rev,
+                edits: Vec::new(),
+                object_ops: vec![ObjectOp::UpdateFootnoteBody {
+                    id: popover.object_id,
+                    body: SubDocument::new(popover.draft_body),
+                }],
+                selection_before: self.selection,
+                selection_after: popover.return_selection,
+                mergeable: false,
+                label: "edit footnote".to_string(),
+            };
+            let _ = self.commit_transaction(tx);
+        }
+        self.selection = popover.return_selection;
+        self.focus_generation += 1;
+    }
+
+    /// Switch active sheet safely: converge any active IME session first so late events cannot leak.
+    pub fn switch_sheet(&mut self, next: SheetSnapshot) {
+        self.cancel_ime_composition();
+        self.active_footnote = None;
+        self.snapshot = next;
+        self.history = HistoryStack::new();
+        self.selection = Selection::caret(ByteOffset::ZERO);
+        self.focus_generation += 1;
+        self.layout_generation += 1;
+        self.hit_map = HitMap::default();
+    }
+
+    pub fn cancel_ime_composition(&mut self) {
+        if let Some(state) = self.ime_state.take() {
+            self.selection = state.original_selection;
+        }
+    }
+
+    pub fn undo(&mut self) -> bool {
+        self.cancel_ime_composition();
+        match self.history.undo(&self.snapshot) {
+            Ok(Some((next, sel, tx))) => {
+                self.snapshot = next;
+                self.selection = sel;
+                self.last_tx = Some(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn redo(&mut self) -> bool {
+        self.cancel_ime_composition();
+        match self.history.redo(&self.snapshot) {
+            Ok(Some((next, sel, tx))) => {
+                self.snapshot = next;
+                self.selection = sel;
+                self.last_tx = Some(tx);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    pub fn commit_transaction(&mut self, tx: EditTransaction) -> bool {
+        match apply_transaction(&self.snapshot, &tx) {
+            Ok((next, entry)) => {
+                self.snapshot = next;
+                self.selection = tx.selection_after;
+                self.history.push(entry);
+                self.last_tx = Some(tx);
+                true
+            }
+            Err(_) => false,
+        }
+    }
+
+    fn utf16_range_to_source_bytes(&self, range_utf16: Range<usize>) -> Range<usize> {
+        let s = utf16_to_byte(&self.snapshot.rope, Utf16Offset(range_utf16.start)).0;
+        let e = utf16_to_byte(&self.snapshot.rope, Utf16Offset(range_utf16.end)).0;
+        s..e
+    }
+
+    fn source_bytes_to_utf16_range(&self, range_bytes: Range<usize>) -> Range<usize> {
+        let s = byte_to_utf16(&self.snapshot.rope, ByteOffset(range_bytes.start)).0;
+        let e = byte_to_utf16(&self.snapshot.rope, ByteOffset(range_bytes.end)).0;
+        s..e
+    }
+}
+
+impl Focusable for EditorSession {
+    fn focus_handle(&self, _cx: &gpui_kit::App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl EntityInputHandler for EditorSession {
+    fn text_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        adjusted_range: &mut Option<Range<usize>>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<String> {
+        let len_u16 = self.snapshot.rope.len_utf16_cu();
+        let clamped_start = range_utf16.start.min(len_u16);
+        let clamped_end = range_utf16.end.min(len_u16).max(clamped_start);
+        let byte_range = self.utf16_range_to_source_bytes(clamped_start..clamped_end);
+        let actual_u16 = self.source_bytes_to_utf16_range(byte_range.clone());
+        *adjusted_range = Some(actual_u16);
+        let text = self.snapshot.text_string();
+        Some(text[byte_range].to_string())
+    }
+
+    fn selected_text_range(
+        &mut self,
+        _ignore_disabled_input: bool,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<UTF16Selection> {
+        if let Some(state) = &self.ime_state {
+            let base_u16 = byte_to_utf16(
+                &self.snapshot.rope,
+                ByteOffset(state.overlay.replace_source_range.start),
+            )
+            .0;
+            let s = base_u16 + state.overlay.selected_utf16_in_preedit.start;
+            let e = base_u16 + state.overlay.selected_utf16_in_preedit.end;
+            return Some(UTF16Selection {
+                range: s..e,
+                reversed: false,
+            });
+        }
+        let ordered = self.selection.ordered_usize();
+        let range = self.source_bytes_to_utf16_range(ordered);
+        Some(UTF16Selection {
+            range,
+            reversed: self.selection.is_reversed(),
+        })
+    }
+
+    fn marked_text_range(
+        &self,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Range<usize>> {
+        let state = self.ime_state.as_ref()?;
+        let base_u16 = byte_to_utf16(
+            &self.snapshot.rope,
+            ByteOffset(state.overlay.replace_source_range.start),
+        )
+        .0;
+        let preedit_u16_len = state.overlay.text.encode_utf16().count();
+        Some(base_u16..base_u16 + preedit_u16_len)
+    }
+
+    fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // Commit retained preedit text as a single undoable transaction if non-empty.
+        if let Some(state) = self.ime_state.take() {
+            if state.sheet_id != self.snapshot.id
+                || state.focus_generation != self.focus_generation
+                || state.base_rev != self.snapshot.rev
+            {
+                cx.notify();
+                return;
+            }
+            if !state.overlay.text.is_empty() {
+                let start = ByteOffset(state.overlay.replace_source_range.start);
+                let end = ByteOffset(state.overlay.replace_source_range.end);
+                let after = ByteOffset(start.0 + state.overlay.text.len());
+                let tx = EditTransaction::simple_text(
+                    self.snapshot.rev,
+                    TextEdit::replace(start, end, state.overlay.text),
+                    state.original_selection,
+                    Selection::caret(after),
+                    false,
+                    "ime unmark commit",
+                );
+                let _ = self.commit_transaction(tx);
+            } else {
+                self.selection = state.original_selection;
+            }
+            cx.notify();
+        }
+    }
+
+    fn replace_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let active_ime = self.ime_state.take();
+
+        // Reject stale IME commit if sheet/focus/rev changed mid-composition.
+        if let Some(ref state) = active_ime
+            && (state.sheet_id != self.snapshot.id
+                || state.focus_generation != self.focus_generation
+                || state.base_rev != self.snapshot.rev)
+        {
+            cx.notify();
+            return;
+        }
+
+        // Empty replacement during an active composition with no explicit range means cancellation:
+        // restore original selection and do NOT mutate document or push undo history.
+        if let Some(state) = active_ime {
+            if new_text.is_empty() && range_utf16.is_none() {
+                self.selection = state.original_selection;
+                cx.notify();
+                return;
+            }
+            let byte_range = match range_utf16 {
+                Some(r) => self.utf16_range_to_source_bytes(r),
+                None => state.overlay.replace_source_range,
+            };
+            let start = ByteOffset(byte_range.start);
+            let end = ByteOffset(byte_range.end);
+            let after = ByteOffset(start.0 + new_text.len());
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::replace(start, end, new_text),
+                state.original_selection,
+                Selection::caret(after),
+                false,
+                "ime commit",
+            );
+            let _ = self.commit_transaction(tx);
+            cx.notify();
+            return;
+        }
+
+        // Direct text input (non-composition).
+        let byte_range = match range_utf16 {
+            Some(r) => self.utf16_range_to_source_bytes(r),
+            None => self.selection.ordered_usize(),
+        };
+        let start = ByteOffset(byte_range.start);
+        let end = ByteOffset(byte_range.end);
+        let after = ByteOffset(start.0 + new_text.len());
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::replace(start, end, new_text),
+            self.selection,
+            Selection::caret(after),
+            true,
+            "insert text",
+        );
+        let _ = self.commit_transaction(tx);
+        cx.notify();
+    }
+
+    fn replace_and_mark_text_in_range(
+        &mut self,
+        range_utf16: Option<Range<usize>>,
+        new_text: &str,
+        new_selected_range_utf16: Option<Range<usize>>,
+        _window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Empty preedit cancels active composition without mutating the document or undo history.
+        if new_text.is_empty() {
+            self.cancel_ime_composition();
+            cx.notify();
+            return;
+        }
+
+        let preedit_u16_len = new_text.encode_utf16().count();
+        let selected_in_preedit = new_selected_range_utf16
+            .map(|r| r.start.min(preedit_u16_len)..r.end.min(preedit_u16_len))
+            .unwrap_or(preedit_u16_len..preedit_u16_len);
+
+        if let Some(existing) = &mut self.ime_state {
+            // Update existing composition overlay in place; never append key-by-key.
+            if let Some(r) = range_utf16 {
+                let s = utf16_to_byte(&self.snapshot.rope, Utf16Offset(r.start)).0;
+                let e = utf16_to_byte(&self.snapshot.rope, Utf16Offset(r.end)).0;
+                existing.overlay.replace_source_range = s..e;
+            }
+            existing.overlay.text = new_text.to_string();
+            existing.overlay.selected_utf16_in_preedit = selected_in_preedit;
+        } else {
+            let replace_source_range = match range_utf16 {
+                Some(r) => self.utf16_range_to_source_bytes(r),
+                None => self.selection.ordered_usize(),
+            };
+            self.ime_state = Some(ImeSessionState {
+                sheet_id: self.snapshot.id.clone(),
+                focus_generation: self.focus_generation,
+                base_rev: self.snapshot.rev,
+                original_selection: self.selection,
+                overlay: PreeditOverlay {
+                    replace_source_range,
+                    text: new_text.to_string(),
+                    selected_utf16_in_preedit: selected_in_preedit,
+                },
+            });
+        }
+        cx.notify();
+    }
+
+    fn bounds_for_range(
+        &mut self,
+        range_utf16: Range<usize>,
+        bounds: Bounds<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<Bounds<Pixels>> {
+        let proj = self.projection();
+        let src_start = utf16_to_byte(&self.snapshot.rope, Utf16Offset(range_utf16.start));
+        let (block_idx, display_idx) = proj.source_to_display(src_start);
+        if let Some(block) = proj.blocks.get(block_idx)
+            && let Some(geom) = self.hit_map.leaves.get(&block.leaf_key)
+        {
+            let pt = geom.position_for_index(display_idx);
+            return Some(Bounds::new(pt, gpui_kit::size(px(2.0), px(22.0))));
+        }
+        Some(Bounds::new(
+            bounds.origin,
+            gpui_kit::size(px(2.0), px(22.0)),
+        ))
+    }
+
+    fn character_index_for_point(
+        &mut self,
+        point: Point<Pixels>,
+        _window: &mut Window,
+        _cx: &mut Context<Self>,
+    ) -> Option<usize> {
+        let (src_offset, _) = self.hit_test(self.hit_map.generation, point)?;
+        Some(byte_to_utf16(&self.snapshot.rope, src_offset).0)
+    }
+}

@@ -1,0 +1,33 @@
+[workspace]
+resolver = "2"
+members = [
+    "apps/writer",
+    "crates/writer-core",
+    "crates/writer-io",
+    "crates/writer-store",
+    "crates/writer-ui",
+    "xtask",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+
+[workspace.dependencies]
+gpui-kit = "=0.13.0"
+ropey = "1.6"
+unicode-segmentation = "1.12"
+rusqlite = { version = "0.32", features = ["bundled", "backup"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+sha2 = "0.10"
+thiserror = "2.0"
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+uuid = { version = "1.11", features = ["v4", "serde"] }
+tempfile = "3.14"
+
+writer-core = { path = "crates/writer-core" }
+writer-store = { path = "crates/writer-store" }
+writer-ui = { path = "crates/writer-ui" }

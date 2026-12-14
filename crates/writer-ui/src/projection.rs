@@ -1,0 +1,347 @@
+use std::ops::Range;
+use writer_core::{ByteOffset, InlineObject, ObjectId, SheetSnapshot};
+
+/// One visual paragraph projected from a `SheetSnapshot`.
+#[derive(Debug, Clone)]
+pub struct DisplayBlock {
+    /// Stable leaf key for `editor_host` (`Paragraph::with_leaf_key`).
+    pub leaf_key: u64,
+    /// Paragraph index (0-based).
+    pub block_index: usize,
+    /// Half-open source byte range of this paragraph (excluding trailing `\n`).
+    pub source_range: Range<usize>,
+    /// Visible UTF-8 string passed into `editor_host::Paragraph`.
+    pub display_text: String,
+    /// Segments mapping source bytes <-> display bytes inside this paragraph.
+    pub segments: Vec<ProjectedSegment>,
+}
+
+#[derive(Debug, Clone)]
+pub enum ProjectedSegment {
+    /// Ordinary text (1:1 byte correspondence). Literal U+FFFC lives here and is NEVER treated as an object.
+    Text {
+        source_range: Range<usize>,
+        display_range: Range<usize>,
+    },
+    /// Atomic inline object (e.g. `(fn)` -> `〔脚注〕`). Cursor cannot enter its interior.
+    Object {
+        object_id: ObjectId,
+        source_range: Range<usize>,
+        display_range: Range<usize>,
+    },
+    /// Temporary IME preedit composition overlay (exists only in display, not in `SheetSnapshot`).
+    Composition {
+        source_anchor: usize,
+        display_range: Range<usize>,
+    },
+}
+
+/// Optional active IME preedit composition rendered inline without mutating `SheetSnapshot`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreeditOverlay {
+    /// Source byte range that will be replaced when composition commits.
+    pub replace_source_range: Range<usize>,
+    /// Current preedit text (e.g. "nihao").
+    pub text: String,
+    /// UTF-16 selection range relative to `text`.
+    pub selected_utf16_in_preedit: Range<usize>,
+}
+
+/// Complete display projection of a `SheetSnapshot` (+ optional IME preedit).
+#[derive(Debug, Clone)]
+pub struct DocumentProjection {
+    pub blocks: Vec<DisplayBlock>,
+    /// Concatenated IME projection text (paragraphs joined by `\n`, objects as single U+FFFC, preedit inline).
+    pub ime_text: String,
+    /// Byte-to-source mapping for `ime_text` is derived via segments.
+    pub total_source_bytes: usize,
+}
+
+impl DocumentProjection {
+    pub fn build(snapshot: &SheetSnapshot, preedit: Option<&PreeditOverlay>) -> Self {
+        let source = snapshot.text_string();
+        let total_source_bytes = source.len();
+
+        // Split source into logical paragraphs separated by '\n'.
+        let mut para_ranges: Vec<Range<usize>> = Vec::new();
+        let mut start = 0usize;
+        for (idx, ch) in source.char_indices() {
+            if ch == '\n' {
+                para_ranges.push(start..idx);
+                start = idx + 1;
+            }
+        }
+        para_ranges.push(start..source.len());
+
+        let mut blocks = Vec::with_capacity(para_ranges.len());
+        let mut ime_text = String::with_capacity(source.len());
+
+        for (block_index, para_range) in para_ranges.iter().enumerate() {
+            let mut display_text = String::new();
+            let mut segments = Vec::new();
+
+            // Collect objects overlapping this paragraph.
+            let mut objs: Vec<&InlineObject> = snapshot
+                .objects
+                .iter()
+                .filter(|o| o.start.0 >= para_range.start && o.end.0 <= para_range.end)
+                .collect();
+            objs.sort_by_key(|o| o.start.0);
+
+            let mut cursor = para_range.start;
+
+            // Helper to emit plain text while splicing preedit if it falls inside `[from, to)`.
+            let emit_plain = |from: usize,
+                              to: usize,
+                              display_text: &mut String,
+                              ime_text: &mut String,
+                              segments: &mut Vec<ProjectedSegment>| {
+                if let Some(comp) = preedit {
+                    let cs = comp.replace_source_range.start;
+                    let ce = comp.replace_source_range.end;
+                    if cs >= from && cs <= to && ce <= para_range.end {
+                        if cs > from {
+                            let d_start = display_text.len();
+                            let slice = &source[from..cs];
+                            display_text.push_str(slice);
+                            ime_text.push_str(slice);
+                            segments.push(ProjectedSegment::Text {
+                                source_range: from..cs,
+                                display_range: d_start..display_text.len(),
+                            });
+                        }
+                        let d_start = display_text.len();
+                        display_text.push_str(&comp.text);
+                        ime_text.push_str(&comp.text);
+                        segments.push(ProjectedSegment::Composition {
+                            source_anchor: cs,
+                            display_range: d_start..display_text.len(),
+                        });
+                        if ce < to {
+                            let d_start2 = display_text.len();
+                            let slice = &source[ce..to];
+                            display_text.push_str(slice);
+                            ime_text.push_str(slice);
+                            segments.push(ProjectedSegment::Text {
+                                source_range: ce..to,
+                                display_range: d_start2..display_text.len(),
+                            });
+                        }
+                        return;
+                    }
+                }
+                if to > from {
+                    let d_start = display_text.len();
+                    let slice = &source[from..to];
+                    display_text.push_str(slice);
+                    ime_text.push_str(slice);
+                    segments.push(ProjectedSegment::Text {
+                        source_range: from..to,
+                        display_range: d_start..display_text.len(),
+                    });
+                }
+            };
+
+            for obj in objs {
+                if obj.start.0 > cursor {
+                    emit_plain(
+                        cursor,
+                        obj.start.0,
+                        &mut display_text,
+                        &mut ime_text,
+                        &mut segments,
+                    );
+                }
+                let d_start = display_text.len();
+                let badge = obj.display_badge();
+                display_text.push_str(badge);
+                // In IME projection, an inline object occupies a single UTF-16 unit (U+FFFC).
+                ime_text.push('\u{FFFC}');
+                segments.push(ProjectedSegment::Object {
+                    object_id: obj.id.clone(),
+                    source_range: obj.start.0..obj.end.0,
+                    display_range: d_start..display_text.len(),
+                });
+                cursor = obj.end.0;
+            }
+
+            if cursor <= para_range.end {
+                emit_plain(
+                    cursor,
+                    para_range.end,
+                    &mut display_text,
+                    &mut ime_text,
+                    &mut segments,
+                );
+            }
+
+            if block_index + 1 < para_ranges.len() {
+                ime_text.push('\n');
+            }
+
+            blocks.push(DisplayBlock {
+                leaf_key: 1000 + block_index as u64,
+                block_index,
+                source_range: para_range.clone(),
+                display_text,
+                segments,
+            });
+        }
+
+        Self {
+            blocks,
+            ime_text,
+            total_source_bytes,
+        }
+    }
+
+    /// Map a source byte offset to `(block_index, display_byte_offset)`.
+    pub fn source_to_display(&self, source_offset: ByteOffset) -> (usize, usize) {
+        let pos = source_offset.0.min(self.total_source_bytes);
+        for block in &self.blocks {
+            if pos >= block.source_range.start && pos <= block.source_range.end {
+                for seg in &block.segments {
+                    match seg {
+                        ProjectedSegment::Text {
+                            source_range,
+                            display_range,
+                        } => {
+                            if pos >= source_range.start && pos <= source_range.end {
+                                return (
+                                    block.block_index,
+                                    display_range.start + (pos - source_range.start),
+                                );
+                            }
+                        }
+                        ProjectedSegment::Object {
+                            source_range,
+                            display_range,
+                            ..
+                        } => {
+                            if pos <= source_range.start {
+                                return (block.block_index, display_range.start);
+                            }
+                            if pos < source_range.end {
+                                return (block.block_index, display_range.start);
+                            }
+                            if pos == source_range.end {
+                                return (block.block_index, display_range.end);
+                            }
+                        }
+                        ProjectedSegment::Composition {
+                            source_anchor,
+                            display_range,
+                        } => {
+                            if pos == *source_anchor {
+                                return (block.block_index, display_range.end);
+                            }
+                        }
+                    }
+                }
+                return (block.block_index, block.display_text.len());
+            }
+        }
+        let last = self.blocks.len().saturating_sub(1);
+        (last, self.blocks[last].display_text.len())
+    }
+
+    /// Map a `(block_index, display_byte_offset)` back to a source `ByteOffset`.
+    /// Clicking the left half of an object snaps to `source_range.start`; right half snaps to `source_range.end`.
+    pub fn display_to_source(&self, block_index: usize, display_byte: usize) -> ByteOffset {
+        let Some(block) = self.blocks.get(block_index) else {
+            return ByteOffset(self.total_source_bytes);
+        };
+        let clamped = display_byte.min(block.display_text.len());
+        for seg in &block.segments {
+            match seg {
+                ProjectedSegment::Text {
+                    source_range,
+                    display_range,
+                } => {
+                    if clamped >= display_range.start && clamped <= display_range.end {
+                        return ByteOffset(source_range.start + (clamped - display_range.start));
+                    }
+                }
+                ProjectedSegment::Object {
+                    source_range,
+                    display_range,
+                    ..
+                } => {
+                    if clamped >= display_range.start && clamped <= display_range.end {
+                        let mid =
+                            display_range.start + (display_range.end - display_range.start) / 2;
+                        return if clamped <= mid {
+                            ByteOffset(source_range.start)
+                        } else {
+                            ByteOffset(source_range.end)
+                        };
+                    }
+                }
+                ProjectedSegment::Composition {
+                    source_anchor,
+                    display_range,
+                } => {
+                    if clamped >= display_range.start && clamped <= display_range.end {
+                        return ByteOffset(*source_anchor);
+                    }
+                }
+            }
+        }
+        ByteOffset(block.source_range.end)
+    }
+
+    /// Check whether `(block_index, display_byte)` hits inside an inline object badge.
+    pub fn object_at_display(&self, block_index: usize, display_byte: usize) -> Option<ObjectId> {
+        let block = self.blocks.get(block_index)?;
+        for seg in &block.segments {
+            if let ProjectedSegment::Object {
+                object_id,
+                display_range,
+                ..
+            } = seg
+                && display_byte >= display_range.start
+                && display_byte < display_range.end
+            {
+                return Some(object_id.clone());
+            }
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use writer_core::{GroupId, InlineObject, ObjectKind, SheetId, SubDocument};
+
+    #[test]
+    fn footnote_projection_and_literal_fffc_distinction() {
+        let mut snap = SheetSnapshot::new(
+            SheetId("s1".into()),
+            GroupId("g1".into()),
+            "雨(fn)停\n前\u{FFFC}后",
+        );
+        snap.objects.push(InlineObject {
+            id: ObjectId("f1".into()),
+            start: ByteOffset(3),
+            end: ByteOffset(7),
+            kind: ObjectKind::Footnote {
+                body: SubDocument::new("清晨"),
+            },
+        });
+
+        let proj = DocumentProjection::build(&snap, None);
+        assert_eq!(proj.blocks.len(), 2);
+        assert_eq!(proj.blocks[0].display_text, "雨〔脚注〕停");
+        // Left half of 〔脚注〕 snaps to source byte 3, right half to 7
+        assert_eq!(proj.display_to_source(0, 4), ByteOffset(3));
+        assert_eq!(proj.display_to_source(0, 14), ByteOffset(7));
+        assert_eq!(proj.object_at_display(0, 5), Some(ObjectId("f1".into())));
+
+        // Paragraph 1 has literal U+FFFC, NOT an object
+        assert_eq!(proj.blocks[1].display_text, "前\u{FFFC}后");
+        assert_eq!(proj.object_at_display(1, 3), None);
+        assert_eq!(proj.display_to_source(1, 3), ByteOffset(14));
+        assert_eq!(proj.display_to_source(1, 6), ByteOffset(17));
+    }
+}

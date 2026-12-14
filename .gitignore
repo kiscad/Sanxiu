@@ -1,0 +1,7 @@
+/target
+/artifacts
+/tests/fixtures/generated
+**/*.sqlite
+**/*.sqlite-wal
+**/*.sqlite-shm
+.DS_Store

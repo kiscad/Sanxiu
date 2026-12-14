@@ -1,0 +1,274 @@
+use tempfile::TempDir;
+use writer_core::{
+    ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
+    SheetId, SheetSnapshot, SubDocument, TextEdit,
+};
+use writer_store::{
+    assets::AssetStore,
+    backup::BackupManager,
+    schema::StoreError,
+    writer_queue::{FaultInjector, WriterStore},
+};
+
+/// T05: Transaction durability, fault injection before/after commit, idempotent tx replay,
+/// read-only & simulated disk-full protection, and restart recovery.
+#[test]
+fn t05_durability_fault_injection_and_idempotent_replay() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+
+    let sheet_id = SheetId("sheet-t05".into());
+    let snap0 = SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "雨中写信");
+    let r0 = store.create_sheet(snap0, 1_700_000_000).unwrap();
+    assert_eq!(r0.rev, Revision(0));
+
+    // 1. Fault BEFORE commit -> rolled back cleanly, head_rev stays 0
+    store.set_faults(FaultInjector {
+        fail_before_commit: true,
+        ..Default::default()
+    });
+    let tx1 = EditTransaction::simple_text(
+        Revision(0),
+        TextEdit::insert(ByteOffset(0), "大"),
+        Selection::caret(ByteOffset(0)),
+        Selection::caret(ByteOffset(3)),
+        false,
+        "insert before commit fault",
+    );
+    assert!(matches!(
+        store.commit_transaction(sheet_id.clone(), tx1.clone(), 1_700_000_010),
+        Err(StoreError::InjectedFault(_))
+    ));
+    assert_eq!(store.load_sheet(&sheet_id).unwrap().rev, Revision(0));
+    assert_eq!(
+        store.load_sheet(&sheet_id).unwrap().text_string(),
+        "雨中写信"
+    );
+
+    // 2. Fault AFTER commit BEFORE ack -> committed on disk; replaying same tx_id is idempotent
+    store.set_faults(FaultInjector {
+        fail_after_commit_before_ack: true,
+        ..Default::default()
+    });
+    assert!(matches!(
+        store.commit_transaction(sheet_id.clone(), tx1.clone(), 1_700_000_020),
+        Err(StoreError::InjectedFault(_))
+    ));
+    store.set_faults(FaultInjector::default());
+
+    let replay_receipt = store
+        .commit_transaction(sheet_id.clone(), tx1, 1_700_000_030)
+        .unwrap();
+    assert_eq!(replay_receipt.rev, Revision(1));
+    assert_eq!(
+        store.load_sheet(&sheet_id).unwrap().text_string(),
+        "大雨中写信"
+    );
+
+    // 3. Simulated disk full & read-only must reject writes without corrupting committed state
+    store.set_faults(FaultInjector {
+        simulate_disk_full: true,
+        ..Default::default()
+    });
+    let tx2 = EditTransaction::simple_text(
+        Revision(1),
+        TextEdit::insert(ByteOffset(0), "X"),
+        Selection::caret(ByteOffset(0)),
+        Selection::caret(ByteOffset(1)),
+        false,
+        "disk full",
+    );
+    assert!(matches!(
+        store.commit_transaction(sheet_id.clone(), tx2.clone(), 1_700_000_040),
+        Err(StoreError::InjectedFault(_))
+    ));
+
+    store.set_faults(FaultInjector {
+        force_read_only: true,
+        ..Default::default()
+    });
+    assert!(matches!(
+        store.commit_transaction(sheet_id.clone(), tx2, 1_700_000_050),
+        Err(StoreError::ReadOnly)
+    ));
+    drop(store);
+
+    // 4. Reopen from disk: confirmed revision 1 survives restart intact
+    let reopened = WriterStore::open(dir.path()).unwrap();
+    let loaded = reopened.load_sheet(&sheet_id).unwrap();
+    assert_eq!(loaded.rev, Revision(1));
+    assert_eq!(loaded.text_string(), "大雨中写信");
+}
+
+/// T06: Split before footnote -> auto-glued chain -> unglue -> merge -> restore/restart consistency.
+#[test]
+fn t06_split_glue_unglue_merge_and_persistence() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+
+    let sheet_a_id = SheetId("A".into());
+    let mut snap_a = SheetSnapshot::new(sheet_a_id.clone(), GroupId("G".into()), "潮起(fn)潮落");
+    let fn_id = ObjectId("fn-a".into());
+    snap_a.objects.push(InlineObject {
+        id: fn_id.clone(),
+        start: ByteOffset(6),
+        end: ByteOffset(10),
+        kind: ObjectKind::Footnote {
+            body: SubDocument::new("海图"),
+        },
+    });
+    let original_backup = snap_a.clone();
+    store.create_sheet(snap_a, 1_700_000_100).unwrap();
+
+    // Split right before (fn) at byte 6 in manual order group -> auto-glued
+    let (left, right, chain_id) = store
+        .split_sheet(&sheet_a_id, 6, true, 1_700_000_110)
+        .unwrap();
+    let cid = chain_id.expect("manual order split must auto-glue");
+    assert_eq!(left.id, sheet_a_id);
+    assert_eq!(left.text_string(), "潮起");
+    assert_eq!(right.text_string(), "(fn)潮落");
+    assert_eq!(right.objects.len(), 1);
+    assert_eq!(right.objects[0].id, fn_id);
+    assert_eq!(
+        store.list_glued_sheets(&cid).unwrap(),
+        vec![left.id.clone(), right.id.clone()]
+    );
+
+    // Unglue chain
+    store.unglue_chain(&cid).unwrap();
+    assert!(store.list_glued_sheets(&cid).unwrap().is_empty());
+
+    // Merge back into left
+    let merged = store
+        .merge_sheets(&left.id, &right.id, "", 1_700_000_120)
+        .unwrap();
+    assert_eq!(merged.id, sheet_a_id);
+    assert_eq!(merged.text_string(), "潮起(fn)潮落");
+    assert_eq!(merged.objects[0].id, fn_id);
+    assert_eq!(merged.objects[0].start, ByteOffset(6));
+    assert_eq!(merged.objects[0].end, ByteOffset(10));
+
+    // Restore original snapshot revision + verify across restart
+    let mut restored_target = original_backup;
+    restored_target.rev = merged.rev.next();
+    store
+        .restore_snapshot(restored_target, 1_700_000_130)
+        .unwrap();
+    drop(store);
+
+    let reopened = WriterStore::open(dir.path()).unwrap();
+    let final_a = reopened.load_sheet(&sheet_a_id).unwrap();
+    assert_eq!(final_a.text_string(), "潮起(fn)潮落");
+    assert_eq!(final_a.objects[0].id, fn_id);
+}
+
+/// T16: B01 explicit versions, B02 online backup + 30-week bucket rotation + manual lock,
+/// B03 corruption detection + single-sheet copy restore + isolated full-library restore.
+#[test]
+fn t16_versions_online_backup_rotation_and_isolated_restore() {
+    let lib_dir = TempDir::new().unwrap();
+    let backup_dir = TempDir::new().unwrap();
+    let restore_dir = TempDir::new().unwrap();
+
+    let store = WriterStore::open(lib_dir.path()).unwrap();
+    let sheet_id = SheetId("sheet-b01".into());
+    let snap = SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "第一版正文");
+    store.create_sheet(snap, 1_700_000_000).unwrap();
+
+    // Write content-addressed asset & register reference
+    let img_bytes = b"fake-png-payload-for-t16";
+    let asset_hash = store.assets().write_blob(img_bytes).unwrap();
+    {
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        AssetStore::register_asset_ref(
+            &conn,
+            &asset_hash,
+            "image/png",
+            img_bytes.len(),
+            "cover.png",
+            "sheet",
+            &sheet_id.0,
+            "inline",
+            1_700_000_000,
+        )
+        .unwrap();
+    }
+
+    // B01: Create explicit version, edit sheet, restore version -> monotonic revision increases
+    let ver1 = store
+        .create_version(&sheet_id, "v1", 1_700_000_010)
+        .unwrap();
+    let tx = EditTransaction::simple_text(
+        Revision(0),
+        TextEdit::replace(ByteOffset(0), ByteOffset("第一版正文".len()), "第二版正文"),
+        Selection::caret(ByteOffset(0)),
+        Selection::caret(ByteOffset("第二版正文".len())),
+        false,
+        "edit to v2",
+    );
+    store
+        .commit_transaction(sheet_id.clone(), tx, 1_700_000_020)
+        .unwrap();
+    assert_eq!(
+        store.load_sheet(&sheet_id).unwrap().text_string(),
+        "第二版正文"
+    );
+
+    let restored_v1 = store
+        .restore_version(&sheet_id, &ver1, 1_700_000_030)
+        .unwrap();
+    assert_eq!(restored_v1.text_string(), "第一版正文");
+    assert_eq!(restored_v1.rev, Revision(2)); // strictly monotonic
+
+    // B02: Advance synthetic clock across 30 weeks + 1 manually locked backup
+    let backups = BackupManager::new(backup_dir.path()).unwrap();
+    let base_ts = 1_700_000_000i64;
+    let locked = backups.create_backup(&store, base_ts, true).unwrap();
+
+    // Create 35 weekly-spaced automatic backups (spanning > 30 weeks)
+    for w in 1..=35 {
+        let ts = base_ts + w * 7 * 86_400;
+        backups.create_backup(&store, ts, false).unwrap();
+    }
+    let remaining = backups.list_backups().unwrap();
+    assert!(
+        remaining.iter().any(|m| m.id == locked.id),
+        "manually locked backup must never be rotated out"
+    );
+    // Rotation retains <= 26 weekly + monthly + locked, strictly fewer than all 36 created
+    assert!(remaining.len() < 36);
+
+    // B03: Single-sheet read-only restore as copy into inbox
+    let latest_id = remaining.last().unwrap().id.clone();
+    let copied = backups
+        .restore_sheet_as_copy(&latest_id, &sheet_id, GroupId("inbox".into()))
+        .unwrap();
+    assert_ne!(copied.id, sheet_id);
+    assert_eq!(copied.text_string(), "第一版正文");
+
+    // B03: Isolated full-library restore into a clean directory, including assets
+    let restored_store = backups
+        .restore_full_library(&latest_id, restore_dir.path())
+        .unwrap();
+    assert_eq!(
+        restored_store.load_sheet(&sheet_id).unwrap().text_string(),
+        "第一版正文"
+    );
+    assert!(restored_store.assets().verify_blob(&asset_hash.0).unwrap());
+
+    // Tamper with a backup asset -> verification MUST fail and refuse restore
+    let prefix = &asset_hash.0[..2];
+    let tampered_blob = backup_dir
+        .path()
+        .join(&locked.id)
+        .join("assets")
+        .join(prefix)
+        .join(&asset_hash.0);
+    std::fs::write(&tampered_blob, b"corrupted").unwrap();
+    let bad_target = TempDir::new().unwrap();
+    assert!(matches!(
+        backups.restore_full_library(&locked.id, bad_target.path()),
+        Err(StoreError::IntegrityFailed(_))
+    ));
+}
