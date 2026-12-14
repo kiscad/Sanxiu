@@ -68,6 +68,10 @@ impl LibraryRepository {
         }
     }
 
+    pub fn db_path(&self) -> &Path {
+        &self.db_path
+    }
+
     fn open_conn(&self) -> Result<Connection, StoreError> {
         let conn = Connection::open(&self.db_path)?;
         crate::schema::configure_connection(&conn)?;
@@ -130,7 +134,10 @@ impl LibraryRepository {
     }
 
     /// List sheet summaries inside a specific group, ordered by `manual_order`.
-    pub fn list_sheets_in_group(&self, group_id: &GroupId) -> Result<Vec<SheetSummary>, StoreError> {
+    pub fn list_sheets_in_group(
+        &self,
+        group_id: &GroupId,
+    ) -> Result<Vec<SheetSummary>, StoreError> {
         let conn = self.open_conn()?;
         let mut stmt = conn.prepare(
             "SELECT s.id, s.group_id, s.manual_order, s.material, s.favorite, s.head_rev,
@@ -157,8 +164,17 @@ impl LibraryRepository {
             .collect::<Result<Vec<_>, _>>()?;
 
         let mut summaries = Vec::with_capacity(rows.len());
-        for (id, gid, order, material, favorite, head_rev, created_at, updated_at, glued_chain_id) in
-            rows
+        for (
+            id,
+            gid,
+            order,
+            material,
+            favorite,
+            head_rev,
+            created_at,
+            updated_at,
+            glued_chain_id,
+        ) in rows
         {
             let snap = load_sheet_from_conn(&conn, &id)?;
             let src = snap.text_string();
@@ -215,9 +231,7 @@ impl LibraryRepository {
         let mut stmt =
             conn.prepare("SELECT chain_id, sheet_id FROM glue_members ORDER BY chain_id, seq ASC")?;
         let mut map: HashMap<String, Vec<SheetId>> = HashMap::new();
-        let rows = stmt.query_map([], |r| {
-            Ok((r.get::<_, String>(0)?, SheetId(r.get(1)?)))
-        })?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, SheetId(r.get(1)?))))?;
         for row in rows {
             let (cid, sid) = row?;
             map.entry(cid).or_default().push(sid);
@@ -241,8 +255,14 @@ impl LibraryRepository {
         let batch_id = uuid::Uuid::new_v4().to_string();
         conn.execute_batch("BEGIN IMMEDIATE")?;
         let res = (|| {
-            conn.execute("UPDATE sheets SET deleted = 1, updated_at = ?1 WHERE id = ?2", params![now_secs, sheet_id.0])?;
-            conn.execute("DELETE FROM glue_members WHERE sheet_id = ?1", [&sheet_id.0])?;
+            conn.execute(
+                "UPDATE sheets SET deleted = 1, updated_at = ?1 WHERE id = ?2",
+                params![now_secs, sheet_id.0],
+            )?;
+            conn.execute(
+                "DELETE FROM glue_members WHERE sheet_id = ?1",
+                [&sheet_id.0],
+            )?;
             conn.execute(
                 "INSERT OR REPLACE INTO trash (entity_id, entity_kind, original_parent_id, original_order, batch_id, deleted_at)
                  VALUES (?1, 'sheet', ?2, ?3, ?4, ?5)",
@@ -263,7 +283,11 @@ impl LibraryRepository {
     }
 
     /// Restore a trashed sheet to its original group (or `inbox` if original group was deleted).
-    pub fn restore_trashed_sheet(&self, sheet_id: &SheetId, now_secs: i64) -> Result<GroupId, StoreError> {
+    pub fn restore_trashed_sheet(
+        &self,
+        sheet_id: &SheetId,
+        now_secs: i64,
+    ) -> Result<GroupId, StoreError> {
         let conn = self.open_conn()?;
         let orig_group: Option<String> = conn
             .query_row(

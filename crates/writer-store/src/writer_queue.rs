@@ -562,6 +562,31 @@ fn handle_create_sheet(
     }
 }
 
+fn is_sheet_in_archived_node(conn: &Connection, sheet_id: &SheetId) -> Result<bool, StoreError> {
+    let mut cur: Option<String> = conn
+        .query_row(
+            "SELECT group_id FROM sheets WHERE id = ?1",
+            [&sheet_id.0],
+            |r| r.get(0),
+        )
+        .optional()?;
+    while let Some(nid) = cur {
+        let row: Option<(i64, Option<String>)> = conn
+            .query_row(
+                "SELECT archived, parent_id FROM nodes WHERE id = ?1",
+                [&nid],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?;
+        match row {
+            Some((1, _)) => return Ok(true),
+            Some((_, parent)) => cur = parent,
+            None => break,
+        }
+    }
+    Ok(false)
+}
+
 fn handle_commit_tx(
     conn: &Connection,
     faults: &Arc<Mutex<FaultInjector>>,
@@ -570,6 +595,9 @@ fn handle_commit_tx(
     now_secs: i64,
 ) -> Result<DurableReceipt, StoreError> {
     check_write_faults(faults)?;
+    if is_sheet_in_archived_node(conn, sheet_id)? {
+        return Err(StoreError::ReadOnly);
+    }
 
     // Idempotent deduplication by tx_id (T05 replay requirement).
     let existing_rev: Option<i64> = conn
@@ -710,6 +738,9 @@ fn handle_split_sheet(
     now_secs: i64,
 ) -> Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError> {
     check_write_faults(faults)?;
+    if is_sheet_in_archived_node(conn, sheet_id)? {
+        return Err(StoreError::ReadOnly);
+    }
     let current = load_sheet_from_conn(conn, sheet_id)?;
     let split = split_sheet(
         &current,

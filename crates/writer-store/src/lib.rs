@@ -4,5 +4,6 @@
 pub mod assets;
 pub mod backup;
 pub mod library;
+pub mod m04_ops;
 pub mod schema;
 pub mod writer_queue;

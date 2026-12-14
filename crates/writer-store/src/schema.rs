@@ -175,6 +175,29 @@ pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
             scope TEXT PRIMARY KEY,
             payload_json TEXT NOT NULL
         );
+
+        CREATE TABLE IF NOT EXISTS keywords (
+            id TEXT PRIMARY KEY,
+            scope_id TEXT NOT NULL,
+            name TEXT NOT NULL,
+            match_key TEXT NOT NULL,
+            color TEXT NOT NULL DEFAULT '#3b82f6',
+            favorite INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(scope_id, match_key)
+        );
+
+        CREATE TABLE IF NOT EXISTS sheet_keywords (
+            sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+            keyword_id TEXT NOT NULL REFERENCES keywords(id) ON DELETE CASCADE,
+            PRIMARY KEY (sheet_id, keyword_id)
+        );
+
+        CREATE TABLE IF NOT EXISTS filters (
+            id TEXT PRIMARY KEY,
+            parent_group_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
+            name TEXT NOT NULL,
+            definition_json TEXT NOT NULL
+        );
         ",
     )?;
 
@@ -183,9 +206,13 @@ pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
         [CURRENT_SCHEMA_VERSION.to_string()],
     )?;
 
-    // Seed default local space + Inbox group if empty.
+    // Seed default local spaces (Notes + Projects) + Inbox group if empty.
     conn.execute(
         "INSERT OR IGNORE INTO spaces (id, kind, name, sort_order) VALUES ('notes', 'local', 'Notes', 0)",
+        [],
+    )?;
+    conn.execute(
+        "INSERT OR IGNORE INTO spaces (id, kind, name, sort_order) VALUES ('projects', 'project_root', 'Projects', 1)",
         [],
     )?;
     conn.execute(
