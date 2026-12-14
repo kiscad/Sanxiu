@@ -288,6 +288,14 @@ impl LibraryRepository {
         }
     }
 
+    /// Return the total number of sheets in the library (including trashed ones)
+    /// so startup can distinguish a brand-new empty library from one whose sheets were trashed (B01).
+    pub fn total_sheet_count_including_trash(&self) -> Result<usize, StoreError> {
+        let conn = self.open_conn()?;
+        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sheets", [], |r| r.get(0))?;
+        Ok(count.max(0) as usize)
+    }
+
     /// List sheet summaries inside a specific group, ordered by `manual_order`.
     pub fn list_sheets_in_group(
         &self,

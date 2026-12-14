@@ -1243,6 +1243,44 @@ impl EditorSession {
         None
     }
 
+    /// Sync a peer session's transaction + snapshot + shared undo/redo history into this session
+    /// when both panes view the same sheet (B05). Relocates this pane's independent selection
+    /// through the peer's edits so Undo/Redo always operates on the unified document history
+    /// without ever corrupting text at stale byte coordinates.
+    pub fn apply_peer_sync(
+        &mut self,
+        next_snapshot: SheetSnapshot,
+        peer_history: HistoryStack,
+        peer_tx: &EditTransaction,
+    ) {
+        if self.snapshot.id != next_snapshot.id || self.snapshot.rev >= next_snapshot.rev {
+            return;
+        }
+        self.cancel_ime_composition();
+        // Relocate our independent selection through the peer's text edits
+        let mut anchor = self.selection.anchor.0;
+        let mut head = self.selection.head.0;
+        for edit in &peer_tx.edits {
+            let s = edit.start.0;
+            let e = edit.end.0;
+            let rep_len = edit.replacement.len();
+            let relocate = |pos: usize| -> usize {
+                if pos < s {
+                    pos
+                } else if pos >= e {
+                    s + rep_len + (pos - e)
+                } else {
+                    s + rep_len
+                }
+            };
+            anchor = relocate(anchor);
+            head = relocate(head);
+        }
+        self.snapshot = next_snapshot;
+        self.history = peer_history;
+        self.set_selection(Selection::range(ByteOffset(anchor), ByteOffset(head)));
+    }
+
     pub fn undo(&mut self) -> bool {
         self.cancel_ime_composition();
         match self.history.undo(&self.snapshot) {

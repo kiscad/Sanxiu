@@ -23,8 +23,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use writer_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, KeybindingRegistry, MatchField, ObjectId,
-    ObjectKind, SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument,
+    ByteOffset, EditTransaction, GroupId, InlineObject, MatchField, ObjectId, ObjectKind,
+    SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument,
     build_replace_all_edits, find_in_sheet, project_multi_selection, rank_quick_open,
 };
 use writer_io::{
@@ -63,11 +63,17 @@ enum LibraryFilterView {
     Group(GroupId),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorPaneSide {
+    Primary,
+    Secondary,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ContextMenuTarget {
     Group(GroupId),
     Sheet { id: SheetId, trashed: bool },
-    Editor,
+    Editor(EditorPaneSide),
 }
 
 #[derive(Debug, Clone)]
@@ -123,7 +129,8 @@ struct WriterWorkspace {
     sheets: Vec<SheetSummary>,
     library_view: LibraryFilterView,
     active_group_id: GroupId,
-    active_sheet_id: SheetId,
+    active_sheet_id: Option<SheetId>,
+    active_editor_pane: EditorPaneSide,
     sort_mode: SortMode,
     editor_session: Entity<EditorSession>,
     editor_view: Entity<EditorView>,
@@ -144,7 +151,6 @@ struct WriterWorkspace {
     show_toolbar: bool,
     hidden_restore_stack: Option<InterfaceVisibility>,
     dark_theme: bool,
-    keybindings: KeybindingRegistry,
     overlay: OverlayMode,
     // Real interactive GPUI Kit InputState controls
     quick_open_input: Entity<InputState>,
@@ -187,21 +193,30 @@ impl WriterWorkspace {
         let mut sheets = repo
             .list_sheets_in_group(&active_group_id)
             .unwrap_or_default();
-        if sheets.is_empty() {
+        // B01: Only seed demo sheet on a brand-new empty library (total sheets including trash == 0).
+        // If the user deleted/trashed the last sheet, NEVER re-seed or panic on restart.
+        if sheets.is_empty() && repo.total_sheet_count_including_trash().unwrap_or(0) == 0 {
             let _ = seed_initial_sheet(&store, &active_group_id);
             sheets = repo
                 .list_sheets_in_group(&active_group_id)
                 .unwrap_or_default();
         }
 
-        let active_sheet_id = saved
+        let active_sheet_id: Option<SheetId> = saved
             .active_sheet_id
             .filter(|id| sheets.iter().any(|s| &s.id == id))
-            .unwrap_or_else(|| sheets[0].id.clone());
+            .or_else(|| sheets.first().map(|s| s.id.clone()));
 
-        let initial_snap = store.load_sheet(&active_sheet_id).unwrap_or_else(|_| {
-            SheetSnapshot::new(active_sheet_id.clone(), active_group_id.clone(), "")
-        });
+        let initial_snap = active_sheet_id
+            .as_ref()
+            .and_then(|sid| store.load_sheet(sid).ok())
+            .unwrap_or_else(|| {
+                SheetSnapshot::new(
+                    SheetId("empty-placeholder".into()),
+                    active_group_id.clone(),
+                    "",
+                )
+            });
 
         let editor_session = cx.new(|cx| {
             let mut s = EditorSession::new(initial_snap, cx);
@@ -219,19 +234,22 @@ impl WriterWorkspace {
         let rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Enter new group name..."));
 
-        // Observe primary editor transactions -> non-blocking SQLite WAL queue + secondary split sync
+        // Observe primary editor transactions -> non-blocking SQLite WAL queue + B05 shared-history split sync
         let store_obs = store.clone();
         cx.observe(&editor_session, move |this: &mut Self, sess, cx| {
-            let (pending_tx, snap_copy, caret) = sess.update(cx, |s, _| {
-                (s.last_tx.take(), s.snapshot.clone(), s.selection.head.0)
+            let (pending_tx, snap_copy, hist_copy, caret) = sess.update(cx, |s, _| {
+                (
+                    s.last_tx.take(),
+                    s.snapshot.clone(),
+                    s.history.clone(),
+                    s.selection.head.0,
+                )
             });
             if let Some(tx) = pending_tx {
                 if let Some(sec) = &this.secondary_session {
                     sec.update(cx, |s, cx| {
                         if s.snapshot.id == snap_copy.id && s.snapshot.rev < snap_copy.rev {
-                            let prev_sel = s.selection;
-                            s.snapshot = snap_copy.clone();
-                            s.set_selection(prev_sel);
+                            s.apply_peer_sync(snap_copy.clone(), hist_copy.clone(), &tx);
                             cx.notify();
                         }
                     });
@@ -260,12 +278,13 @@ impl WriterWorkspace {
             library_view: LibraryFilterView::Group(active_group_id.clone()),
             active_group_id,
             active_sheet_id: active_sheet_id.clone(),
+            active_editor_pane: EditorPaneSide::Primary,
             sort_mode: SortMode::Manual,
             editor_session,
             editor_view,
             secondary_session: None,
             secondary_view: None,
-            selected_sheets: vec![active_sheet_id],
+            selected_sheets: active_sheet_id.into_iter().collect(),
             shell_focus: cx.focus_handle(),
             show_library: saved.show_library,
             show_sheet_list: saved.show_sheet_list,
@@ -280,7 +299,6 @@ impl WriterWorkspace {
             show_toolbar: true,
             hidden_restore_stack: None,
             dark_theme: false,
-            keybindings: KeybindingRegistry::default(),
             overlay: OverlayMode::None,
             quick_open_input,
             find_input,
@@ -367,12 +385,28 @@ impl WriterWorkspace {
     fn save_state(&self, caret_byte: usize) {
         let state = WorkspaceState {
             active_group_id: self.active_group_id.clone(),
-            active_sheet_id: Some(self.active_sheet_id.clone()),
+            active_sheet_id: self.active_sheet_id.clone(),
             caret_byte,
             show_library: self.show_library,
             show_sheet_list: self.show_sheet_list,
         };
         let _ = self.repo.save_workspace_state(&state);
+    }
+
+    fn clear_active_sheet(&mut self, cx: &mut Context<Self>) {
+        self.active_sheet_id = None;
+        self.selected_sheets.clear();
+        let placeholder = SheetSnapshot::new(
+            SheetId("empty-placeholder".into()),
+            self.active_group_id.clone(),
+            "",
+        );
+        self.editor_session.update(cx, |sess, cx| {
+            sess.switch_sheet(placeholder);
+            cx.notify();
+        });
+        self.save_state(0);
+        cx.notify();
     }
 
     fn select_library_view(&mut self, view: LibraryFilterView, cx: &mut Context<Self>) {
@@ -381,19 +415,23 @@ impl WriterWorkspace {
         }
         self.library_view = view;
         self.refresh_lists();
-        if self.library_view != LibraryFilterView::Trash
-            && let Some(first) = self.sheets.first()
-        {
-            let sid = first.id.clone();
-            self.open_sheet(sid, cx);
-            return;
+        if self.library_view != LibraryFilterView::Trash {
+            if let Some(first) = self.sheets.first() {
+                let sid = first.id.clone();
+                self.open_sheet(sid, cx);
+                return;
+            } else {
+                // B01: Empty group / empty favorites / new empty project must clear stale sheet
+                self.clear_active_sheet(cx);
+                return;
+            }
         }
         cx.notify();
     }
 
     fn open_sheet(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
         if let Ok(snap) = self.store.load_sheet(&sheet_id) {
-            self.active_sheet_id = sheet_id.clone();
+            self.active_sheet_id = Some(sheet_id.clone());
             self.selected_sheets = vec![sheet_id];
             self.editor_session.update(cx, |sess, cx| {
                 sess.switch_sheet(snap);
@@ -552,7 +590,9 @@ impl WriterWorkspace {
     }
 
     fn trash_active_sheet(&mut self, cx: &mut Context<Self>) {
-        let target = self.active_sheet_id.clone();
+        let Some(target) = self.active_sheet_id.clone() else {
+            return;
+        };
         if self.repo.trash_sheet(&target, now_secs()).is_ok() {
             self.status_banner = "Moved sheet to Trash".into();
             self.refresh_lists();
@@ -560,7 +600,8 @@ impl WriterWorkspace {
                 let sid = next.id.clone();
                 self.open_sheet(sid, cx);
             } else {
-                cx.notify();
+                // B01: Clear stale active sheet when last sheet in group is trashed
+                self.clear_active_sheet(cx);
             }
         }
     }
@@ -573,16 +614,33 @@ impl WriterWorkspace {
         }
     }
 
+    fn target_editor_session(&self, side: EditorPaneSide) -> Entity<EditorSession> {
+        match side {
+            EditorPaneSide::Secondary => self
+                .secondary_session
+                .clone()
+                .unwrap_or_else(|| self.editor_session.clone()),
+            EditorPaneSide::Primary => self.editor_session.clone(),
+        }
+    }
+
     fn split_active_sheet(&mut self, cx: &mut Context<Self>) {
-        let split_byte = self.editor_session.read(cx).selection.head.0;
+        let sess = self.target_editor_session(self.active_editor_pane);
+        let (target_sheet_id, split_byte) = {
+            let s = sess.read(cx);
+            (s.snapshot.id.clone(), s.selection.head.0)
+        };
+        if self.active_sheet_id.is_none() {
+            return;
+        }
         match self
             .store
-            .split_sheet(&self.active_sheet_id, split_byte, true, now_secs())
+            .split_sheet(&target_sheet_id, split_byte, true, now_secs())
         {
             Ok((left, right, _chain)) => {
                 self.refresh_lists();
-                self.editor_session.update(cx, |sess, cx| {
-                    sess.switch_sheet(left);
+                sess.update(cx, |s, cx| {
+                    s.switch_sheet(left);
                     cx.notify();
                 });
                 self.status_banner = format!(
@@ -598,35 +656,87 @@ impl WriterWorkspace {
         }
     }
 
+    /// Open a specific sheet in the secondary split pane WITHOUT overwriting the primary pane (B10).
+    fn open_sheet_in_secondary(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
+        let Ok(snap) = self.store.load_sheet(&sheet_id) else {
+            return;
+        };
+        // If primary is already editing the exact same sheet, share its in-memory snapshot & history
+        let (snap_to_open, shared_hist) = {
+            let p = self.editor_session.read(cx);
+            if p.snapshot.id == sheet_id {
+                (p.snapshot.clone(), Some(p.history.clone()))
+            } else {
+                (snap, None)
+            }
+        };
+        if let Some(sec) = &self.secondary_session {
+            sec.update(cx, |s, cx| {
+                s.switch_sheet(snap_to_open);
+                if let Some(h) = shared_hist {
+                    s.history = h;
+                }
+                cx.notify();
+            });
+            self.active_editor_pane = EditorPaneSide::Secondary;
+            self.status_banner = "Opened sheet in Secondary Editor".into();
+            cx.notify();
+            return;
+        }
+        self.spawn_secondary_pane(snap_to_open, shared_hist, cx);
+    }
+
     fn toggle_split_editor(&mut self, cx: &mut Context<Self>) {
         if self.secondary_session.is_some() {
             self.secondary_session = None;
             self.secondary_view = None;
+            self.active_editor_pane = EditorPaneSide::Primary;
             self.status_banner = "Closed Split View".into();
             cx.notify();
             return;
         }
-        let snap = self.editor_session.read(cx).snapshot.clone();
+        let (snap, hist) = {
+            let p = self.editor_session.read(cx);
+            (p.snapshot.clone(), p.history.clone())
+        };
+        self.spawn_secondary_pane(snap, Some(hist), cx);
+    }
+
+    fn spawn_secondary_pane(
+        &mut self,
+        snap: SheetSnapshot,
+        initial_history: Option<writer_core::HistoryStack>,
+        cx: &mut Context<Self>,
+    ) {
         let dark = self.dark_theme;
-        let sec_session = cx.new(|cx| EditorSession::new(snap, cx));
+        let sec_session = cx.new(|cx| {
+            let mut s = EditorSession::new(snap, cx);
+            if let Some(h) = initial_history {
+                s.history = h;
+            }
+            s
+        });
         let sec_view = cx.new(|cx| {
             let mut v = EditorView::new_observing(sec_session.clone(), 520.0, cx);
             v.dark_theme = dark;
             v
         });
 
-        // Bidirectional sync: observe secondary editor edits -> persist to SQLite + sync back to primary
+        // Bidirectional sync (B05): share snapshot + unified undo/redo history when both panes view the same sheet
         let store_sec = self.store.clone();
         cx.observe(&sec_session, move |this: &mut Self, sess, cx| {
-            let (pending_tx, snap_copy, caret) = sess.update(cx, |s, _| {
-                (s.last_tx.take(), s.snapshot.clone(), s.selection.head.0)
+            let (pending_tx, snap_copy, hist_copy, caret) = sess.update(cx, |s, _| {
+                (
+                    s.last_tx.take(),
+                    s.snapshot.clone(),
+                    s.history.clone(),
+                    s.selection.head.0,
+                )
             });
             if let Some(tx) = pending_tx {
                 this.editor_session.update(cx, |p, cx| {
                     if p.snapshot.id == snap_copy.id && p.snapshot.rev < snap_copy.rev {
-                        let prev_sel = p.selection;
-                        p.snapshot = snap_copy.clone();
-                        p.set_selection(prev_sel);
+                        p.apply_peer_sync(snap_copy.clone(), hist_copy.clone(), &tx);
                         cx.notify();
                     }
                 });
@@ -680,7 +790,7 @@ impl WriterWorkspace {
         let glued = self.repo.list_all_glued_chains().unwrap_or_default();
         let style = self.current_export_style();
         let targets = if self.selected_sheets.is_empty() {
-            vec![self.active_sheet_id.clone()]
+            self.active_sheet_id.clone().into_iter().collect()
         } else {
             self.selected_sheets.clone()
         };
@@ -754,8 +864,9 @@ impl WriterWorkspace {
 
     fn open_versions_backups(&mut self, cx: &mut Context<Self>) {
         self.cached_versions = self
-            .repo
-            .list_versions(&self.active_sheet_id)
+            .active_sheet_id
+            .as_ref()
+            .and_then(|sid| self.repo.list_versions(sid).ok())
             .unwrap_or_default();
         self.cached_backups = self.backups.list_backups().unwrap_or_default();
         self.overlay = OverlayMode::VersionsBackups;
@@ -837,32 +948,34 @@ impl WriterWorkspace {
                 self.dashboard_tab = tab;
             }
             DashboardAction::ToggleFavorite => {
-                let next = !self.editor_session.read(cx).snapshot.favorite;
-                let _ = self
-                    .repo
-                    .set_sheet_flags(&self.active_sheet_id, Some(next), None);
-                self.editor_session.update(cx, |s, cx| {
-                    s.snapshot.favorite = next;
-                    cx.notify();
-                });
-                self.refresh_lists();
+                if let Some(sid) = self.active_sheet_id.clone() {
+                    let next = !self.editor_session.read(cx).snapshot.favorite;
+                    let _ = self.repo.set_sheet_flags(&sid, Some(next), None);
+                    self.editor_session.update(cx, |s, cx| {
+                        s.snapshot.favorite = next;
+                        cx.notify();
+                    });
+                    self.refresh_lists();
+                }
             }
             DashboardAction::ToggleMaterial => {
-                let next = !self.editor_session.read(cx).snapshot.material;
-                let _ = self
-                    .repo
-                    .set_sheet_flags(&self.active_sheet_id, None, Some(next));
-                self.editor_session.update(cx, |s, cx| {
-                    s.snapshot.material = next;
-                    cx.notify();
-                });
-                self.refresh_lists();
+                if let Some(sid) = self.active_sheet_id.clone() {
+                    let next = !self.editor_session.read(cx).snapshot.material;
+                    let _ = self.repo.set_sheet_flags(&sid, None, Some(next));
+                    self.editor_session.update(cx, |s, cx| {
+                        s.snapshot.material = next;
+                        cx.notify();
+                    });
+                    self.refresh_lists();
+                }
             }
             DashboardAction::AddQuickKeyword(kw) => {
-                let _ =
-                    self.repo
-                        .add_keyword_to_sheet("notes", &self.active_sheet_id, &kw, "#3b82f6");
-                self.status_banner = format!("Added keyword '{kw}'");
+                if let Some(sid) = self.active_sheet_id.clone() {
+                    let _ = self
+                        .repo
+                        .add_keyword_to_sheet("notes", &sid, &kw, "#3b82f6");
+                    self.status_banner = format!("Added keyword '{kw}'");
+                }
             }
             DashboardAction::JumpToOffset(off) => {
                 self.editor_session.update(cx, |s, cx| {
@@ -913,15 +1026,33 @@ impl WriterWorkspace {
             return;
         }
 
-        if ctrl && alt && key == "3" {
+        // Exact modifier matching for all shell shortcuts (B12: Ctrl+Shift+1..6 checked BEFORE Ctrl+1..4)
+        if ctrl && shift && !alt {
+            let tab = match key {
+                "1" | "!" => Some(DashboardTab::Overview),
+                "2" | "@" => Some(DashboardTab::Progress),
+                "3" | "#" => Some(DashboardTab::Outline),
+                "4" | "$" => Some(DashboardTab::Attachments),
+                "5" | "%" => Some(DashboardTab::Annotations),
+                "6" | "^" => Some(DashboardTab::Suggestions),
+                _ => None,
+            };
+            if let Some(t) = tab {
+                self.show_dashboard = true;
+                self.dashboard_tab = t;
+                cx.notify();
+                return;
+            }
+        }
+        if ctrl && alt && !shift && key == "3" {
             self.toggle_split_editor(cx);
             return;
         }
-        if ctrl && key == "." {
+        if ctrl && !shift && !alt && key == "." {
             self.toggle_hide_interface(cx);
             return;
         }
-        if ctrl && alt && key == "l" {
+        if ctrl && alt && !shift && key == "l" {
             self.dark_theme = !self.dark_theme;
             let dark = self.dark_theme;
             self.editor_view.update(cx, |v, cx| {
@@ -934,63 +1065,46 @@ impl WriterWorkspace {
                     cx.notify();
                 });
             }
-            self.status_banner = format!(
-                "Theme: {} ({} shortcuts)",
-                if dark { "Dark" } else { "Light" },
-                self.keybindings.bindings.len()
-            );
+            self.status_banner = if dark {
+                "Switched to Dark theme".into()
+            } else {
+                "Switched to Light theme".into()
+            };
             cx.notify();
             return;
         }
-        if ctrl && key == "1" {
+        if ctrl && !shift && !alt && key == "1" {
             self.show_library = !self.show_library;
             self.save_state(self.editor_session.read(cx).selection.head.0);
             cx.notify();
             return;
         }
-        if ctrl && key == "2" {
+        if ctrl && !shift && !alt && key == "2" {
             self.show_sheet_list = !self.show_sheet_list;
             self.save_state(self.editor_session.read(cx).selection.head.0);
             cx.notify();
             return;
         }
-        if ctrl && key == "3" {
+        if ctrl && !shift && !alt && key == "3" {
             let focus = self.editor_session.read(cx).focus_handle.clone();
             window.focus(&focus, cx);
             cx.notify();
             return;
         }
-        if ctrl && key == "4" {
+        if ctrl && !shift && !alt && key == "4" {
             self.show_dashboard = !self.show_dashboard;
             cx.notify();
             return;
         }
-        if ctrl && shift {
-            let tab = match key {
-                "1" => Some(DashboardTab::Overview),
-                "2" => Some(DashboardTab::Progress),
-                "3" => Some(DashboardTab::Outline),
-                "4" => Some(DashboardTab::Attachments),
-                "5" => Some(DashboardTab::Annotations),
-                "6" => Some(DashboardTab::Suggestions),
-                _ => None,
-            };
-            if let Some(t) = tab {
-                self.show_dashboard = true;
-                self.dashboard_tab = t;
-                cx.notify();
-                return;
-            }
-        }
-        if ctrl && key == "n" && !shift {
+        if ctrl && !shift && !alt && key == "n" {
             self.create_new_sheet(cx);
             return;
         }
-        if ctrl && shift && key == "b" {
+        if ctrl && shift && !alt && key == "b" {
             self.split_active_sheet(cx);
             return;
         }
-        if ctrl && key == "o" {
+        if ctrl && !shift && !alt && key == "o" {
             if self.overlay == OverlayMode::QuickOpen {
                 self.overlay = OverlayMode::None;
             } else {
@@ -1001,18 +1115,18 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        if ctrl && (key == "f" || key == "h") {
+        if ctrl && !shift && !alt && (key == "f" || key == "h") {
             self.overlay = OverlayMode::FindReplace;
             let fh = self.find_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
             cx.notify();
             return;
         }
-        if ctrl && key == "g" {
+        if ctrl && !alt && key == "g" {
             self.jump_to_find_hit(if shift { -1 } else { 1 }, cx);
             return;
         }
-        if (ctrl && key == "6") || (ctrl && shift && key == "p") {
+        if (ctrl && !shift && !alt && key == "6") || (ctrl && shift && !alt && key == "p") {
             self.overlay = if self.overlay == OverlayMode::ExportDialog {
                 OverlayMode::None
             } else {
@@ -1021,18 +1135,16 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        if ctrl && shift && key == "v" {
-            self.open_versions_backups(cx);
-            return;
-        }
-        if ctrl
-            && key == "s"
-            && let Ok(ver) = self
-                .store
-                .create_version(&self.active_sheet_id, "manual", now_secs())
-        {
-            self.status_banner = format!("Saved version snapshot {}", &ver[..12.min(ver.len())]);
-            cx.notify();
+        if ctrl && !shift && !alt && key == "s" {
+            let target_sess = self.target_editor_session(self.active_editor_pane);
+            let sid = target_sess.read(cx).snapshot.id.clone();
+            if self.active_sheet_id.is_some()
+                && let Ok(ver) = self.store.create_version(&sid, "manual", now_secs())
+            {
+                self.status_banner =
+                    format!("Saved version snapshot {}", &ver[..12.min(ver.len())]);
+                cx.notify();
+            }
         }
     }
 
@@ -1093,7 +1205,7 @@ impl WriterWorkspace {
 }
 
 impl Render for WriterWorkspace {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = self.dark_theme;
         let bg_chrome = if dark { rgb(0x252a34) } else { rgb(0xf0efe9) };
         let bg_lib = if dark { rgb(0x20242c) } else { rgb(0xf4f3ee) };
@@ -1106,6 +1218,41 @@ impl Render for WriterWorkspace {
         let fg = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
 
         let active_sid = self.active_sheet_id.clone();
+
+        // B11: Responsive pane budget — derive effective pane visibility from actual viewport width
+        // so the editor NEVER collapses to 46px in narrow windows (e.g. 880x620) while preserving
+        // requested user layout when resized back wider.
+        let viewport_w = f32::from(window.viewport_size().width).max(320.0);
+        let is_split = self.secondary_view.is_some();
+        let min_editor_budget = if is_split { 720.0 } else { 480.0 };
+        let mut eff_dashboard = self.show_dashboard;
+        let mut eff_library = self.show_library;
+        let mut eff_sheet_list = self.show_sheet_list;
+
+        let used_width = |lib: bool, list: bool, dash: bool| -> f32 {
+            (if lib { self.library_width + 5.0 } else { 0.0 })
+                + (if list {
+                    self.sheet_list_width + 5.0
+                } else {
+                    0.0
+                })
+                + (if dash {
+                    self.dashboard_width + 5.0
+                } else {
+                    0.0
+                })
+        };
+        if viewport_w - used_width(eff_library, eff_sheet_list, eff_dashboard) < min_editor_budget {
+            eff_dashboard = false;
+        }
+        if viewport_w - used_width(eff_library, eff_sheet_list, eff_dashboard) < min_editor_budget {
+            eff_library = false;
+        }
+        if viewport_w - used_width(eff_library, eff_sheet_list, eff_dashboard) < min_editor_budget {
+            eff_sheet_list = false;
+        }
+        let stack_split_vertically = is_split
+            && (viewport_w - used_width(eff_library, eff_sheet_list, eff_dashboard)) < 680.0;
 
         // Top toolbar / Wayland CSD titlebar (draggable + min/max/close)
         let toolbar = div()
@@ -1350,7 +1497,7 @@ impl Render for WriterWorkspace {
         let mut panes = div().flex().flex_1().min_h_0().w_full();
 
         // 1. LIBRARY PANE (All, Last 7 Days, Favorites, Projects, Notes, Trash)
-        if self.show_library {
+        if eff_library {
             let mut lib_col = div()
                 .id("pane-library-scroll")
                 .w(px(self.library_width))
@@ -1613,7 +1760,7 @@ impl Render for WriterWorkspace {
         }
 
         // 2. SHEETS LIST PANE
-        if self.show_sheet_list {
+        if eff_sheet_list {
             let sort_label = match self.sort_mode {
                 SortMode::Manual => "Sort: Manual",
                 SortMode::Title { .. } => "Sort: Title",
@@ -1674,7 +1821,8 @@ impl Render for WriterWorkspace {
                 let sid = s.id.clone();
                 let click_sid = sid.clone();
                 let ctx_sid = sid.clone();
-                let is_selected = self.selected_sheets.contains(&sid) || sid == active_sid;
+                let is_selected =
+                    self.selected_sheets.contains(&sid) || active_sid.as_ref() == Some(&sid);
                 let glue_bar = if s.glued_chain_id.is_some() && self.sort_mode.shows_glue_lines() {
                     "┃ "
                 } else {
@@ -1753,7 +1901,7 @@ impl Render for WriterWorkspace {
                             )
                             .child("Put Back"),
                     );
-                } else if sid == active_sid {
+                } else if Some(&sid) == active_sid.as_ref() {
                     card = card.child(
                         div().pt(px(4.0)).flex().gap(px(6.0)).text_xs().child(
                             div()
@@ -1802,28 +1950,93 @@ impl Render for WriterWorkspace {
             );
         }
 
-        // 3. EDITOR AREA (Single or Resizable Split View)
+        // 3. EDITOR AREA (Empty State, Single, or Resizable Split View with per-pane routing)
         let multi_proj = project_multi_selection(&self.selected_sheets);
+        let primary_content = if self.active_sheet_id.is_none() {
+            div()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .size_full()
+                .gap(px(10.0))
+                .bg(bg_editor)
+                .child(div().text_sm().text_color(muted).child("No Sheet Selected"))
+                .child(
+                    div()
+                        .id("btn-empty-new-sheet")
+                        .px(px(12.0))
+                        .py(px(6.0))
+                        .rounded(px(6.0))
+                        .bg(btn_bg)
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.create_new_sheet(cx);
+                            }),
+                        )
+                        .child("+ New Sheet"),
+                )
+                .into_any_element()
+        } else {
+            self.editor_view.clone().into_any_element()
+        };
+
         let editor_area = if let Some(sec_view) = &self.secondary_view {
             let left_pct = self.split_ratio;
             let right_pct = 1.0 - self.split_ratio;
-            div()
+            let mut split_container = div()
                 .flex()
                 .flex_1()
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .bg(bg_editor)
+                .bg(bg_editor);
+            if stack_split_vertically {
+                split_container = split_container.flex_col();
+            }
+            split_container
                 .child(
                     div()
                         .flex_grow(left_pct)
                         .flex_basis(px(0.0))
                         .min_w_0()
                         .min_h_0()
-                        .h_full()
-                        .child(self.editor_view.clone()),
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.active_editor_pane = EditorPaneSide::Primary;
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.active_editor_pane = EditorPaneSide::Primary;
+                                this.context_menu = Some(ContextMenuState {
+                                    position: ev.position,
+                                    target: ContextMenuTarget::Editor(EditorPaneSide::Primary),
+                                });
+                                cx.notify();
+                            }),
+                        )
+                        .child(primary_content),
                 )
-                .child(
+                .child(if stack_split_vertically {
+                    div()
+                        .id("divider-split-editor")
+                        .h(px(5.0))
+                        .w_full()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .child(div().h(px(1.0)).w_full().bg(hairline))
+                        .into_any_element()
+                } else {
                     div()
                         .id("divider-split-editor")
                         .w(px(5.0))
@@ -1848,15 +2061,34 @@ impl Render for WriterWorkspace {
                                 }
                             }),
                         )
-                        .child(div().w(px(1.0)).h_full().bg(hairline)),
-                )
+                        .child(div().w(px(1.0)).h_full().bg(hairline))
+                        .into_any_element()
+                })
                 .child(
                     div()
                         .flex_grow(right_pct)
                         .flex_basis(px(0.0))
                         .min_w_0()
                         .min_h_0()
-                        .h_full()
+                        .size_full()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, _, _| {
+                                this.active_editor_pane = EditorPaneSide::Secondary;
+                            }),
+                        )
+                        .on_mouse_down(
+                            MouseButton::Right,
+                            cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                cx.stop_propagation();
+                                this.active_editor_pane = EditorPaneSide::Secondary;
+                                this.context_menu = Some(ContextMenuState {
+                                    position: ev.position,
+                                    target: ContextMenuTarget::Editor(EditorPaneSide::Secondary),
+                                });
+                                cx.notify();
+                            }),
+                        )
                         .child(sec_view.clone()),
                 )
         } else {
@@ -1867,13 +2099,25 @@ impl Render for WriterWorkspace {
                 .min_h_0()
                 .h_full()
                 .bg(bg_editor)
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                        cx.stop_propagation();
+                        this.active_editor_pane = EditorPaneSide::Primary;
+                        this.context_menu = Some(ContextMenuState {
+                            position: ev.position,
+                            target: ContextMenuTarget::Editor(EditorPaneSide::Primary),
+                        });
+                        cx.notify();
+                    }),
+                )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .min_h_0()
                         .h_full()
-                        .child(self.editor_view.clone()),
+                        .child(primary_content),
                 )
         };
         panes = panes.child(
@@ -1883,29 +2127,20 @@ impl Render for WriterWorkspace {
                 .min_w_0()
                 .min_h_0()
                 .h_full()
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
-                        cx.stop_propagation();
-                        this.context_menu = Some(ContextMenuState {
-                            position: ev.position,
-                            target: ContextMenuTarget::Editor,
-                        });
-                        cx.notify();
-                    }),
-                )
                 .child(editor_area),
         );
 
-        // 4. INTERACTIVE DASHBOARD PANE (Hidden by default)
-        if self.show_dashboard {
+        // 4. INTERACTIVE DASHBOARD PANE (Hidden by default; auto-hidden on narrow windows)
+        if eff_dashboard {
+            let active_sess = self.target_editor_session(self.active_editor_pane);
             let (snap, sel) = {
-                let s = self.editor_session.read(cx);
+                let s = active_sess.read(cx);
                 (s.snapshot.clone(), s.selection)
             };
             let kws = self
-                .repo
-                .keywords_for_sheet(&self.active_sheet_id)
+                .active_sheet_id
+                .as_ref()
+                .and_then(|sid| self.repo.keywords_for_sheet(sid).ok())
                 .unwrap_or_default();
             let ws_entity = cx.entity().clone();
             panes = panes
@@ -2334,12 +2569,15 @@ impl Render for WriterWorkspace {
                                             .on_mouse_down(
                                                 MouseButton::Left,
                                                 cx.listener(|this, _, _, cx| {
-                                                    let _ = this.store.create_version(
-                                                        &this.active_sheet_id,
-                                                        "manual",
-                                                        now_secs(),
-                                                    );
-                                                    this.open_versions_backups(cx);
+                                                    if let Some(sid) = this.active_sheet_id.clone()
+                                                    {
+                                                        let _ = this.store.create_version(
+                                                            &sid,
+                                                            "manual",
+                                                            now_secs(),
+                                                        );
+                                                        this.open_versions_backups(cx);
+                                                    }
                                                 }),
                                             )
                                             .child("+ Save Version"),
@@ -2396,11 +2634,13 @@ impl Render for WriterWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
-                                            if let Ok(restored) = this.store.restore_version(
-                                                &this.active_sheet_id,
-                                                &vid,
-                                                now_secs(),
-                                            ) {
+                                            if let Some(sid) = this.active_sheet_id.clone()
+                                                && let Ok(restored) = this.store.restore_version(
+                                                    &sid,
+                                                    &vid,
+                                                    now_secs(),
+                                                )
+                                            {
                                                 this.editor_session.update(cx, |s, cx| {
                                                     s.switch_sheet(restored);
                                                     cx.notify();
@@ -2438,9 +2678,14 @@ impl Render for WriterWorkspace {
                                     .on_mouse_down(
                                         MouseButton::Left,
                                         cx.listener(move |this, _, _, cx| {
+                                            let Some(target_sid) = this.active_sheet_id.clone() else {
+                                                this.status_banner = "Select a sheet to restore from backup".into();
+                                                cx.notify();
+                                                return;
+                                            };
                                             match this.backups.restore_sheet_as_copy(
                                                 &bk_id,
-                                                &this.active_sheet_id,
+                                                &target_sid,
                                                 GroupId("inbox".into()),
                                             ) {
                                                 Ok(copy) => {
@@ -2690,7 +2935,7 @@ impl Render for WriterWorkspace {
                                                 Some(!is_fav),
                                                 None,
                                             );
-                                            if this.active_sheet_id == id_fav {
+                                            if this.active_sheet_id.as_ref() == Some(&id_fav) {
                                                 this.editor_session.update(cx, |s, cx| {
                                                     s.snapshot.favorite = !is_fav;
                                                     cx.notify();
@@ -2723,7 +2968,7 @@ impl Render for WriterWorkspace {
                                                 None,
                                                 Some(!is_mat),
                                             );
-                                            if this.active_sheet_id == id_mat {
+                                            if this.active_sheet_id.as_ref() == Some(&id_mat) {
                                                 this.editor_session.update(cx, |s, cx| {
                                                     s.snapshot.material = !is_mat;
                                                     cx.notify();
@@ -2751,10 +2996,8 @@ impl Render for WriterWorkspace {
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.context_menu = None;
-                                            if this.active_sheet_id != id_split {
-                                                this.open_sheet(id_split.clone(), cx);
-                                            }
-                                            this.toggle_split_editor(cx);
+                                            // B10: Open target sheet in secondary pane WITHOUT replacing primary!
+                                            this.open_sheet_in_secondary(id_split.clone(), cx);
                                         }),
                                     )
                                     .child("Open in Split View"),
@@ -2776,11 +3019,14 @@ impl Render for WriterWorkspace {
                                             if this.repo.trash_sheet(&id_trash, now_secs()).is_ok()
                                             {
                                                 this.refresh_lists();
-                                                if this.active_sheet_id == id_trash
-                                                    && let Some(first) = this.sheets.first()
+                                                if this.active_sheet_id.as_ref() == Some(&id_trash)
                                                 {
-                                                    let next_id = first.id.clone();
-                                                    this.open_sheet(next_id, cx);
+                                                    if let Some(first) = this.sheets.first() {
+                                                        let next_id = first.id.clone();
+                                                        this.open_sheet(next_id, cx);
+                                                    } else {
+                                                        this.clear_active_sheet(cx);
+                                                    }
                                                 }
                                                 this.status_banner = "Moved sheet to Trash".into();
                                                 cx.notify();
@@ -2791,7 +3037,7 @@ impl Render for WriterWorkspace {
                             );
                     }
                 }
-                ContextMenuTarget::Editor => {
+                ContextMenuTarget::Editor(side) => {
                     menu_box = menu_box
                         .child(
                             div()
@@ -2802,10 +3048,11 @@ impl Render for WriterWorkspace {
                                 .hover(move |s| s.bg(menu_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.context_menu = None;
-                                        let cut = this.editor_session.update(cx, |s, cx| {
+                                        let target = this.target_editor_session(side);
+                                        let cut = target.update(cx, |s, cx| {
                                             let r = s.cut_selection();
                                             if r.is_some() {
                                                 cx.notify();
@@ -2829,10 +3076,11 @@ impl Render for WriterWorkspace {
                                 .hover(move |s| s.bg(menu_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.context_menu = None;
-                                        let sel = this.editor_session.read(cx).selected_text();
+                                        let target = this.target_editor_session(side);
+                                        let sel = target.read(cx).selected_text();
                                         if !sel.is_empty() {
                                             cx.write_to_clipboard(ClipboardItem::new_string(sel));
                                         }
@@ -2850,13 +3098,14 @@ impl Render for WriterWorkspace {
                                 .hover(move |s| s.bg(menu_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.context_menu = None;
                                         if let Some(t) =
                                             cx.read_from_clipboard().and_then(|c| c.text())
                                         {
-                                            this.editor_session.update(cx, |s, cx| {
+                                            let target = this.target_editor_session(side);
+                                            target.update(cx, |s, cx| {
                                                 if s.insert_text_plain(&t, "paste") {
                                                     cx.notify();
                                                 }
@@ -2877,10 +3126,11 @@ impl Render for WriterWorkspace {
                                 .hover(move |s| s.bg(menu_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.context_menu = None;
-                                        this.editor_session.update(cx, |s, cx| {
+                                        let target = this.target_editor_session(side);
+                                        target.update(cx, |s, cx| {
                                             s.toggle_inline_wrapper("**", "**", "toggle bold");
                                             cx.notify();
                                         });
@@ -2898,10 +3148,11 @@ impl Render for WriterWorkspace {
                                 .hover(move |s| s.bg(menu_hover))
                                 .on_mouse_down(
                                     MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
+                                    cx.listener(move |this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.context_menu = None;
-                                        this.editor_session.update(cx, |s, cx| {
+                                        let target = this.target_editor_session(side);
+                                        target.update(cx, |s, cx| {
                                             s.insert_footnote();
                                             cx.notify();
                                         });

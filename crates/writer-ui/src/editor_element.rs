@@ -289,6 +289,7 @@ impl EditorView {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
         let shift = event.keystroke.modifiers.shift;
+        let alt = event.keystroke.modifiers.alt;
 
         // If Footnote popover is open, route Escape / Ctrl+Enter / Backspace / Ctrl+V here
         // and let `EntityInputHandler::replace_text_in_range` handle ordinary & IME characters
@@ -374,15 +375,17 @@ impl EditorView {
             }
         }
 
-        // System Clipboard: Ctrl+C, Ctrl+X, Ctrl+V
-        if ctrl && key == "c" {
+        // System Clipboard: exact modifier matching so Ctrl+Shift+V / Ctrl+Alt+C never trigger plain clipboard (B12)
+        if ctrl && !shift && !alt && key == "c" {
+            cx.stop_propagation();
             let selected = self.session.read(cx).selected_text();
             if !selected.is_empty() {
                 cx.write_to_clipboard(ClipboardItem::new_string(selected));
             }
             return;
         }
-        if ctrl && key == "x" {
+        if ctrl && !shift && !alt && key == "x" {
+            cx.stop_propagation();
             let cut = self.session.update(cx, |sess, cx| {
                 let res = sess.cut_selection();
                 if res.is_some() {
@@ -395,7 +398,8 @@ impl EditorView {
             }
             return;
         }
-        if ctrl && key == "v" {
+        if ctrl && !shift && !alt && key == "v" {
+            cx.stop_propagation();
             if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
                 self.session.update(cx, |sess, cx| {
                     if sess.insert_text_plain(&text, "paste") {
@@ -406,96 +410,118 @@ impl EditorView {
             return;
         }
 
-        self.session.update(cx, |sess, cx| {
-            if ctrl && key == "z" {
+        // Exact-modifier editor shortcuts (B12: never fire Ctrl+B when Shift is held for Ctrl+Shift+B Split!)
+        if ctrl && !alt && key == "z" {
+            cx.stop_propagation();
+            self.session.update(cx, |sess, cx| {
                 if shift {
                     sess.redo();
                 } else {
                     sess.undo();
                 }
                 cx.notify();
-                return;
-            }
+            });
+            return;
+        }
 
-            if ctrl && key == "a" {
+        if ctrl && !shift && !alt && key == "a" {
+            cx.stop_propagation();
+            self.session.update(cx, |sess, cx| {
                 let len = sess.snapshot.len_bytes();
                 sess.set_selection(Selection::range(ByteOffset(0), ByteOffset(len)));
                 cx.notify();
-                return;
-            }
+            });
+            return;
+        }
 
-            if ctrl && key == "b" {
+        if ctrl && !shift && !alt && key == "b" {
+            cx.stop_propagation();
+            self.session.update(cx, |sess, cx| {
                 sess.toggle_inline_wrapper("**", "**", "toggle bold");
                 cx.notify();
-                return;
-            }
-            if ctrl && key == "i" {
+            });
+            return;
+        }
+        if ctrl && !shift && !alt && key == "i" {
+            cx.stop_propagation();
+            self.session.update(cx, |sess, cx| {
                 sess.toggle_inline_wrapper("_", "_", "toggle emphasis");
                 cx.notify();
-                return;
-            }
-            if ctrl && key == "k" {
+            });
+            return;
+        }
+        if ctrl && !shift && !alt && key == "k" {
+            cx.stop_propagation();
+            self.session.update(cx, |sess, cx| {
                 sess.toggle_inline_wrapper("[", "]", "toggle link");
                 cx.notify();
-                return;
-            }
+            });
+            return;
+        }
 
-            match key {
-                "left" => {
-                    if ctrl {
-                        sess.move_word(false, shift);
-                    } else {
-                        sess.move_left(shift);
-                    }
-                    cx.notify();
+        // Ignore unhandled Ctrl/Alt chords so they propagate cleanly to the workspace shell
+        if ctrl && !matches!(key, "left" | "right" | "home" | "end") {
+            return;
+        }
+        if alt {
+            return;
+        }
+
+        self.session.update(cx, |sess, cx| match key {
+            "left" => {
+                if ctrl {
+                    sess.move_word(false, shift);
+                } else {
+                    sess.move_left(shift);
                 }
-                "right" => {
-                    if ctrl {
-                        sess.move_word(true, shift);
-                    } else {
-                        sess.move_right(shift);
-                    }
-                    cx.notify();
-                }
-                "home" => {
-                    sess.move_line_boundary(false, shift);
-                    cx.notify();
-                }
-                "end" => {
-                    sess.move_line_boundary(true, shift);
-                    cx.notify();
-                }
-                "up" => {
-                    sess.move_vertical(-1, shift);
-                    cx.notify();
-                }
-                "down" => {
-                    sess.move_vertical(1, shift);
-                    cx.notify();
-                }
-                "tab" => {
-                    cx.stop_propagation();
-                    sess.indent_current_line(shift);
-                    cx.notify();
-                }
-                "enter" => {
-                    sess.insert_newline();
-                    cx.notify();
-                }
-                "backspace" => {
-                    sess.backspace();
-                    cx.notify();
-                }
-                "delete" => {
-                    sess.delete_forward();
-                    cx.notify();
-                }
-                "escape" => {
-                    sess.cancel_ime_composition();
-                    cx.notify();
-                }
-                _ => {}
+                cx.notify();
             }
+            "right" => {
+                if ctrl {
+                    sess.move_word(true, shift);
+                } else {
+                    sess.move_right(shift);
+                }
+                cx.notify();
+            }
+            "home" => {
+                sess.move_line_boundary(false, shift);
+                cx.notify();
+            }
+            "end" => {
+                sess.move_line_boundary(true, shift);
+                cx.notify();
+            }
+            "up" => {
+                sess.move_vertical(-1, shift);
+                cx.notify();
+            }
+            "down" => {
+                sess.move_vertical(1, shift);
+                cx.notify();
+            }
+            "tab" => {
+                cx.stop_propagation();
+                sess.indent_current_line(shift);
+                cx.notify();
+            }
+            "enter" => {
+                sess.insert_newline();
+                cx.notify();
+            }
+            "backspace" => {
+                sess.backspace();
+                cx.notify();
+            }
+            "delete" => {
+                sess.delete_forward();
+                cx.notify();
+            }
+            "escape" => {
+                sess.cancel_ime_composition();
+                cx.notify();
+            }
+            _ => {}
         });
     }
 

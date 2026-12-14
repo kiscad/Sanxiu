@@ -875,3 +875,72 @@ fn p0_b02_b03_b04_footnote_isolation_ime_cancel_and_bold_preserves_objects(
         });
     });
 }
+
+/// P0 Regression B05 + B12:
+/// - B05: Split-view editing on the same sheet shares unified chronological undo/redo history so
+///   Left inserts 'x' ("abx"), Right inserts 'y' ("yabx"), Left Ctrl+Z -> "abx" (never "yax" losing 'b').
+/// - B12: Pressing `ctrl-shift-b` inside focused `EditorView` does NOT fire `Ctrl+B` bold (`****`).
+#[gpui_kit::test]
+fn p0_b05_b12_split_shared_undo_and_exact_shortcut_modifiers(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+    });
+
+    let snap = SheetSnapshot::new(SheetId("b05".into()), GroupId("g1".into()), "ab");
+    let sess_left = cx.new(|cx| EditorSession::new(snap.clone(), cx));
+    let sess_right = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(sess_left.clone(), 420.0));
+    vcx.run_until_parked();
+
+    // B12: Focus editor with caret between 'a' and 'b', send ctrl-shift-b -> MUST NOT insert `****`!
+    vcx.update(|window, cx| {
+        let fh = sess_left.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        sess_left.update(cx, |s, _| {
+            s.set_selection(Selection::caret(ByteOffset(1)));
+        });
+    });
+    vcx.simulate_keystrokes("ctrl-shift-b");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| sess_left.read(cx).snapshot.text_string()),
+        "ab"
+    );
+
+    // B05: Left appends 'x' -> sync -> Right prepends 'y' -> sync -> Left Undo twice -> Redo twice
+    vcx.update(|_, cx| {
+        let (tx1, snap1, hist1) = sess_left.update(cx, |s, _| {
+            s.set_selection(Selection::caret(ByteOffset(2)));
+            assert!(s.insert_text_plain("x", "type x"));
+            (
+                s.last_tx.take().unwrap(),
+                s.snapshot.clone(),
+                s.history.clone(),
+            )
+        });
+        sess_right.update(cx, |r, _| r.apply_peer_sync(snap1, hist1, &tx1));
+        assert_eq!(sess_right.read(cx).snapshot.text_string(), "abx");
+
+        let (tx2, snap2, hist2) = sess_right.update(cx, |r, _| {
+            r.set_selection(Selection::caret(ByteOffset(0)));
+            assert!(r.insert_text_plain("y", "type y"));
+            (
+                r.last_tx.take().unwrap(),
+                r.snapshot.clone(),
+                r.history.clone(),
+            )
+        });
+        sess_left.update(cx, |l, _| l.apply_peer_sync(snap2, hist2, &tx2));
+        assert_eq!(sess_left.read(cx).snapshot.text_string(), "yabx");
+
+        assert!(sess_left.update(cx, |l, _| l.undo()));
+        assert_eq!(sess_left.read(cx).snapshot.text_string(), "abx");
+        assert!(sess_left.update(cx, |l, _| l.undo()));
+        assert_eq!(sess_left.read(cx).snapshot.text_string(), "ab");
+        assert!(sess_left.update(cx, |l, _| l.redo()));
+        assert_eq!(sess_left.read(cx).snapshot.text_string(), "abx");
+        assert!(sess_left.update(cx, |l, _| l.redo()));
+        assert_eq!(sess_left.read(cx).snapshot.text_string(), "yabx");
+    });
+}
