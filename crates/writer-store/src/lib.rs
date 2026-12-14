@@ -3,5 +3,6 @@
 
 pub mod assets;
 pub mod backup;
+pub mod library;
 pub mod schema;
 pub mod writer_queue;
