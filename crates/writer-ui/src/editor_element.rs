@@ -752,7 +752,10 @@ impl Render for EditorView {
             .w_full()
             .max_w(px(width_px));
 
-        let fold_btn_color = if dark { rgb(0x8b949e) } else { rgb(0x6e7781) };
+        let fold_btn_color = if dark { rgb(0x9ca3af) } else { rgb(0x64748b) };
+        let fold_btn_bg = if dark { rgb(0x2b313c) } else { rgb(0xeeece4) };
+        let fold_btn_hover_bg = if dark { rgb(0x374151) } else { rgb(0xe2dfd5) };
+        let fold_btn_border = if dark { rgb(0x3f4754) } else { rgb(0xd8d5ca) };
         let fold_pill_bg = if dark { rgb(0x2d333b) } else { rgb(0xeeece4) };
 
         for (idx, block) in block_nodes.iter().enumerate() {
@@ -767,46 +770,76 @@ impl Render for EditorView {
                 cx,
             );
 
-            let is_heading = matches!(
-                parsed.blocks.get(idx).map(|b| &b.kind),
-                Some(BlockKind::Heading { .. })
-            );
+            let heading_level = match parsed.blocks.get(idx).map(|b| &b.kind) {
+                Some(BlockKind::Heading { level, .. }) => Some(*level),
+                _ => None,
+            };
 
-            if is_heading {
+            if let Some(level) = heading_level {
                 let is_folded = self.folded_headings.contains(&idx);
                 let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
                 let group_name: gpui_kit::SharedString = format!("heading-row-{idx}").into();
+                // Compensate for Heading's top spacing so the 22px fold button aligns with the visual midline of the heading text.
+                let btn_top_nudge = match level {
+                    1 => px(8.0),
+                    2 => px(6.0),
+                    3 => px(4.0),
+                    _ => px(2.0),
+                };
+
+                // Pull row left by 28px so the gutter button sits INSIDE the group's hover hitbox!
                 let mut row = div()
                     .group(group_name.clone())
-                    .relative()
+                    .ml(px(-28.0))
                     .w_full()
                     .flex()
                     .items_center()
                     .child(
                         div()
-                            .id(ElementId::Name(format!("fold-btn-{idx}").into()))
-                            .absolute()
-                            .left(px(-24.0))
-                            .w(px(20.0))
-                            .h(px(20.0))
+                            .w(px(28.0))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded(px(4.0))
-                            .text_xs()
-                            .text_color(fold_btn_color)
-                            .cursor_pointer()
-                            .opacity(if is_folded { 1.0 } else { 0.0 })
-                            .group_hover(group_name, |s| s.opacity(1.0).bg(fold_pill_bg))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_heading_fold(idx);
-                                    cx.notify();
-                                }),
-                            )
-                            .child(if is_folded { "▸" } else { "▾" }),
+                            .pt(btn_top_nudge)
+                            .child(
+                                div()
+                                    .id(ElementId::Name(format!("fold-btn-{idx}").into()))
+                                    .w(px(20.0))
+                                    .h(px(20.0))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(if is_folded {
+                                        fold_btn_border
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .bg(if is_folded {
+                                        fold_btn_bg
+                                    } else {
+                                        rgba(0x00000000)
+                                    })
+                                    .text_xs()
+                                    .text_color(fold_btn_color)
+                                    .cursor_pointer()
+                                    .opacity(if is_folded { 1.0 } else { 0.0 })
+                                    .group_hover(group_name, move |s| {
+                                        s.opacity(1.0).bg(fold_btn_bg).border_color(fold_btn_border)
+                                    })
+                                    .hover(move |s| s.bg(fold_btn_hover_bg))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.toggle_heading_fold(idx);
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(if is_folded { "▸" } else { "▾" }),
+                            ),
                     )
                     .child(div().flex_1().min_w_0().child(elem));
 
@@ -815,9 +848,12 @@ impl Render for EditorView {
                         div()
                             .id(ElementId::Name(format!("fold-pill-{idx}").into()))
                             .ml(px(8.0))
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
+                            .mt(btn_top_nudge)
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(fold_btn_border)
                             .bg(fold_pill_bg)
                             .text_xs()
                             .text_color(fold_btn_color)
