@@ -9,15 +9,18 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 use writer_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SearchOptions, Selection, SheetId,
-    SheetSnapshot, SubDocument, find_in_sheet, rank_quick_open,
+    ByteOffset, GroupId, InlineObject, KeybindingRegistry, ObjectId, ObjectKind, SearchOptions,
+    Selection, SheetId, SheetSnapshot, SubDocument, find_in_sheet, project_multi_selection,
+    rank_quick_open,
 };
 use writer_io::{ExportMode, ExportScope, build_export_plan, render_export_ir};
 use writer_store::{
     library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
     writer_queue::WriterStore,
 };
-use writer_ui::{editor_element::EditorView, editor_session::EditorSession};
+use writer_ui::{
+    editor_element::EditorView, editor_session::EditorSession, split_view::InterfaceVisibility,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FocusPane {
@@ -43,10 +46,17 @@ struct WriterWorkspace {
     active_sheet_id: SheetId,
     editor_session: Entity<EditorSession>,
     editor_view: Entity<EditorView>,
+    secondary_session: Option<Entity<EditorSession>>,
+    secondary_view: Option<Entity<EditorView>>,
+    selected_sheets: Vec<SheetId>,
     shell_focus: FocusHandle,
     focus_pane: FocusPane,
     show_library: bool,
     show_sheet_list: bool,
+    show_toolbar: bool,
+    hidden_restore_stack: Option<InterfaceVisibility>,
+    dark_theme: bool,
+    keybindings: KeybindingRegistry,
     overlay: OverlayMode,
     status_banner: String,
 }
@@ -88,21 +98,32 @@ impl WriterWorkspace {
         });
         let editor_view = cx.new(|_| EditorView::new(editor_session.clone(), 660.0));
 
-        // Observe editor transactions and commit them to SQLite WAL.
+        // Observe editor transactions and commit them to SQLite WAL + sync secondary split pane.
         let store_obs = store.clone();
         cx.observe(&editor_session, move |this: &mut Self, sess, cx| {
-            let (pending_tx, sid, caret) = sess.update(cx, |s, _| {
-                (s.last_tx.take(), s.snapshot.id.clone(), s.selection.head.0)
+            let (pending_tx, snap_copy, caret) = sess.update(cx, |s, _| {
+                (s.last_tx.take(), s.snapshot.clone(), s.selection.head.0)
             });
             if let Some(tx) = pending_tx {
-                match store_obs.commit_transaction(sid.clone(), tx, now_secs()) {
+                match store_obs.commit_transaction(snap_copy.id.clone(), tx, now_secs()) {
                     Ok(_) => {
+                        if let Some(sec) = &this.secondary_session {
+                            sec.update(cx, |s, cx| {
+                                if s.snapshot.id == snap_copy.id && s.snapshot.rev < snap_copy.rev {
+                                    let prev_sel = s.selection;
+                                    s.snapshot = snap_copy.clone();
+                                    s.set_selection(prev_sel);
+                                    cx.notify();
+                                }
+                            });
+                        }
                         this.refresh_lists();
                         this.save_state(caret);
                         cx.notify();
                     }
                     Err(err) => {
-                        tracing::warn!("persist transaction error: {err}");
+                        this.status_banner = format!("保存受阻（只读或故障）：{err}");
+                        cx.notify();
                     }
                 }
             }
@@ -115,15 +136,22 @@ impl WriterWorkspace {
             groups,
             sheets,
             active_group_id,
-            active_sheet_id,
+            active_sheet_id: active_sheet_id.clone(),
             editor_session,
             editor_view,
+            secondary_session: None,
+            secondary_view: None,
+            selected_sheets: vec![active_sheet_id],
             shell_focus: cx.focus_handle(),
             focus_pane: FocusPane::Editor,
             show_library: saved.show_library,
             show_sheet_list: saved.show_sheet_list,
+            show_toolbar: true,
+            hidden_restore_stack: None,
+            dark_theme: false,
+            keybindings: KeybindingRegistry::default(),
             overlay: OverlayMode::None,
-            status_banner: "就绪 · Ctrl+N 新建 · Ctrl+Shift+B 拆张 · Ctrl+O 快开 · Ctrl+F 查找 · Ctrl+Shift+P 导出预览".into(),
+            status_banner: "就绪 · Ctrl+N 新张 · Ctrl+Alt+3 分屏 · Ctrl+. 隐藏界面 · Ctrl+Alt+L 深浅色 · Ctrl+O 快开 · Ctrl+Shift+P 导出".into(),
         }
     }
 
@@ -206,6 +234,43 @@ impl WriterWorkspace {
         }
     }
 
+    fn toggle_split_editor(&mut self, cx: &mut Context<Self>) {
+        if self.secondary_session.is_some() {
+            self.secondary_session = None;
+            self.secondary_view = None;
+            self.status_banner = "已关闭副编辑器分屏".into();
+            cx.notify();
+            return;
+        }
+        let snap = self.editor_session.read(cx).snapshot.clone();
+        let sec_session = cx.new(|cx| EditorSession::new(snap, cx));
+        let sec_view = cx.new(|_| EditorView::new(sec_session.clone(), 460.0));
+        self.secondary_session = Some(sec_session);
+        self.secondary_view = Some(sec_view);
+        self.status_banner = "已开启双编辑器分屏（同张同步、独立光标）".into();
+        cx.notify();
+    }
+
+    fn toggle_hide_interface(&mut self, cx: &mut Context<Self>) {
+        if let Some(saved) = self.hidden_restore_stack.take() {
+            self.show_library = saved.show_library;
+            self.show_sheet_list = saved.show_sheet_list;
+            self.show_toolbar = saved.show_toolbar;
+            self.status_banner = "已恢复界面布局".into();
+        } else {
+            self.hidden_restore_stack = Some(InterfaceVisibility {
+                show_library: self.show_library,
+                show_sheet_list: self.show_sheet_list,
+                show_toolbar: self.show_toolbar,
+                split_open: self.secondary_session.is_some(),
+            });
+            self.show_library = false;
+            self.show_sheet_list = false;
+            self.show_toolbar = false;
+        }
+        cx.notify();
+    }
+
     fn toggle_export_preview(&mut self, cx: &mut Context<Self>) {
         if matches!(self.overlay, OverlayMode::ExportPreview { .. }) {
             self.overlay = OverlayMode::None;
@@ -238,12 +303,35 @@ impl WriterWorkspace {
     ) {
         let key = event.keystroke.key.as_str();
         let ctrl = event.keystroke.modifiers.control;
+        let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
 
         if key == "escape" && self.overlay != OverlayMode::None {
             self.overlay = OverlayMode::None;
             let focus = self.editor_session.read(cx).focus_handle.clone();
             window.focus(&focus, cx);
+            cx.notify();
+            return;
+        }
+
+        // Ctrl+Alt+3: Split Editor (UI03)
+        if ctrl && alt && key == "3" {
+            self.toggle_split_editor(cx);
+            return;
+        }
+        // Ctrl+. : Hide Interface (UI01)
+        if ctrl && key == "." {
+            self.toggle_hide_interface(cx);
+            return;
+        }
+        // Ctrl+Alt+L: Dark / Light Theme toggle (UI05)
+        if ctrl && alt && key == "l" {
+            self.dark_theme = !self.dark_theme;
+            self.status_banner = format!(
+                "已切换主题：{}（已加载 {} 条快捷键）",
+                if self.dark_theme { "深色" } else { "浅色" },
+                self.keybindings.bindings.len()
+            );
             cx.notify();
             return;
         }
@@ -383,6 +471,20 @@ impl Render for WriterWorkspace {
                     )
                     .child(
                         div()
+                            .id("btn-split-view")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(rgb(0xe5e3db))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| this.toggle_split_editor(cx)),
+                            )
+                            .child("分屏"),
+                    )
+                    .child(
+                        div()
                             .id("btn-export")
                             .px(px(8.0))
                             .py(px(3.0))
@@ -506,13 +608,30 @@ impl Render for WriterWorkspace {
             panes = panes.child(list_col);
         }
 
-        panes = panes.child(
-            div()
-                .flex_1()
-                .h_full()
-                .bg(rgb(0xfaf9f5))
-                .child(self.editor_view.clone()),
-        );
+        let multi_proj = project_multi_selection(&self.selected_sheets);
+        let editor_bg = if self.dark_theme {
+            rgb(0x1e222a)
+        } else {
+            rgb(0xfaf9f5)
+        };
+
+        let mut editor_area = div()
+            .flex()
+            .flex_1()
+            .h_full()
+            .bg(editor_bg)
+            .child(div().flex_1().h_full().child(self.editor_view.clone()));
+        if let Some(sec_view) = &self.secondary_view {
+            editor_area = editor_area.child(
+                div()
+                    .flex_1()
+                    .h_full()
+                    .border_l_1()
+                    .border_color(rgb(0xd0d7de))
+                    .child(sec_view.clone()),
+            );
+        }
+        panes = panes.child(editor_area);
 
         let mut root = div()
             .id("writer-workspace-shell")
@@ -521,9 +640,26 @@ impl Render for WriterWorkspace {
             .flex()
             .flex_col()
             .size_full()
-            .text_color(rgb(0x1f2328))
-            .child(toolbar)
-            .child(panes);
+            .text_color(if self.dark_theme {
+                rgb(0xe6edf3)
+            } else {
+                rgb(0x1f2328)
+            });
+
+        if self.show_toolbar {
+            root = root.child(toolbar);
+        }
+        if let Some(banner) = multi_proj.banner {
+            root = root.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(4.0))
+                    .bg(rgb(0xdbeafe))
+                    .text_xs()
+                    .child(banner),
+            );
+        }
+        root = root.child(panes);
 
         // Modal / bottom overlay for QuickOpen, Find, or ExportPreview
         match &self.overlay {
