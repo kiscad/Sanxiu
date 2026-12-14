@@ -340,15 +340,7 @@ impl LibraryRepository {
         ) in rows
         {
             let snap = load_sheet_from_conn(&conn, &id)?;
-            let src = snap.text_string();
-            let parsed = parse_xl(&snap);
-            let title = parsed.derived_title(&src).to_string();
-            let preview = src
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ");
+            let (title, preview) = derive_clean_title_and_preview(&snap);
             summaries.push(SheetSummary {
                 id,
                 group_id: gid,
@@ -600,15 +592,7 @@ impl LibraryRepository {
         ) in rows
         {
             let snap = load_sheet_from_conn(&conn, &id)?;
-            let src = snap.text_string();
-            let parsed = parse_xl(&snap);
-            let title = parsed.derived_title(&src).to_string();
-            let preview = src
-                .lines()
-                .filter(|l| !l.trim().is_empty())
-                .take(2)
-                .collect::<Vec<_>>()
-                .join(" ");
+            let (title, preview) = derive_clean_title_and_preview(&snap);
             summaries.push(SheetSummary {
                 id,
                 group_id: gid,
@@ -723,4 +707,100 @@ impl LibraryRepository {
             None => Ok(WorkspaceState::default()),
         }
     }
+}
+
+/// Derive a clean Ulysses-style title and body preview (L03):
+/// - Empty sheet returns `("Untitled", "")` without mutating source.
+/// - Strips leading Markdown heading hashes, inline comments (`++...++`), and code fences.
+/// - Excludes the title line from the body preview so the title is NEVER duplicated in preview.
+fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
+    let src = snap.text_string();
+    if src.trim().is_empty() {
+        return ("Untitled".to_string(), String::new());
+    }
+    let parsed = parse_xl(snap);
+    let mut title_block_idx: Option<usize> = None;
+    let title = if let Some(h) = parsed.headings.first() {
+        let t = src[h.byte_range.clone()].trim();
+        if !t.is_empty() {
+            title_block_idx = parsed
+                .blocks
+                .iter()
+                .find(|b| {
+                    b.source_range.start <= h.byte_range.start
+                        && h.byte_range.end <= b.source_range.end
+                })
+                .map(|b| b.block_index);
+            t.to_string()
+        } else {
+            "Untitled".to_string()
+        }
+    } else {
+        let mut first = "Untitled".to_string();
+        for blk in &parsed.blocks {
+            let trimmed = src[blk.source_range.clone()].trim();
+            if !trimmed.is_empty() {
+                title_block_idx = Some(blk.block_index);
+                first = trimmed.trim_start_matches('#').trim().to_string();
+                break;
+            }
+        }
+        first
+    };
+
+    let mut preview_parts = Vec::new();
+    for blk in &parsed.blocks {
+        if Some(blk.block_index) == title_block_idx {
+            continue;
+        }
+        if matches!(
+            blk.kind,
+            writer_core::BlockKind::LineComment
+                | writer_core::BlockKind::Divider
+                | writer_core::BlockKind::CodeBlock {
+                    role: writer_core::CodeLineRole::FenceOpen
+                        | writer_core::CodeLineRole::FenceClose,
+                    ..
+                }
+        ) {
+            continue;
+        }
+        let raw = src[blk.source_range.clone()].trim();
+        if raw.is_empty() {
+            continue;
+        }
+        let cleaned = strip_preview_markup(raw);
+        if !cleaned.is_empty() {
+            preview_parts.push(cleaned);
+            if preview_parts.len() >= 2 {
+                break;
+            }
+        }
+    }
+
+    let mut preview = preview_parts.join(" ");
+    if preview.chars().count() > 110 {
+        preview = preview.chars().take(108).collect::<String>() + "…";
+    }
+    (title, preview)
+}
+
+fn strip_preview_markup(line: &str) -> String {
+    let mut s = line.trim_start_matches('#').trim().to_string();
+    s = s.trim_start_matches("> ").trim().to_string();
+    while let Some(start) = s.find("++") {
+        if let Some(end_rel) = s[start + 2..].find("++") {
+            let end = start + 2 + end_rel + 2;
+            s.replace_range(start..end, "");
+        } else {
+            break;
+        }
+    }
+    s = s
+        .replace("**", "")
+        .replace("::", "")
+        .replace("||", "")
+        .replace("(fn)", "∗")
+        .replace("(tbl)", "[Table]");
+    s.split_whitespace().collect::<Vec<_>>().join(" ")
 }

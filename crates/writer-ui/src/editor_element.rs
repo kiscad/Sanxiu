@@ -130,7 +130,14 @@ impl Element for EditorElement {
         };
         let leaves = self.captured_leaves.borrow();
 
-        // Paint selection highlight per block (supporting wrapped multi-line blocks).
+        let is_focused = focus_handle.is_focused(window);
+        let sel_bg = if is_focused {
+            rgba(0x2563eb3a)
+        } else {
+            rgba(0x9a9a9a30)
+        };
+
+        // Paint selection highlight per block (supporting wrapped multi-line blocks; muted when unfocused — E03/W03).
         if !sel.is_collapsed() {
             let ordered = sel.ordered_range();
             let (s_blk, s_idx) = proj.source_to_display(ordered.start);
@@ -153,12 +160,11 @@ impl Element for EditorElement {
 
                     if (f32::from(p1.y) - f32::from(p0.y)).abs() < 2.0 {
                         let w = (p1.x - p0.x).max(px(6.0));
-                        window.paint_quad(fill(Bounds::new(p0, size(w, lh)), rgba(0x3b82f644)));
+                        window.paint_quad(fill(Bounds::new(p0, size(w, lh)), sel_bg));
                     } else {
                         // First wrapped line: p0.x -> right edge
                         let w_first = (lb.origin.x + lb.size.width - p0.x).max(px(6.0));
-                        window
-                            .paint_quad(fill(Bounds::new(p0, size(w_first, lh)), rgba(0x3b82f644)));
+                        window.paint_quad(fill(Bounds::new(p0, size(w_first, lh)), sel_bg));
                         // Middle full lines (if any)
                         let mid_y = p0.y + lh;
                         if p1.y > mid_y + px(1.0) {
@@ -168,14 +174,14 @@ impl Element for EditorElement {
                                     gpui_kit::point(lb.origin.x, mid_y),
                                     size(lb.size.width, mid_h),
                                 ),
-                                rgba(0x3b82f644),
+                                sel_bg,
                             ));
                         }
                         // Last wrapped line: left edge -> p1.x
                         let w_last = (p1.x - lb.origin.x).max(px(6.0));
                         window.paint_quad(fill(
                             Bounds::new(gpui_kit::point(lb.origin.x, p1.y), size(w_last, lh)),
-                            rgba(0x3b82f644),
+                            sel_bg,
                         ));
                     }
                 }
@@ -184,20 +190,23 @@ impl Element for EditorElement {
 
         inner.paint(window, cx);
 
-        // Paint visible caret bar at selection head using the block's actual caret height.
-        let (head_blk, head_idx) = proj.source_to_display(sel.head);
-        if let Some(block) = proj.blocks.get(head_blk)
-            && let Some(geom) = leaves.get(&block.leaf_key)
-        {
-            let pt = geom.position_for_index(head_idx.min(geom.len()));
-            let caret_h = geom.caret_height();
-            let caret_color = if has_ime {
-                rgb(0xd97706)
-            } else {
-                rgb(0x2563eb)
-            };
-            let caret_rect = Bounds::new(pt, size(px(2.0), caret_h));
-            window.paint_quad(fill(caret_rect, caret_color));
+        // E03 / W03: Paint caret bar ONLY when this editor pane has keyboard focus AND
+        // selection is collapsed (or active IME composition is in progress).
+        if is_focused && (sel.is_collapsed() || has_ime) {
+            let (head_blk, head_idx) = proj.source_to_display(sel.head);
+            if let Some(block) = proj.blocks.get(head_blk)
+                && let Some(geom) = leaves.get(&block.leaf_key)
+            {
+                let pt = geom.position_for_index(head_idx.min(geom.len()));
+                let caret_h = geom.caret_height();
+                let caret_color = if has_ime {
+                    rgb(0xd97706)
+                } else {
+                    rgb(0x2563eb)
+                };
+                let caret_rect = Bounds::new(pt, size(px(2.0), caret_h));
+                window.paint_quad(fill(caret_rect, caret_color));
+            }
         }
     }
 }
@@ -624,26 +633,28 @@ impl XlPalette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
-                marker_muted: rgb(0x6b7280).into(),
-                heading: rgb(0x60a5fa).into(),
-                list_marker: rgb(0x38bdf8).into(),
-                list_guide: rgb(0x334155).into(),
-                comment: rgb(0x6e7681).into(),
-                link: rgb(0x38bdf8).into(),
-                code: rgb(0xfbbf24).into(),
-                highlight_bg: rgba(0xfbbf2444).into(),
+                marker_muted: rgb(0x6e6e76).into(),
+                // V01: Headings use same high-contrast neutral ink as body (not saturated blue)
+                heading: rgb(0xf2f2f2).into(),
+                list_marker: rgb(0x888890).into(),
+                list_guide: rgb(0x333336).into(),
+                comment: rgb(0x787880).into(),
+                link: rgb(0x60a5fa).into(),
+                code: rgb(0xe5c07b).into(),
+                highlight_bg: rgba(0xfbbf2438).into(),
                 object_badge: rgb(0xa78bfa).into(),
                 equation: rgb(0x34d399).into(),
                 preedit: rgb(0xf59e0b).into(),
             }
         } else {
             Self {
-                marker_muted: rgb(0xa0a8b0).into(),
-                heading: rgb(0x1d4ed8).into(),
-                list_marker: rgb(0x0284c7).into(),
-                list_guide: rgb(0xdedbd2).into(),
+                marker_muted: rgb(0x9a9a9a).into(),
+                // V01: Crisp neutral #1A1A1A headings matching Mac Ulysses M1/M4
+                heading: rgb(0x1a1a1a).into(),
+                list_marker: rgb(0x696969).into(),
+                list_guide: rgb(0xe6e6e6).into(),
                 comment: rgb(0x8c959f).into(),
-                link: rgb(0x0969da).into(),
+                link: rgb(0x2563eb).into(),
                 code: rgb(0x9a3412).into(),
                 highlight_bg: rgba(0xfef08acc).into(),
                 object_badge: rgb(0x7c3aed).into(),
@@ -1112,7 +1123,7 @@ impl Render for EditorView {
         let mut content_col = div()
             .flex()
             .flex_col()
-            .gap(px(11.0))
+            .gap(px(5.0))
             .w_full()
             .max_w(px(width_px));
 
@@ -1737,10 +1748,11 @@ impl Render for EditorView {
             width_px,
         );
 
-        let bg_color = if dark { rgb(0x1e222a) } else { rgb(0xfaf9f5) };
-        let text_color = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
-        let muted_color = if dark { rgb(0x7d8590) } else { rgb(0x8c959f) };
-        let chip_bg = if dark { rgb(0x2b313c) } else { rgb(0xeeece4) };
+        let ui_theme = crate::theme::WriterTheme::for_mode(dark);
+        let bg_color = ui_theme.bg_editor;
+        let text_color = ui_theme.fg_primary;
+        let muted_color = ui_theme.fg_muted;
+        let chip_bg = ui_theme.bg_button;
 
         let mut page_col = div()
             .w_full()

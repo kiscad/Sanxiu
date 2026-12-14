@@ -44,6 +44,7 @@ use writer_ui::{
     editor_element::EditorView,
     editor_session::EditorSession,
     split_view::InterfaceVisibility,
+    theme::WriterTheme,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -160,7 +161,13 @@ struct WriterWorkspace {
     renaming_group: Option<GroupId>,
     collapsed_groups: std::collections::HashSet<GroupId>,
     context_menu: Option<ContextMenuState>,
-    find_hit_index: usize,
+    find_hit_index: Option<usize>,
+    find_show_replace: bool,
+    quick_open_selected: usize,
+    nav_history: Vec<SheetId>,
+    nav_history_index: usize,
+    saved_hide_dashboard: bool,
+    saved_hide_markup_bar: bool,
     // Export dialog state
     export_format: ExportFormatKind,
     export_style_idx: usize,
@@ -284,14 +291,14 @@ impl WriterWorkspace {
             editor_view,
             secondary_session: None,
             secondary_view: None,
-            selected_sheets: active_sheet_id.into_iter().collect(),
+            selected_sheets: active_sheet_id.clone().into_iter().collect(),
             shell_focus: cx.focus_handle(),
             show_library: saved.show_library,
             show_sheet_list: saved.show_sheet_list,
             show_dashboard: false,
-            library_width: 212.0,
-            sheet_list_width: 276.0,
-            dashboard_width: 288.0,
+            library_width: writer_ui::theme::metrics::LIBRARY_DEFAULT_WIDTH_PX,
+            sheet_list_width: writer_ui::theme::metrics::SHEET_LIST_DEFAULT_WIDTH_PX,
+            dashboard_width: writer_ui::theme::metrics::DASHBOARD_DEFAULT_WIDTH_PX,
             split_ratio: 0.5,
             resizing: None,
             dashboard_tab: DashboardTab::Overview,
@@ -307,13 +314,19 @@ impl WriterWorkspace {
             renaming_group: None,
             collapsed_groups: std::collections::HashSet::new(),
             context_menu: None,
-            find_hit_index: 0,
+            find_hit_index: None,
+            find_show_replace: false,
+            quick_open_selected: 0,
+            nav_history: active_sheet_id.clone().into_iter().collect(),
+            nav_history_index: 0,
+            saved_hide_dashboard: false,
+            saved_hide_markup_bar: true,
             export_format: ExportFormatKind::Markdown,
             export_style_idx: 0,
             cached_versions: Vec::new(),
             cached_backups: Vec::new(),
             sidebar_sync_task: None,
-            status_banner: "Ready".into(),
+            status_banner: String::new(),
         }
     }
 
@@ -430,9 +443,22 @@ impl WriterWorkspace {
     }
 
     fn open_sheet(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
+        // W04: Clicking already-active sheet must NOT reload and wipe undo history
+        if self.active_sheet_id.as_ref() == Some(&sheet_id) {
+            return;
+        }
         if let Ok(snap) = self.store.load_sheet(&sheet_id) {
             self.active_sheet_id = Some(sheet_id.clone());
-            self.selected_sheets = vec![sheet_id];
+            self.selected_sheets = vec![sheet_id.clone()];
+            self.find_hit_index = None;
+            // Push onto navigation back/forward history
+            if self.nav_history.get(self.nav_history_index) != Some(&sheet_id) {
+                if self.nav_history_index + 1 < self.nav_history.len() {
+                    self.nav_history.truncate(self.nav_history_index + 1);
+                }
+                self.nav_history.push(sheet_id);
+                self.nav_history_index = self.nav_history.len().saturating_sub(1);
+            }
             self.editor_session.update(cx, |sess, cx| {
                 sess.switch_sheet(snap);
                 cx.notify();
@@ -442,9 +468,33 @@ impl WriterWorkspace {
         }
     }
 
+    fn navigate_history(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if self.nav_history.is_empty() {
+            return;
+        }
+        let target_idx = (self.nav_history_index as isize + delta)
+            .clamp(0, (self.nav_history.len() - 1) as isize) as usize;
+        if target_idx == self.nav_history_index {
+            return;
+        }
+        let target_sid = self.nav_history[target_idx].clone();
+        if let Ok(snap) = self.store.load_sheet(&target_sid) {
+            self.nav_history_index = target_idx;
+            self.active_sheet_id = Some(target_sid.clone());
+            self.selected_sheets = vec![target_sid];
+            self.find_hit_index = None;
+            self.editor_session.update(cx, |sess, cx| {
+                sess.switch_sheet(snap);
+                cx.notify();
+            });
+            cx.notify();
+        }
+    }
+
     fn create_new_sheet(&mut self, cx: &mut Context<Self>) {
         let new_id = SheetId::generate();
-        let snap = SheetSnapshot::new(new_id.clone(), self.active_group_id.clone(), "# Untitled\n");
+        // L04: Brand-new sheet starts truly empty (0 words, no placeholder `# Untitled`)
+        let snap = SheetSnapshot::new(new_id.clone(), self.active_group_id.clone(), "");
         if self.store.create_sheet(snap, now_secs()).is_ok() {
             if matches!(
                 self.library_view,
@@ -454,7 +504,7 @@ impl WriterWorkspace {
             }
             self.refresh_lists();
             self.open_sheet(new_id, cx);
-            self.status_banner = "Created new sheet".into();
+            self.status_banner.clear();
         }
     }
 
@@ -764,7 +814,18 @@ impl WriterWorkspace {
             self.show_library = saved.show_library;
             self.show_sheet_list = saved.show_sheet_list;
             self.show_toolbar = saved.show_toolbar;
-            self.status_banner = "Restored interface".into();
+            self.show_dashboard = self.saved_hide_dashboard;
+            let restore_markup = self.saved_hide_markup_bar;
+            self.editor_view.update(cx, |v, cx| {
+                v.show_markup_bar = restore_markup;
+                cx.notify();
+            });
+            if let Some(sec) = &self.secondary_view {
+                sec.update(cx, |v, cx| {
+                    v.show_markup_bar = restore_markup;
+                    cx.notify();
+                });
+            }
         } else {
             self.hidden_restore_stack = Some(InterfaceVisibility {
                 show_library: self.show_library,
@@ -772,9 +833,22 @@ impl WriterWorkspace {
                 show_toolbar: self.show_toolbar,
                 split_open: self.secondary_session.is_some(),
             });
+            self.saved_hide_dashboard = self.show_dashboard;
+            self.saved_hide_markup_bar = self.editor_view.read(cx).show_markup_bar;
             self.show_library = false;
             self.show_sheet_list = false;
             self.show_toolbar = false;
+            self.show_dashboard = false;
+            self.editor_view.update(cx, |v, cx| {
+                v.show_markup_bar = false;
+                cx.notify();
+            });
+            if let Some(sec) = &self.secondary_view {
+                sec.update(cx, |v, cx| {
+                    v.show_markup_bar = false;
+                    cx.notify();
+                });
+            }
         }
         cx.notify();
     }
@@ -878,18 +952,37 @@ impl WriterWorkspace {
         if query.is_empty() {
             return;
         }
-        let snap = self.editor_session.read(cx).snapshot.clone();
+        let target_sess = self.target_editor_session(self.active_editor_pane);
+        let (snap, caret_pos) = {
+            let s = target_sess.read(cx);
+            (s.snapshot.clone(), s.selection.ordered_range().start.0)
+        };
         let hits = find_in_sheet(&snap, &query, SearchOptions::default());
         if hits.is_empty() {
+            self.find_hit_index = None;
             self.status_banner = format!("No matches for '{query}'");
             cx.notify();
             return;
         }
         let len = hits.len() as isize;
-        let next = (self.find_hit_index as isize + delta).rem_euclid(len) as usize;
-        self.find_hit_index = next;
+        // F02: First Next/Prev from unpositioned state lands on the FIRST match >= caret (or last <= caret)
+        let next = match self.find_hit_index {
+            None => {
+                if delta >= 0 {
+                    hits.iter()
+                        .position(|h| h.byte_range.start >= caret_pos)
+                        .unwrap_or(0)
+                } else {
+                    hits.iter()
+                        .rposition(|h| h.byte_range.start <= caret_pos)
+                        .unwrap_or(hits.len() - 1)
+                }
+            }
+            Some(cur) => (cur as isize + delta).rem_euclid(len) as usize,
+        };
+        self.find_hit_index = Some(next);
         let hit = &hits[next];
-        self.editor_session.update(cx, |sess, cx| match &hit.field {
+        target_sess.update(cx, |sess, cx| match &hit.field {
             MatchField::Body => {
                 sess.set_selection(Selection::range(
                     ByteOffset(hit.byte_range.start),
@@ -1018,6 +1111,46 @@ impl WriterWorkspace {
             }
         }
 
+        // F01: Keyboard navigation inside Quick Open overlay (Up / Down / Enter)
+        if self.overlay == OverlayMode::QuickOpen {
+            let query = self.quick_open_input.read(cx).value().to_string();
+            let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
+            let candidates = rank_quick_open(&all_pairs, &query);
+            let total = candidates.len().min(12);
+            if key == "down" && total > 0 {
+                self.quick_open_selected = (self.quick_open_selected + 1) % total;
+                cx.notify();
+                return;
+            }
+            if key == "up" && total > 0 {
+                self.quick_open_selected = if self.quick_open_selected == 0 {
+                    total - 1
+                } else {
+                    self.quick_open_selected - 1
+                };
+                cx.notify();
+                return;
+            }
+            if key == "enter" {
+                if let Some(target) =
+                    candidates.get(self.quick_open_selected.min(total.saturating_sub(1)))
+                {
+                    let sid = target.sheet_id.clone();
+                    self.overlay = OverlayMode::None;
+                    self.open_sheet(sid, cx);
+                    let focus = self.editor_session.read(cx).focus_handle.clone();
+                    window.focus(&focus, cx);
+                }
+                return;
+            }
+        }
+
+        // F02: Enter / Shift+Enter inside Find & Replace jumps to next/prev match
+        if self.overlay == OverlayMode::FindReplace && key == "enter" {
+            self.jump_to_find_hit(if shift { -1 } else { 1 }, cx);
+            return;
+        }
+
         if key == "escape" && self.overlay != OverlayMode::None {
             self.overlay = OverlayMode::None;
             let focus = self.editor_session.read(cx).focus_handle.clone();
@@ -1100,6 +1233,22 @@ impl WriterWorkspace {
             self.create_new_sheet(cx);
             return;
         }
+        if ctrl && shift && !alt && key == "n" {
+            self.create_new_group(None, window, cx);
+            return;
+        }
+        if ctrl && !shift && !alt && key == "[" {
+            self.navigate_history(-1, cx);
+            return;
+        }
+        if ctrl && !shift && !alt && key == "]" {
+            self.navigate_history(1, cx);
+            return;
+        }
+        if ctrl && !shift && !alt && key == "backspace" {
+            self.trash_active_sheet(cx);
+            return;
+        }
         if ctrl && shift && !alt && key == "b" {
             self.split_active_sheet(cx);
             return;
@@ -1109,6 +1258,7 @@ impl WriterWorkspace {
                 self.overlay = OverlayMode::None;
             } else {
                 self.overlay = OverlayMode::QuickOpen;
+                self.quick_open_selected = 0;
                 let fh = self.quick_open_input.read(cx).focus_handle(cx);
                 window.focus(&fh, cx);
             }
@@ -1117,6 +1267,10 @@ impl WriterWorkspace {
         }
         if ctrl && !shift && !alt && (key == "f" || key == "h") {
             self.overlay = OverlayMode::FindReplace;
+            self.find_hit_index = None;
+            if key == "h" {
+                self.find_show_replace = true;
+            }
             let fh = self.find_input.read(cx).focus_handle(cx);
             window.focus(&fh, cx);
             cx.notify();
@@ -1207,15 +1361,39 @@ impl WriterWorkspace {
 impl Render for WriterWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let dark = self.dark_theme;
-        let bg_chrome = if dark { rgb(0x252a34) } else { rgb(0xf0efe9) };
-        let bg_lib = if dark { rgb(0x20242c) } else { rgb(0xf4f3ee) };
-        let bg_list = if dark { rgb(0x232830) } else { rgb(0xf8f7f3) };
-        let bg_editor = if dark { rgb(0x1e222a) } else { rgb(0xfaf9f5) };
-        let btn_bg = if dark { rgb(0x323846) } else { rgb(0xe5e3db) };
-        let active_bg = if dark { rgb(0x2b3d59) } else { rgb(0xdbeafe) };
-        let hairline = if dark { rgb(0x363b47) } else { rgb(0xe2e0d8) };
-        let muted = if dark { rgb(0x9ca3af) } else { rgb(0x6e7781) };
-        let fg = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
+        let theme = WriterTheme::for_mode(dark);
+        let bg_chrome = theme.bg_toolbar;
+        let bg_lib = theme.bg_library;
+        let bg_list = theme.bg_sheet_list;
+        let bg_editor = theme.bg_editor;
+        let btn_bg = theme.bg_button;
+        let active_bg = theme.active_selection_bg;
+        let inactive_group_bg = theme.inactive_group_bg;
+        let inactive_sheet_bg = theme.inactive_sheet_bg;
+        let hairline = theme.hairline;
+        let muted = theme.fg_muted;
+        let fg = theme.fg_primary;
+
+        let editor_focused = self.editor_session.read(cx).focus_handle.is_focused(window)
+            || self
+                .secondary_session
+                .as_ref()
+                .is_some_and(|s| s.read(cx).focus_handle.is_focused(window));
+        let sidebar_sel_bg = if editor_focused {
+            inactive_group_bg
+        } else {
+            active_bg
+        };
+        let sheet_sel_bg = if editor_focused {
+            inactive_sheet_bg
+        } else {
+            active_bg
+        };
+        let sheet_sel_fg = if editor_focused {
+            fg
+        } else {
+            theme.active_selection_fg
+        };
 
         let active_sid = self.active_sheet_id.clone();
 
@@ -1254,11 +1432,13 @@ impl Render for WriterWorkspace {
         let stack_split_vertically = is_split
             && (viewport_w - used_width(eff_library, eff_sheet_list, eff_dashboard)) < 680.0;
 
-        // Top toolbar / Wayland CSD titlebar (draggable + min/max/close)
+        // Top toolbar / Wayland CSD titlebar (W01/V04: clean pane-aligned groups, subtle controls)
+        let can_back = self.nav_history_index > 0;
+        let can_fwd = self.nav_history_index + 1 < self.nav_history.len();
         let toolbar = div()
             .id("writer-titlebar")
-            .h(px(40.0))
-            .px(px(12.0))
+            .h(px(38.0))
+            .px(px(10.0))
             .bg(bg_chrome)
             .border_b_1()
             .border_color(hairline)
@@ -1276,14 +1456,69 @@ impl Render for WriterWorkspace {
             .child(
                 div()
                     .flex()
-                    .gap(px(6.0))
+                    .gap(px(5.0))
                     .items_center()
                     .text_xs()
                     .child(
                         div()
+                            .id("btn-toggle-lib")
+                            .px(px(7.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if self.show_library { btn_bg } else { bg_chrome })
+                            .text_color(if self.show_library { fg } else { muted })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.show_library = !this.show_library;
+                                    this.save_state(this.editor_session.read(cx).selection.head.0);
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Library"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-nav-back")
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .text_color(if can_back { fg } else { muted })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate_history(-1, cx);
+                                }),
+                            )
+                            .child("‹"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-nav-fwd")
+                            .px(px(6.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .text_color(if can_fwd { fg } else { muted })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.navigate_history(1, cx);
+                                }),
+                            )
+                            .child("›"),
+                    )
+                    .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(hairline))
+                    .child(
+                        div()
                             .id("btn-new-sheet")
                             .px(px(8.0))
-                            .py(px(4.0))
+                            .py(px(3.0))
                             .rounded(px(4.0))
                             .bg(btn_bg)
                             .cursor_pointer()
@@ -1298,34 +1533,27 @@ impl Render for WriterWorkspace {
                     )
                     .child(
                         div()
-                            .id("btn-split-sheet")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(btn_bg)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.split_active_sheet(cx);
-                                }),
-                            )
-                            .child("Split"),
-                    )
-                    .child(
-                        div()
                             .id("btn-quick-open")
                             .px(px(8.0))
-                            .py(px(4.0))
+                            .py(px(3.0))
                             .rounded(px(4.0))
-                            .bg(btn_bg)
+                            .bg(if self.overlay == OverlayMode::QuickOpen {
+                                active_bg
+                            } else {
+                                bg_chrome
+                            })
+                            .text_color(if self.overlay == OverlayMode::QuickOpen {
+                                theme.active_selection_fg
+                            } else {
+                                fg
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.overlay = OverlayMode::QuickOpen;
+                                    this.quick_open_selected = 0;
                                     let fh = this.quick_open_input.read(cx).focus_handle(cx);
                                     window.focus(&fh, cx);
                                     cx.notify();
@@ -1337,15 +1565,25 @@ impl Render for WriterWorkspace {
                         div()
                             .id("btn-find")
                             .px(px(8.0))
-                            .py(px(4.0))
+                            .py(px(3.0))
                             .rounded(px(4.0))
-                            .bg(btn_bg)
+                            .bg(if self.overlay == OverlayMode::FindReplace {
+                                active_bg
+                            } else {
+                                bg_chrome
+                            })
+                            .text_color(if self.overlay == OverlayMode::FindReplace {
+                                theme.active_selection_fg
+                            } else {
+                                fg
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     cx.stop_propagation();
                                     this.overlay = OverlayMode::FindReplace;
+                                    this.find_hit_index = None;
                                     let fh = this.find_input.read(cx).focus_handle(cx);
                                     window.focus(&fh, cx);
                                     cx.notify();
@@ -1353,16 +1591,17 @@ impl Render for WriterWorkspace {
                             )
                             .child("Find"),
                     )
+                    .child(div().w(px(1.0)).h(px(14.0)).mx(px(2.0)).bg(hairline))
                     .child(
                         div()
                             .id("btn-split-view")
                             .px(px(8.0))
-                            .py(px(4.0))
+                            .py(px(3.0))
                             .rounded(px(4.0))
                             .bg(if self.secondary_view.is_some() {
-                                active_bg
-                            } else {
                                 btn_bg
+                            } else {
+                                bg_chrome
                             })
                             .cursor_pointer()
                             .on_mouse_down(
@@ -1376,28 +1615,15 @@ impl Render for WriterWorkspace {
                     )
                     .child(
                         div()
-                            .id("btn-history")
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(btn_bg)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.open_versions_backups(cx);
-                                }),
-                            )
-                            .child("Backups"),
-                    )
-                    .child(
-                        div()
                             .id("btn-export")
                             .px(px(8.0))
-                            .py(px(4.0))
+                            .py(px(3.0))
                             .rounded(px(4.0))
-                            .bg(btn_bg)
+                            .bg(if self.overlay == OverlayMode::ExportDialog {
+                                btn_bg
+                            } else {
+                                bg_chrome
+                            })
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1415,14 +1641,35 @@ impl Render for WriterWorkspace {
                     )
                     .child(
                         div()
+                            .id("btn-history")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if self.overlay == OverlayMode::VersionsBackups {
+                                btn_bg
+                            } else {
+                                bg_chrome
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.open_versions_backups(cx);
+                                }),
+                            )
+                            .child("History"),
+                    )
+                    .child(
+                        div()
                             .id("btn-dashboard")
                             .px(px(8.0))
-                            .py(px(4.0))
+                            .py(px(3.0))
                             .rounded(px(4.0))
                             .bg(if self.show_dashboard {
-                                active_bg
-                            } else {
                                 btn_bg
+                            } else {
+                                bg_chrome
                             })
                             .cursor_pointer()
                             .on_mouse_down(
@@ -1440,20 +1687,23 @@ impl Render for WriterWorkspace {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(self.status_banner.clone()),
-                    )
+                    .gap(px(6.0))
+                    .when(!self.status_banner.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_xs()
+                                .text_color(muted)
+                                .pr(px(4.0))
+                                .child(self.status_banner.clone()),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-win-min")
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .bg(btn_bg)
+                            .text_color(muted)
                             .text_xs()
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -1468,7 +1718,7 @@ impl Render for WriterWorkspace {
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .bg(btn_bg)
+                            .text_color(muted)
                             .text_xs()
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -1483,7 +1733,7 @@ impl Render for WriterWorkspace {
                             .px(px(7.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
-                            .bg(btn_bg)
+                            .text_color(muted)
                             .text_xs()
                             .cursor_pointer()
                             .on_mouse_down(MouseButton::Left, |_, window, cx| {
@@ -1524,7 +1774,12 @@ impl Render for WriterWorkspace {
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
-                        .bg(if is_active { active_bg } else { bg_lib })
+                        .bg(if is_active { sidebar_sel_bg } else { bg_lib })
+                        .text_color(if is_active && !editor_focused {
+                            theme.active_selection_fg
+                        } else {
+                            fg
+                        })
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1569,7 +1824,12 @@ impl Render for WriterWorkspace {
                         .px(px(8.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
-                        .bg(if is_active { active_bg } else { bg_lib })
+                        .bg(if is_active { sidebar_sel_bg } else { bg_lib })
+                        .text_color(if is_active && !editor_focused {
+                            theme.active_selection_fg
+                        } else {
+                            fg
+                        })
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
@@ -1724,8 +1984,12 @@ impl Render for WriterWorkspace {
                     .px(px(8.0))
                     .py(px(4.0))
                     .rounded(px(5.0))
-                    .bg(if trash_active { active_bg } else { bg_lib })
-                    .text_color(muted)
+                    .bg(if trash_active { sidebar_sel_bg } else { bg_lib })
+                    .text_color(if trash_active && !editor_focused {
+                        theme.active_selection_fg
+                    } else {
+                        muted
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1836,10 +2100,11 @@ impl Render for WriterWorkspace {
 
                 let mut card = div()
                     .id(gpui_kit::ElementId::Name(format!("sheet-{}", sid.0).into()))
-                    .px(px(8.0))
-                    .py(px(6.0))
-                    .rounded(px(5.0))
-                    .bg(if is_selected { active_bg } else { bg_list })
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .rounded(px(6.0))
+                    .bg(if is_selected { sheet_sel_bg } else { bg_list })
+                    .text_color(if is_selected { sheet_sel_fg } else { fg })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1875,9 +2140,28 @@ impl Render for WriterWorkspace {
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    .child(format!("{glue_bar}{badges}{}", s.title))
-                    .child(div().text_xs().text_color(muted).child(s.preview.clone()));
+                    .child(
+                        div()
+                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                            .text_sm()
+                            .child(format!("{glue_bar}{badges}{}", s.title)),
+                    );
 
+                if !s.preview.is_empty() {
+                    card = card.child(
+                        div()
+                            .text_xs()
+                            .text_color(if is_selected && !editor_focused {
+                                theme.active_selection_fg
+                            } else {
+                                muted
+                            })
+                            .child(s.preview.clone()),
+                    );
+                }
+
+                // V05: Never insert an inline "Move to Trash" button on selected cards (causes height jump);
+                // Trash stays in right-click menu. Put Back remains in Trash view.
                 if is_trash_view {
                     let restore_sid = s.id.clone();
                     card = card.child(
@@ -1900,27 +2184,6 @@ impl Render for WriterWorkspace {
                                 }),
                             )
                             .child("Put Back"),
-                    );
-                } else if Some(&sid) == active_sid.as_ref() {
-                    card = card.child(
-                        div().pt(px(4.0)).flex().gap(px(6.0)).text_xs().child(
-                            div()
-                                .id("card-trash-active")
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(3.0))
-                                .bg(btn_bg)
-                                .text_color(muted)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.trash_active_sheet(cx);
-                                    }),
-                                )
-                                .child("Move to Trash"),
-                        ),
                     );
                 }
 
@@ -2215,121 +2478,12 @@ impl Render for WriterWorkspace {
             );
         }
 
-        // INTERACTIVE OVERLAYS (Quick Open / Find & Replace / Export / Versions & Backups)
+        // INTERACTIVE OVERLAYS:
+        // ExportDialog & VersionsBackups remain top sheets for now;
+        // QuickOpen (F01/V07) and FindReplace (F02) are rendered as FLOATING overlays over `panes`
+        // so opening them never shifts the editor layout vertically.
         match self.overlay {
-            OverlayMode::None => {}
-            OverlayMode::QuickOpen => {
-                let query = self.quick_open_input.read(cx).value().to_string();
-                let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
-                let candidates = rank_quick_open(&all_pairs, &query);
-                let mut box_el = div()
-                    .p(px(12.0))
-                    .bg(bg_chrome)
-                    .border_b_1()
-                    .border_color(rgb(0x3b82f6))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(div().flex_1().child(Input::new(&self.quick_open_input)))
-                            .child(
-                                div()
-                                    .text_xs()
-                                    .text_color(muted)
-                                    .child(format!("{} matches · Esc close", candidates.len())),
-                            ),
-                    );
-                for c in candidates.into_iter().take(6) {
-                    let sid = c.sheet_id.clone();
-                    box_el = box_el.child(
-                        div()
-                            .id(gpui_kit::ElementId::Name(format!("qo-{}", sid.0).into()))
-                            .px(px(8.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .bg(bg_list)
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.overlay = OverlayMode::None;
-                                    this.open_sheet(sid.clone(), cx);
-                                }),
-                            )
-                            .child(format!("[{}] {}", c.group_name, c.title)),
-                    );
-                }
-                root = root.child(box_el);
-            }
-            OverlayMode::FindReplace => {
-                let query = self.find_input.read(cx).value().to_string();
-                let snap = self.editor_session.read(cx).snapshot.clone();
-                let hits = find_in_sheet(&snap, &query, SearchOptions::default());
-                root = root.child(
-                    div()
-                        .p(px(10.0))
-                        .bg(bg_chrome)
-                        .border_b_1()
-                        .border_color(rgb(0xd97706))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .text_xs()
-                        .child(div().w(px(220.0)).child(Input::new(&self.find_input)))
-                        .child(div().w(px(200.0)).child(Input::new(&self.replace_input)))
-                        .child(
-                            div()
-                                .id("btn-find-prev")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(btn_bg)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.jump_to_find_hit(-1, cx)),
-                                )
-                                .child("Prev"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-find-next")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(btn_bg)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.jump_to_find_hit(1, cx)),
-                                )
-                                .child("Next"),
-                        )
-                        .child(
-                            div()
-                                .id("btn-replace-all")
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(4.0))
-                                .bg(btn_bg)
-                                .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| this.replace_all_in_sheet(cx)),
-                                )
-                                .child("Replace All"),
-                        )
-                        .child(
-                            div()
-                                .text_color(muted)
-                                .child(format!("{} matches · Esc close", hits.len())),
-                        ),
-                );
-            }
+            OverlayMode::None | OverlayMode::QuickOpen | OverlayMode::FindReplace => {}
             OverlayMode::ExportDialog => {
                 let (_ir, preview, warnings) = self.build_current_export_preview();
                 let style = self.current_export_style();
@@ -2750,6 +2904,253 @@ impl Render for WriterWorkspace {
                         }),
                 ),
         );
+
+        // F01/V07: Floating centered Quick Open modal (does NOT push editor content down)
+        if self.overlay == OverlayMode::QuickOpen {
+            let query = self.quick_open_input.read(cx).value().to_string();
+            let all_pairs = self.repo.load_all_active_sheets().unwrap_or_default();
+            let candidates = rank_quick_open(&all_pairs, &query);
+            let total = candidates.len().min(12);
+            let sel_idx = self.quick_open_selected.min(total.saturating_sub(1));
+            let modal_w = (viewport_w - 48.0).clamp(320.0, 540.0);
+            let modal_left = ((viewport_w - modal_w) * 0.5).max(16.0);
+
+            let mut list_box = div()
+                .id("qo-results-scroll")
+                .max_h(px(340.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+
+            if total == 0 {
+                list_box = list_box.child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(12.0))
+                        .text_xs()
+                        .text_color(muted)
+                        .child("No matching sheets"),
+                );
+            } else {
+                for (idx, c) in candidates.into_iter().take(12).enumerate() {
+                    let sid = c.sheet_id.clone();
+                    let is_sel = idx == sel_idx;
+                    list_box = list_box.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(format!("qo-{}", sid.0).into()))
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .rounded(px(5.0))
+                            .bg(if is_sel { active_bg } else { theme.bg_popover })
+                            .text_color(if is_sel {
+                                theme.active_selection_fg
+                            } else {
+                                fg
+                            })
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.overlay = OverlayMode::None;
+                                    this.open_sheet(sid.clone(), cx);
+                                    let focus = this.editor_session.read(cx).focus_handle.clone();
+                                    window.focus(&focus, cx);
+                                }),
+                            )
+                            .child(div().text_sm().child(c.title))
+                            .child(
+                                div()
+                                    .text_xs()
+                                    .text_color(if is_sel {
+                                        theme.active_selection_fg
+                                    } else {
+                                        muted
+                                    })
+                                    .child(c.group_name),
+                            ),
+                    );
+                }
+            }
+
+            root = root.child(
+                div()
+                    .id("floating-quick-open")
+                    .absolute()
+                    .top(px(52.0))
+                    .left(px(modal_left))
+                    .w(px(modal_w))
+                    .p(px(10.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_popover)
+                    .border_1()
+                    .border_color(theme.border_popover)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(div().flex_1().child(Input::new(&self.quick_open_input)))
+                            .child(div().text_xs().text_color(muted).child("↑↓ · Enter · Esc")),
+                    )
+                    .child(list_box),
+            );
+        }
+
+        // F02: Floating compact Find & Replace bar (top-right, single-line by default, toggleable Replace row)
+        if self.overlay == OverlayMode::FindReplace {
+            let query = self.find_input.read(cx).value().to_string();
+            let target_sess = self.target_editor_session(self.active_editor_pane);
+            let snap = target_sess.read(cx).snapshot.clone();
+            let hits = find_in_sheet(&snap, &query, SearchOptions::default());
+            let count_label = if query.is_empty() {
+                "0 / 0".to_string()
+            } else if hits.is_empty() {
+                "No matches".to_string()
+            } else if let Some(idx) = self.find_hit_index {
+                format!("{} / {}", (idx + 1).min(hits.len()), hits.len())
+            } else {
+                format!("{} matches", hits.len())
+            };
+
+            let mut find_box = div()
+                .id("floating-find-bar")
+                .absolute()
+                .top(px(46.0))
+                .right(px(16.0))
+                .p(px(8.0))
+                .rounded(px(8.0))
+                .bg(theme.bg_popover)
+                .border_1()
+                .border_color(theme.border_popover)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .gap(px(6.0))
+                .text_xs()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(210.0)).child(Input::new(&self.find_input)))
+                        .child(div().min_w(px(64.0)).text_color(muted).child(count_label))
+                        .child(
+                            div()
+                                .id("btn-find-prev")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(btn_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.jump_to_find_hit(-1, cx)),
+                                )
+                                .child("‹"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-find-next")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(btn_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.jump_to_find_hit(1, cx)),
+                                )
+                                .child("›"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-toggle-replace")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(if self.find_show_replace {
+                                    active_bg
+                                } else {
+                                    btn_bg
+                                })
+                                .text_color(if self.find_show_replace {
+                                    theme.active_selection_fg
+                                } else {
+                                    fg
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        this.find_show_replace = !this.find_show_replace;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("Replace"),
+                        )
+                        .child(
+                            div()
+                                .id("btn-close-find")
+                                .px(px(6.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .text_color(muted)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        this.overlay = OverlayMode::None;
+                                        let focus =
+                                            this.editor_session.read(cx).focus_handle.clone();
+                                        window.focus(&focus, cx);
+                                        cx.notify();
+                                    }),
+                                )
+                                .child("✕"),
+                        ),
+                );
+
+            if self.find_show_replace {
+                find_box = find_box.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.0))
+                        .child(div().w(px(210.0)).child(Input::new(&self.replace_input)))
+                        .child(
+                            div()
+                                .id("btn-replace-all")
+                                .px(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(4.0))
+                                .bg(btn_bg)
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| this.replace_all_in_sheet(cx)),
+                                )
+                                .child("Replace All"),
+                        ),
+                );
+            }
+
+            root = root.child(find_box);
+        }
 
         // Floating Right-Click Context Menu overlay (Group / Sheet / Editor)
         if let Some(ctx_menu) = self.context_menu.clone() {
