@@ -27,7 +27,8 @@ use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
 use writer_core::{
-    BlockKind, ByteOffset, CodeLineRole, InlineSpanKind, Selection, SheetId, parse_xl,
+    BlockKind, ByteOffset, CodeLineRole, InlineSpanKind, ParsedDocument, Revision, Selection,
+    SheetId, TextStatistics, parse_xl,
 };
 
 actions!(writer_editor, [EditorTab, EditorOutdent]);
@@ -201,6 +202,13 @@ impl Element for EditorElement {
     }
 }
 
+struct CachedRenderAnalysis {
+    sheet_id: SheetId,
+    rev: Revision,
+    parsed: ParsedDocument,
+    stats: TextStatistics,
+}
+
 /// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard,
 /// heading folding, visible scrollbar, and Ulysses XL styling.
 pub struct EditorView {
@@ -214,6 +222,7 @@ pub struct EditorView {
     dragging_selection: bool,
     /// Block index (`0..=blocks.len()`) where an externally dragged image will be inserted.
     drag_drop_target_block: Option<usize>,
+    cached_analysis: Option<CachedRenderAnalysis>,
 }
 
 impl EditorView {
@@ -228,6 +237,7 @@ impl EditorView {
             folded_sheet_id: None,
             dragging_selection: false,
             drag_drop_target_block: None,
+            cached_analysis: None,
         }
     }
 
@@ -744,13 +754,33 @@ impl Render for EditorView {
         let focus_handle = session_ref.focus_handle.clone();
         let active_sel = session_ref.selection.ordered_usize();
         let proj = session_ref.projection();
-        let parsed = parse_xl(&session_ref.snapshot);
+        let snap_id = session_ref.snapshot.id.clone();
+        let snap_rev = session_ref.snapshot.rev;
+
+        // Reuse parsed AST and word/char statistics across frames when the sheet revision
+        // has not changed (e.g. cursor moves, mouse hovers, selection drags).
+        let needs_reparse = self
+            .cached_analysis
+            .as_ref()
+            .is_none_or(|c| c.sheet_id != snap_id || c.rev != snap_rev);
+        if needs_reparse {
+            let parsed = parse_xl(&session_ref.snapshot);
+            let stats = writer_core::compute_sheet_statistics(
+                &session_ref.snapshot,
+                writer_core::StandardPageConfig::default(),
+            );
+            self.cached_analysis = Some(CachedRenderAnalysis {
+                sheet_id: snap_id,
+                rev: snap_rev,
+                parsed,
+                stats,
+            });
+        }
+        let cached = self.cached_analysis.as_ref().unwrap();
+        let parsed = &cached.parsed;
+        let stats = &cached.stats;
         let (visible_blocks, hidden_counts) =
             compute_folded_visibility(&parsed.blocks, &self.folded_headings);
-        let stats = writer_core::compute_sheet_statistics(
-            &session_ref.snapshot,
-            writer_core::StandardPageConfig::default(),
-        );
         let footnote_popover = session_ref.active_footnote.clone();
         let slash_menu = session_ref.slash_menu.clone();
         let slash_anchor = session_ref.slash_menu_anchor_point();

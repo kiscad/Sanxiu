@@ -161,6 +161,8 @@ struct WriterWorkspace {
     // Versions & Backups cache
     cached_versions: Vec<(String, u64, String, i64)>,
     cached_backups: Vec<BackupManifest>,
+    /// Debounced background task that refreshes sidebar summaries & workspace state after rapid typing pauses.
+    sidebar_sync_task: Option<gpui_kit::Task<()>>,
     status_banner: String,
 }
 
@@ -217,7 +219,7 @@ impl WriterWorkspace {
         let rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Enter new group name..."));
 
-        // Observe primary editor transactions -> SQLite WAL + secondary split sync
+        // Observe primary editor transactions -> non-blocking SQLite WAL queue + secondary split sync
         let store_obs = store.clone();
         cx.observe(&editor_session, move |this: &mut Self, sess, cx| {
             let (pending_tx, snap_copy, caret) = sess.update(cx, |s, _| {
@@ -234,11 +236,9 @@ impl WriterWorkspace {
                         }
                     });
                 }
-                match store_obs.commit_transaction(snap_copy.id.clone(), tx, now_secs()) {
-                    Ok(_) => {
-                        this.refresh_lists();
-                        this.save_state(caret);
-                        cx.notify();
+                match store_obs.commit_transaction_async(snap_copy.id.clone(), tx, now_secs()) {
+                    Ok(()) => {
+                        this.schedule_debounced_sidebar_sync(caret, cx);
                     }
                     Err(err) => {
                         this.status_banner = format!("Save blocked (read-only or fault): {err}");
@@ -294,8 +294,24 @@ impl WriterWorkspace {
             export_style_idx: 0,
             cached_versions: Vec::new(),
             cached_backups: Vec::new(),
+            sidebar_sync_task: None,
             status_banner: "Ready".into(),
         }
+    }
+
+    /// Debounce sidebar list refresh & workspace state save during rapid typing / key-repeat
+    /// (e.g. holding Backspace or holding a character key) so the UI thread stays at 60+ FPS.
+    fn schedule_debounced_sidebar_sync(&mut self, caret: usize, cx: &mut Context<Self>) {
+        self.sidebar_sync_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(std::time::Duration::from_millis(250))
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                this.refresh_lists();
+                this.save_state(caret);
+                cx.notify();
+            });
+        }));
     }
 
     fn refresh_lists(&mut self) {
@@ -614,11 +630,9 @@ impl WriterWorkspace {
                         cx.notify();
                     }
                 });
-                match store_sec.commit_transaction(snap_copy.id.clone(), tx, now_secs()) {
-                    Ok(_) => {
-                        this.refresh_lists();
-                        this.save_state(caret);
-                        cx.notify();
+                match store_sec.commit_transaction_async(snap_copy.id.clone(), tx, now_secs()) {
+                    Ok(()) => {
+                        this.schedule_debounced_sidebar_sync(caret, cx);
                     }
                     Err(err) => {
                         this.status_banner = format!("Save blocked (read-only or fault): {err}");

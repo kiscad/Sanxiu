@@ -14,10 +14,11 @@ use gpui_kit::{
     },
     rgb,
 };
+use std::cell::RefCell;
 use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
 use std::ops::Range;
-use std::sync::Arc;
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock};
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
 /// Lazily deserialized TextMate syntax collection (~200+ languages) used as fallback when
@@ -239,9 +240,23 @@ pub fn display_language_name(language: &str) -> String {
     }
 }
 
+type HighlightCacheKey = (String, bool, u64);
+type HighlightedBlockLines = Vec<Vec<StyledCodeSpan>>;
+
+thread_local! {
+    /// Reusable per-language Tree-sitter `SyntaxHighlighter` instances so we don't recompile
+    /// Tree-sitter queries (`Query::new`) on every keystroke.
+    static TS_HIGHLIGHTERS: RefCell<HashMap<&'static str, SyntaxHighlighter>> =
+        RefCell::new(HashMap::new());
+    /// Content-addressed cache `(lang, dark, content_hash) -> per-line highlighted spans`.
+    /// Unchanged code blocks return in O(1) without touching Tree-sitter or syntect.
+    static HIGHLIGHT_CACHE: RefCell<HashMap<HighlightCacheKey, HighlightedBlockLines>> =
+        RefCell::new(HashMap::new());
+}
+
 /// Highlight a contiguous sequence of code lines using Tree-sitter (primary) or `syntect`
-/// (fallback). Returns one `Vec<StyledCodeSpan>` per input line with theme-accurate colors,
-/// bold, and italic styles.
+/// (fallback), with thread-local query reuse and content-hash memoization so rapid typing
+/// elsewhere in the document never re-parses unchanged code blocks.
 pub fn highlight_code_lines_styled(
     language: &str,
     lines: &[&str],
@@ -250,14 +265,38 @@ pub fn highlight_code_lines_styled(
     if lines.is_empty() {
         return Vec::new();
     }
-    if let Some(ts_lang) = tree_sitter_language(language) {
-        return highlight_with_tree_sitter(ts_lang, lines, dark);
+
+    let mut hasher = DefaultHasher::new();
+    for &line in lines {
+        line.hash(&mut hasher);
+        0xffu8.hash(&mut hasher);
     }
-    highlight_with_syntect(language, lines, dark)
+    let content_hash = hasher.finish();
+    let cache_key = (language.to_ascii_lowercase(), dark, content_hash);
+
+    if let Some(cached) = HIGHLIGHT_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+        return cached;
+    }
+
+    let result = if let Some(ts_lang) = tree_sitter_language(language) {
+        highlight_with_tree_sitter(ts_lang, lines, dark)
+    } else {
+        highlight_with_syntect(language, lines, dark)
+    };
+
+    HIGHLIGHT_CACHE.with(|c| {
+        let mut map = c.borrow_mut();
+        if map.len() > 256 {
+            map.clear();
+        }
+        map.insert(cache_key, result.clone());
+    });
+
+    result
 }
 
 fn highlight_with_tree_sitter(
-    ts_lang: &str,
+    ts_lang: &'static str,
     lines: &[&str],
     dark: bool,
 ) -> Vec<Vec<StyledCodeSpan>> {
@@ -274,15 +313,20 @@ fn highlight_with_tree_sitter(
     }
 
     let rope = Rope::from_str(&joined);
-    let mut highlighter = SyntaxHighlighter::new(ts_lang);
-    highlighter.update(None, &rope, None);
-
     let theme = if dark {
         HighlightTheme::default_dark()
     } else {
         HighlightTheme::default_light()
     };
-    let styles = highlighter.styles(&(0..joined.len()), theme.as_ref());
+
+    let styles = TS_HIGHLIGHTERS.with(|pool| {
+        let mut map = pool.borrow_mut();
+        let highlighter = map
+            .entry(ts_lang)
+            .or_insert_with(|| SyntaxHighlighter::new(ts_lang));
+        highlighter.update(None, &rope, None);
+        highlighter.styles(&(0..joined.len()), theme.as_ref())
+    });
 
     let mut per_line: Vec<Vec<StyledCodeSpan>> = vec![Vec::new(); lines.len()];
     let mut line_idx = 0usize;

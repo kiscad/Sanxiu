@@ -282,6 +282,29 @@ impl WriterStore {
             .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
     }
 
+    /// Enqueue a transaction onto the single-writer SQLite WAL thread WITHOUT blocking the UI
+    /// thread. Ordering is preserved strictly by the FIFO channel; subsequent synchronous calls
+    /// (e.g. `load_sheet`, `flush`) automatically wait behind all enqueued commits.
+    pub fn commit_transaction_async(
+        &self,
+        sheet_id: SheetId,
+        tx: EditTransaction,
+        now_secs: i64,
+    ) -> Result<(), StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        let (reply_tx, _reply_rx) = mpsc::channel();
+        self.tx
+            .send(StoreCommand::CommitTx {
+                sheet_id,
+                tx,
+                now_secs,
+                reply: reply_tx,
+            })
+            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))
+    }
+
     pub fn load_sheet(&self, sheet_id: &SheetId) -> Result<SheetSnapshot, StoreError> {
         let (reply_tx, reply_rx) = mpsc::channel();
         self.tx
