@@ -200,9 +200,15 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
         .bytes()
         .take_while(|&b| b == b' ' || b == b'\t')
         .count();
+    let indent_cols: usize = line[..indent]
+        .bytes()
+        .map(|b| if b == b'\t' { 2 } else { 1 })
+        .sum();
     let rest = &line[indent..];
     if rest.starts_with("- ") || rest.starts_with("* ") {
-        return BlockKind::UnorderedList { indent };
+        return BlockKind::UnorderedList {
+            indent: indent_cols,
+        };
     }
     let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
     if digits_len > 0
@@ -210,7 +216,7 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
         && let Ok(num) = rest[..digits_len].parse::<u32>()
     {
         return BlockKind::OrderedList {
-            indent,
+            indent: indent_cols,
             number: num,
         };
     }

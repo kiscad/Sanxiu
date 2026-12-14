@@ -50,10 +50,11 @@ pub enum SlashCommandKind {
     Divider,
     Toc,
     BulletList,
+    OrderedList,
 }
 
 impl SlashCommandKind {
-    pub const ALL: [Self; 10] = [
+    pub const ALL: [Self; 11] = [
         Self::Heading1,
         Self::Heading2,
         Self::CodeBlock,
@@ -64,6 +65,7 @@ impl SlashCommandKind {
         Self::Divider,
         Self::Toc,
         Self::BulletList,
+        Self::OrderedList,
     ];
 
     pub fn label(self) -> &'static str {
@@ -78,6 +80,7 @@ impl SlashCommandKind {
             Self::Divider => "Divider",
             Self::Toc => "Table of Contents",
             Self::BulletList => "Bullet List",
+            Self::OrderedList => "Numbered List",
         }
     }
 
@@ -93,6 +96,7 @@ impl SlashCommandKind {
             Self::Divider => "----",
             Self::Toc => "(toc)",
             Self::BulletList => "- Item",
+            Self::OrderedList => "1. Item",
         }
     }
 }
@@ -236,6 +240,7 @@ impl EditorSession {
                     SlashCommandKind::Divider => ("----\n", 5),
                     SlashCommandKind::Toc => ("(toc)\n", 6),
                     SlashCommandKind::BulletList => ("- ", 2),
+                    SlashCommandKind::OrderedList => ("1. ", 3),
                     SlashCommandKind::Footnote | SlashCommandKind::Table => unreachable!(),
                 };
                 let caret_after = ByteOffset(slash_start + caret_rel);

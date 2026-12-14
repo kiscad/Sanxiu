@@ -306,3 +306,94 @@ fn slash_command_picker_open_dismiss_and_insert_elements(cx: &mut TestAppContext
         });
     });
 }
+
+/// Regression test for multi-level ordered/unordered lists & sublist folding:
+/// 1. Parses multi-level `- `, `* `, `1. ` with spaces and tabs into normalized indent levels.
+/// 2. `has_sublist` identifies parent items that have deeper child list items underneath.
+/// 3. Folding a level-0 list item hides all nested level-1 & level-2 sub-items until next sibling or paragraph.
+/// 4. Folding a level-1 sub-item hides only its level-2 children while keeping sibling level-1 items visible.
+#[gpui_kit::test]
+fn multilevel_list_rendering_and_sublist_folding(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let text = "\
+# Outline
+- Top Bullet
+  - Child Bullet A
+    1. Grandchild Ordered 1
+    2. Grandchild Ordered 2
+  - Child Bullet B
+- Second Top Bullet
+1. Ordered Root
+\t1. Tab-Indented Child
+Plain paragraph";
+
+    let snap = SheetSnapshot::new(SheetId("list-test".into()), GroupId("g1".into()), text);
+    let parsed = writer_core::parse_xl(&snap);
+    assert_eq!(parsed.blocks.len(), 10);
+
+    // Verify indent normalization (2 spaces = 2, 4 spaces = 4, 1 tab = 2)
+    assert_eq!(
+        writer_ui::editor_element::list_item_indent(&parsed.blocks[1].kind),
+        Some(0)
+    );
+    assert_eq!(
+        writer_ui::editor_element::list_item_indent(&parsed.blocks[2].kind),
+        Some(2)
+    );
+    assert_eq!(
+        writer_ui::editor_element::list_item_indent(&parsed.blocks[3].kind),
+        Some(4)
+    );
+    assert_eq!(
+        writer_ui::editor_element::list_item_indent(&parsed.blocks[8].kind),
+        Some(2)
+    );
+
+    // Verify has_sublist detection
+    assert!(writer_ui::editor_element::has_sublist(&parsed.blocks, 1));
+    assert!(writer_ui::editor_element::has_sublist(&parsed.blocks, 2));
+    assert!(!writer_ui::editor_element::has_sublist(&parsed.blocks, 3));
+    assert!(!writer_ui::editor_element::has_sublist(&parsed.blocks, 5));
+    assert!(!writer_ui::editor_element::has_sublist(&parsed.blocks, 6));
+    assert!(writer_ui::editor_element::has_sublist(&parsed.blocks, 7));
+
+    // Fold level-0 `- Top Bullet` (idx 1) -> hides idx 2, 3, 4, 5 (4 items), keeps idx 6+ visible
+    let mut folded = std::collections::HashSet::new();
+    folded.insert(1usize);
+    let (vis, counts) =
+        writer_ui::editor_element::compute_folded_visibility(&parsed.blocks, &folded);
+    assert_eq!(
+        vis,
+        vec![
+            true, true, false, false, false, false, true, true, true, true
+        ]
+    );
+    assert_eq!(counts.get(&1), Some(&4));
+
+    // Fold level-1 `  - Child Bullet A` (idx 2) -> hides only idx 3, 4 (2 items); idx 5 remains visible
+    folded.clear();
+    folded.insert(2usize);
+    let (vis2, counts2) =
+        writer_ui::editor_element::compute_folded_visibility(&parsed.blocks, &folded);
+    assert_eq!(
+        vis2,
+        vec![true, true, true, false, false, true, true, true, true, true]
+    );
+    assert_eq!(counts2.get(&2), Some(&2));
+
+    // Render EditorView with folded sublist to ensure GPUI layout & hit-map succeed cleanly
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (view_handle, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
+    vcx.run_until_parked();
+    vcx.update(|w, cx| {
+        view_handle.update(cx, |v, cx| {
+            v.toggle_heading_fold(1);
+            cx.notify();
+        });
+        w.draw(cx).clear(cx);
+    });
+    vcx.run_until_parked();
+    let leaves_count = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
+    // 10 total blocks - 4 folded blocks = 6 rendered leaves
+    assert_eq!(leaves_count, 6);
+}

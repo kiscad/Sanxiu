@@ -519,6 +519,8 @@ impl EditorView {
 struct XlPalette {
     marker_muted: Hsla,
     heading: Hsla,
+    list_marker: Hsla,
+    list_guide: Hsla,
     comment: Hsla,
     link: Hsla,
     code: Hsla,
@@ -534,6 +536,8 @@ impl XlPalette {
             Self {
                 marker_muted: rgb(0x6b7280).into(),
                 heading: rgb(0x60a5fa).into(),
+                list_marker: rgb(0x38bdf8).into(),
+                list_guide: rgb(0x334155).into(),
                 comment: rgb(0x6e7681).into(),
                 link: rgb(0x38bdf8).into(),
                 code: rgb(0xfbbf24).into(),
@@ -546,6 +550,8 @@ impl XlPalette {
             Self {
                 marker_muted: rgb(0xa0a8b0).into(),
                 heading: rgb(0x1d4ed8).into(),
+                list_marker: rgb(0x0284c7).into(),
+                list_guide: rgb(0xdedbd2).into(),
                 comment: rgb(0x8c959f).into(),
                 link: rgb(0x0969da).into(),
                 code: rgb(0x9a3412).into(),
@@ -573,37 +579,92 @@ fn map_source_range_in_block(
     }
 }
 
-/// Compute which block indices are hidden under folded headings (and how many blocks each folded heading hides).
+/// Extract the normalized indentation level of a list item block (if any).
+pub fn list_item_indent(kind: &BlockKind) -> Option<usize> {
+    match kind {
+        BlockKind::UnorderedList { indent } | BlockKind::OrderedList { indent, .. } => {
+            Some(*indent)
+        }
+        _ => None,
+    }
+}
+
+/// Return true if block `idx` is a list item that has at least one nested sub-list item immediately under it.
+pub fn has_sublist(blocks: &[writer_core::ParsedBlock], idx: usize) -> bool {
+    let Some(my_indent) = blocks.get(idx).and_then(|b| list_item_indent(&b.kind)) else {
+        return false;
+    };
+    blocks
+        .get(idx + 1)
+        .and_then(|b| list_item_indent(&b.kind))
+        .is_some_and(|next_indent| next_indent > my_indent)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ActiveFold {
+    Heading { fold_idx: usize, level: u8 },
+    List { fold_idx: usize, indent: usize },
+}
+
+/// Compute which block indices are hidden under folded headings or folded list items
+/// (and how many blocks each folded heading/list item hides).
 pub fn compute_folded_visibility(
     blocks: &[writer_core::ParsedBlock],
-    folded_headings: &HashSet<usize>,
+    folded_blocks: &HashSet<usize>,
 ) -> (Vec<bool>, HashMap<usize, usize>) {
     let mut visible = vec![true; blocks.len()];
     let mut hidden_counts: HashMap<usize, usize> = HashMap::new();
-    let mut active_fold: Option<(usize, u8)> = None;
+    let mut active_fold: Option<ActiveFold> = None;
 
     for (idx, pb) in blocks.iter().enumerate() {
         let heading_level = match pb.kind {
             BlockKind::Heading { level, .. } => Some(level),
             _ => None,
         };
+        let list_indent = list_item_indent(&pb.kind);
 
-        if let Some((fold_idx, fold_level)) = active_fold {
-            if let Some(lvl) = heading_level
-                && lvl <= fold_level
-            {
-                active_fold = None;
-            } else {
-                visible[idx] = false;
-                *hidden_counts.entry(fold_idx).or_insert(0) += 1;
-                continue;
+        if let Some(fold) = active_fold {
+            match fold {
+                ActiveFold::Heading { fold_idx, level } => {
+                    if let Some(lvl) = heading_level
+                        && lvl <= level
+                    {
+                        active_fold = None;
+                    } else {
+                        visible[idx] = false;
+                        *hidden_counts.entry(fold_idx).or_insert(0) += 1;
+                        continue;
+                    }
+                }
+                ActiveFold::List { fold_idx, indent } => {
+                    if let Some(item_indent) = list_indent
+                        && item_indent > indent
+                    {
+                        visible[idx] = false;
+                        *hidden_counts.entry(fold_idx).or_insert(0) += 1;
+                        continue;
+                    } else {
+                        active_fold = None;
+                    }
+                }
             }
         }
 
         if let Some(lvl) = heading_level
-            && folded_headings.contains(&idx)
+            && folded_blocks.contains(&idx)
         {
-            active_fold = Some((idx, lvl));
+            active_fold = Some(ActiveFold::Heading {
+                fold_idx: idx,
+                level: lvl,
+            });
+        } else if let Some(indent) = list_indent
+            && folded_blocks.contains(&idx)
+            && has_sublist(blocks, idx)
+        {
+            active_fold = Some(ActiveFold::List {
+                fold_idx: idx,
+                indent,
+            });
         }
     }
 
@@ -677,6 +738,45 @@ impl Render for EditorView {
                         if d_len > 0 {
                             fg_ranges.push((0..d_len, palette.comment));
                             marks.push((0..d_len, TextMark::default().italic()));
+                        }
+                    }
+                    BlockKind::UnorderedList { .. } => {
+                        let start = block
+                            .display_text
+                            .bytes()
+                            .take_while(|&b| b == b' ' || b == b'\t')
+                            .count()
+                            .min(d_len);
+                        let marker_end = (start + 2).min(d_len);
+                        if start > 0 {
+                            fg_ranges.push((0..start, palette.marker_muted));
+                        }
+                        if marker_end > start {
+                            fg_ranges.push((start..marker_end, palette.list_marker));
+                            marks.push((start..marker_end, TextMark::default().bold()));
+                        }
+                    }
+                    BlockKind::OrderedList { .. } => {
+                        let start = block
+                            .display_text
+                            .bytes()
+                            .take_while(|&b| b == b' ' || b == b'\t')
+                            .count()
+                            .min(d_len);
+                        let rest = block.display_text.get(start..).unwrap_or("");
+                        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+                        let marker_len = if digits > 0 && rest[digits..].starts_with(". ") {
+                            digits + 2
+                        } else {
+                            digits
+                        };
+                        let marker_end = (start + marker_len).min(d_len);
+                        if start > 0 {
+                            fg_ranges.push((0..start, palette.marker_muted));
+                        }
+                        if marker_end > start {
+                            fg_ranges.push((start..marker_end, palette.list_marker));
+                            marks.push((start..marker_end, TextMark::default().bold()));
                         }
                     }
                     BlockKind::Divider if d_len > 0 => {
@@ -906,6 +1006,112 @@ impl Render for EditorView {
                     row = row.child(
                         div()
                             .id(ElementId::Name(format!("fold-pill-{idx}").into()))
+                            .ml(px(8.0))
+                            .px(px(7.0))
+                            .py(px(2.0))
+                            .rounded(px(10.0))
+                            .border_1()
+                            .border_color(fold_btn_border)
+                            .bg(fold_pill_bg)
+                            .text_xs()
+                            .text_color(fold_btn_color)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_heading_fold(idx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("··· {hidden_n}")),
+                    );
+                }
+
+                content_col = content_col.child(row);
+            } else if let Some(raw_indent) = parsed
+                .blocks
+                .get(idx)
+                .and_then(|b| list_item_indent(&b.kind))
+            {
+                let depth = (raw_indent / 2).min(8);
+                let can_fold = has_sublist(&parsed.blocks, idx);
+                let is_folded = self.folded_headings.contains(&idx);
+                let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
+                let group_name: gpui_kit::SharedString = format!("list-row-{idx}").into();
+
+                let mut item_wrap = div().flex_1().min_w_0();
+                if depth > 0 {
+                    item_wrap = item_wrap
+                        .ml(px(depth as f32 * 16.0))
+                        .pl(px(10.0))
+                        .border_l_1()
+                        .border_color(palette.list_guide);
+                }
+                item_wrap = item_wrap.child(elem);
+
+                let mut row = div()
+                    .group(group_name.clone())
+                    .ml(px(-28.0))
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .w(px(28.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .when(can_fold, |slot| {
+                                slot.child(
+                                    div()
+                                        .id(ElementId::Name(format!("list-fold-btn-{idx}").into()))
+                                        .w(px(20.0))
+                                        .h(px(20.0))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .rounded(px(5.0))
+                                        .border_1()
+                                        .border_color(if is_folded {
+                                            fold_btn_border
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .bg(if is_folded {
+                                            fold_btn_bg
+                                        } else {
+                                            rgba(0x00000000)
+                                        })
+                                        .text_xs()
+                                        .text_color(fold_btn_color)
+                                        .cursor_pointer()
+                                        .opacity(if is_folded { 1.0 } else { 0.0 })
+                                        .group_hover(group_name, move |s| {
+                                            s.opacity(1.0)
+                                                .bg(fold_btn_bg)
+                                                .border_color(fold_btn_border)
+                                        })
+                                        .hover(move |s| s.bg(fold_btn_hover_bg))
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_heading_fold(idx);
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child(if is_folded { "▸" } else { "▾" }),
+                                )
+                            }),
+                    )
+                    .child(item_wrap);
+
+                if can_fold && is_folded && hidden_n > 0 {
+                    row = row.child(
+                        div()
+                            .id(ElementId::Name(format!("list-fold-pill-{idx}").into()))
                             .ml(px(8.0))
                             .px(px(7.0))
                             .py(px(2.0))
