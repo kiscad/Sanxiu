@@ -166,13 +166,13 @@ pub fn write_epub3(
 
 /// E03: Generate deterministic Typst source from `ExportIr` + `ExportStyleIr` (data-only, no user scripts).
 pub fn render_typst_source(title: &str, ir: &ExportIr, style: &ExportStyleIr) -> String {
-    let paper = match style.page_size {
-        PageSize::A4 => "a4",
-        PageSize::Letter => "us-letter",
-        PageSize::Trade6x9 => "iso-b5",
+    let page_spec = match style.page_size {
+        PageSize::A4 => "paper: \"a4\"",
+        PageSize::Letter => "paper: \"us-letter\"",
+        PageSize::Trade6x9 => "width: 6in, height: 9in",
     };
     let mut out = format!(
-        "#set page(paper: \"{paper}\", numbering: {})\n\
+        "#set page({page_spec}, numbering: {})\n\
          #set text(size: {}pt)\n\
          #set par(leading: {}em, first-line-indent: {}em)\n\n",
         if style.footer_page_number {

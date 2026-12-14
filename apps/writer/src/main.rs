@@ -30,7 +30,7 @@ use writer_core::{
 use writer_io::{
     ExportMode, ExportScope, build_export_plan,
     html_rtf::{render_html, render_rtf},
-    publish::write_epub3,
+    publish::{export_via_pandoc_docx, export_via_typst_pdf, write_epub3},
     render_export_ir,
     styles::ExportStyleIr,
 };
@@ -95,27 +95,36 @@ enum OverlayMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormatKind {
     Markdown,
+    PlainText,
     Html,
     Rtf,
     Epub3,
+    Pdf,
+    Docx,
 }
 
 impl ExportFormatKind {
     fn label(self) -> &'static str {
         match self {
             Self::Markdown => "Markdown",
+            Self::PlainText => "Plain Text",
             Self::Html => "HTML",
             Self::Rtf => "RTF",
             Self::Epub3 => "EPUB 3",
+            Self::Pdf => "PDF (Typst)",
+            Self::Docx => "DOCX (Pandoc)",
         }
     }
 
     fn ext(self) -> &'static str {
         match self {
             Self::Markdown => "md",
+            Self::PlainText => "txt",
             Self::Html => "html",
             Self::Rtf => "rtf",
             Self::Epub3 => "epub",
+            Self::Pdf => "pdf",
+            Self::Docx => "docx",
         }
     }
 }
@@ -179,6 +188,8 @@ struct WriterWorkspace {
     cached_backups: Vec<BackupManifest>,
     /// Debounced background task that refreshes sidebar summaries & workspace state after rapid typing pauses.
     sidebar_sync_task: Option<gpui_kit::Task<()>>,
+    /// B08: Persistent durability error banner (never overwritten by transient status messages).
+    save_error: Option<String>,
     status_banner: String,
 }
 
@@ -268,10 +279,12 @@ impl WriterWorkspace {
                 }
                 match store_obs.commit_transaction_async(snap_copy.id.clone(), tx, now_secs()) {
                     Ok(()) => {
+                        this.save_error = None;
                         this.schedule_debounced_sidebar_sync(caret, cx);
                     }
                     Err(err) => {
-                        this.status_banner = format!("Save blocked (read-only or fault): {err}");
+                        this.save_error =
+                            Some(format!("Unsaved changes — database write blocked ({err})"));
                         cx.notify();
                     }
                 }
@@ -334,6 +347,7 @@ impl WriterWorkspace {
             cached_versions: Vec::new(),
             cached_backups: Vec::new(),
             sidebar_sync_task: None,
+            save_error: None,
             status_banner: String::new(),
         }
     }
@@ -892,6 +906,15 @@ impl WriterWorkspace {
         let ir = render_export_ir(plan, &all_sheets, style.mode.into());
         match self.export_format {
             ExportFormatKind::Markdown => (ir.clone(), ir.markdown, Vec::new()),
+            ExportFormatKind::PlainText => {
+                let plain = ir
+                    .markdown
+                    .lines()
+                    .map(|l| l.trim_start_matches('#').trim_start())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                (ir, plain, Vec::new())
+            }
             ExportFormatKind::Html => {
                 let res = render_html(&ir, true, "Export");
                 (ir, res.content, res.warnings)
@@ -910,6 +933,18 @@ impl WriterWorkspace {
                 );
                 (ir, summary, Vec::new())
             }
+            ExportFormatKind::Pdf => {
+                let typ = writer_io::publish::render_typst_source("Export", &ir, &style);
+                (ir, typ, Vec::new())
+            }
+            ExportFormatKind::Docx => {
+                let summary = format!(
+                    "[DOCX via Pandoc]\nIncluded sheets: {}\nFootnotes: {}\n\nRequires `pandoc` on PATH. Click 'Save to File' to export .docx.",
+                    ir.plan.included_ids.len(),
+                    ir.footnotes.len()
+                );
+                (ir, summary, Vec::new())
+            }
         }
     }
 
@@ -922,13 +957,27 @@ impl WriterWorkspace {
             .filter(|p| p.is_dir())
             .unwrap_or_else(|| self.data_root.join("exports"));
         let _ = std::fs::create_dir_all(&export_dir);
-        let filename = format!("writer-export-{}.{}", now_secs(), self.export_format.ext());
-        let out_path = export_dir.join(filename);
+        // P06: Prevent same-second filename collisions with unique suffix if path exists
+        let ts = now_secs();
+        let ext = self.export_format.ext();
+        let mut out_path = export_dir.join(format!("writer-export-{ts}.{ext}"));
+        let mut seq = 1u32;
+        while out_path.exists() {
+            out_path = export_dir.join(format!("writer-export-{ts}-{seq}.{ext}"));
+            seq += 1;
+        }
 
         let res = match self.export_format {
             ExportFormatKind::Epub3 => {
                 write_epub3(&out_path, "Writer Export", "Author", &ir, &style, None)
                     .map_err(|e| e.to_string())
+            }
+            ExportFormatKind::Pdf => {
+                export_via_typst_pdf(&out_path, "Writer Export", &ir, &style, None)
+                    .map_err(|e| e.to_string())
+            }
+            ExportFormatKind::Docx => {
+                export_via_pandoc_docx(&out_path, &ir, None).map_err(|e| e.to_string())
             }
             _ => std::fs::write(&out_path, content.as_bytes()).map_err(|e| e.to_string()),
         };
@@ -2650,6 +2699,37 @@ impl Render for WriterWorkspace {
         if self.show_toolbar {
             root = root.child(toolbar);
         }
+        // B08: Persistent durability error banner — never overwritten by transient status text
+        if let Some(err_msg) = &self.save_error {
+            root = root.child(
+                div()
+                    .px(px(12.0))
+                    .py(px(6.0))
+                    .bg(theme.danger)
+                    .text_color(theme.active_selection_fg)
+                    .text_xs()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(format!("⚠ {err_msg}"))
+                    .child(
+                        div()
+                            .id("btn-dismiss-save-err")
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, _, cx| {
+                                    this.save_error = None;
+                                    cx.notify();
+                                }),
+                            )
+                            .child("Dismiss"),
+                    ),
+            );
+        }
         if let Some(banner) = multi_proj.banner {
             root = root.child(
                 div()
@@ -2718,6 +2798,41 @@ impl Render for WriterWorkspace {
                                                     }),
                                                 )
                                                 .child("Markdown"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-txt")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(
+                                                    if self.export_format
+                                                        == ExportFormatKind::PlainText
+                                                    {
+                                                        active_bg
+                                                    } else {
+                                                        btn_bg
+                                                    },
+                                                )
+                                                .text_color(
+                                                    if self.export_format
+                                                        == ExportFormatKind::PlainText
+                                                    {
+                                                        theme.active_selection_fg
+                                                    } else {
+                                                        fg
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.export_format =
+                                                            ExportFormatKind::PlainText;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("Text"),
                                         )
                                         .child(
                                             div()
@@ -2790,6 +2905,68 @@ impl Render for WriterWorkspace {
                                                     }),
                                                 )
                                                 .child("EPUB 3"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-pdf")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(
+                                                    if self.export_format == ExportFormatKind::Pdf {
+                                                        active_bg
+                                                    } else {
+                                                        btn_bg
+                                                    },
+                                                )
+                                                .text_color(
+                                                    if self.export_format == ExportFormatKind::Pdf {
+                                                        theme.active_selection_fg
+                                                    } else {
+                                                        fg
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.export_format = ExportFormatKind::Pdf;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("PDF"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-docx")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(
+                                                    if self.export_format == ExportFormatKind::Docx
+                                                    {
+                                                        active_bg
+                                                    } else {
+                                                        btn_bg
+                                                    },
+                                                )
+                                                .text_color(
+                                                    if self.export_format == ExportFormatKind::Docx
+                                                    {
+                                                        theme.active_selection_fg
+                                                    } else {
+                                                        fg
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        this.export_format = ExportFormatKind::Docx;
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("DOCX"),
                                         )
                                         .child(
                                             div()
