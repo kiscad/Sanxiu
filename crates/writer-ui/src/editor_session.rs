@@ -37,6 +37,73 @@ pub struct ActiveFootnotePopover {
     pub return_selection: Selection,
 }
 
+/// Available element commands shown in the `/` slash picker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SlashCommandKind {
+    Heading1,
+    Heading2,
+    CodeBlock,
+    MathEquation,
+    Table,
+    Footnote,
+    BlockQuote,
+    Divider,
+    Toc,
+    BulletList,
+}
+
+impl SlashCommandKind {
+    pub const ALL: [Self; 10] = [
+        Self::Heading1,
+        Self::Heading2,
+        Self::CodeBlock,
+        Self::MathEquation,
+        Self::Table,
+        Self::Footnote,
+        Self::BlockQuote,
+        Self::Divider,
+        Self::Toc,
+        Self::BulletList,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Heading1 => "Heading 1",
+            Self::Heading2 => "Heading 2",
+            Self::CodeBlock => "Code Block",
+            Self::MathEquation => "Math Equation",
+            Self::Table => "Table",
+            Self::Footnote => "Footnote",
+            Self::BlockQuote => "Blockquote",
+            Self::Divider => "Divider",
+            Self::Toc => "Table of Contents",
+            Self::BulletList => "Bullet List",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Self::Heading1 => "# Title",
+            Self::Heading2 => "## Section",
+            Self::CodeBlock => "`` code",
+            Self::MathEquation => "$$ LaTeX $$",
+            Self::Table => "(tbl) 3×4",
+            Self::Footnote => "(fn)",
+            Self::BlockQuote => "> Quote",
+            Self::Divider => "----",
+            Self::Toc => "(toc)",
+            Self::BulletList => "- Item",
+        }
+    }
+}
+
+/// Active `/` slash command picker anchored at the byte offset of the typed `/`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SlashMenuState {
+    pub trigger_byte: ByteOffset,
+    pub selected_index: usize,
+}
+
 /// Core interactive GPUI entity for the writing editor.
 pub struct EditorSession {
     pub snapshot: SheetSnapshot,
@@ -49,6 +116,7 @@ pub struct EditorSession {
     pub desired_x_px: Option<f32>,
     pub ime_state: Option<ImeSessionState>,
     pub active_footnote: Option<ActiveFootnotePopover>,
+    pub slash_menu: Option<SlashMenuState>,
     pub last_tx: Option<EditTransaction>,
 }
 
@@ -65,6 +133,7 @@ impl EditorSession {
             desired_x_px: None,
             ime_state: None,
             active_footnote: None,
+            slash_menu: None,
             last_tx: None,
         }
     }
@@ -84,6 +153,114 @@ impl EditorSession {
             affinity: sel.affinity,
         };
         self.desired_x_px = None;
+        self.slash_menu = None;
+    }
+
+    pub fn dismiss_slash_menu(&mut self) {
+        self.slash_menu = None;
+    }
+
+    pub fn move_slash_selection(&mut self, delta: isize) {
+        if let Some(menu) = &mut self.slash_menu {
+            let len = SlashCommandKind::ALL.len() as isize;
+            menu.selected_index = (menu.selected_index as isize + delta).rem_euclid(len) as usize;
+        }
+    }
+
+    /// Execute the chosen `/` command by atomically replacing the trigger `/` with the element.
+    pub fn apply_slash_command(&mut self, kind: SlashCommandKind) -> bool {
+        let Some(menu) = self.slash_menu.take() else {
+            return false;
+        };
+        let src = self.snapshot.text_string();
+        let slash_start = menu.trigger_byte.0;
+        let slash_end = slash_start + 1;
+        if slash_end > src.len() || &src[slash_start..slash_end] != "/" {
+            return false;
+        }
+        let s = ByteOffset(slash_start);
+        let e = ByteOffset(slash_end);
+
+        match kind {
+            SlashCommandKind::Footnote => {
+                let obj_id = ObjectId::generate();
+                let fn_end = ByteOffset(slash_start + 4);
+                let obj = writer_core::InlineObject {
+                    id: obj_id.clone(),
+                    start: s,
+                    end: fn_end,
+                    kind: ObjectKind::Footnote {
+                        body: SubDocument::new(""),
+                    },
+                };
+                let tx = EditTransaction {
+                    id: writer_core::TransactionId::generate(),
+                    base_rev: self.snapshot.rev,
+                    edits: vec![TextEdit::replace(s, e, "(fn)")],
+                    object_ops: vec![ObjectOp::Insert(obj)],
+                    selection_before: self.selection,
+                    selection_after: Selection::caret(fn_end),
+                    mergeable: false,
+                    label: "slash footnote".into(),
+                };
+                if self.commit_transaction(tx) {
+                    self.open_footnote(&obj_id);
+                    true
+                } else {
+                    false
+                }
+            }
+            SlashCommandKind::Table => {
+                let obj_id = ObjectId::generate();
+                let tbl_end = ByteOffset(slash_start + 5);
+                let obj = writer_core::InlineObject::default_table(obj_id, s, tbl_end);
+                let tx = EditTransaction {
+                    id: writer_core::TransactionId::generate(),
+                    base_rev: self.snapshot.rev,
+                    edits: vec![TextEdit::replace(s, e, "(tbl)")],
+                    object_ops: vec![ObjectOp::Insert(obj)],
+                    selection_before: self.selection,
+                    selection_after: Selection::caret(tbl_end),
+                    mergeable: false,
+                    label: "slash table".into(),
+                };
+                self.commit_transaction(tx)
+            }
+            _ => {
+                let (replacement, caret_rel) = match kind {
+                    SlashCommandKind::Heading1 => ("# ", 2),
+                    SlashCommandKind::Heading2 => ("## ", 3),
+                    SlashCommandKind::CodeBlock => ("`` ", 3),
+                    SlashCommandKind::MathEquation => ("$$$$", 2),
+                    SlashCommandKind::BlockQuote => ("> ", 2),
+                    SlashCommandKind::Divider => ("----\n", 5),
+                    SlashCommandKind::Toc => ("(toc)\n", 6),
+                    SlashCommandKind::BulletList => ("- ", 2),
+                    SlashCommandKind::Footnote | SlashCommandKind::Table => unreachable!(),
+                };
+                let caret_after = ByteOffset(slash_start + caret_rel);
+                let tx = EditTransaction::simple_text(
+                    self.snapshot.rev,
+                    TextEdit::replace(s, e, replacement),
+                    self.selection,
+                    Selection::caret(caret_after),
+                    false,
+                    format!("slash {}", kind.label()),
+                );
+                self.commit_transaction(tx)
+            }
+        }
+    }
+
+    /// Return the window-space pixel anchor for the active `/` menu (just below the `/` character).
+    pub fn slash_menu_anchor_point(&self) -> Option<Point<Pixels>> {
+        let menu = self.slash_menu.as_ref()?;
+        let proj = self.projection();
+        let (blk_idx, disp_idx) = proj.source_to_display(menu.trigger_byte);
+        let block = proj.blocks.get(blk_idx)?;
+        let geom = self.hit_map.leaves.get(&block.leaf_key)?;
+        let pt = geom.position_for_index(disp_idx.min(geom.len()));
+        Some(Point::new(pt.x, pt.y + geom.line_height() + px(4.0)))
     }
 
     pub fn update_hit_map(&mut self, width_px: f32, leaves: HashMap<u64, LeafGeometry>) {
@@ -753,6 +930,7 @@ impl EditorSession {
     pub fn switch_sheet(&mut self, next: SheetSnapshot) {
         self.cancel_ime_composition();
         self.active_footnote = None;
+        self.slash_menu = None;
         self.snapshot = next;
         self.history = HistoryStack::new();
         self.selection = Selection::caret(ByteOffset::ZERO);
@@ -934,6 +1112,9 @@ impl EntityInputHandler for EditorSession {
             return;
         }
 
+        // Direct IME commit dismisses any open `/` picker.
+        self.slash_menu = None;
+
         // Empty replacement during an active composition with no explicit range means cancellation:
         // restore original selection and do NOT mutate document or push undo history.
         if let Some(state) = active_ime {
@@ -978,7 +1159,18 @@ impl EntityInputHandler for EditorSession {
             true,
             "insert text",
         );
-        let _ = self.commit_transaction(tx);
+        if self.commit_transaction(tx) {
+            if new_text == "/" {
+                self.slash_menu = Some(SlashMenuState {
+                    trigger_byte: start,
+                    selected_index: 0,
+                });
+            } else {
+                // Continuing to type any other character auto-dismisses the picker,
+                // leaving `/` as an ordinary literal character.
+                self.slash_menu = None;
+            }
+        }
         cx.notify();
     }
 
@@ -990,6 +1182,9 @@ impl EntityInputHandler for EditorSession {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Starting IME preedit immediately dismisses any open `/` picker.
+        self.slash_menu = None;
+
         // Empty preedit cancels active composition without mutating the document or undo history.
         if new_text.is_empty() {
             self.cancel_ime_composition();

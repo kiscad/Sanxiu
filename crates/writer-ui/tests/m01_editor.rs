@@ -254,3 +254,55 @@ fn selection_collapse_visual_vertical_and_heading_folding(cx: &mut TestAppContex
         });
     });
 }
+
+/// Regression test for `/` slash command picker:
+/// 1. Typing `/` opens the picker; typing another character auto-dismisses it leaving `/a` intact.
+/// 2. Typing `/` then selecting `MathEquation` replaces `/` with `$$$$` and places caret inside.
+/// 3. Typing `/` then selecting `Table` replaces `/` with `(tbl)` + default 3x4 Table inline object.
+#[gpui_kit::test]
+fn slash_command_picker_open_dismiss_and_insert_elements(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let snap = SheetSnapshot::new(SheetId("slash-test".into()), GroupId("g1".into()), "Hello ");
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        session.update(cx, |sess, cx| {
+            // Move to end of "Hello "
+            let end = ByteOffset(sess.snapshot.len_bytes());
+            sess.set_selection(Selection::caret(end));
+
+            // 1. Type `/` -> slash_menu opens; continue typing "a" -> picker auto-dismisses, text is "Hello /a"
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.slash_menu.is_some());
+            sess.replace_text_in_range(None, "a", window, cx);
+            assert!(sess.slash_menu.is_none());
+            assert_eq!(sess.snapshot.text_string(), "Hello /a");
+
+            // 2. Type `\n` then `/` -> select MathEquation -> replaces `/` with `$$$$` with caret at middle
+            sess.insert_newline();
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.slash_menu.is_some());
+            assert!(
+                sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::MathEquation)
+            );
+            assert!(sess.slash_menu.is_none());
+            assert_eq!(sess.snapshot.text_string(), "Hello /a\n$$$$");
+            assert_eq!(sess.selection.head, ByteOffset("Hello /a\n$$".len()));
+
+            // 3. Move to end, type `\n` then `/` -> select Table -> replaces `/` with `(tbl)` + Table object
+            let doc_end = ByteOffset(sess.snapshot.len_bytes());
+            sess.set_selection(Selection::caret(doc_end));
+            sess.insert_newline();
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::Table));
+            assert_eq!(sess.snapshot.text_string(), "Hello /a\n$$$$\n(tbl)");
+            assert_eq!(sess.snapshot.objects.len(), 1);
+            assert!(matches!(
+                sess.snapshot.objects[0].kind,
+                ObjectKind::Table { .. }
+            ));
+        });
+    });
+}

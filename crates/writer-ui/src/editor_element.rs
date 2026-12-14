@@ -1,4 +1,4 @@
-use crate::editor_session::EditorSession;
+use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::projection::ProjectedSegment;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
@@ -263,6 +263,52 @@ impl EditorView {
                 }
             });
             return;
+        }
+
+        // If `/` Slash Picker is open: Up/Down navigates, Enter/Tab confirms, Esc/Left/Right/Backspace dismisses.
+        let slash_open = self.session.read(cx).slash_menu.is_some();
+        if slash_open {
+            match key {
+                "up" => {
+                    self.session.update(cx, |sess, cx| {
+                        sess.move_slash_selection(-1);
+                        cx.notify();
+                    });
+                    return;
+                }
+                "down" => {
+                    self.session.update(cx, |sess, cx| {
+                        sess.move_slash_selection(1);
+                        cx.notify();
+                    });
+                    return;
+                }
+                "enter" | "tab" => {
+                    self.session.update(cx, |sess, cx| {
+                        if let Some(menu) = &sess.slash_menu {
+                            let kind = SlashCommandKind::ALL[menu.selected_index];
+                            sess.apply_slash_command(kind);
+                            cx.notify();
+                        }
+                    });
+                    return;
+                }
+                "escape" => {
+                    self.session.update(cx, |sess, cx| {
+                        sess.dismiss_slash_menu();
+                        cx.notify();
+                    });
+                    return;
+                }
+                _ => {
+                    // Any other key (typing next char, Left/Right, Backspace, etc.) dismisses the picker
+                    // and notifies so it disappears immediately, leaving `/` as literal text.
+                    self.session.update(cx, |sess, cx| {
+                        sess.dismiss_slash_menu();
+                        cx.notify();
+                    });
+                }
+            }
         }
 
         // System Clipboard: Ctrl+C, Ctrl+X, Ctrl+V
@@ -584,6 +630,8 @@ impl Render for EditorView {
             writer_core::StandardPageConfig::default(),
         );
         let footnote_popover = session_ref.active_footnote.clone();
+        let slash_menu = session_ref.slash_menu.clone();
+        let slash_anchor = session_ref.slash_menu_anchor_point();
         let width_px = self.editor_width_px;
         let dark = self.dark_theme;
         let palette = XlPalette::for_theme(dark);
@@ -939,6 +987,7 @@ impl Render for EditorView {
 
         let mut root = div()
             .id("writer-editor-root")
+            .relative()
             .track_focus(&focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
@@ -1079,6 +1128,92 @@ impl Render for EditorView {
                             )
                             .child("(fn) Footnote"),
                     ),
+            );
+        }
+
+        // Floating `/` Slash Command Picker
+        if let Some(menu) = slash_menu {
+            let picker_bg = if dark { rgb(0x282d37) } else { rgb(0xffffff) };
+            let picker_border = if dark { rgb(0x404857) } else { rgb(0xd0d7de) };
+            let picker_active = if dark { rgb(0x2b3d59) } else { rgb(0xdbeafe) };
+            let picker_hover = if dark { rgb(0x323946) } else { rgb(0xf1f5f9) };
+
+            let mut list = div()
+                .id("slash-command-picker")
+                .w(px(236.0))
+                .py(px(5.0))
+                .rounded(px(8.0))
+                .bg(picker_bg)
+                .border_1()
+                .border_color(picker_border)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .text_xs()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                    cx.stop_propagation();
+                })
+                .child(
+                    div()
+                        .px(px(10.0))
+                        .py(px(4.0))
+                        .text_color(muted_color)
+                        .child("Insert Element (↑↓ · Enter · Esc)"),
+                );
+
+            for (i, kind) in SlashCommandKind::ALL.iter().copied().enumerate() {
+                let is_sel = i == menu.selected_index;
+                list = list.child(
+                    div()
+                        .id(ElementId::Name(format!("slash-item-{i}").into()))
+                        .px(px(10.0))
+                        .py(px(5.0))
+                        .mx(px(4.0))
+                        .rounded(px(5.0))
+                        .bg(if is_sel { picker_active } else { picker_bg })
+                        .hover(move |s| s.bg(if is_sel { picker_active } else { picker_hover }))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |sess, cx| {
+                                    sess.apply_slash_command(kind);
+                                    cx.notify();
+                                });
+                            }),
+                        )
+                        .child(div().text_color(text_color).child(kind.label()))
+                        .child(div().text_color(muted_color).child(kind.hint())),
+                );
+            }
+
+            // Convert window-space caret anchor to editor-local coordinates if possible.
+            let origin_offset = self
+                .session
+                .read(cx)
+                .hit_map
+                .leaves
+                .values()
+                .next()
+                .map(|g| g.bounds().origin);
+            let (left_px, top_px) = match (slash_anchor, origin_offset) {
+                (Some(pt), Some(orig)) => (
+                    (f32::from(pt.x) - f32::from(orig.x) + 42.0).clamp(24.0, 420.0),
+                    (f32::from(pt.y) - f32::from(orig.y) + 48.0).clamp(48.0, 460.0),
+                ),
+                _ => (48.0, 64.0),
+            };
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .left(px(left_px))
+                    .top(px(top_px))
+                    .child(list),
             );
         }
 
