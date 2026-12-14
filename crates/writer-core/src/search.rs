@@ -83,7 +83,11 @@ fn find_ranges(haystack: &str, query: &str, opts: SearchOptions) -> Vec<Range<us
     while i + q_chars.len() <= h_chars.len() {
         let mut matched = true;
         for (j, qc) in q_chars.iter().enumerate() {
-            let hc = h_chars[i + j].1.to_lowercase().next().unwrap_or(h_chars[i + j].1);
+            let hc = h_chars[i + j]
+                .1
+                .to_lowercase()
+                .next()
+                .unwrap_or(h_chars[i + j].1);
             if hc != *qc {
                 matched = false;
                 break;
@@ -110,7 +114,10 @@ fn find_ranges(haystack: &str, query: &str, opts: SearchOptions) -> Vec<Range<us
 fn boundary_ok(text: &str, start: usize, end: usize, opts: SearchOptions) -> bool {
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     if opts.whole_word || opts.word_prefix {
-        let before_ok = text[..start].chars().next_back().is_none_or(|c| !is_word(c));
+        let before_ok = text[..start]
+            .chars()
+            .next_back()
+            .is_none_or(|c| !is_word(c));
         if !before_ok {
             return false;
         }
@@ -135,10 +142,7 @@ pub struct QuickOpenCandidate {
 
 /// S03 Quick Open ranking: exact title > prefix title > body/title substring > stable sheet_id tiebreak.
 /// Duplicate titles are never merged.
-pub fn rank_quick_open(
-    sheets: &[(SheetSnapshot, String)],
-    query: &str,
-) -> Vec<QuickOpenCandidate> {
+pub fn rank_quick_open(sheets: &[(SheetSnapshot, String)], query: &str) -> Vec<QuickOpenCandidate> {
     let q = query.trim().to_lowercase();
     let mut ranked = Vec::new();
     for (snap, group_name) in sheets {
@@ -237,10 +241,7 @@ mod tests {
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].field, MatchField::Footnote(ObjectId("fn1".into())));
 
-        let ranked = rank_quick_open(
-            &[(s2, "旅行".into()), (s1, "旅行".into())],
-            "潮汐",
-        );
+        let ranked = rank_quick_open(&[(s2, "旅行".into()), (s1, "旅行".into())], "潮汐");
         assert_eq!(ranked.len(), 2);
         assert_eq!(ranked[0].sheet_id, SheetId("s1".into())); // exact title beats prefix
         assert_eq!(ranked[1].sheet_id, SheetId("s2".into()));

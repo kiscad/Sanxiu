@@ -9,12 +9,22 @@ use std::ops::Range;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
     Paragraph,
-    Heading { level: u8, title_range: Range<usize> },
+    Heading {
+        level: u8,
+        title_range: Range<usize>,
+    },
     Divider,
     BlockQuote,
-    UnorderedList { indent: usize },
-    OrderedList { indent: usize, number: u32 },
-    CodeBlock { fence_lang: String },
+    UnorderedList {
+        indent: usize,
+    },
+    OrderedList {
+        indent: usize,
+        number: u32,
+    },
+    CodeBlock {
+        fence_lang: String,
+    },
     LineComment,
 }
 
@@ -176,13 +186,17 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
     }
 
     // X12-X13: Unordered / Ordered list
-    let indent = line.bytes().take_while(|&b| b == b' ' || b == b'\t').count();
+    let indent = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
     let rest = &line[indent..];
     if rest.starts_with("- ") || rest.starts_with("* ") {
         return BlockKind::UnorderedList { indent };
     }
     let digits_len = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-    if digits_len > 0 && rest[digits_len..].starts_with(". ")
+    if digits_len > 0
+        && rest[digits_len..].starts_with(". ")
         && let Ok(num) = rest[..digits_len].parse::<u32>()
     {
         return BlockKind::OrderedList {
@@ -228,7 +242,11 @@ fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<
             let abs_end = abs_start + 4;
             let obj_id = objects
                 .iter()
-                .find(|o| o.start.0 == abs_start && o.end.0 == abs_end && matches!(o.kind, ObjectKind::Footnote { .. }))
+                .find(|o| {
+                    o.start.0 == abs_start
+                        && o.end.0 == abs_end
+                        && matches!(o.kind, ObjectKind::Footnote { .. })
+                })
                 .map(|o| o.id.clone());
             spans.push(SemanticSpan {
                 full_range: abs_start..abs_end,
@@ -374,10 +392,26 @@ mod tests {
         // Line 3 spans: Bold, Emphasis, Deletion, InlineComment, InlineCode (`(fn)`), FootnoteRef, Link
         let spans = &parsed.blocks[3].spans;
         assert!(spans.iter().any(|s| matches!(s.kind, InlineSpanKind::Bold)));
-        assert!(spans.iter().any(|s| matches!(s.kind, InlineSpanKind::Emphasis)));
-        assert!(spans.iter().any(|s| matches!(s.kind, InlineSpanKind::Deletion)));
-        assert!(spans.iter().any(|s| matches!(s.kind, InlineSpanKind::InlineComment)));
-        assert!(spans.iter().any(|s| matches!(s.kind, InlineSpanKind::InlineCode)));
+        assert!(
+            spans
+                .iter()
+                .any(|s| matches!(s.kind, InlineSpanKind::Emphasis))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| matches!(s.kind, InlineSpanKind::Deletion))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| matches!(s.kind, InlineSpanKind::InlineComment))
+        );
+        assert!(
+            spans
+                .iter()
+                .any(|s| matches!(s.kind, InlineSpanKind::InlineCode))
+        );
         // Only the second (fn) outside backticks is recognized as FootnoteRef
         let fn_refs: Vec<_> = spans
             .iter()

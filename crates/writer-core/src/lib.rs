@@ -2,6 +2,8 @@
 //! This crate intentionally does NOT depend on GPUI, SQLite, filesystem, or network.
 
 pub mod coords;
+pub mod filter;
+pub mod library_ops;
 pub mod model;
 pub mod search;
 pub mod transaction;
@@ -11,6 +13,11 @@ pub use coords::{
     Anchor, AnchorBias, ByteOffset, CaretAffinity, GraphemeIndex, Utf16Offset, byte_to_utf16,
     clamp_to_grapheme_boundary, is_grapheme_boundary, next_grapheme_boundary,
     prev_grapheme_boundary, utf16_to_byte,
+};
+pub use filter::{FilterCombinator, FilterCondition, FilterDefinition, TextFieldScope};
+pub use library_ops::{
+    KeybindingConflict, KeybindingRegistry, MULTI_SELECT_VIEW_CAP, MultiSelectProjection, SortMode,
+    project_multi_selection,
 };
 pub use model::{
     ActionId, AssetHash, ExportExclusion, ExportPlan, GroupId, HeadingId, InlineObject, ObjectId,
