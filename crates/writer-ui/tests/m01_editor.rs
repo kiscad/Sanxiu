@@ -455,39 +455,40 @@ After code.";
         writer_core::BlockKind::Paragraph
     );
 
-    // Verify syntect + two-face highlights mainstream languages (Rust, Python, TS, Go, C++, SQL, JSON)
+    // Verify Tree-sitter handles mainstream languages directly and syntect handles fallback languages
     for lang in [
-        "rust", "py", "ts", "tsx", "go", "cpp", "java", "sql", "json", "bash",
+        "rust", "py", "ts", "tsx", "go", "cpp", "java", "sql", "json", "bash", "toml", "yaml",
     ] {
-        assert!(
-            writer_ui::code_highlight::find_syntax(lang).is_some(),
-            "expected syntax definition for language '{lang}'"
+        assert_eq!(
+            writer_ui::code_highlight::backend_for_language(lang),
+            writer_ui::code_highlight::HighlightBackend::TreeSitter,
+            "expected Tree-sitter backend for language '{lang}'"
         );
     }
+    assert!(writer_ui::code_highlight::supports_language("ruby"));
 
-    let rust_tokens = writer_ui::code_highlight::highlight_code_lines(
+    let rust_tokens = writer_ui::code_highlight::highlight_code_lines_styled(
         "rust",
         &[
             "// Rust sample",
             "fn add(a: i32, b: i32) -> i32 {",
             "    let msg = \"ok\";",
         ],
+        true,
     );
     assert_eq!(rust_tokens.len(), 3);
     assert!(
-        rust_tokens[0]
-            .iter()
-            .any(|t| t.kind == writer_ui::code_highlight::TokenKind::Comment)
+        !rust_tokens[0].is_empty() && rust_tokens[0].iter().any(|t| t.color.is_some()),
+        "expected highlighted comment token"
     );
     assert!(
+        rust_tokens[1].len() >= 3 && rust_tokens[1].iter().any(|t| t.color.is_some()),
+        "expected multiple Tree-sitter syntax tokens on Rust fn signature, got {:?}",
         rust_tokens[1]
-            .iter()
-            .any(|t| t.kind == writer_ui::code_highlight::TokenKind::Keyword)
     );
     assert!(
-        rust_tokens[2]
-            .iter()
-            .any(|t| t.kind == writer_ui::code_highlight::TokenKind::String)
+        rust_tokens[2].len() >= 2 && rust_tokens[2].iter().any(|t| t.color.is_some()),
+        "expected Tree-sitter tokens on let/string line"
     );
 
     // Verify programming font resolves to a non-empty family
@@ -502,6 +503,59 @@ After code.";
 
     let leaves_count = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
     assert_eq!(leaves_count, parsed.blocks.len());
+}
+
+/// Regression test for IDE-style editing inside fenced CodeBlocks:
+/// 1. Auto-pair `{` -> `{}` with caret inside.
+/// 2. Enter between `{|}` splits into `{\n  |\n}` with 2-space indent.
+/// 3. Enter after Python `def foo():` auto-indents 2 spaces.
+/// 4. Typing `}` on an indented line auto-dedents 2 spaces.
+/// 5. Typing `/` inside a CodeBlock stays literal (does not open Markdown slash menu).
+#[gpui_kit::test]
+fn code_block_ide_auto_indent_and_bracket_pairing(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+    });
+    let snap = SheetSnapshot::new(
+        SheetId("ide-code".into()),
+        GroupId("g1".into()),
+        "```rust\nfn main() \n```\n```python\ndef hi():\n```",
+    );
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        session.update(cx, |sess, cx| {
+            // 1. Place caret at end of `fn main() `, type `{` -> auto-closes to `{}` with caret between
+            let pos = sess.snapshot.text_string().find("fn main() ").unwrap() + "fn main() ".len();
+            sess.set_selection(Selection::caret(ByteOffset(pos)));
+            sess.replace_text_in_range(None, "{", window, cx);
+            assert!(sess.snapshot.text_string().contains("fn main() {}"));
+            assert_eq!(sess.selection.head, ByteOffset(pos + 1));
+
+            // 2. Press Enter between `{|}` -> splits into `{\n  |\n}` with 2-space indent
+            assert!(sess.insert_newline());
+            assert!(sess.snapshot.text_string().contains("fn main() {\n  \n}"));
+            assert_eq!(sess.selection.head, ByteOffset(pos + 1 + 3)); // `\n  `
+
+            // 3. Typing `/` inside code block does NOT open slash picker (stays literal `//`)
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.slash_menu.is_none());
+
+            // 4. Typing `}` on a 2-space indented empty line auto-dedents to column 0
+            assert!(sess.insert_newline()); // stays at 2-space indent
+            sess.replace_text_in_range(None, "}", window, cx);
+            assert!(sess.snapshot.text_string().contains("\n  /\n}\n}"));
+
+            // 5. Enter after Python `def hi():` auto-indents 2 spaces
+            let py_end = sess.snapshot.text_string().find("def hi():").unwrap() + "def hi():".len();
+            sess.set_selection(Selection::caret(ByteOffset(py_end)));
+            assert!(sess.insert_newline());
+            assert!(sess.snapshot.text_string().contains("def hi():\n  \n```"));
+        });
+    });
 }
 
 /// Regression test for tiered unordered bullet shapes and Tab/Shift+Tab list level rules:

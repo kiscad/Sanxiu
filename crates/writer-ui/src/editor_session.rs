@@ -612,8 +612,12 @@ impl EditorSession {
         self.selection = Selection::range(ByteOffset(start), ByteOffset(end));
     }
 
-    /// Smart Enter: continues unordered (`- `, `* `) and ordered (`1. `) lists automatically,
-    /// or clears an empty list item; otherwise inserts a plain `\n`.
+    /// Smart Enter:
+    /// - Inside a fenced `CodeBlock` body: IDE-style syntax-aware 2-space auto-indent (increases
+    ///   indent after `{`, `(`, `[`, `:` (Python/YAML), `=>`, `->`; splits `{|}` into two lines
+    ///   with closing delimiter aligned on the line below).
+    /// - Outside code blocks: continues unordered (`- `, `* `) and ordered (`1. `) lists
+    ///   automatically, or clears an empty list item; otherwise inserts a plain `\n`.
     pub fn insert_newline(&mut self) -> bool {
         if self.ime_state.is_some() {
             return false;
@@ -621,7 +625,51 @@ impl EditorSession {
         let r = self.selection.ordered_range();
         let src = self.snapshot.text_string();
         let line_start = src[..r.start.0].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = src[r.end.0..].find('\n').map_or(src.len(), |i| r.end.0 + i);
         let line_prefix = &src[line_start..r.start.0];
+        let line_suffix = &src[r.end.0..line_end];
+
+        // IDE-style syntax-aware auto-indent inside fenced CodeBlocks
+        if let Some(code_lang) = self.code_block_language_at(r.start.0) {
+            let base_indent_len = line_prefix
+                .bytes()
+                .take_while(|&b| b == b' ' || b == b'\t')
+                .count();
+            let base_indent = &line_prefix[..base_indent_len];
+            let trimmed_before = line_prefix.trim_end();
+            let trimmed_after = line_suffix.trim_start();
+
+            let opens_block = code_line_opens_indent(trimmed_before, &code_lang);
+            let between_pair = matches!(
+                (trimmed_before.chars().last(), trimmed_after.chars().next()),
+                (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
+            );
+
+            let (insert_text, caret_offset) = if between_pair {
+                // Split `{|}` -> `{\n  |\n}` with caret on the indented middle line
+                let text = format!("\n{base_indent}  \n{base_indent}");
+                let caret = r.start.0 + 1 + base_indent.len() + 2;
+                (text, caret)
+            } else if opens_block {
+                let text = format!("\n{base_indent}  ");
+                let caret = r.start.0 + text.len();
+                (text, caret)
+            } else {
+                let text = format!("\n{base_indent}");
+                let caret = r.start.0 + text.len();
+                (text, caret)
+            };
+
+            let tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::replace(r.start, r.end, insert_text),
+                self.selection,
+                Selection::caret(ByteOffset(caret_offset)),
+                false,
+                "code newline auto-indent",
+            );
+            return self.commit_transaction(tx);
+        }
 
         let indent_len = line_prefix
             .bytes()
@@ -974,6 +1022,23 @@ impl EditorSession {
         }
     }
 
+    /// If byte offset `pos` lies inside a fenced `CodeBlock` body line, return its fence language.
+    pub fn code_block_language_at(&self, pos: usize) -> Option<String> {
+        let parsed = writer_core::parse_xl(&self.snapshot);
+        for block in &parsed.blocks {
+            if pos >= block.source_range.start && pos <= block.source_range.end {
+                return match &block.kind {
+                    writer_core::BlockKind::CodeBlock {
+                        fence_lang,
+                        role: writer_core::CodeLineRole::Body,
+                    } => Some(fence_lang.clone()),
+                    _ => None,
+                };
+            }
+        }
+        None
+    }
+
     pub fn undo(&mut self) -> bool {
         self.cancel_ime_composition();
         match self.history.undo(&self.snapshot) {
@@ -1179,6 +1244,80 @@ impl EntityInputHandler for EditorSession {
         };
         let start = ByteOffset(byte_range.start);
         let end = ByteOffset(byte_range.end);
+
+        // IDE-style editing inside fenced CodeBlock bodies:
+        // 1. Typing `}`, `)`, or `]` on an indentation-only line auto-outdents 2 spaces.
+        // 2. Typing `{`, `(`, `[`, `"`, `'`, or `` ` `` auto-closes the matching pair.
+        // 3. Typing a closing delimiter when the same delimiter is immediately ahead skips over it.
+        // 4. Typing `/` inside a CodeBlock stays literal (does NOT pop up the Markdown `/` picker).
+        let in_code_body = self.code_block_language_at(start.0).is_some();
+        if in_code_body && start == end && new_text.len() == 1 {
+            let src = self.snapshot.text_string();
+            let ch = new_text.as_bytes()[0] as char;
+            let next_ch = src[start.0..].chars().next();
+
+            // Skip-over existing closing delimiter: `}` `)` `]` `"` `'` `` ` ``
+            if matches!(ch, '}' | ')' | ']' | '"' | '\'' | '`') && next_ch == Some(ch) {
+                self.set_selection(Selection::caret(ByteOffset(start.0 + 1)));
+                self.slash_menu = None;
+                cx.notify();
+                return;
+            }
+
+            // Auto-dedent closing bracket when typed at the start of an indented line
+            if matches!(ch, '}' | ')' | ']') {
+                let line_start = src[..start.0].rfind('\n').map_or(0, |i| i + 1);
+                let before_caret = &src[line_start..start.0];
+                if before_caret.len() >= 2 && before_caret.bytes().all(|b| b == b' ') {
+                    let dedent_start = ByteOffset(start.0 - 2);
+                    let after = ByteOffset(dedent_start.0 + 1);
+                    let tx = EditTransaction::simple_text(
+                        self.snapshot.rev,
+                        TextEdit::replace(dedent_start, start, new_text),
+                        self.selection,
+                        Selection::caret(after),
+                        false,
+                        "code auto-dedent",
+                    );
+                    let _ = self.commit_transaction(tx);
+                    self.slash_menu = None;
+                    cx.notify();
+                    return;
+                }
+            }
+
+            // Auto-close opening brackets/quotes when next char is whitespace, closing delimiter, or EOL
+            let closing_pair = match ch {
+                '{' => Some("}"),
+                '(' => Some(")"),
+                '[' => Some("]"),
+                '"' => Some("\""),
+                '\'' => Some("'"),
+                _ => None,
+            };
+            let ok_to_close = next_ch.is_none_or(|n| {
+                n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
+            });
+            if let Some(close) = closing_pair
+                && ok_to_close
+            {
+                let pair = format!("{ch}{close}");
+                let after = ByteOffset(start.0 + 1);
+                let tx = EditTransaction::simple_text(
+                    self.snapshot.rev,
+                    TextEdit::replace(start, end, pair),
+                    self.selection,
+                    Selection::caret(after),
+                    false,
+                    "code auto-pair",
+                );
+                let _ = self.commit_transaction(tx);
+                self.slash_menu = None;
+                cx.notify();
+                return;
+            }
+        }
+
         let after = ByteOffset(start.0 + new_text.len());
         let tx = EditTransaction::simple_text(
             self.snapshot.rev,
@@ -1189,7 +1328,7 @@ impl EntityInputHandler for EditorSession {
             "insert text",
         );
         if self.commit_transaction(tx) {
-            if new_text == "/" {
+            if new_text == "/" && !in_code_body {
                 self.slash_menu = Some(SlashMenuState {
                     trigger_byte: start,
                     selected_index: 0,
@@ -1286,6 +1425,37 @@ impl EntityInputHandler for EditorSession {
         let (src_offset, _) = self.hit_test(self.hit_map.generation, point)?;
         Some(byte_to_utf16(&self.snapshot.rope, src_offset).0)
     }
+}
+
+/// Determine whether a code line ending in `trimmed_before` should increase indentation by 2 spaces
+/// on the next line (language-aware for brace languages, Python/YAML colons, match/arrow blocks).
+fn code_line_opens_indent(trimmed_before: &str, lang: &str) -> bool {
+    if trimmed_before.is_empty() {
+        return false;
+    }
+    let last = trimmed_before.chars().last().unwrap_or(' ');
+    if matches!(last, '{' | '(' | '[') {
+        return true;
+    }
+    if trimmed_before.ends_with("=>") || trimmed_before.ends_with("->") {
+        return true;
+    }
+    let lower = lang.trim().to_ascii_lowercase();
+    if last == ':'
+        && matches!(
+            lower.as_str(),
+            "py" | "python" | "python3" | "yaml" | "yml" | "toml" | "css" | "sql"
+        )
+    {
+        return true;
+    }
+    // Ruby / Lua / Bash block openers
+    if matches!(lower.as_str(), "bash" | "sh" | "zsh" | "shell")
+        && (trimmed_before.ends_with("then") || trimmed_before.ends_with("do"))
+    {
+        return true;
+    }
+    false
 }
 
 /// If `line` is an unordered (`- `, `* `) or ordered (`1. `) list item, return its normalized

@@ -1,6 +1,5 @@
 use crate::code_highlight::{
-    CodeTokenSpan, display_language_name, highlight_code_lines, resolve_code_font_family,
-    token_color,
+    StyledCodeSpan, display_language_name, highlight_code_lines_styled, resolve_code_font_family,
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::projection::ProjectedSegment;
@@ -752,9 +751,9 @@ impl Render for EditorView {
         let mut render_ctx = RenderContext::from_app(cx).with_body_font_size(px(self.font_size_px));
         let mut block_nodes: Vec<BlockNode> = Vec::with_capacity(proj.blocks.len());
 
-        // Pre-compute multi-line syntax highlighting for every fenced code block so multi-line
-        // comments, strings, and nested scopes stay accurate across lines.
-        let mut code_line_tokens: HashMap<usize, Vec<CodeTokenSpan>> = HashMap::new();
+        // Pre-compute multi-line Tree-sitter (primary) / syntect (fallback) syntax highlighting
+        // for every fenced code block so AST scopes, comments, and strings stay accurate across lines.
+        let mut code_line_tokens: HashMap<usize, Vec<StyledCodeSpan>> = HashMap::new();
         {
             let mut i = 0usize;
             while i < parsed.blocks.len() {
@@ -788,7 +787,7 @@ impl Render for EditorView {
                         }
                     }
                     if !body_lines.is_empty() {
-                        let highlighted = highlight_code_lines(&lang, &body_lines);
+                        let highlighted = highlight_code_lines_styled(&lang, &body_lines, dark);
                         for (b_idx, spans) in body_indices.into_iter().zip(highlighted) {
                             code_line_tokens.insert(b_idx, spans);
                         }
@@ -840,8 +839,9 @@ impl Render for EditorView {
                                             let r = tok.range.start.min(d_len)
                                                 ..tok.range.end.min(d_len);
                                             if r.start < r.end {
-                                                fg_ranges
-                                                    .push((r.clone(), token_color(tok.kind, dark)));
+                                                if let Some(color) = tok.color {
+                                                    fg_ranges.push((r.clone(), color));
+                                                }
                                                 if tok.bold {
                                                     marks.push((
                                                         r.clone(),

@@ -1,14 +1,26 @@
-//! Syntax highlighting for fenced & single-line code blocks powered by `syntect` + `two-face`
-//! (bat's curated TextMate grammar set covering 200+ programming languages) and system
-//! monospace / programming font resolution.
+//! Syntax highlighting for fenced & single-line code blocks.
+//!
+//! Primary engine: **Tree-sitter** AST-based highlighter from `gpui-kit` (`SyntaxHighlighter` +
+//! `HighlightTheme` Zed-compatible theme) for mainstream programming languages (Rust, Python,
+//! JavaScript, TypeScript, TSX, Go, C, C++, Java, Bash, HTML, CSS, SQL, TOML, YAML, JSON, Markdown).
+//! Fallback engine: `syntect` + `two-face` (200+ TextMate grammars) for any language without a
+//! statically linked Tree-sitter grammar.
 
-use gpui_kit::{Hsla, rgb};
+use gpui_kit::{
+    FontStyle, FontWeight, Hsla,
+    component::{
+        Rope,
+        highlighter::{HighlightTheme, LanguageRegistry, SyntaxHighlighter},
+    },
+    rgb,
+};
 use std::collections::HashMap;
 use std::ops::Range;
 use std::sync::LazyLock;
 use syntect::parsing::{ParseState, Scope, ScopeStack, SyntaxReference, SyntaxSet};
 
-/// Lazily deserialized syntax collection (~200+ languages from `bat` / `two-face`).
+/// Lazily deserialized TextMate syntax collection (~200+ languages) used as fallback when
+/// Tree-sitter does not have a grammar for a given fence tag.
 static SYNTAX_SET: LazyLock<SyntaxSet> = LazyLock::new(two_face::syntax::extra_newlines);
 
 /// Preferred programming monospace fonts in priority order.
@@ -54,7 +66,24 @@ pub fn resolve_code_font_family() -> &'static str {
     FONT.as_str()
 }
 
-/// Semantic token category mapped from TextMate scopes so colors harmonize with light/dark themes.
+/// Which backend highlighted a language.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HighlightBackend {
+    TreeSitter,
+    Syntect,
+    None,
+}
+
+/// A styled token span within a single code line (UTF-8 byte range).
+#[derive(Debug, Clone, PartialEq)]
+pub struct StyledCodeSpan {
+    pub range: Range<usize>,
+    pub color: Option<Hsla>,
+    pub bold: bool,
+    pub italic: bool,
+}
+
+/// Semantic token category used by the `syntect` fallback path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TokenKind {
     Comment,
@@ -71,17 +100,52 @@ pub enum TokenKind {
     Tag,
 }
 
-/// One highlighted token span within a single code line (UTF-8 byte range).
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct CodeTokenSpan {
-    pub range: Range<usize>,
-    pub kind: TokenKind,
-    pub bold: bool,
-    pub italic: bool,
+/// Map a fence language tag to a Tree-sitter canonical language name if supported.
+pub fn tree_sitter_language(language: &str) -> Option<&'static str> {
+    let lower = language.trim().to_ascii_lowercase();
+    let canonical = match lower.as_str() {
+        "rust" | "rs" => "rust",
+        "python" | "py" | "python3" => "python",
+        "javascript" | "js" | "mjs" | "cjs" | "jsx" => "javascript",
+        "typescript" | "ts" | "mts" | "cts" => "typescript",
+        "tsx" => "tsx",
+        "go" | "golang" => "go",
+        "c" | "h" => "c",
+        "cpp" | "c++" | "cc" | "cxx" | "hpp" => "cpp",
+        "java" => "java",
+        "bash" | "sh" | "zsh" | "shell" => "bash",
+        "html" | "htm" => "html",
+        "css" => "css",
+        "sql" => "sql",
+        "toml" => "toml",
+        "yaml" | "yml" => "yaml",
+        "json" | "jsonc" => "json",
+        "markdown" | "md" => "markdown",
+        _ => return None,
+    };
+    if LanguageRegistry::singleton()
+        .language(canonical)
+        .is_some_and(|cfg| cfg.has_grammar())
+    {
+        Some(canonical)
+    } else {
+        None
+    }
 }
 
-/// Look up a `SyntaxReference` for a fence language tag (e.g. `rust`, `py`, `ts`, `tsx`, `cpp`, `sh`).
-pub fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
+/// Report which syntax backend handles `language`.
+pub fn backend_for_language(language: &str) -> HighlightBackend {
+    if tree_sitter_language(language).is_some() {
+        HighlightBackend::TreeSitter
+    } else if find_syntect_syntax(language).is_some() {
+        HighlightBackend::Syntect
+    } else {
+        HighlightBackend::None
+    }
+}
+
+/// Look up a `SyntaxReference` for a fence language tag in the `syntect` fallback set.
+pub fn find_syntect_syntax(language: &str) -> Option<&'static SyntaxReference> {
     let raw = language.trim();
     if raw.is_empty() {
         return None;
@@ -122,9 +186,37 @@ pub fn find_syntax(language: &str) -> Option<&'static SyntaxReference> {
         .filter(|s| s.name != "Plain Text")
 }
 
+/// Return whether any backend (Tree-sitter or syntect) supports `language`.
+pub fn supports_language(language: &str) -> bool {
+    backend_for_language(language) != HighlightBackend::None
+}
+
 /// Return the canonical display name for a language tag (e.g. `"rs"` -> `"Rust"`).
 pub fn display_language_name(language: &str) -> String {
-    if let Some(syn) = find_syntax(language) {
+    if let Some(ts_lang) = tree_sitter_language(language) {
+        return match ts_lang {
+            "rust" => "Rust",
+            "python" => "Python",
+            "javascript" => "JavaScript",
+            "typescript" => "TypeScript",
+            "tsx" => "TSX",
+            "go" => "Go",
+            "c" => "C",
+            "cpp" => "C++",
+            "java" => "Java",
+            "bash" => "Bash",
+            "html" => "HTML",
+            "css" => "CSS",
+            "sql" => "SQL",
+            "toml" => "TOML",
+            "yaml" => "YAML",
+            "json" => "JSON",
+            "markdown" => "Markdown",
+            other => other,
+        }
+        .to_string();
+    }
+    if let Some(syn) = find_syntect_syntax(language) {
         syn.name.clone()
     } else if language.trim().is_empty() {
         "Plain Text".to_string()
@@ -133,10 +225,95 @@ pub fn display_language_name(language: &str) -> String {
     }
 }
 
-/// Highlight a contiguous sequence of code lines (preserving multi-line state such as block
-/// comments and multi-line strings across lines). Returns one `Vec<CodeTokenSpan>` per input line.
-pub fn highlight_code_lines(language: &str, lines: &[&str]) -> Vec<Vec<CodeTokenSpan>> {
-    let Some(syntax) = find_syntax(language) else {
+/// Highlight a contiguous sequence of code lines using Tree-sitter (primary) or `syntect`
+/// (fallback). Returns one `Vec<StyledCodeSpan>` per input line with theme-accurate colors,
+/// bold, and italic styles.
+pub fn highlight_code_lines_styled(
+    language: &str,
+    lines: &[&str],
+    dark: bool,
+) -> Vec<Vec<StyledCodeSpan>> {
+    if lines.is_empty() {
+        return Vec::new();
+    }
+    if let Some(ts_lang) = tree_sitter_language(language) {
+        return highlight_with_tree_sitter(ts_lang, lines, dark);
+    }
+    highlight_with_syntect(language, lines, dark)
+}
+
+fn highlight_with_tree_sitter(
+    ts_lang: &str,
+    lines: &[&str],
+    dark: bool,
+) -> Vec<Vec<StyledCodeSpan>> {
+    let mut joined = String::new();
+    let mut line_offsets: Vec<Range<usize>> = Vec::with_capacity(lines.len());
+    for (i, &line) in lines.iter().enumerate() {
+        let start = joined.len();
+        joined.push_str(line);
+        let end = joined.len();
+        line_offsets.push(start..end);
+        if i + 1 < lines.len() {
+            joined.push('\n');
+        }
+    }
+
+    let rope = Rope::from_str(&joined);
+    let mut highlighter = SyntaxHighlighter::new(ts_lang);
+    highlighter.update(None, &rope, None);
+
+    let theme = if dark {
+        HighlightTheme::default_dark()
+    } else {
+        HighlightTheme::default_light()
+    };
+    let styles = highlighter.styles(&(0..joined.len()), theme.as_ref());
+
+    let mut per_line: Vec<Vec<StyledCodeSpan>> = vec![Vec::new(); lines.len()];
+    let mut line_idx = 0usize;
+
+    for (range, style) in styles {
+        if range.is_empty() {
+            continue;
+        }
+        let bold = style
+            .font_weight
+            .is_some_and(|w| w.0 >= FontWeight::SEMIBOLD.0);
+        let italic = matches!(
+            style.font_style,
+            Some(FontStyle::Italic | FontStyle::Oblique)
+        );
+        if style.color.is_none() && !bold && !italic {
+            continue;
+        }
+
+        // Advance line_idx to the first line overlapping `range`
+        while line_idx < line_offsets.len() && line_offsets[line_idx].end <= range.start {
+            line_idx += 1;
+        }
+        let mut scan = line_idx;
+        while scan < line_offsets.len() && line_offsets[scan].start < range.end {
+            let lr = &line_offsets[scan];
+            let s = range.start.max(lr.start) - lr.start;
+            let e = range.end.min(lr.end) - lr.start;
+            if s < e {
+                per_line[scan].push(StyledCodeSpan {
+                    range: s..e,
+                    color: style.color,
+                    bold,
+                    italic,
+                });
+            }
+            scan += 1;
+        }
+    }
+
+    per_line
+}
+
+fn highlight_with_syntect(language: &str, lines: &[&str], dark: bool) -> Vec<Vec<StyledCodeSpan>> {
+    let Some(syntax) = find_syntect_syntax(language) else {
         return vec![Vec::new(); lines.len()];
     };
 
@@ -152,7 +329,7 @@ pub fn highlight_code_lines(language: &str, lines: &[&str]) -> Vec<Vec<CodeToken
         line_buf.push_str(line);
         line_buf.push('\n');
 
-        let mut spans: Vec<CodeTokenSpan> = Vec::new();
+        let mut spans: Vec<StyledCodeSpan> = Vec::new();
         let line_len = line.len();
 
         if let Ok(ops) = parser.parse_line(&line_buf, ss) {
@@ -160,13 +337,19 @@ pub fn highlight_code_lines(language: &str, lines: &[&str]) -> Vec<Vec<CodeToken
             for (index, op) in ops {
                 let end = index.min(line_len);
                 if end > cursor {
-                    push_token(&mut spans, cursor..end, &scopes, &mut scope_cache);
+                    push_syntect_token(&mut spans, cursor..end, &scopes, &mut scope_cache, dark);
                 }
                 let _ = scopes.apply(&op);
                 cursor = end;
             }
             if line_len > cursor {
-                push_token(&mut spans, cursor..line_len, &scopes, &mut scope_cache);
+                push_syntect_token(
+                    &mut spans,
+                    cursor..line_len,
+                    &scopes,
+                    &mut scope_cache,
+                    dark,
+                );
             }
         }
         out.push(spans);
@@ -175,11 +358,12 @@ pub fn highlight_code_lines(language: &str, lines: &[&str]) -> Vec<Vec<CodeToken
     out
 }
 
-fn push_token(
-    spans: &mut Vec<CodeTokenSpan>,
+fn push_syntect_token(
+    spans: &mut Vec<StyledCodeSpan>,
     range: Range<usize>,
     scopes: &ScopeStack,
     cache: &mut HashMap<Scope, Option<TokenKind>>,
+    dark: bool,
 ) {
     if range.is_empty() {
         return;
@@ -194,19 +378,22 @@ fn push_token(
         return;
     };
 
+    let color = Some(token_color(kind, dark));
     let bold = matches!(kind, TokenKind::Keyword);
     let italic = matches!(kind, TokenKind::Comment);
 
     if let Some(last) = spans.last_mut()
         && last.range.end == range.start
-        && last.kind == kind
+        && last.color == color
+        && last.bold == bold
+        && last.italic == italic
     {
         last.range.end = range.end;
         return;
     }
-    spans.push(CodeTokenSpan {
+    spans.push(StyledCodeSpan {
         range,
-        kind,
+        color,
         bold,
         italic,
     });
@@ -267,8 +454,7 @@ fn classify_scope(scope: Scope) -> Option<TokenKind> {
     }
 }
 
-/// Resolve a `TokenKind` to a theme-aware foreground color (One Dark / GitHub Light inspired).
-pub fn token_color(kind: TokenKind, dark: bool) -> Hsla {
+fn token_color(kind: TokenKind, dark: bool) -> Hsla {
     if dark {
         match kind {
             TokenKind::Comment => rgb(0x7f848e).into(),
