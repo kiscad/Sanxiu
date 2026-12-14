@@ -11,7 +11,10 @@ use gpui_kit::{
     AppContext, Bounds, ClipboardItem, Context, Entity, FocusHandle, Focusable, KeyDownEvent,
     MouseButton, MouseMoveEvent, MouseUpEvent, Render, ResizeEdge, Window, WindowBounds,
     WindowControlArea, WindowOptions,
-    component::input::{Input, InputState},
+    component::{
+        input::{Input, InputState},
+        scroll::ScrollableElement,
+    },
     div,
     prelude::*,
     px, rgb, size,
@@ -1158,7 +1161,6 @@ impl Render for WriterWorkspace {
                 .flex_shrink_0()
                 .h_full()
                 .min_h_0()
-                .overflow_y_scroll()
                 .bg(bg_lib)
                 .p(px(10.0))
                 .flex()
@@ -1308,7 +1310,7 @@ impl Render for WriterWorkspace {
                     .child("Trash"),
             );
 
-            panes = panes.child(lib_col).child(
+            panes = panes.child(lib_col.overflow_y_scrollbar()).child(
                 div()
                     .id("divider-library")
                     .w(px(5.0))
@@ -1347,7 +1349,6 @@ impl Render for WriterWorkspace {
                 .flex_shrink_0()
                 .h_full()
                 .min_h_0()
-                .overflow_y_scroll()
                 .bg(bg_list)
                 .p(px(10.0))
                 .flex()
@@ -1483,7 +1484,7 @@ impl Render for WriterWorkspace {
                 list_col = list_col.child(card);
             }
 
-            panes = panes.child(list_col).child(
+            panes = panes.child(list_col.overflow_y_scrollbar()).child(
                 div()
                     .id("divider-sheets")
                     .w(px(5.0))

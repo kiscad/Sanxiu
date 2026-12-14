@@ -197,3 +197,60 @@ fn t04_stale_layout_generation_and_footnote_focus_roundtrip(cx: &mut TestAppCont
         });
     });
 }
+
+/// Regression tests for:
+/// 1. Left/Right without Shift collapsing selection strictly to start/end (both forward and reversed).
+/// 2. Shift+Up/Down moving by visual wrapped lines inside a long paragraph.
+/// 3. Heading folding hiding nested lower-level headings & body until next same/higher heading.
+#[gpui_kit::test]
+fn selection_collapse_visual_vertical_and_heading_folding(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let long_para = "这是一段用于测试自动折行的很长很长的中文段落，用来验证按住 Shift 加上下方向键时是按照显示行扩大或缩小选区，而不是整段跳到下一个逻辑段落。";
+    let text = format!("# 第一章\n## 第一节\n{long_para}\n# 第二章\n尾声");
+    let snap = SheetSnapshot::new(SheetId("nav-test".into()), GroupId("g1".into()), &text);
+
+    // 1. Heading fold visibility logic
+    let parsed = writer_core::parse_xl(&snap);
+    let mut folded = std::collections::HashSet::new();
+    folded.insert(0usize); // fold `# 第一章`
+    let (vis, counts) =
+        writer_ui::editor_element::compute_folded_visibility(&parsed.blocks, &folded);
+    assert_eq!(vis, vec![true, false, false, true, true]);
+    assert_eq!(counts.get(&0), Some(&2));
+
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 220.0));
+    vcx.run_until_parked();
+    vcx.update(|w, c| w.draw(c).clear(c));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        session.update(cx, |sess, _| {
+            // 2. Left/Right selection collapse: forward selection [2..12)
+            sess.set_selection(Selection::range(ByteOffset(2), ByteOffset(12)));
+            sess.move_left(false);
+            assert_eq!(sess.selection, Selection::caret(ByteOffset(2)));
+
+            // Reversed selection [12..2): Left -> 2, Right -> 12
+            sess.set_selection(Selection::range(ByteOffset(12), ByteOffset(2)));
+            sess.move_left(false);
+            assert_eq!(sess.selection, Selection::caret(ByteOffset(2)));
+
+            sess.set_selection(Selection::range(ByteOffset(12), ByteOffset(2)));
+            sess.move_right(false);
+            assert_eq!(sess.selection, Selection::caret(ByteOffset(12)));
+
+            // 3. Visual-line Shift+Down inside wrapped paragraph (block 2) stays inside block 2
+            let para_start = text.find(long_para).unwrap();
+            let para_end = para_start + long_para.len();
+            sess.set_selection(Selection::caret(ByteOffset(para_start + 6)));
+            sess.move_vertical(1, true);
+            assert!(
+                sess.selection.head.0 > para_start + 6 && sess.selection.head.0 < para_end,
+                "Shift+Down on wrapped paragraph should advance by one visual line inside the paragraph, got {}",
+                sess.selection.head.0
+            );
+            assert_eq!(sess.selection.anchor, ByteOffset(para_start + 6));
+        });
+    });
+}

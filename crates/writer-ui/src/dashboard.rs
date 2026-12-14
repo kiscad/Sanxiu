@@ -2,7 +2,9 @@
 //! Supports toggling Favorite/Material, adding Keywords, clicking Outline headings to jump caret,
 //! setting Writing Goals (Progress), and inspecting Annotations/Suggestions.
 
-use gpui_kit::{IntoElement, MouseButton, div, prelude::*, px, rgb};
+use gpui_kit::{
+    IntoElement, MouseButton, component::scroll::ScrollableElement, div, prelude::*, px, rgb,
+};
 use std::rc::Rc;
 use writer_core::{
     ByteOffset, GoalDirection, GoalProgress, GoalUnit, InlineSpanKind, ObjectKind,
@@ -395,7 +397,6 @@ pub fn render_dashboard_panel(
         .id("pane-dashboard-scroll")
         .size_full()
         .min_h_0()
-        .overflow_y_scroll()
         .bg(bg)
         .p(px(12.0))
         .flex()
@@ -409,4 +410,5 @@ pub fn render_dashboard_panel(
         )
         .child(tab_bar)
         .child(body)
+        .overflow_y_scrollbar()
 }

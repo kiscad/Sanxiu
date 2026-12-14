@@ -46,6 +46,7 @@ pub struct EditorSession {
     pub focus_generation: u64,
     pub layout_generation: u64,
     pub hit_map: HitMap,
+    pub desired_x_px: Option<f32>,
     pub ime_state: Option<ImeSessionState>,
     pub active_footnote: Option<ActiveFootnotePopover>,
     pub last_tx: Option<EditTransaction>,
@@ -61,6 +62,7 @@ impl EditorSession {
             focus_generation: 1,
             layout_generation: 0,
             hit_map: HitMap::default(),
+            desired_x_px: None,
             ime_state: None,
             active_footnote: None,
             last_tx: None,
@@ -81,6 +83,7 @@ impl EditorSession {
             head,
             affinity: sel.affinity,
         };
+        self.desired_x_px = None;
     }
 
     pub fn update_hit_map(&mut self, width_px: f32, leaves: HashMap<u64, LeafGeometry>) {
@@ -154,7 +157,14 @@ impl EditorSession {
     }
 
     /// Move caret left by one grapheme or jump across an inline object atomically.
+    /// When a selection is active and `extend_selection` is false, collapses caret to selection start.
     pub fn move_left(&mut self, extend_selection: bool) {
+        self.desired_x_px = None;
+        if !extend_selection && !self.selection.is_collapsed() {
+            let start = self.selection.ordered_range().start;
+            self.selection = Selection::caret(start);
+            return;
+        }
         let text = self.snapshot.text_string();
         let mut target = prev_grapheme_boundary(&text, self.selection.head.0);
         // Never land inside an inline object.
@@ -169,7 +179,14 @@ impl EditorSession {
     }
 
     /// Move caret right by one grapheme or jump across an inline object atomically.
+    /// When a selection is active and `extend_selection` is false, collapses caret to selection end.
     pub fn move_right(&mut self, extend_selection: bool) {
+        self.desired_x_px = None;
+        if !extend_selection && !self.selection.is_collapsed() {
+            let end = self.selection.ordered_range().end;
+            self.selection = Selection::caret(end);
+            return;
+        }
         let text = self.snapshot.text_string();
         let mut target = next_grapheme_boundary(&text, self.selection.head.0);
         if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(target)) {
@@ -582,10 +599,93 @@ impl EditorSession {
         }
     }
 
-    /// Move caret up/down by one paragraph (preserving approximate byte column).
+    /// Move caret up/down by one VISUAL (wrapped) line using collected `LeafGeometry`,
+    /// preserving horizontal `desired_x_px` across consecutive vertical moves.
+    /// Falls back to paragraph-level navigation if layout geometry is unavailable (e.g. headless tests).
     pub fn move_vertical(&mut self, delta: isize, extend_selection: bool) {
+        if delta == 0 {
+            return;
+        }
         let proj = self.projection();
         let (cur_block, cur_disp) = proj.source_to_display(self.selection.head);
+
+        // Visual-line path when LeafGeometry is available for the current block
+        if let Some(cur_geom) = self.hit_map.leaves.get(&proj.blocks[cur_block].leaf_key) {
+            let cur_pt = cur_geom.position_for_index(cur_disp.min(cur_geom.len()));
+            let target_x = px(self.desired_x_px.unwrap_or_else(|| f32::from(cur_pt.x)));
+            self.desired_x_px = Some(f32::from(target_x));
+
+            let lh = f32::from(cur_geom.line_height()).max(16.0);
+            let bounds = cur_geom.bounds();
+            let top = f32::from(bounds.origin.y);
+            let bottom = f32::from(bounds.origin.y + bounds.size.height);
+            let cur_y = f32::from(cur_pt.y);
+
+            let candidate_y = cur_y + (delta as f32) * lh;
+
+            // Case 1: Target visual line lies inside the SAME wrapped paragraph
+            if candidate_y >= top - 1.0 && candidate_y < bottom - 1.0 {
+                let sample_y = (candidate_y + lh * 0.4).clamp(top + 1.0, bottom - 1.0);
+                let new_disp = cur_geom.index_for_position(Point::new(target_x, px(sample_y)));
+                let target_src = proj.display_to_source(cur_block, new_disp);
+                if target_src != self.selection.head {
+                    if extend_selection {
+                        self.selection.head = target_src;
+                    } else {
+                        self.selection = Selection::caret(target_src);
+                    }
+                    return;
+                }
+            }
+
+            // Case 2: Cross into the previous/next VISIBLE rendered block
+            let next_block_opt = if delta < 0 {
+                (0..cur_block)
+                    .rev()
+                    .find(|&i| self.hit_map.leaves.contains_key(&proj.blocks[i].leaf_key))
+            } else {
+                (cur_block + 1..proj.blocks.len())
+                    .find(|&i| self.hit_map.leaves.contains_key(&proj.blocks[i].leaf_key))
+            };
+
+            if let Some(next_block) = next_block_opt
+                && let Some(next_geom) = self.hit_map.leaves.get(&proj.blocks[next_block].leaf_key)
+            {
+                let nb = next_geom.bounds();
+                let nlh = f32::from(next_geom.line_height()).max(16.0);
+                let ntop = f32::from(nb.origin.y);
+                let nbot = f32::from(nb.origin.y + nb.size.height);
+                // Moving up enters the LAST visual line of the previous block; moving down enters the FIRST visual line of the next block.
+                let sample_y = if delta < 0 {
+                    (nbot - nlh * 0.5).clamp(ntop + 1.0, nbot - 1.0)
+                } else {
+                    (ntop + nlh * 0.5).clamp(ntop + 1.0, nbot - 1.0)
+                };
+                let new_disp = next_geom.index_for_position(Point::new(target_x, px(sample_y)));
+                let target_src = proj.display_to_source(next_block, new_disp);
+                if extend_selection {
+                    self.selection.head = target_src;
+                } else {
+                    self.selection = Selection::caret(target_src);
+                }
+                return;
+            } else {
+                // At very top/bottom of document: clamp to start (up) or end (down)
+                let edge = if delta < 0 {
+                    ByteOffset::ZERO
+                } else {
+                    ByteOffset(self.snapshot.len_bytes())
+                };
+                if extend_selection {
+                    self.selection.head = edge;
+                } else {
+                    self.selection = Selection::caret(edge);
+                }
+                return;
+            }
+        }
+
+        // Fallback when no layout geometry is present
         let next_block = if delta < 0 {
             cur_block.saturating_sub(delta.unsigned_abs())
         } else {

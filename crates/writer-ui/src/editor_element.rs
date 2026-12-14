@@ -8,15 +8,16 @@ use gpui_kit::{
         BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
     },
+    component::scroll::ScrollableElement,
     div, fill,
     prelude::*,
     px, rgb, rgba, size,
 };
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
-use writer_core::{BlockKind, ByteOffset, InlineSpanKind, Selection, parse_xl};
+use writer_core::{BlockKind, ByteOffset, InlineSpanKind, Selection, SheetId, parse_xl};
 
 /// Custom GPUI Element wrapping `editor_host` blocks, collecting `LeafGeometry`,
 /// painting multi-line selection highlight + caret, and registering `ElementInputHandler`.
@@ -174,13 +175,16 @@ impl Element for EditorElement {
     }
 }
 
-/// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard, and Ulysses XL styling.
+/// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard,
+/// heading folding, visible scrollbar, and Ulysses XL styling.
 pub struct EditorView {
     pub session: Entity<EditorSession>,
     pub editor_width_px: f32,
     pub font_size_px: f32,
     pub dark_theme: bool,
     pub show_markup_bar: bool,
+    pub folded_headings: HashSet<usize>,
+    folded_sheet_id: Option<SheetId>,
     dragging_selection: bool,
 }
 
@@ -192,7 +196,15 @@ impl EditorView {
             font_size_px: 16.5,
             dark_theme: false,
             show_markup_bar: true,
+            folded_headings: HashSet::new(),
+            folded_sheet_id: None,
             dragging_selection: false,
+        }
+    }
+
+    pub fn toggle_heading_fold(&mut self, block_index: usize) {
+        if !self.folded_headings.remove(&block_index) {
+            self.folded_headings.insert(block_index);
         }
     }
 
@@ -501,12 +513,58 @@ fn map_source_range_in_block(
     }
 }
 
+/// Compute which block indices are hidden under folded headings (and how many blocks each folded heading hides).
+pub fn compute_folded_visibility(
+    blocks: &[writer_core::ParsedBlock],
+    folded_headings: &HashSet<usize>,
+) -> (Vec<bool>, HashMap<usize, usize>) {
+    let mut visible = vec![true; blocks.len()];
+    let mut hidden_counts: HashMap<usize, usize> = HashMap::new();
+    let mut active_fold: Option<(usize, u8)> = None;
+
+    for (idx, pb) in blocks.iter().enumerate() {
+        let heading_level = match pb.kind {
+            BlockKind::Heading { level, .. } => Some(level),
+            _ => None,
+        };
+
+        if let Some((fold_idx, fold_level)) = active_fold {
+            if let Some(lvl) = heading_level
+                && lvl <= fold_level
+            {
+                active_fold = None;
+            } else {
+                visible[idx] = false;
+                *hidden_counts.entry(fold_idx).or_insert(0) += 1;
+                continue;
+            }
+        }
+
+        if let Some(lvl) = heading_level
+            && folded_headings.contains(&idx)
+        {
+            active_fold = Some((idx, lvl));
+        }
+    }
+
+    (visible, hidden_counts)
+}
+
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        // Clear fold state when switching to a different sheet.
+        let current_sheet_id = self.session.read(cx).snapshot.id.clone();
+        if self.folded_sheet_id.as_ref() != Some(&current_sheet_id) {
+            self.folded_headings.clear();
+            self.folded_sheet_id = Some(current_sheet_id);
+        }
+
         let session_ref = self.session.read(cx);
         let focus_handle = session_ref.focus_handle.clone();
         let proj = session_ref.projection();
         let parsed = parse_xl(&session_ref.snapshot);
+        let (visible_blocks, hidden_counts) =
+            compute_folded_visibility(&parsed.blocks, &self.folded_headings);
         let stats = writer_core::compute_sheet_statistics(
             &session_ref.snapshot,
             writer_core::StandardPageConfig::default(),
@@ -680,7 +738,13 @@ impl Render for EditorView {
             .w_full()
             .max_w(px(width_px));
 
+        let fold_btn_color = if dark { rgb(0x8b949e) } else { rgb(0x6e7781) };
+        let fold_pill_bg = if dark { rgb(0x2d333b) } else { rgb(0xeeece4) };
+
         for (idx, block) in block_nodes.iter().enumerate() {
+            if !visible_blocks.get(idx).copied().unwrap_or(true) {
+                continue;
+            }
             let elem = block.render_with_id(
                 ElementId::Name(format!("para-{idx}").into()),
                 FlowPosition::at(&refs, idx, true),
@@ -688,7 +752,78 @@ impl Render for EditorView {
                 window,
                 cx,
             );
-            content_col = content_col.child(elem);
+
+            let is_heading = matches!(
+                parsed.blocks.get(idx).map(|b| &b.kind),
+                Some(BlockKind::Heading { .. })
+            );
+
+            if is_heading {
+                let is_folded = self.folded_headings.contains(&idx);
+                let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
+                let group_name: gpui_kit::SharedString = format!("heading-row-{idx}").into();
+                let mut row = div()
+                    .group(group_name.clone())
+                    .relative()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .child(
+                        div()
+                            .id(ElementId::Name(format!("fold-btn-{idx}").into()))
+                            .absolute()
+                            .left(px(-24.0))
+                            .w(px(20.0))
+                            .h(px(20.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.0))
+                            .text_xs()
+                            .text_color(fold_btn_color)
+                            .cursor_pointer()
+                            .opacity(if is_folded { 1.0 } else { 0.0 })
+                            .group_hover(group_name, |s| s.opacity(1.0).bg(fold_pill_bg))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_heading_fold(idx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(if is_folded { "▸" } else { "▾" }),
+                    )
+                    .child(div().flex_1().min_w_0().child(elem));
+
+                if is_folded && hidden_n > 0 {
+                    row = row.child(
+                        div()
+                            .id(ElementId::Name(format!("fold-pill-{idx}").into()))
+                            .ml(px(8.0))
+                            .px(px(6.0))
+                            .py(px(1.0))
+                            .rounded(px(4.0))
+                            .bg(fold_pill_bg)
+                            .text_xs()
+                            .text_color(fold_btn_color)
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_heading_fold(idx);
+                                    cx.notify();
+                                }),
+                            )
+                            .child(format!("··· {hidden_n}")),
+                    );
+                }
+
+                content_col = content_col.child(row);
+            } else {
+                content_col = content_col.child(elem);
+            }
         }
 
         let editor_elem = EditorElement::new(
@@ -761,14 +896,14 @@ impl Render for EditorView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .items_center()
-                    .px(px(36.0))
+                    .px(px(42.0))
                     .pt(px(20.0))
                     .pb(px(180.0))
-                    .child(page_col),
+                    .child(page_col)
+                    .overflow_y_scrollbar(),
             );
 
         // Ulysses-style subtle bottom Markup Bar
