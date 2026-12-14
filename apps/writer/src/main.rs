@@ -3088,6 +3088,7 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            writer_ui::editor_element::init_editor_keybindings(cx);
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let window_opts = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(bounds)),

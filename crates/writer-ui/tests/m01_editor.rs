@@ -512,7 +512,10 @@ After code.";
 /// 4. Shift+Tab outdents level 1 -> level 0 cleanly.
 #[gpui_kit::test]
 fn list_bullet_shapes_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
-    cx.update(gpui_kit::init);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+    });
     assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(0), "●");
     assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(1), "○");
     assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(2), "▪");
@@ -527,6 +530,29 @@ fn list_bullet_shapes_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
     vcx.run_until_parked();
+
+    // Focus the editor and verify actual GPUI keystroke dispatch ("tab" and "shift-tab")
+    // reaches EditorView's action handler instead of being stolen by Root focus traversal.
+    vcx.update(|window, cx| {
+        let fh = session.read(cx).focus_handle.clone();
+        window.focus(&fh, cx);
+        session.update(cx, |sess, _| {
+            let second_pos = sess.snapshot.text_string().find("Second").unwrap();
+            sess.set_selection(Selection::caret(ByteOffset(second_pos)));
+        });
+    });
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| session.read(cx).snapshot.text_string()),
+        "- First\n  - Second\n- Third"
+    );
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.update(|_, cx| session.read(cx).snapshot.text_string()),
+        "- First\n- Second\n- Third"
+    );
 
     vcx.update(|_, cx| {
         session.update(cx, |sess, _| {

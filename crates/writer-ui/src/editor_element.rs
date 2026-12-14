@@ -6,8 +6,8 @@ use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::projection::ProjectedSegment;
 use gpui_kit::{
     AnyElement, App, Bounds, ClipboardItem, Context, Element, ElementId, ElementInputHandler,
-    Entity, GlobalElementId, Hsla, InspectorElementId, KeyDownEvent, LayoutId, MouseButton,
-    MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Window,
+    Entity, GlobalElementId, Hsla, InspectorElementId, KeyBinding, KeyDownEvent, LayoutId,
+    MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Render, Window, actions,
     base::text::editor_host::{
         BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
@@ -24,6 +24,21 @@ use std::rc::Rc;
 use writer_core::{
     BlockKind, ByteOffset, CodeLineRole, InlineSpanKind, Selection, SheetId, parse_xl,
 };
+
+actions!(writer_editor, [EditorTab, EditorOutdent]);
+
+/// Key context string attached to `EditorView` so editor-scoped bindings (`Tab` / `Shift+Tab`)
+/// take precedence over `gpui-base`'s `Root` focus-traversal bindings.
+pub const EDITOR_KEY_CONTEXT: &str = "WriterEditor";
+
+/// Register editor keybindings (`tab` -> `EditorTab`, `shift-tab` -> `EditorOutdent`) in the
+/// `WriterEditor` context. Call once during app initialization after `gpui_kit::init(cx)`.
+pub fn init_editor_keybindings(cx: &mut App) {
+    cx.bind_keys([
+        KeyBinding::new("tab", EditorTab, Some(EDITOR_KEY_CONTEXT)),
+        KeyBinding::new("shift-tab", EditorOutdent, Some(EDITOR_KEY_CONTEXT)),
+    ]);
+}
 
 /// Custom GPUI Element wrapping `editor_host` blocks, collecting `LeafGeometry`,
 /// painting multi-line selection highlight + caret, and registering `ElementInputHandler`.
@@ -228,6 +243,25 @@ impl EditorView {
         }
     }
 
+    fn handle_tab_action(&mut self, outdent: bool, cx: &mut Context<Self>) {
+        // If `/` Slash Picker is open, plain Tab confirms the selected command.
+        if !outdent && self.session.read(cx).slash_menu.is_some() {
+            self.session.update(cx, |sess, cx| {
+                if let Some(menu) = &sess.slash_menu {
+                    let kind = SlashCommandKind::ALL[menu.selected_index];
+                    sess.apply_slash_command(kind);
+                    cx.notify();
+                }
+            });
+            return;
+        }
+        self.session.update(cx, |sess, cx| {
+            if sess.indent_current_line(outdent) {
+                cx.notify();
+            }
+        });
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -417,6 +451,7 @@ impl EditorView {
                     cx.notify();
                 }
                 "tab" => {
+                    cx.stop_propagation();
                     sess.indent_current_line(shift);
                     cx.notify();
                 }
@@ -1449,8 +1484,15 @@ impl Render for EditorView {
 
         let mut root = div()
             .id("writer-editor-root")
+            .key_context(EDITOR_KEY_CONTEXT)
             .relative()
             .track_focus(&focus_handle)
+            .on_action(cx.listener(|this, _: &EditorTab, _, cx| {
+                this.handle_tab_action(false, cx);
+            }))
+            .on_action(cx.listener(|this, _: &EditorOutdent, _, cx| {
+                this.handle_tab_action(true, cx);
+            }))
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
