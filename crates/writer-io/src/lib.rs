@@ -214,7 +214,13 @@ pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: Export
                             for row in rows {
                                 let cells: Vec<&str> = row
                                     .iter()
-                                    .map(|c| if c.is_placeholder { "" } else { c.text.as_str() })
+                                    .map(|c| {
+                                        if c.is_placeholder {
+                                            ""
+                                        } else {
+                                            c.text.as_str()
+                                        }
+                                    })
                                     .collect();
                                 if cells.iter().any(|c| !c.is_empty()) {
                                     let line_str = format!("| {} |\n", cells.join(" | "));

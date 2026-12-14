@@ -19,7 +19,10 @@ use writer_store::{
     writer_queue::WriterStore,
 };
 use writer_ui::{
-    editor_element::EditorView, editor_session::EditorSession, split_view::InterfaceVisibility,
+    dashboard::{DashboardProps, DashboardTab, render_dashboard_panel},
+    editor_element::EditorView,
+    editor_session::EditorSession,
+    split_view::InterfaceVisibility,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -53,6 +56,8 @@ struct WriterWorkspace {
     focus_pane: FocusPane,
     show_library: bool,
     show_sheet_list: bool,
+    show_dashboard: bool,
+    dashboard_tab: DashboardTab,
     show_toolbar: bool,
     hidden_restore_stack: Option<InterfaceVisibility>,
     dark_theme: bool,
@@ -146,6 +151,8 @@ impl WriterWorkspace {
             focus_pane: FocusPane::Editor,
             show_library: saved.show_library,
             show_sheet_list: saved.show_sheet_list,
+            show_dashboard: true,
+            dashboard_tab: DashboardTab::Overview,
             show_toolbar: true,
             hidden_restore_stack: None,
             dark_theme: false,
@@ -357,6 +364,28 @@ impl WriterWorkspace {
             window.focus(&focus, cx);
             cx.notify();
             return;
+        }
+        if ctrl && key == "4" {
+            self.show_dashboard = !self.show_dashboard;
+            cx.notify();
+            return;
+        }
+        if ctrl && shift {
+            let tab = match key {
+                "1" => Some(DashboardTab::Overview),
+                "2" => Some(DashboardTab::Progress),
+                "3" => Some(DashboardTab::Outline),
+                "4" => Some(DashboardTab::Attachments),
+                "5" => Some(DashboardTab::Annotations),
+                "6" => Some(DashboardTab::Suggestions),
+                _ => None,
+            };
+            if let Some(t) = tab {
+                self.show_dashboard = true;
+                self.dashboard_tab = t;
+                cx.notify();
+                return;
+            }
         }
         if ctrl && key == "n" && !shift {
             self.create_new_sheet(cx);
@@ -632,6 +661,34 @@ impl Render for WriterWorkspace {
             );
         }
         panes = panes.child(editor_area);
+
+        if self.show_dashboard {
+            let (snap, sel) = {
+                let s = self.editor_session.read(cx);
+                (s.snapshot.clone(), s.selection)
+            };
+            let kws = self
+                .repo
+                .keywords_for_sheet(&self.active_sheet_id)
+                .unwrap_or_default();
+            let ws_entity = cx.entity().clone();
+            panes = panes.child(render_dashboard_panel(
+                DashboardProps {
+                    active_tab: self.dashboard_tab,
+                    snapshot: &snap,
+                    selection: sel,
+                    keywords: &kws,
+                    suggestions: &[],
+                    dark_theme: self.dark_theme,
+                },
+                move |tab, _w, cx| {
+                    ws_entity.update(cx, |ws, cx| {
+                        ws.dashboard_tab = tab;
+                        cx.notify();
+                    });
+                },
+            ));
+        }
 
         let mut root = div()
             .id("writer-workspace-shell")
