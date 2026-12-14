@@ -88,7 +88,7 @@ impl SlashCommandKind {
         match self {
             Self::Heading1 => "# Title",
             Self::Heading2 => "## Section",
-            Self::CodeBlock => "`` code",
+            Self::CodeBlock => "```lang",
             Self::MathEquation => "$$ LaTeX $$",
             Self::Table => "(tbl) 3×4",
             Self::Footnote => "(fn)",
@@ -234,7 +234,7 @@ impl EditorSession {
                 let (replacement, caret_rel) = match kind {
                     SlashCommandKind::Heading1 => ("# ", 2),
                     SlashCommandKind::Heading2 => ("## ", 3),
-                    SlashCommandKind::CodeBlock => ("`` ", 3),
+                    SlashCommandKind::CodeBlock => ("```rust\n\n```", 7),
                     SlashCommandKind::MathEquation => ("$$$$", 2),
                     SlashCommandKind::BlockQuote => ("> ", 2),
                     SlashCommandKind::Divider => ("----\n", 5),
@@ -684,13 +684,19 @@ impl EditorSession {
     }
 
     /// Indent or outdent the current line (`Tab` / `Shift+Tab`).
+    /// For list items, enforces the hierarchy invariant that a list item may be indented
+    /// at most one level (2 columns) deeper than the list item immediately above it
+    /// (and a first list item cannot be indented below level 0).
     pub fn indent_current_line(&mut self, outdent: bool) -> bool {
         if self.ime_state.is_some() {
             return false;
         }
         let src = self.snapshot.text_string();
-        let pos = self.selection.head.0;
+        let pos = self.selection.head.0.min(src.len());
         let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
+        let line_end = src[pos..].find('\n').map_or(src.len(), |r| pos + r);
+        let cur_line = &src[line_start..line_end];
+
         if outdent {
             let remove_len = if src[line_start..].starts_with("  ") {
                 2
@@ -713,6 +719,24 @@ impl EditorSession {
             );
             self.commit_transaction(tx)
         } else {
+            // Enforce max +1 level relative to previous list item when indenting a list item
+            if let Some(cur_indent_cols) = list_line_indent_cols(cur_line) {
+                let prev_indent_cols = if line_start == 0 {
+                    None
+                } else {
+                    let prev_end = line_start - 1;
+                    let prev_start = src[..prev_end].rfind('\n').map_or(0, |i| i + 1);
+                    list_line_indent_cols(&src[prev_start..prev_end])
+                };
+                let max_allowed_cols = match prev_indent_cols {
+                    Some(prev) => prev + 2,
+                    None => 0,
+                };
+                if cur_indent_cols + 2 > max_allowed_cols {
+                    return false;
+                }
+            }
+
             let tx = EditTransaction::simple_text(
                 self.snapshot.rev,
                 TextEdit::insert(ByteOffset(line_start), "  "),
@@ -1262,4 +1286,27 @@ impl EntityInputHandler for EditorSession {
         let (src_offset, _) = self.hit_test(self.hit_map.generation, point)?;
         Some(byte_to_utf16(&self.snapshot.rope, src_offset).0)
     }
+}
+
+/// If `line` is an unordered (`- `, `* `) or ordered (`1. `) list item, return its normalized
+/// leading indentation in columns (`' '` = 1, `'\t'` = 2); otherwise `None`.
+fn list_line_indent_cols(line: &str) -> Option<usize> {
+    let indent_bytes = line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let rest = &line[indent_bytes..];
+    let is_unordered = rest.starts_with("- ") || rest.starts_with("* ");
+    let is_ordered = {
+        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+        digits > 0 && rest[digits..].starts_with(". ")
+    };
+    if !is_unordered && !is_ordered {
+        return None;
+    }
+    let cols: usize = line[..indent_bytes]
+        .bytes()
+        .map(|b| if b == b'\t' { 2 } else { 1 })
+        .sum();
+    Some(cols)
 }

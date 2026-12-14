@@ -5,6 +5,19 @@ use crate::model::{InlineObject, ObjectId, ObjectKind, SheetSnapshot};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
+/// Role of a line inside a code block (single-line XL `''` or fenced multi-line ```` ``` ```` / `'''`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CodeLineRole {
+    /// Opening fence line, e.g. ```` ```rust ```` or `'''python`.
+    FenceOpen,
+    /// Closing fence line, e.g. ```` ``` ```` or `'''`.
+    FenceClose,
+    /// Body line inside a fenced code block.
+    Body,
+    /// Single-line Ulysses XL code paragraph (`'' code` or ``` `` code ```).
+    SingleLine,
+}
+
 /// Semantic block kind for a logical line / paragraph.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum BlockKind {
@@ -24,6 +37,7 @@ pub enum BlockKind {
     },
     CodeBlock {
         fence_lang: String,
+        role: CodeLineRole,
     },
     RawSourceBlock,
     LineComment,
@@ -119,9 +133,36 @@ pub fn parse_xl_str(source: &str, objects: &[InlineObject]) -> ParsedDocument {
     }
     line_ranges.push(start..source.len());
 
+    let mut active_fence: Option<(char, usize, String)> = None;
+
     for (block_index, range) in line_ranges.into_iter().enumerate() {
         let line = &source[range.clone()];
-        let kind = classify_block(line, range.start);
+        let kind = if let Some((fence_ch, fence_len, ref lang)) = active_fence {
+            let trimmed = line.trim();
+            let is_closing =
+                trimmed.len() >= fence_len && trimmed.bytes().all(|b| b == fence_ch as u8);
+            if is_closing {
+                let closing_lang = lang.clone();
+                active_fence = None;
+                BlockKind::CodeBlock {
+                    fence_lang: closing_lang,
+                    role: CodeLineRole::FenceClose,
+                }
+            } else {
+                BlockKind::CodeBlock {
+                    fence_lang: lang.clone(),
+                    role: CodeLineRole::Body,
+                }
+            }
+        } else if let Some((fence_ch, fence_len, lang)) = parse_fence_open(line) {
+            active_fence = Some((fence_ch, fence_len, lang.clone()));
+            BlockKind::CodeBlock {
+                fence_lang: lang,
+                role: CodeLineRole::FenceOpen,
+            }
+        } else {
+            classify_block(line, range.start)
+        };
 
         let spans = match &kind {
             BlockKind::CodeBlock { .. } | BlockKind::LineComment | BlockKind::Divider => Vec::new(),
@@ -147,16 +188,38 @@ pub fn parse_xl_str(source: &str, objects: &[InlineObject]) -> ParsedDocument {
     ParsedDocument { blocks, headings }
 }
 
+/// Detect a multi-line code fence opener: 3+ backticks (```` ```lang ````) or 3+ single quotes (`'''lang`).
+fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
+    let trimmed = line.trim_start();
+    let first = trimmed.chars().next()?;
+    if first != '`' && first != '\'' {
+        return None;
+    }
+    let count = trimmed.bytes().take_while(|&b| b == first as u8).count();
+    if count < 3 {
+        return None;
+    }
+    let rest = &trimmed[count..];
+    // Standard CommonMark rule: backtick info string cannot contain backticks
+    if first == '`' && rest.contains('`') {
+        return None;
+    }
+    let lang = rest.split_whitespace().next().unwrap_or("").to_string();
+    Some((first, count, lang))
+}
+
 fn classify_block(line: &str, base: usize) -> BlockKind {
-    // X26: Code block starting with `` or ''
+    // X26: Single-line Ulysses XL code block starting with `` or ''
     if let Some(rest) = line.strip_prefix("``") {
         return BlockKind::CodeBlock {
             fence_lang: rest.trim().to_string(),
+            role: CodeLineRole::SingleLine,
         };
     }
     if let Some(rest) = line.strip_prefix("''") {
         return BlockKind::CodeBlock {
             fence_lang: rest.trim().to_string(),
+            role: CodeLineRole::SingleLine,
         };
     }
 

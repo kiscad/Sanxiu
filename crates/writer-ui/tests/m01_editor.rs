@@ -397,3 +397,183 @@ Plain paragraph";
     // 10 total blocks - 4 folded blocks = 6 rendered leaves
     assert_eq!(leaves_count, 6);
 }
+
+/// Regression test for fenced CodeBlock parsing, multi-language syntax highlighting
+/// (`syntect` + `two-face`), programming font resolution, and GPUI layout rendering.
+#[gpui_kit::test]
+fn fenced_code_block_syntax_highlighting_and_rendering(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    let src = "\
+# Code Showcase
+```rust
+// Rust sample
+fn add(a: i32, b: i32) -> i32 {
+    let msg = \"ok\";
+    a + b
+}
+```
+```python
+def greet(name: str) -> str:
+    return f\"Hello {name}\"
+```
+After code.";
+
+    let snap = SheetSnapshot::new(SheetId("code-test".into()), GroupId("g1".into()), src);
+    let parsed = writer_core::parse_xl(&snap);
+
+    // Verify FenceOpen / Body / FenceClose classification
+    assert!(matches!(
+        &parsed.blocks[1].kind,
+        writer_core::BlockKind::CodeBlock {
+            fence_lang,
+            role: writer_core::CodeLineRole::FenceOpen
+        } if fence_lang == "rust"
+    ));
+    assert!(matches!(
+        &parsed.blocks[3].kind,
+        writer_core::BlockKind::CodeBlock {
+            fence_lang,
+            role: writer_core::CodeLineRole::Body
+        } if fence_lang == "rust"
+    ));
+    assert!(matches!(
+        &parsed.blocks[7].kind,
+        writer_core::BlockKind::CodeBlock {
+            role: writer_core::CodeLineRole::FenceClose,
+            ..
+        }
+    ));
+    assert!(matches!(
+        &parsed.blocks[8].kind,
+        writer_core::BlockKind::CodeBlock {
+            fence_lang,
+            role: writer_core::CodeLineRole::FenceOpen
+        } if fence_lang == "python"
+    ));
+    assert_eq!(
+        parsed.blocks.last().unwrap().kind,
+        writer_core::BlockKind::Paragraph
+    );
+
+    // Verify syntect + two-face highlights mainstream languages (Rust, Python, TS, Go, C++, SQL, JSON)
+    for lang in [
+        "rust", "py", "ts", "tsx", "go", "cpp", "java", "sql", "json", "bash",
+    ] {
+        assert!(
+            writer_ui::code_highlight::find_syntax(lang).is_some(),
+            "expected syntax definition for language '{lang}'"
+        );
+    }
+
+    let rust_tokens = writer_ui::code_highlight::highlight_code_lines(
+        "rust",
+        &[
+            "// Rust sample",
+            "fn add(a: i32, b: i32) -> i32 {",
+            "    let msg = \"ok\";",
+        ],
+    );
+    assert_eq!(rust_tokens.len(), 3);
+    assert!(
+        rust_tokens[0]
+            .iter()
+            .any(|t| t.kind == writer_ui::code_highlight::TokenKind::Comment)
+    );
+    assert!(
+        rust_tokens[1]
+            .iter()
+            .any(|t| t.kind == writer_ui::code_highlight::TokenKind::Keyword)
+    );
+    assert!(
+        rust_tokens[2]
+            .iter()
+            .any(|t| t.kind == writer_ui::code_highlight::TokenKind::String)
+    );
+
+    // Verify programming font resolves to a non-empty family
+    assert!(!writer_ui::code_highlight::resolve_code_font_family().is_empty());
+
+    // Render EditorView containing multi-language fenced code blocks & verify every line has LeafGeometry
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 520.0));
+    vcx.run_until_parked();
+    vcx.update(|w, c| w.draw(c).clear(c));
+    vcx.run_until_parked();
+
+    let leaves_count = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
+    assert_eq!(leaves_count, parsed.blocks.len());
+}
+
+/// Regression test for tiered unordered bullet shapes and Tab/Shift+Tab list level rules:
+/// 1. Unordered bullets render as distinct shapes by depth (●, ○, ▪, ▸).
+/// 2. First list item cannot be indented with Tab (no parent above it).
+/// 3. Second list item can Tab once (level 0 -> level 1), but a second Tab is rejected
+///    because a list item can only indent at most +1 level deeper than the item immediately above.
+/// 4. Shift+Tab outdents level 1 -> level 0 cleanly.
+#[gpui_kit::test]
+fn list_bullet_shapes_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
+    cx.update(gpui_kit::init);
+    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(0), "●");
+    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(1), "○");
+    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(2), "▪");
+    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(3), "▸");
+    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(4), "●");
+
+    let snap = SheetSnapshot::new(
+        SheetId("list-tab".into()),
+        GroupId("g1".into()),
+        "- First\n- Second\n- Third",
+    );
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
+    vcx.run_until_parked();
+
+    vcx.update(|_, cx| {
+        session.update(cx, |sess, _| {
+            // 1. Caret on `- First` (line 0): Tab MUST NOT indent (no parent list item above)
+            sess.set_selection(Selection::caret(ByteOffset(4)));
+            assert!(!sess.indent_current_line(false));
+            assert_eq!(sess.snapshot.text_string(), "- First\n- Second\n- Third");
+
+            // 2. Caret on `- Second`: Tab once -> level 1 (`  - Second`)
+            let second_pos = sess.snapshot.text_string().find("Second").unwrap();
+            sess.set_selection(Selection::caret(ByteOffset(second_pos)));
+            assert!(sess.indent_current_line(false));
+            assert_eq!(sess.snapshot.text_string(), "- First\n  - Second\n- Third");
+
+            // 3. Another Tab on `  - Second` MUST be rejected (cannot jump from level 0 parent to level 2)
+            assert!(!sess.indent_current_line(false));
+            assert_eq!(sess.snapshot.text_string(), "- First\n  - Second\n- Third");
+
+            // 4. Caret on `- Third` (whose parent above is now level 1 `  - Second`):
+            //    can Tab to level 1, then Tab to level 2, then a 3rd Tab is rejected!
+            let third_pos = sess.snapshot.text_string().find("Third").unwrap();
+            sess.set_selection(Selection::caret(ByteOffset(third_pos)));
+            assert!(sess.indent_current_line(false));
+            assert_eq!(
+                sess.snapshot.text_string(),
+                "- First\n  - Second\n  - Third"
+            );
+            assert!(sess.indent_current_line(false));
+            assert_eq!(
+                sess.snapshot.text_string(),
+                "- First\n  - Second\n    - Third"
+            );
+            assert!(!sess.indent_current_line(false));
+            assert_eq!(
+                sess.snapshot.text_string(),
+                "- First\n  - Second\n    - Third"
+            );
+
+            // 5. Shift+Tab outdents level 2 -> level 1 -> level 0 -> no-op
+            assert!(sess.indent_current_line(true));
+            assert_eq!(
+                sess.snapshot.text_string(),
+                "- First\n  - Second\n  - Third"
+            );
+            assert!(sess.indent_current_line(true));
+            assert_eq!(sess.snapshot.text_string(), "- First\n  - Second\n- Third");
+            assert!(!sess.indent_current_line(true));
+        });
+    });
+}

@@ -40,6 +40,6 @@ pub use transaction::{
     TransactionId, apply_transaction, merge_sheets, split_sheet,
 };
 pub use xl::{
-    BlockKind, ExtractedHeading, InlineSpanKind, ParsedBlock, ParsedDocument, SemanticSpan,
-    parse_xl, parse_xl_str, wrap_selection_text,
+    BlockKind, CodeLineRole, ExtractedHeading, InlineSpanKind, ParsedBlock, ParsedDocument,
+    SemanticSpan, parse_xl, parse_xl_str, wrap_selection_text,
 };

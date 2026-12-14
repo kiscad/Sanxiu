@@ -1,3 +1,7 @@
+use crate::code_highlight::{
+    CodeTokenSpan, display_language_name, highlight_code_lines, resolve_code_font_family,
+    token_color,
+};
 use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::projection::ProjectedSegment;
 use gpui_kit::{
@@ -17,7 +21,9 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::ops::Range;
 use std::rc::Rc;
-use writer_core::{BlockKind, ByteOffset, InlineSpanKind, Selection, SheetId, parse_xl};
+use writer_core::{
+    BlockKind, ByteOffset, CodeLineRole, InlineSpanKind, Selection, SheetId, parse_xl,
+};
 
 /// Custom GPUI Element wrapping `editor_host` blocks, collecting `LeafGeometry`,
 /// painting multi-line selection highlight + caret, and registering `ElementInputHandler`.
@@ -579,6 +585,17 @@ fn map_source_range_in_block(
     }
 }
 
+/// Return the visual bullet glyph for an unordered list item at nesting `depth`
+/// (0 = filled circle, 1 = hollow circle, 2 = filled square, 3 = filled triangle, cycling).
+pub fn unordered_bullet_glyph(depth: usize) -> &'static str {
+    match depth % 4 {
+        0 => "●",
+        1 => "○",
+        2 => "▪",
+        _ => "▸",
+    }
+}
+
 /// Extract the normalized indentation level of a list item block (if any).
 pub fn list_item_indent(kind: &BlockKind) -> Option<usize> {
     match kind {
@@ -700,6 +717,54 @@ impl Render for EditorView {
         let mut render_ctx = RenderContext::from_app(cx).with_body_font_size(px(self.font_size_px));
         let mut block_nodes: Vec<BlockNode> = Vec::with_capacity(proj.blocks.len());
 
+        // Pre-compute multi-line syntax highlighting for every fenced code block so multi-line
+        // comments, strings, and nested scopes stay accurate across lines.
+        let mut code_line_tokens: HashMap<usize, Vec<CodeTokenSpan>> = HashMap::new();
+        {
+            let mut i = 0usize;
+            while i < parsed.blocks.len() {
+                if let BlockKind::CodeBlock {
+                    fence_lang,
+                    role: CodeLineRole::FenceOpen,
+                } = &parsed.blocks[i].kind
+                {
+                    let lang = fence_lang.clone();
+                    let mut body_indices = Vec::new();
+                    let mut body_lines: Vec<&str> = Vec::new();
+                    let mut j = i + 1;
+                    while j < parsed.blocks.len() {
+                        if let BlockKind::CodeBlock { role, .. } = &parsed.blocks[j].kind {
+                            match role {
+                                CodeLineRole::Body => {
+                                    if let Some(pb_proj) = proj.blocks.get(j) {
+                                        body_indices.push(j);
+                                        body_lines.push(pb_proj.display_text.as_str());
+                                    }
+                                    j += 1;
+                                }
+                                CodeLineRole::FenceClose => {
+                                    j += 1;
+                                    break;
+                                }
+                                _ => break,
+                            }
+                        } else {
+                            break;
+                        }
+                    }
+                    if !body_lines.is_empty() {
+                        let highlighted = highlight_code_lines(&lang, &body_lines);
+                        for (b_idx, spans) in body_indices.into_iter().zip(highlighted) {
+                            code_line_tokens.insert(b_idx, spans);
+                        }
+                    }
+                    i = j;
+                } else {
+                    i += 1;
+                }
+            }
+        }
+
         for (idx, block) in proj.blocks.iter().enumerate() {
             let parsed_block = parsed.blocks.get(idx);
             let mut marks: Vec<(Range<usize>, TextMark)> = Vec::new();
@@ -728,7 +793,45 @@ impl Render for EditorView {
                             marks.push((0..d_len, TextMark::default().italic()));
                         }
                     }
-                    BlockKind::CodeBlock { .. } | BlockKind::RawSourceBlock => {
+                    BlockKind::CodeBlock { role, .. } => {
+                        if d_len > 0 {
+                            match role {
+                                CodeLineRole::FenceOpen | CodeLineRole::FenceClose => {
+                                    fg_ranges.push((0..d_len, palette.marker_muted));
+                                }
+                                CodeLineRole::Body => {
+                                    if let Some(tokens) = code_line_tokens.get(&idx) {
+                                        for tok in tokens {
+                                            let r = tok.range.start.min(d_len)
+                                                ..tok.range.end.min(d_len);
+                                            if r.start < r.end {
+                                                fg_ranges
+                                                    .push((r.clone(), token_color(tok.kind, dark)));
+                                                if tok.bold {
+                                                    marks.push((
+                                                        r.clone(),
+                                                        TextMark::default().bold(),
+                                                    ));
+                                                }
+                                                if tok.italic {
+                                                    marks.push((r, TextMark::default().italic()));
+                                                }
+                                            }
+                                        }
+                                    }
+                                }
+                                CodeLineRole::SingleLine => {
+                                    let prefix_len = 2.min(d_len);
+                                    fg_ranges.push((0..prefix_len, palette.marker_muted));
+                                    if d_len > prefix_len {
+                                        fg_ranges.push((prefix_len..d_len, palette.code));
+                                    }
+                                    marks.push((0..d_len, TextMark::default().code()));
+                                }
+                            }
+                        }
+                    }
+                    BlockKind::RawSourceBlock => {
                         if d_len > 0 {
                             fg_ranges.push((0..d_len, palette.code));
                             marks.push((0..d_len, TextMark::default().code()));
@@ -748,12 +851,8 @@ impl Render for EditorView {
                             .count()
                             .min(d_len);
                         let marker_end = (start + 2).min(d_len);
-                        if start > 0 {
-                            fg_ranges.push((0..start, palette.marker_muted));
-                        }
-                        if marker_end > start {
-                            fg_ranges.push((start..marker_end, palette.list_marker));
-                            marks.push((start..marker_end, TextMark::default().bold()));
+                        if marker_end > 0 {
+                            fg_ranges.push((0..marker_end, palette.marker_muted));
                         }
                     }
                     BlockKind::OrderedList { .. } => {
@@ -906,10 +1005,148 @@ impl Render for EditorView {
         let fold_btn_border = if dark { rgb(0x3f4754) } else { rgb(0xd8d5ca) };
         let fold_pill_bg = if dark { rgb(0x2d333b) } else { rgb(0xeeece4) };
 
-        for (idx, block) in block_nodes.iter().enumerate() {
+        let code_bg = if dark { rgb(0x161b22) } else { rgb(0xf3f2ec) };
+        let code_border = if dark { rgb(0x30363d) } else { rgb(0xe2dfd5) };
+        let code_gutter_fg = if dark { rgb(0x6e7681) } else { rgb(0x9ca3af) };
+        let code_badge_bg = if dark { rgb(0x21262d) } else { rgb(0xe7e5dc) };
+        let code_badge_fg = if dark { rgb(0x9ca3af) } else { rgb(0x57606a) };
+        let code_fg = if dark { rgb(0xe6edf3) } else { rgb(0x24292f) };
+        let code_font: gpui_kit::SharedString = resolve_code_font_family().into();
+        let code_font_size = px((self.font_size_px - 2.0).max(12.5));
+
+        let mut idx = 0usize;
+        while idx < block_nodes.len() {
             if !visible_blocks.get(idx).copied().unwrap_or(true) {
+                idx += 1;
                 continue;
             }
+
+            // Fenced code block card: group FenceOpen + Body* + FenceClose into a single
+            // styled programming-font container while keeping every line's LeafGeometry intact.
+            if let Some(BlockKind::CodeBlock {
+                fence_lang,
+                role: CodeLineRole::FenceOpen,
+            }) = parsed.blocks.get(idx).map(|b| &b.kind)
+            {
+                let lang_label = display_language_name(fence_lang);
+                let mut code_card = div()
+                    .w_full()
+                    .my(px(2.0))
+                    .rounded(px(8.0))
+                    .border_1()
+                    .border_color(code_border)
+                    .bg(code_bg)
+                    .font_family(code_font.clone())
+                    .text_size(code_font_size)
+                    .text_color(code_fg)
+                    .py(px(8.0))
+                    .px(px(12.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(2.0));
+
+                // Render FenceOpen line with language badge on the right
+                let open_elem = block_nodes[idx].render_with_id(
+                    ElementId::Name(format!("para-{idx}").into()),
+                    FlowPosition::at(&refs, idx, true).first(true),
+                    &render_ctx,
+                    window,
+                    cx,
+                );
+                code_card = code_card.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .pb(px(4.0))
+                        .mb(px(2.0))
+                        .border_b_1()
+                        .border_color(code_border)
+                        .child(div().flex_1().min_w_0().child(open_elem))
+                        .child(
+                            div()
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(code_badge_bg)
+                                .text_xs()
+                                .text_color(code_badge_fg)
+                                .child(lang_label),
+                        ),
+                );
+                idx += 1;
+
+                let mut line_num = 1usize;
+                while idx < block_nodes.len() {
+                    if !visible_blocks.get(idx).copied().unwrap_or(true) {
+                        idx += 1;
+                        continue;
+                    }
+                    let Some(BlockKind::CodeBlock { role, .. }) =
+                        parsed.blocks.get(idx).map(|b| &b.kind)
+                    else {
+                        break;
+                    };
+                    match role {
+                        CodeLineRole::Body => {
+                            let body_elem = block_nodes[idx].render_with_id(
+                                ElementId::Name(format!("para-{idx}").into()),
+                                FlowPosition::at(&refs, idx, true).first(true),
+                                &render_ctx,
+                                window,
+                                cx,
+                            );
+                            code_card = code_card.child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(10.0))
+                                    .child(
+                                        div()
+                                            .w(px(26.0))
+                                            .flex_shrink_0()
+                                            .text_right()
+                                            .text_xs()
+                                            .text_color(code_gutter_fg)
+                                            .pt(px(2.0))
+                                            .child(format!("{line_num}")),
+                                    )
+                                    .child(div().flex_1().min_w_0().child(body_elem)),
+                            );
+                            line_num += 1;
+                            idx += 1;
+                        }
+                        CodeLineRole::FenceClose => {
+                            let close_elem = block_nodes[idx].render_with_id(
+                                ElementId::Name(format!("para-{idx}").into()),
+                                FlowPosition::at(&refs, idx, true).first(true),
+                                &render_ctx,
+                                window,
+                                cx,
+                            );
+                            code_card = code_card.child(
+                                div()
+                                    .w_full()
+                                    .pt(px(4.0))
+                                    .mt(px(2.0))
+                                    .border_t_1()
+                                    .border_color(code_border)
+                                    .child(close_elem),
+                            );
+                            idx += 1;
+                            break;
+                        }
+                        _ => break,
+                    }
+                }
+
+                content_col = content_col.child(code_card);
+                continue;
+            }
+
+            let block = &block_nodes[idx];
             let heading_level = match parsed.blocks.get(idx).map(|b| &b.kind) {
                 Some(BlockKind::Heading { level, .. }) => Some(*level),
                 _ => None,
@@ -1035,12 +1272,16 @@ impl Render for EditorView {
                 .and_then(|b| list_item_indent(&b.kind))
             {
                 let depth = (raw_indent / 2).min(8);
+                let is_unordered = matches!(
+                    parsed.blocks.get(idx).map(|b| &b.kind),
+                    Some(BlockKind::UnorderedList { .. })
+                );
                 let can_fold = has_sublist(&parsed.blocks, idx);
                 let is_folded = self.folded_headings.contains(&idx);
                 let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
                 let group_name: gpui_kit::SharedString = format!("list-row-{idx}").into();
 
-                let mut item_wrap = div().flex_1().min_w_0();
+                let mut item_wrap = div().flex_1().min_w_0().flex().items_start().gap(px(6.0));
                 if depth > 0 {
                     item_wrap = item_wrap
                         .ml(px(depth as f32 * 16.0))
@@ -1048,7 +1289,21 @@ impl Render for EditorView {
                         .border_l_1()
                         .border_color(palette.list_guide);
                 }
-                item_wrap = item_wrap.child(elem);
+                if is_unordered {
+                    item_wrap = item_wrap.child(
+                        div()
+                            .w(px(14.0))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .pt(px(2.0))
+                            .text_sm()
+                            .text_color(palette.list_marker)
+                            .child(unordered_bullet_glyph(depth)),
+                    );
+                }
+                item_wrap = item_wrap.child(div().flex_1().min_w_0().child(elem));
 
                 let mut row = div()
                     .group(group_name.clone())
@@ -1138,6 +1393,7 @@ impl Render for EditorView {
             } else {
                 content_col = content_col.child(elem);
             }
+            idx += 1;
         }
 
         let editor_elem = EditorElement::new(

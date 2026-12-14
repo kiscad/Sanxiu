@@ -6,6 +6,8 @@ license.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+syntect.workspace = true
+two-face.workspace = true
 writer-core.workspace = true
 
 [dev-dependencies]
