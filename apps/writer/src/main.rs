@@ -5133,6 +5133,16 @@ impl Render for WriterWorkspace {
                                                         muted
                                                     })
                                                     .when(!is_default_opt, |el| el.font_family(fam))
+                                                    .when(
+                                                        slot == FontPickerSlot::Code,
+                                                        |el| {
+                                                            el.font_features(if code_ligatures {
+                                                                writer_ui::code_highlight::code_ligature_features()
+                                                            } else {
+                                                                writer_ui::code_highlight::code_no_ligature_features()
+                                                            })
+                                                        },
+                                                    )
                                                     .child(preview_sample),
                                             ),
                                     );
@@ -5551,11 +5561,15 @@ impl Render for WriterWorkspace {
                     .border_1()
                     .border_color(theme.border_popover)
                     .shadow_md()
+                    .occlude()
                     .flex()
                     .flex_col()
                     .gap(px(12.0))
                     .text_xs()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_scroll(|_, _, cx| {
                         cx.stop_propagation();
                     })
                     .child(
@@ -6285,6 +6299,8 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             gpui_kit::init(cx);
+            let loaded_user_fonts = writer_ui::code_highlight::register_user_xdg_fonts(cx);
+            tracing::info!("registered {loaded_user_fonts} user XDG font files into GPUI");
             writer_ui::editor_element::init_editor_keybindings(cx);
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let window_opts = WindowOptions {
