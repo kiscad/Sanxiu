@@ -117,6 +117,8 @@ const LATIN_FONT_PRESETS: &[&str] = &[
 
 const CJK_FONT_PRESETS: &[&str] = &[
     "System Default",
+    "LXGW WenKai GB Screen",
+    "LXGW WenKai",
     "Noto Sans CJK SC",
     "Noto Serif CJK SC",
     "Source Han Sans SC",
