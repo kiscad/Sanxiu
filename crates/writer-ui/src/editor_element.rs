@@ -211,6 +211,22 @@ impl Element for EditorElement {
     }
 }
 
+/// A read-only neighboring sheet displayed seamlessly above or below the active sheet
+/// in Continuous Group Stream mode (just like Ulysses's seamless multi-sheet editor scrolling).
+#[derive(Debug, Clone)]
+pub struct ContinuousSheetItem {
+    pub id: SheetId,
+    pub title: String,
+    pub source: String,
+    pub is_material: bool,
+}
+
+/// Callback invoked when the user clicks a neighboring sheet section or crosses a top/bottom
+/// boundary with the keyboard (`Up`/`Down`/`Left`/`Right`) in Continuous Group Stream mode.
+/// `caret_at_end`: `true` places caret at the end of the target sheet (when moving upward);
+/// `false` places caret at the start (when moving downward or clicking).
+pub type SheetActivateCallback = Rc<dyn Fn(SheetId, bool, &mut Window, &mut App) + 'static>;
+
 struct CachedRenderAnalysis {
     sheet_id: SheetId,
     rev: Revision,
@@ -219,7 +235,7 @@ struct CachedRenderAnalysis {
 }
 
 /// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard,
-/// heading folding, visible scrollbar, and Ulysses XL styling.
+/// heading folding, visible scrollbar, continuous group sheet stream, and Ulysses XL styling.
 pub struct EditorView {
     pub session: Entity<EditorSession>,
     pub editor_width_px: f32,
@@ -228,6 +244,12 @@ pub struct EditorView {
     pub show_markup_bar: bool,
     /// E08: Paragraph focus dimming mode (dims non-active blocks while writing).
     pub focus_mode_dimming: bool,
+    /// Seamless Ulysses-style continuous sheet browsing within the active group.
+    pub continuous_mode: bool,
+    /// Ordered list of sheets in the current group/view for continuous stream rendering.
+    pub stream_sheets: Vec<ContinuousSheetItem>,
+    /// Callback to activate a neighboring sheet when clicked or crossed via keyboard.
+    pub on_activate_sheet: Option<SheetActivateCallback>,
     pub folded_headings: HashSet<usize>,
     /// E07: Stable fold keys `(heading_or_list_line_text)` so inserting blocks above preserves folds.
     folded_keys: HashSet<String>,
@@ -247,6 +269,9 @@ impl EditorView {
             dark_theme: false,
             show_markup_bar: true,
             focus_mode_dimming: false,
+            continuous_mode: true,
+            stream_sheets: Vec::new(),
+            on_activate_sheet: None,
             folded_headings: HashSet::new(),
             folded_keys: HashSet::new(),
             folded_sheet_id: None,
@@ -254,6 +279,35 @@ impl EditorView {
             drag_drop_target_block: None,
             cached_analysis: None,
         }
+    }
+
+    /// Update the ordered list of sheets in the active group for seamless continuous browsing.
+    pub fn set_stream_sheets(&mut self, sheets: Vec<ContinuousSheetItem>) {
+        self.stream_sheets = sheets;
+    }
+
+    /// Register the callback invoked when the user transitions to a neighboring sheet.
+    pub fn set_on_activate_sheet(
+        &mut self,
+        cb: impl Fn(SheetId, bool, &mut Window, &mut App) + 'static,
+    ) {
+        self.on_activate_sheet = Some(Rc::new(cb));
+    }
+
+    /// Return `(prev_sheet_id, next_sheet_id)` adjacent to the currently active sheet in `stream_sheets`.
+    pub fn adjacent_stream_sheets(
+        &self,
+        active_id: &SheetId,
+    ) -> (Option<SheetId>, Option<SheetId>) {
+        let Some(pos) = self.stream_sheets.iter().position(|s| &s.id == active_id) else {
+            return (None, None);
+        };
+        let prev = pos
+            .checked_sub(1)
+            .and_then(|i| self.stream_sheets.get(i))
+            .map(|s| s.id.clone());
+        let next = self.stream_sheets.get(pos + 1).map(|s| s.id.clone());
+        (prev, next)
     }
 
     /// Create an `EditorView` that automatically re-renders whenever its `EditorSession` notifies
@@ -333,7 +387,7 @@ impl EditorView {
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
-        _window: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
@@ -549,6 +603,55 @@ impl EditorView {
             return;
         }
 
+        // Continuous Group Stream: seamlessly cross sheet boundaries with Up / Down / Left / Right
+        // when at the very start or end of the active sheet (without Shift selection).
+        if self.continuous_mode && !ctrl && !shift && !alt {
+            let (active_id, is_collapsed, head_byte, len_bytes) = {
+                let s = self.session.read(cx);
+                (
+                    s.snapshot.id.clone(),
+                    s.selection.is_collapsed(),
+                    s.selection.head.0,
+                    s.snapshot.len_bytes(),
+                )
+            };
+            if is_collapsed {
+                let (prev_id, next_id) = self.adjacent_stream_sheets(&active_id);
+                let cross_prev = (key == "left" && head_byte == 0)
+                    || (key == "up" && {
+                        let proj = self.session.read(cx).projection();
+                        let (blk, _) = proj.source_to_display(ByteOffset(head_byte));
+                        blk == 0 && head_byte == 0
+                    });
+                let cross_next = (key == "right" && head_byte >= len_bytes)
+                    || (key == "down" && {
+                        let proj = self.session.read(cx).projection();
+                        let (blk, _) = proj.source_to_display(ByteOffset(head_byte));
+                        blk + 1 >= proj.blocks.len() && head_byte >= len_bytes
+                    });
+
+                if cross_prev
+                    && let Some(pid) = prev_id
+                    && let Some(cb) = self.on_activate_sheet.clone()
+                {
+                    cx.stop_propagation();
+                    cb(pid, true, window, cx);
+                    return;
+                }
+                if cross_next
+                    && let Some(nid) = next_id
+                    && let Some(cb) = self.on_activate_sheet.clone()
+                {
+                    cx.stop_propagation();
+                    cb(nid, false, window, cx);
+                    return;
+                }
+            }
+        }
+
+        let before_head = self.session.read(cx).selection.head;
+        let active_id_before = self.session.read(cx).snapshot.id.clone();
+
         self.session.update(cx, |sess, cx| match key {
             "left" => {
                 if ctrl {
@@ -605,6 +708,28 @@ impl EditorView {
             }
             _ => {}
         });
+
+        // If Up/Down on the first/last visual line didn't move the caret at all (already at top/bottom),
+        // seamlessly cross into the previous/next sheet in Continuous mode.
+        if self.continuous_mode && !ctrl && !shift && !alt && matches!(key, "up" | "down") {
+            let after_head = self.session.read(cx).selection.head;
+            if after_head == before_head {
+                let (prev_id, next_id) = self.adjacent_stream_sheets(&active_id_before);
+                if key == "up"
+                    && let Some(pid) = prev_id
+                    && let Some(cb) = self.on_activate_sheet.clone()
+                {
+                    cx.stop_propagation();
+                    cb(pid, true, window, cx);
+                } else if key == "down"
+                    && let Some(nid) = next_id
+                    && let Some(cb) = self.on_activate_sheet.clone()
+                {
+                    cx.stop_propagation();
+                    cb(nid, false, window, cx);
+                }
+            }
+        }
     }
 
     fn handle_mouse_down(
@@ -1893,7 +2018,11 @@ impl Render for EditorView {
         let muted_color = ui_theme.fg_muted;
         let chip_bg = ui_theme.bg_button;
 
-        let page_col = div()
+        // Seamless Continuous Group Stream: render neighboring sheets above and below the active sheet
+        // as styled read-only sections separated by subtle hairlines, so scrolling through short daily
+        // notes or snippets feels like browsing a single continuous document. Clicking any neighboring
+        // section immediately activates it for full editing.
+        let mut page_col = div()
             .w_full()
             .max_w(px(width_px))
             .flex()
@@ -1905,9 +2034,37 @@ impl Render for EditorView {
                     .flex()
                     .items_center()
                     .justify_end()
-                    .gap(px(10.0))
+                    .gap(px(8.0))
                     .text_xs()
                     .text_color(muted_color)
+                    .when(self.stream_sheets.len() > 1, |el| {
+                        el.child(
+                            div()
+                                .id("btn-continuous-mode")
+                                .px(px(6.0))
+                                .py(px(1.0))
+                                .rounded(px(4.0))
+                                .bg(if self.continuous_mode {
+                                    ui_theme.bg_button
+                                } else {
+                                    bg_color
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.continuous_mode = !this.continuous_mode;
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if self.continuous_mode {
+                                    "Continuous: On"
+                                } else {
+                                    "Continuous"
+                                }),
+                        )
+                    })
                     .child(
                         div()
                             .id("btn-focus-mode")
@@ -1938,8 +2095,264 @@ impl Render for EditorView {
                         "{} words · {} chars",
                         stats.words, stats.chars_with_spaces
                     )),
-            )
-            .child(editor_elem);
+            );
+
+        let active_sheet_id = self.session.read(cx).snapshot.id.clone();
+        let active_stream_pos = if self.continuous_mode && self.stream_sheets.len() > 1 {
+            self.stream_sheets
+                .iter()
+                .position(|s| s.id == active_sheet_id)
+        } else {
+            None
+        };
+
+        let render_neighbor_section =
+            |item: &ContinuousSheetItem,
+             sec_idx: usize,
+             is_above: bool,
+             on_activate: Option<SheetActivateCallback>,
+             font_px: f32,
+             ui_theme: crate::theme::WriterTheme,
+             palette: &XlPalette,
+             code_font: gpui_kit::SharedString,
+             code_bg: gpui_kit::Rgba,
+             code_border: gpui_kit::Rgba,
+             code_fg: gpui_kit::Rgba| {
+                let target_id = item.id.clone();
+                let mut body_col = div().flex().flex_col().gap(px(5.0)).w_full();
+                let mut in_code_fence = false;
+                let mut code_buf: Vec<String> = Vec::new();
+                let mut code_lang = String::new();
+
+                let flush_code = |body_col: gpui_kit::Div,
+                                  lines: &mut Vec<String>,
+                                  lang: &mut String|
+                 -> gpui_kit::Div {
+                    if lines.is_empty() {
+                        return body_col;
+                    }
+                    let joined = lines.join("\n");
+                    lines.clear();
+                    let label = display_language_name(lang);
+                    lang.clear();
+                    body_col.child(
+                        div()
+                            .w_full()
+                            .my(px(2.0))
+                            .px(px(12.0))
+                            .py(px(8.0))
+                            .rounded(px(8.0))
+                            .border_1()
+                            .border_color(code_border)
+                            .bg(code_bg)
+                            .font_family(code_font.clone())
+                            .text_size(px((font_px - 2.0).max(12.5)))
+                            .text_color(code_fg)
+                            .flex()
+                            .flex_col()
+                            .gap(px(2.0))
+                            .child(div().text_xs().text_color(ui_theme.fg_muted).child(label))
+                            .child(joined),
+                    )
+                };
+
+                if item.source.trim().is_empty() {
+                    body_col = body_col.child(
+                        div()
+                            .text_sm()
+                            .text_color(ui_theme.fg_muted)
+                            .child("Empty sheet — click to write"),
+                    );
+                } else {
+                    for raw_line in item.source.lines() {
+                        let trimmed = raw_line.trim_start();
+                        if trimmed.starts_with("```") {
+                            if in_code_fence {
+                                body_col = flush_code(body_col, &mut code_buf, &mut code_lang);
+                                in_code_fence = false;
+                            } else {
+                                in_code_fence = true;
+                                code_lang = trimmed.trim_start_matches('`').trim().to_string();
+                            }
+                            continue;
+                        }
+                        if in_code_fence {
+                            code_buf.push(raw_line.to_string());
+                            continue;
+                        }
+                        if trimmed.is_empty() {
+                            body_col = body_col.child(div().h(px(6.0)));
+                            continue;
+                        }
+                        if let Some(rest) = trimmed.strip_prefix("# ") {
+                            body_col = body_col.child(
+                                div()
+                                    .text_size(px(font_px * 1.48))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(palette.heading)
+                                    .child(rest.to_string()),
+                            );
+                        } else if let Some(rest) = trimmed.strip_prefix("## ") {
+                            body_col = body_col.child(
+                                div()
+                                    .text_size(px(font_px * 1.26))
+                                    .font_weight(gpui_kit::FontWeight::BOLD)
+                                    .text_color(palette.heading)
+                                    .child(rest.to_string()),
+                            );
+                        } else if let Some(rest) = trimmed.strip_prefix("### ") {
+                            body_col = body_col.child(
+                                div()
+                                    .text_size(px(font_px * 1.12))
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_color(palette.heading)
+                                    .child(rest.to_string()),
+                            );
+                        } else if let Some(rest) = trimmed.strip_prefix("> ") {
+                            body_col = body_col.child(
+                                div()
+                                    .pl(px(12.0))
+                                    .border_l_2()
+                                    .border_color(ui_theme.hairline)
+                                    .text_size(px(font_px))
+                                    .text_color(palette.comment)
+                                    .child(rest.to_string()),
+                            );
+                        } else if let Some(rest) = trimmed
+                            .strip_prefix("- ")
+                            .or_else(|| trimmed.strip_prefix("* "))
+                        {
+                            let indent = raw_line.len().saturating_sub(trimmed.len());
+                            let depth = (indent / 2).min(6);
+                            body_col = body_col.child(
+                                div()
+                                    .ml(px(depth as f32 * 16.0))
+                                    .flex()
+                                    .items_start()
+                                    .gap(px(6.0))
+                                    .text_size(px(font_px))
+                                    .child(
+                                        div()
+                                            .text_color(palette.list_marker)
+                                            .child(unordered_bullet_glyph(depth)),
+                                    )
+                                    .child(div().flex_1().child(rest.to_string())),
+                            );
+                        } else {
+                            body_col = body_col.child(
+                                div()
+                                    .text_size(px(font_px))
+                                    .text_color(ui_theme.fg_primary)
+                                    .child(raw_line.to_string()),
+                            );
+                        }
+                    }
+                    if in_code_fence {
+                        body_col = flush_code(body_col, &mut code_buf, &mut code_lang);
+                    }
+                }
+
+                let mut section = div()
+                    .id(ElementId::Name(
+                        format!("stream-sheet-{sec_idx}-{}", target_id.0).into(),
+                    ))
+                    .w_full()
+                    .py(px(10.0))
+                    .px(px(6.0))
+                    .rounded(px(6.0))
+                    .opacity(0.84)
+                    .hover(move |s| s.opacity(1.0).bg(ui_theme.bg_button_hover.opacity(0.25)))
+                    .cursor_text()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
+                        cx.stop_propagation();
+                        if let Some(cb) = &on_activate {
+                            cb(target_id.clone(), is_above, window, cx);
+                        }
+                    });
+
+                if item.is_material {
+                    section = section
+                        .pl(px(12.0))
+                        .border_l_2()
+                        .border_color(ui_theme.material_band);
+                }
+
+                section = section.child(body_col);
+
+                let divider = div()
+                    .w_full()
+                    .my(px(8.0))
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(div().flex_1().h(px(1.0)).bg(ui_theme.hairline))
+                    .child(div().text_xs().text_color(ui_theme.fg_muted).child("· · ·"))
+                    .child(div().flex_1().h(px(1.0)).bg(ui_theme.hairline));
+
+                if is_above {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(section)
+                        .child(divider)
+                } else {
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .child(divider)
+                        .child(section)
+                }
+            };
+
+        if let Some(active_pos) = active_stream_pos {
+            // Render up to 12 preceding sheets above the active sheet
+            let start_idx = active_pos.saturating_sub(12);
+            for (offset, item) in self.stream_sheets[start_idx..active_pos].iter().enumerate() {
+                page_col = page_col.child(render_neighbor_section(
+                    item,
+                    start_idx + offset,
+                    true,
+                    self.on_activate_sheet.clone(),
+                    self.font_size_px,
+                    ui_theme,
+                    &palette,
+                    code_font.clone(),
+                    code_bg,
+                    code_border,
+                    code_fg,
+                ));
+            }
+        }
+
+        page_col = page_col.child(editor_elem);
+
+        if let Some(active_pos) = active_stream_pos {
+            // Render up to 24 following sheets below the active sheet
+            let end_idx = (active_pos + 1 + 24).min(self.stream_sheets.len());
+            for (offset, item) in self.stream_sheets[active_pos + 1..end_idx]
+                .iter()
+                .enumerate()
+            {
+                page_col = page_col.child(render_neighbor_section(
+                    item,
+                    active_pos + 1 + offset,
+                    false,
+                    self.on_activate_sheet.clone(),
+                    self.font_size_px,
+                    ui_theme,
+                    &palette,
+                    code_font.clone(),
+                    code_bg,
+                    code_border,
+                    code_fg,
+                ));
+            }
+        }
 
         let mut root = div()
             .id("writer-editor-root")

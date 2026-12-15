@@ -42,7 +42,7 @@ use writer_store::{
 };
 use writer_ui::{
     dashboard::{DashboardAction, DashboardProps, DashboardTab, render_dashboard_panel},
-    editor_element::EditorView,
+    editor_element::{ContinuousSheetItem, EditorView},
     editor_session::EditorSession,
     split_view::InterfaceVisibility,
     theme::WriterTheme,
@@ -384,7 +384,17 @@ impl WriterWorkspace {
         })
         .detach();
 
-        Self {
+        // Wire seamless Continuous Group Stream click/boundary activation from EditorView
+        let weak_ws = cx.entity().downgrade();
+        editor_view.update(cx, |ev, _| {
+            ev.set_on_activate_sheet(move |target_id, caret_at_end, window, app| {
+                let _ = weak_ws.update(app, |ws, cx| {
+                    ws.activate_stream_sheet(target_id, caret_at_end, window, cx);
+                });
+            });
+        });
+
+        let mut ws = Self {
             store,
             repo,
             backups,
@@ -453,7 +463,65 @@ impl WriterWorkspace {
             sidebar_sync_task: None,
             save_error: None,
             status_banner: String::new(),
+        };
+        ws.sync_continuous_stream(cx);
+        ws
+    }
+
+    /// Build the ordered continuous sheet stream for the active group/view so `EditorView`
+    /// renders neighboring sheets seamlessly above and below the active sheet.
+    fn sync_continuous_stream(&mut self, cx: &mut Context<Self>) {
+        if self.library_view == LibraryFilterView::Trash {
+            self.editor_view.update(cx, |ev, _| {
+                ev.set_stream_sheets(Vec::new());
+            });
+            return;
         }
+        let mut items = Vec::with_capacity(self.sheets.len());
+        for summary in &self.sheets {
+            let source = if self.active_sheet_id.as_ref() == Some(&summary.id) {
+                self.editor_session.read(cx).snapshot.text_string()
+            } else {
+                self.store
+                    .load_sheet(&summary.id)
+                    .map(|snap| snap.text_string())
+                    .unwrap_or_default()
+            };
+            items.push(ContinuousSheetItem {
+                id: summary.id.clone(),
+                title: summary.title.clone(),
+                source,
+                is_material: summary.material,
+            });
+        }
+        self.editor_view.update(cx, |ev, cx| {
+            ev.set_stream_sheets(items);
+            cx.notify();
+        });
+    }
+
+    /// Seamlessly activate a neighboring sheet from the continuous stream (click or Up/Down/Left/Right
+    /// boundary transition), placing the caret at the end when moving upward or at the start when moving downward.
+    fn activate_stream_sheet(
+        &mut self,
+        target_id: SheetId,
+        caret_at_end: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.open_sheet(target_id, cx);
+        self.editor_session.update(cx, |sess, cx| {
+            let pos = if caret_at_end {
+                sess.snapshot.len_bytes()
+            } else {
+                0
+            };
+            sess.set_selection(Selection::caret(ByteOffset(pos)));
+            cx.notify();
+        });
+        let focus = self.editor_session.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        self.sync_continuous_stream(cx);
     }
 
     /// Debounce sidebar list refresh & workspace state save during rapid typing / key-repeat
@@ -465,6 +533,7 @@ impl WriterWorkspace {
                 .await;
             let _ = this.update(cx, |this, cx| {
                 this.refresh_lists();
+                this.sync_continuous_stream(cx);
                 this.save_state(caret);
                 cx.notify();
             });
@@ -558,13 +627,16 @@ impl WriterWorkspace {
             if let Some(first) = self.sheets.first() {
                 let sid = first.id.clone();
                 self.open_sheet(sid, cx);
+                self.sync_continuous_stream(cx);
                 return;
             } else {
                 // B01: Empty group / empty favorites / new empty project must clear stale sheet
                 self.clear_active_sheet(cx);
+                self.sync_continuous_stream(cx);
                 return;
             }
         }
+        self.sync_continuous_stream(cx);
         cx.notify();
     }
 
@@ -589,6 +661,7 @@ impl WriterWorkspace {
                 sess.switch_sheet(snap);
                 cx.notify();
             });
+            self.sync_continuous_stream(cx);
             self.save_state(0);
             cx.notify();
         }

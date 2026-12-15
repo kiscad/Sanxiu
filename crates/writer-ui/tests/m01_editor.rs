@@ -1012,3 +1012,83 @@ fn batch_a2_multiline_indent_table_editor_and_internal_link_jump(cx: &mut TestAp
         });
     });
 }
+
+/// Verify Continuous Group Stream: neighboring sheets render seamlessly above/below the active
+/// sheet, and pressing Up/Down/Left/Right at sheet boundaries triggers seamless transitions.
+#[gpui_kit::test]
+fn continuous_group_stream_renders_neighbors_and_crosses_boundaries(cx: &mut TestAppContext) {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+    use writer_ui::editor_element::ContinuousSheetItem;
+
+    cx.update(gpui_kit::init);
+    let s1 = SheetId("day-1".into());
+    let s2 = SheetId("day-2".into());
+    let s3 = SheetId("day-3".into());
+    let snap2 = SheetSnapshot::new(s2.clone(), GroupId("daily".into()), "# Day 2\nMiddle");
+    let session = cx.new(|cx| EditorSession::new(snap2, cx));
+    let transitions: Rc<RefCell<Vec<(SheetId, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let transitions_cb = transitions.clone();
+
+    let (view, vcx) = cx.add_window_view(|_, _| {
+        let mut ev = EditorView::new(session.clone(), 420.0);
+        ev.set_stream_sheets(vec![
+            ContinuousSheetItem {
+                id: s1.clone(),
+                title: "Day 1".into(),
+                source: "# Day 1\nMorning tasks".into(),
+                is_material: false,
+            },
+            ContinuousSheetItem {
+                id: s2.clone(),
+                title: "Day 2".into(),
+                source: "# Day 2\nMiddle".into(),
+                is_material: false,
+            },
+            ContinuousSheetItem {
+                id: s3.clone(),
+                title: "Day 3".into(),
+                source: "# Day 3\nEvening wrap-up".into(),
+                is_material: false,
+            },
+        ]);
+        ev.set_on_activate_sheet(move |target, at_end, _, _| {
+            transitions_cb.borrow_mut().push((target, at_end));
+        });
+        ev
+    });
+    vcx.run_until_parked();
+
+    // Adjacent sheet lookup returns (prev=day-1, next=day-3)
+    vcx.update(|_, cx| {
+        let (prev, next) = view.read(cx).adjacent_stream_sheets(&s2);
+        assert_eq!(prev, Some(s1.clone()));
+        assert_eq!(next, Some(s3.clone()));
+    });
+
+    // Focus editor at start of Day 2 and press Left -> crosses into Day 1 (caret_at_end=true)
+    vcx.update(|window, cx| {
+        let focus = session.read(cx).focus_handle.clone();
+        window.focus(&focus, cx);
+        session.update(cx, |s, cx| {
+            s.set_selection(Selection::caret(ByteOffset(0)));
+            cx.notify();
+        });
+    });
+    vcx.simulate_keystrokes("left");
+    vcx.run_until_parked();
+
+    // Move to end of Day 2 and press Right -> crosses into Day 3 (caret_at_end=false)
+    vcx.update(|_, cx| {
+        session.update(cx, |s, cx| {
+            let end = s.snapshot.len_bytes();
+            s.set_selection(Selection::caret(ByteOffset(end)));
+            cx.notify();
+        });
+    });
+    vcx.simulate_keystrokes("right");
+    vcx.run_until_parked();
+
+    let log = transitions.borrow().clone();
+    assert_eq!(log, vec![(s1, true), (s3, false)]);
+}
