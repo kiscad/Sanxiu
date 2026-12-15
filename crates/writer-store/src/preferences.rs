@@ -28,6 +28,8 @@ pub struct WriterPreferences {
     pub font_cjk: String,
     /// Preferred monospace font family for code blocks & inline code (or `"Auto"`).
     pub font_code: String,
+    /// Enable OpenType programming ligatures (`calt`, `liga`, `dlig`) in code blocks & inline code.
+    pub code_ligatures: bool,
     pub font_size_px: f32,
     pub line_height: f32,
     pub editor_width_px: f32,
@@ -59,6 +61,7 @@ impl Default for WriterPreferences {
             font_latin: "System Default".to_string(),
             font_cjk: "System Default".to_string(),
             font_code: "Auto".to_string(),
+            code_ligatures: true,
             font_size_px: 16.5,
             line_height: 1.6,
             editor_width_px: 680.0,

@@ -55,6 +55,149 @@ pub fn code_ligature_features() -> FontFeatures {
     ]))
 }
 
+/// OpenType font features explicitly disabling programming ligatures (`calt`, `liga`, `dlig` = 0).
+pub fn code_no_ligature_features() -> FontFeatures {
+    FontFeatures(Arc::new(vec![
+        ("calt".to_string(), 0),
+        ("liga".to_string(), 0),
+        ("dlig".to_string(), 0),
+    ]))
+}
+
+/// Helper to filter out weight/style sub-family variants (e.g. `"Maple Mono NF ExtraBold"`)
+/// so font pickers show clean base family names.
+fn is_style_variant_family(name: &str) -> bool {
+    const SUFFIXES: &[&str] = &[
+        " Thin",
+        " ExtraLight",
+        " Light",
+        " Medium",
+        " SemiBold",
+        " Bold",
+        " ExtraBold",
+        " Black",
+        " Heavy",
+        " Condensed",
+        " Narrow",
+        " Italic",
+        " Oblique",
+    ];
+    SUFFIXES.iter().any(|s| name.ends_with(s))
+}
+
+/// Run `fc-list` with an optional pattern and extract clean, deduplicated primary family names.
+fn query_fc_families(pattern: &str, prefer_short_ascii: bool) -> Vec<String> {
+    let mut out = Vec::new();
+    let mut cmd = std::process::Command::new("fc-list");
+    if pattern.is_empty() {
+        cmd.args([":", "family"]);
+    } else {
+        cmd.args([pattern, "family"]);
+    }
+    if let Ok(output) = cmd.output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            let parts: Vec<&str> = line
+                .split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            if parts.is_empty() {
+                continue;
+            }
+            // Prefer the OpenType ASCII primary name when multiple aliases exist on one line
+            // (e.g. "LXGW WenKai GB Screen,霞鹜文楷 GB 屏幕阅读版" -> "LXGW WenKai GB Screen";
+            //  "JetBrainsMono Nerd Font Mono,JetBrainsMono NFM" -> "JetBrainsMono NFM").
+            let chosen = if prefer_short_ascii {
+                parts
+                    .iter()
+                    .copied()
+                    .filter(|p| p.is_ascii() && !is_style_variant_family(p))
+                    .min_by_key(|p| p.len())
+                    .or_else(|| parts.iter().copied().find(|p| p.is_ascii()))
+                    .unwrap_or(parts[0])
+            } else {
+                parts
+                    .iter()
+                    .copied()
+                    .find(|p| p.is_ascii() && !is_style_variant_family(p))
+                    .or_else(|| parts.iter().copied().find(|p| p.is_ascii()))
+                    .unwrap_or(parts[0])
+            };
+            if !is_style_variant_family(chosen) {
+                out.push(chosen.to_string());
+            }
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+/// Dynamically discovered Chinese / CJK font families installed on the current machine.
+pub fn installed_cjk_fonts() -> &'static [String] {
+    static CJK: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut list = query_fc_families(":lang=zh-cn", false);
+        // Move popular CJK reading fonts (e.g. LXGW WenKai) to the top for convenience
+        list.sort_by_key(|f| {
+            let lower = f.to_ascii_lowercase();
+            let rank = if lower.contains("lxgw") || lower.contains("wenkai") {
+                0
+            } else if lower.contains("noto serif cjk sc") || lower.contains("source han serif") {
+                1
+            } else if lower.contains("noto sans cjk sc") || lower.contains("source han sans") {
+                2
+            } else {
+                3
+            };
+            (rank, f.clone())
+        });
+        list
+    });
+    CJK.as_slice()
+}
+
+/// Dynamically discovered monospace / programming font families installed on the current machine.
+pub fn installed_code_fonts() -> &'static [String] {
+    static CODE: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut list = query_fc_families(":spacing=100", true);
+        list.retain(|f| {
+            let l = f.to_ascii_lowercase();
+            !l.contains("emoji") && !l.contains("signwriting") && !l.contains("mitra")
+        });
+        list.sort_by_key(|f| {
+            let rank = PREFERRED_CODE_FONTS
+                .iter()
+                .position(|p| p.eq_ignore_ascii_case(f))
+                .unwrap_or(PREFERRED_CODE_FONTS.len());
+            (rank, f.clone())
+        });
+        list
+    });
+    CODE.as_slice()
+}
+
+/// Dynamically discovered Latin / English proportional font families installed on the current machine.
+pub fn installed_latin_fonts() -> &'static [String] {
+    static LATIN: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut list = query_fc_families(":lang=en", false);
+        list.retain(|f| {
+            let l = f.to_ascii_lowercase();
+            !l.contains("emoji")
+                && !l.contains("symbol")
+                && !l.contains("math")
+                && !l.contains("dingbat")
+                && !l.contains("mono")
+                && !l.contains("nfm")
+                && !l.contains("cjk")
+        });
+        list
+    });
+    LATIN.as_slice()
+}
+
 /// Cached sorted list of all font family names installed on the system (from `fc-list`).
 fn installed_font_families() -> &'static [String] {
     static ALL_FAMILIES: LazyLock<Vec<String>> = LazyLock::new(|| {

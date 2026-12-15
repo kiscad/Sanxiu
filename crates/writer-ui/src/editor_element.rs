@@ -1,6 +1,6 @@
 use crate::code_highlight::{
-    StyledCodeSpan, code_ligature_features, display_language_name, highlight_code_lines_styled,
-    resolve_code_font_family, resolve_installed_font_family,
+    StyledCodeSpan, code_ligature_features, code_no_ligature_features, display_language_name,
+    highlight_code_lines_styled, resolve_code_font_family, resolve_installed_font_family,
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::preview::{
@@ -247,6 +247,8 @@ pub struct EditorView {
     pub font_cjk: Option<String>,
     /// Optional user-selected Code monospace font family (`None` = Auto).
     pub font_code: Option<String>,
+    /// Enable OpenType programming ligatures (`calt`, `liga`, `dlig`) in code blocks & inline code.
+    pub code_ligatures: bool,
     pub dark_theme: bool,
     pub show_markup_bar: bool,
     /// Render standalone `$$...$$` math and image previews when caret is outside the block.
@@ -279,6 +281,7 @@ impl EditorView {
             font_latin: None,
             font_cjk: None,
             font_code: None,
+            code_ligatures: true,
             dark_theme: false,
             show_markup_bar: true,
             show_math_image_preview: true,
@@ -1095,16 +1098,23 @@ impl Render for EditorView {
         let (effective_body_font, body_fallbacks): (
             Option<gpui_kit::SharedString>,
             Option<gpui_kit::FontFallbacks>,
-        ) = match (resolved_latin, resolved_cjk) {
-            (Some(latin), Some(cjk)) => (
-                Some(latin.into()),
-                Some(gpui_kit::FontFallbacks::from_fonts(vec![cjk])),
+        ) = match (resolved_cjk, resolved_latin) {
+            // Chinese / CJK font takes primary priority so CJK glyphs ALWAYS render with the chosen
+            // CJK font (e.g. LXGW WenKai GB Screen) instead of being intercepted by Latin/system
+            // fallback chains. Latin font is placed in fallbacks for any glyph absent from the CJK face.
+            (Some(cjk), Some(latin)) => (
+                Some(cjk.into()),
+                Some(gpui_kit::FontFallbacks::from_fonts(vec![latin])),
             ),
-            (None, Some(cjk)) => (Some(cjk.into()), None),
-            (Some(latin), None) => (Some(latin.into()), None),
+            (Some(cjk), None) => (Some(cjk.into()), None),
+            (None, Some(latin)) => (Some(latin.into()), None),
             (None, None) => (None, None),
         };
-        let code_ligatures = code_ligature_features();
+        let code_ligatures = if self.code_ligatures {
+            code_ligature_features()
+        } else {
+            code_no_ligature_features()
+        };
         let mut inline_code_refinement = gpui_kit::StyleRefinement::default();
         inline_code_refinement.text.font_family = Some(code_font.clone());
         inline_code_refinement.text.font_features = Some(code_ligatures.clone());

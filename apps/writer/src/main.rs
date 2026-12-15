@@ -42,6 +42,7 @@ use writer_store::{
     writer_queue::WriterStore,
 };
 use writer_ui::{
+    code_highlight::{installed_cjk_fonts, installed_code_fonts, installed_latin_fonts},
     dashboard::{DashboardAction, DashboardProps, DashboardTab, render_dashboard_panel},
     editor_element::{ContinuousSheetItem, EditorView},
     editor_session::EditorSession,
@@ -104,41 +105,12 @@ enum PrefsTab {
     Markdown,
 }
 
-const LATIN_FONT_PRESETS: &[&str] = &[
-    "System Default",
-    "Inter",
-    "DejaVu Sans",
-    "Liberation Sans",
-    "Georgia",
-    "Liberation Serif",
-    "DejaVu Serif",
-    "Ubuntu",
-];
-
-const CJK_FONT_PRESETS: &[&str] = &[
-    "System Default",
-    "LXGW WenKai GB Screen",
-    "LXGW WenKai",
-    "Noto Sans CJK SC",
-    "Noto Serif CJK SC",
-    "Source Han Sans SC",
-    "Source Han Serif SC",
-    "WenQuanYi Micro Hei",
-    "AR PL UMing CN",
-];
-
-const CODE_FONT_PRESETS: &[&str] = &[
-    "Auto",
-    "JetBrainsMono NFM",
-    "Maple Mono NF",
-    "JetBrains Mono",
-    "Fira Code",
-    "Cascadia Code",
-    "DejaVu Sans Mono",
-    "Liberation Mono",
-    "Ubuntu Mono",
-    "monospace",
-];
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontPickerSlot {
+    Cjk,
+    Latin,
+    Code,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistorySubTab {
@@ -312,6 +284,8 @@ struct WriterWorkspace {
     // Vault-scoped Preferences (`<vault>/preferences.json`)
     prefs: WriterPreferences,
     prefs_tab: PrefsTab,
+    open_font_picker: Option<FontPickerSlot>,
+    font_search_input: Entity<InputState>,
     vault_path_input: Entity<InputState>,
     prefs_notice: String,
     // Versions & Backups cache
@@ -404,6 +378,8 @@ impl WriterWorkspace {
             st.set_value(data_root.display().to_string(), window, cx);
             st
         });
+        let font_search_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter installed fonts..."));
         let prefs = WriterPreferences::load_from_vault(&data_root);
         // Ensure `<vault>/preferences.json` exists on disk so the user can inspect/backup it right away
         if !WriterPreferences::file_path(&data_root).exists() {
@@ -522,6 +498,8 @@ impl WriterWorkspace {
             external_sync_status: String::new(),
             prefs: prefs.clone(),
             prefs_tab: PrefsTab::General,
+            open_font_picker: None,
+            font_search_input,
             vault_path_input,
             prefs_notice: String::new(),
             history_tab: HistorySubTab::Versions,
@@ -542,6 +520,7 @@ impl WriterWorkspace {
             inp.set_value(cur, window, cx);
         });
         self.prefs_notice.clear();
+        self.open_font_picker = None;
         self.overlay = OverlayMode::PreferencesDialog;
         cx.notify();
     }
@@ -570,6 +549,7 @@ impl WriterWorkspace {
             v.font_latin = Some(p.font_latin.clone());
             v.font_cjk = Some(p.font_cjk.clone());
             v.font_code = Some(p.font_code.clone());
+            v.code_ligatures = p.code_ligatures;
             v.continuous_mode = p.continuous_mode;
             v.focus_mode_dimming = p.focus_mode_dimming;
             v.show_markup_bar = p.show_markup_bar;
@@ -4955,25 +4935,41 @@ impl Render for WriterWorkspace {
                         );
                 }
                 PrefsTab::FontsTheme => {
-                    let render_font_picker =
-                        |prefix: &'static str,
+                    let filter_q = self
+                        .font_search_input
+                        .read(cx)
+                        .value()
+                        .trim()
+                        .to_ascii_lowercase();
+
+                    let render_font_picker_row =
+                        |slot: FontPickerSlot,
+                         id_prefix: &'static str,
                          title: &'static str,
+                         subtitle: &'static str,
+                         default_label: &'static str,
                          current: &str,
-                         presets: &'static [&'static str],
-                         kind: u8| {
-                            let mut chips = div().flex().flex_wrap().gap(px(5.0));
-                            for &fam in presets {
-                                let is_sel = current == fam;
-                                chips = chips.child(
+                         installed: &[String],
+                         show_ligature_check: bool,
+                         code_ligatures: bool| {
+                            let is_open = self.open_font_picker == Some(slot);
+                            let mut right_controls = div().flex().items_center().gap(px(8.0));
+
+                            if show_ligature_check {
+                                right_controls = right_controls.child(
                                     div()
-                                        .id(gpui_kit::ElementId::Name(
-                                            format!("prefs-{prefix}-{fam}").into(),
-                                        ))
-                                        .px(px(8.0))
+                                        .id("prefs-code-ligatures")
+                                        .px(px(7.0))
                                         .py(px(3.0))
                                         .rounded(px(4.0))
-                                        .bg(if is_sel { active_bg } else { btn_bg })
-                                        .text_color(if is_sel {
+                                        .border_1()
+                                        .border_color(if code_ligatures {
+                                            active_bg
+                                        } else {
+                                            hairline
+                                        })
+                                        .bg(if code_ligatures { active_bg } else { btn_bg })
+                                        .text_color(if code_ligatures {
                                             theme.active_selection_fg
                                         } else {
                                             fg
@@ -4981,26 +4977,188 @@ impl Render for WriterWorkspace {
                                         .cursor_pointer()
                                         .on_mouse_down(
                                             MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
+                                            cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
-                                                match kind {
-                                                    0 => this.prefs.font_latin = fam.to_string(),
-                                                    1 => this.prefs.font_cjk = fam.to_string(),
-                                                    _ => this.prefs.font_code = fam.to_string(),
-                                                }
+                                                this.prefs.code_ligatures =
+                                                    !this.prefs.code_ligatures;
                                                 this.apply_preferences_to_ui(true, cx);
                                             }),
                                         )
-                                        .child(fam),
+                                        .child(if code_ligatures {
+                                            "☑ Ligatures"
+                                        } else {
+                                            "☐ Ligatures"
+                                        }),
                                 );
                             }
-                            div()
-                                .flex()
-                                .flex_col()
-                                .gap(px(5.0))
-                                .child(div().text_color(muted).child(title))
-                                .child(chips)
+
+                            right_controls = right_controls.child(
+                                div()
+                                    .id(gpui_kit::ElementId::Name(
+                                        format!("prefs-picker-btn-{id_prefix}").into(),
+                                    ))
+                                    .min_w(px(210.0))
+                                    .max_w(px(280.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .border_1()
+                                    .border_color(if is_open { active_bg } else { hairline })
+                                    .bg(btn_bg)
+                                    .cursor_pointer()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            if this.open_font_picker == Some(slot) {
+                                                this.open_font_picker = None;
+                                            } else {
+                                                this.open_font_picker = Some(slot);
+                                                this.font_search_input.update(cx, |inp, cx| {
+                                                    inp.set_value(String::new(), window, cx);
+                                                });
+                                            }
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child(
+                                        div()
+                                            .overflow_hidden()
+                                            .whitespace_nowrap()
+                                            .child(current.to_string()),
+                                    )
+                                    .child(div().text_color(muted).child(if is_open {
+                                        "▴"
+                                    } else {
+                                        "▾"
+                                    })),
+                            );
+
+                            let mut wrap = div().flex().flex_col().gap(px(6.0)).child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .flex_col()
+                                            .child(div().child(title))
+                                            .child(div().text_color(muted).child(subtitle)),
+                                    )
+                                    .child(right_controls),
+                            );
+
+                            if is_open {
+                                let mut options: Vec<String> =
+                                    Vec::with_capacity(installed.len() + 1);
+                                options.push(default_label.to_string());
+                                for fam in installed {
+                                    if filter_q.is_empty()
+                                        || fam.to_ascii_lowercase().contains(&filter_q)
+                                    {
+                                        options.push(fam.clone());
+                                    }
+                                }
+
+                                let mut list_box = div()
+                                    .id(gpui_kit::ElementId::Name(
+                                        format!("prefs-picker-list-{id_prefix}").into(),
+                                    ))
+                                    .max_h(px(180.0))
+                                    .overflow_y_scroll()
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(2.0));
+
+                                for (opt_idx, fam) in options.into_iter().enumerate() {
+                                    let is_sel = current.eq_ignore_ascii_case(&fam);
+                                    let fam_pick = fam.clone();
+                                    let preview_sample = match slot {
+                                        FontPickerSlot::Cjk => "中文排版 Aa 123",
+                                        FontPickerSlot::Latin => "The quick brown fox",
+                                        FontPickerSlot::Code => "fn main() => !=",
+                                    };
+                                    let is_default_opt = opt_idx == 0;
+                                    list_box = list_box.child(
+                                        div()
+                                            .id(gpui_kit::ElementId::Name(
+                                                format!("prefs-opt-{id_prefix}-{opt_idx}").into(),
+                                            ))
+                                            .px(px(8.0))
+                                            .py(px(4.0))
+                                            .rounded(px(4.0))
+                                            .bg(if is_sel { active_bg } else { theme.bg_popover })
+                                            .text_color(if is_sel {
+                                                theme.active_selection_fg
+                                            } else {
+                                                fg
+                                            })
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .gap(px(8.0))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |this, _, _, cx| {
+                                                    cx.stop_propagation();
+                                                    match slot {
+                                                        FontPickerSlot::Cjk => {
+                                                            this.prefs.font_cjk = fam_pick.clone();
+                                                        }
+                                                        FontPickerSlot::Latin => {
+                                                            this.prefs.font_latin =
+                                                                fam_pick.clone();
+                                                        }
+                                                        FontPickerSlot::Code => {
+                                                            this.prefs.font_code = fam_pick.clone();
+                                                        }
+                                                    }
+                                                    this.open_font_picker = None;
+                                                    this.apply_preferences_to_ui(true, cx);
+                                                }),
+                                            )
+                                            .child(fam.clone())
+                                            .child(
+                                                div()
+                                                    .text_color(if is_sel {
+                                                        theme.active_selection_fg
+                                                    } else {
+                                                        muted
+                                                    })
+                                                    .when(!is_default_opt, |el| el.font_family(fam))
+                                                    .child(preview_sample),
+                                            ),
+                                    );
+                                }
+
+                                wrap = wrap.child(
+                                    div()
+                                        .p(px(8.0))
+                                        .rounded(px(6.0))
+                                        .border_1()
+                                        .border_color(hairline)
+                                        .bg(bg_chrome)
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(6.0))
+                                        .child(Input::new(&self.font_search_input))
+                                        .child(list_box),
+                                );
+                            }
+
+                            wrap
                         };
+
+                    let cjk_fonts = installed_cjk_fonts();
+                    let latin_fonts = installed_latin_fonts();
+                    let code_fonts = installed_code_fonts();
 
                     body = body
                         .child(
@@ -5073,26 +5231,38 @@ impl Render for WriterWorkspace {
                                         ),
                                 ),
                         )
-                        .child(render_font_picker(
-                            "latin",
-                            "English / Latin Font",
-                            &self.prefs.font_latin,
-                            LATIN_FONT_PRESETS,
-                            0,
-                        ))
-                        .child(render_font_picker(
+                        .child(render_font_picker_row(
+                            FontPickerSlot::Cjk,
                             "cjk",
-                            "Chinese / CJK Font",
+                            "Chinese / CJK Font (Primary)",
+                            "Takes top priority in the editor for CJK & mixed text",
+                            "System Default",
                             &self.prefs.font_cjk,
-                            CJK_FONT_PRESETS,
-                            1,
+                            cjk_fonts,
+                            false,
+                            false,
                         ))
-                        .child(render_font_picker(
+                        .child(render_font_picker_row(
+                            FontPickerSlot::Latin,
+                            "latin",
+                            "English / Latin Font (Fallback)",
+                            "Used as fallback or when CJK Font is System Default",
+                            "System Default",
+                            &self.prefs.font_latin,
+                            latin_fonts,
+                            false,
+                            false,
+                        ))
+                        .child(render_font_picker_row(
+                            FontPickerSlot::Code,
                             "code",
                             "Code Monospace Font",
+                            "Used for fenced code blocks & inline code spans",
+                            "Auto",
                             &self.prefs.font_code,
-                            CODE_FONT_PRESETS,
-                            2,
+                            code_fonts,
+                            true,
+                            self.prefs.code_ligatures,
                         ))
                         .child(
                             div()
