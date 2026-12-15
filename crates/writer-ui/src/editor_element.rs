@@ -240,8 +240,17 @@ pub struct EditorView {
     pub session: Entity<EditorSession>,
     pub editor_width_px: f32,
     pub font_size_px: f32,
+    pub line_height: f32,
+    /// Optional user-selected Latin / English font family (`None` = System Default).
+    pub font_latin: Option<String>,
+    /// Optional user-selected Chinese / CJK font family (`None` = System Default).
+    pub font_cjk: Option<String>,
+    /// Optional user-selected Code monospace font family (`None` = Auto).
+    pub font_code: Option<String>,
     pub dark_theme: bool,
     pub show_markup_bar: bool,
+    /// Render standalone `$$...$$` math and image previews when caret is outside the block.
+    pub show_math_image_preview: bool,
     /// E08: Paragraph focus dimming mode (dims non-active blocks while writing).
     pub focus_mode_dimming: bool,
     /// Seamless Ulysses-style continuous sheet browsing within the active group.
@@ -266,8 +275,13 @@ impl EditorView {
             session,
             editor_width_px,
             font_size_px: 16.5,
+            line_height: 1.6,
+            font_latin: None,
+            font_cjk: None,
+            font_code: None,
             dark_theme: false,
             show_markup_bar: true,
+            show_math_image_preview: true,
             focus_mode_dimming: false,
             continuous_mode: true,
             stream_sheets: Vec::new(),
@@ -1064,7 +1078,28 @@ impl Render for EditorView {
         let dark = self.dark_theme;
         let palette = XlPalette::for_theme(dark);
 
-        let code_font: gpui_kit::SharedString = resolve_code_font_family().into();
+        let code_font: gpui_kit::SharedString = self
+            .font_code
+            .as_deref()
+            .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("auto"))
+            .map(ToString::to_string)
+            .unwrap_or_else(|| resolve_code_font_family().to_string())
+            .into();
+        let effective_body_font: Option<gpui_kit::SharedString> = {
+            let has_cjk = session_ref
+                .snapshot
+                .text_string()
+                .chars()
+                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
+            let picked = if has_cjk {
+                self.font_cjk.as_deref().or(self.font_latin.as_deref())
+            } else {
+                self.font_latin.as_deref().or(self.font_cjk.as_deref())
+            };
+            picked
+                .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("system default"))
+                .map(|f| f.to_string().into())
+        };
         let code_ligatures = code_ligature_features();
         let mut inline_code_refinement = gpui_kit::StyleRefinement::default();
         inline_code_refinement.text.font_family = Some(code_font.clone());
@@ -1357,9 +1392,10 @@ impl Render for EditorView {
         let mut content_col = div()
             .flex()
             .flex_col()
-            .gap(px(5.0))
+            .gap(px((self.line_height * 3.5).clamp(3.0, 12.0)))
             .w_full()
-            .max_w(px(width_px));
+            .max_w(px(width_px))
+            .when_some(effective_body_font.clone(), |el, fam| el.font_family(fam));
 
         let fold_btn_color = if dark { rgb(0x9ca3af) } else { rgb(0x64748b) };
         let fold_btn_bg = if dark { rgb(0x2b313c) } else { rgb(0xeeece4) };
@@ -1402,7 +1438,8 @@ impl Render for EditorView {
 
             // Preview mode for standalone Math Equation (`$$...$$`) and Image (`![alt](src)`)
             // blocks when the caret/selection is NOT currently editing that block.
-            if let Some(pb) = parsed.blocks.get(idx)
+            if self.show_math_image_preview
+                && let Some(pb) = parsed.blocks.get(idx)
                 && matches!(pb.kind, BlockKind::Paragraph)
             {
                 let blk_range = &pb.source_range;

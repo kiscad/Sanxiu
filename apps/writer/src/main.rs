@@ -38,6 +38,7 @@ use writer_io::{
 use writer_store::{
     backup::{BackupManager, BackupManifest},
     library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
+    preferences::{ThemeMode, WriterPreferences, resolve_active_vault_dir, save_active_vault_dir},
     writer_queue::WriterStore,
 };
 use writer_ui::{
@@ -93,7 +94,47 @@ enum OverlayMode {
     VersionsBackups,
     NewProjectDialog,
     ExternalFolderDialog,
+    PreferencesDialog,
 }
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PrefsTab {
+    General,
+    FontsTheme,
+    Markdown,
+}
+
+const LATIN_FONT_PRESETS: &[&str] = &[
+    "System Default",
+    "Inter",
+    "DejaVu Sans",
+    "Liberation Sans",
+    "Georgia",
+    "Liberation Serif",
+    "DejaVu Serif",
+    "Ubuntu",
+];
+
+const CJK_FONT_PRESETS: &[&str] = &[
+    "System Default",
+    "Noto Sans CJK SC",
+    "Noto Serif CJK SC",
+    "Source Han Sans SC",
+    "Source Han Serif SC",
+    "WenQuanYi Micro Hei",
+    "AR PL UMing CN",
+];
+
+const CODE_FONT_PRESETS: &[&str] = &[
+    "Auto",
+    "JetBrains Mono",
+    "Fira Code",
+    "Cascadia Code",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Ubuntu Mono",
+    "monospace",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HistorySubTab {
@@ -264,6 +305,11 @@ struct WriterWorkspace {
     external_mount_path: Option<PathBuf>,
     external_files: Vec<PathBuf>,
     external_sync_status: String,
+    // Vault-scoped Preferences (`<vault>/preferences.json`)
+    prefs: WriterPreferences,
+    prefs_tab: PrefsTab,
+    vault_path_input: Entity<InputState>,
+    prefs_notice: String,
     // Versions & Backups cache
     history_tab: HistorySubTab,
     cached_versions: Vec<(String, u64, String, i64)>,
@@ -348,9 +394,19 @@ impl WriterWorkspace {
             InputState::new(window, cx)
                 .placeholder("ULSS e.g. defaults { font-size: 11pt; line-height: 1.6; }")
         });
+        let vault_path_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx)
+                .placeholder("Vault directory path (e.g. /home/user/MyVault)");
+            st.set_value(data_root.display().to_string(), window, cx);
+            st
+        });
+        let prefs = WriterPreferences::load_from_vault(&data_root);
+        // Ensure `<vault>/preferences.json` exists on disk so the user can inspect/backup it right away
+        if !WriterPreferences::file_path(&data_root).exists() {
+            let _ = prefs.save_to_vault(&data_root);
+        }
 
         // Observe primary editor transactions -> non-blocking SQLite WAL queue + B05 shared-history split sync
-        let store_obs = store.clone();
         cx.observe(&editor_session, move |this: &mut Self, sess, cx| {
             let (pending_tx, snap_copy, hist_copy, caret) = sess.update(cx, |s, _| {
                 (
@@ -369,7 +425,10 @@ impl WriterWorkspace {
                         }
                     });
                 }
-                match store_obs.commit_transaction_async(snap_copy.id.clone(), tx, now_secs()) {
+                match this
+                    .store
+                    .commit_transaction_async(snap_copy.id.clone(), tx, now_secs())
+                {
                     Ok(()) => {
                         this.save_error = None;
                         this.schedule_debounced_sidebar_sync(caret, cx);
@@ -457,6 +516,10 @@ impl WriterWorkspace {
             external_mount_path: None,
             external_files: Vec::new(),
             external_sync_status: String::new(),
+            prefs: prefs.clone(),
+            prefs_tab: PrefsTab::General,
+            vault_path_input,
+            prefs_notice: String::new(),
             history_tab: HistorySubTab::Versions,
             cached_versions: Vec::new(),
             cached_backups: Vec::new(),
@@ -464,8 +527,175 @@ impl WriterWorkspace {
             save_error: None,
             status_banner: String::new(),
         };
+        ws.apply_preferences_to_ui(false, cx);
         ws.sync_continuous_stream(cx);
         ws
+    }
+
+    fn open_preferences_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let cur = self.data_root.display().to_string();
+        self.vault_path_input.update(cx, |inp, cx| {
+            inp.set_value(cur, window, cx);
+        });
+        self.prefs_notice.clear();
+        self.overlay = OverlayMode::PreferencesDialog;
+        cx.notify();
+    }
+
+    /// Apply `self.prefs` to workspace state & editor views, and optionally persist to `<vault>/preferences.json`.
+    fn apply_preferences_to_ui(&mut self, persist: bool, cx: &mut Context<Self>) {
+        self.prefs = self.prefs.clone().clamped();
+        let p = self.prefs.clone();
+        self.dark_theme = p.theme == ThemeMode::Dark;
+        self.goal_words = p.daily_word_goal as usize;
+        self.export_format = match p.default_export_format.as_str() {
+            "txt" | "plaintext" => ExportFormatKind::PlainText,
+            "html" => ExportFormatKind::Html,
+            "rtf" => ExportFormatKind::Rtf,
+            "epub" => ExportFormatKind::Epub3,
+            "pdf" => ExportFormatKind::Pdf,
+            "docx" => ExportFormatKind::Docx,
+            _ => ExportFormatKind::Markdown,
+        };
+
+        let apply_to_view = |v: &mut EditorView, p: &WriterPreferences| {
+            v.dark_theme = p.theme == ThemeMode::Dark;
+            v.font_size_px = p.font_size_px;
+            v.line_height = p.line_height;
+            v.editor_width_px = p.editor_width_px;
+            v.font_latin = Some(p.font_latin.clone());
+            v.font_cjk = Some(p.font_cjk.clone());
+            v.font_code = Some(p.font_code.clone());
+            v.continuous_mode = p.continuous_mode;
+            v.focus_mode_dimming = p.focus_mode_dimming;
+            v.show_markup_bar = p.show_markup_bar;
+            v.show_math_image_preview = p.show_math_image_preview;
+        };
+
+        self.editor_view.update(cx, |v, cx| {
+            apply_to_view(v, &p);
+            cx.notify();
+        });
+        if let Some(sec) = &self.secondary_view {
+            sec.update(cx, |v, cx| {
+                apply_to_view(v, &p);
+                cx.notify();
+            });
+        }
+
+        if persist {
+            match self.prefs.save_to_vault(&self.data_root) {
+                Ok(path) => {
+                    self.prefs_notice = format!("Saved to {}", path.display());
+                    self.status_banner = "Preferences saved to Vault".into();
+                }
+                Err(err) => {
+                    self.prefs_notice = format!("Failed to save preferences: {err}");
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    /// Switch the active Vault directory live without restarting: opens/creates SQLite DB + backups
+    /// + `<vault>/preferences.json` in the chosen folder and updates the global Vault pointer.
+    fn switch_vault_directory(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let raw = self.vault_path_input.read(cx).value().trim().to_string();
+        if raw.is_empty() {
+            self.prefs_notice = "Vault directory path cannot be empty".into();
+            cx.notify();
+            return;
+        }
+        let expanded = if let Some(rest) = raw.strip_prefix("~/")
+            && let Ok(home) = std::env::var("HOME")
+        {
+            PathBuf::from(home).join(rest)
+        } else {
+            PathBuf::from(&raw)
+        };
+        if let Err(err) = std::fs::create_dir_all(&expanded) {
+            self.prefs_notice = format!("Cannot create Vault directory: {err}");
+            cx.notify();
+            return;
+        }
+        let new_store = match WriterStore::open(&expanded) {
+            Ok(s) => Arc::new(s),
+            Err(err) => {
+                self.prefs_notice = format!("Failed to open Vault database: {err}");
+                cx.notify();
+                return;
+            }
+        };
+        let new_repo = LibraryRepository::new(new_store.db_path());
+        let new_backups = match BackupManager::new(expanded.join("backups")) {
+            Ok(b) => b,
+            Err(err) => {
+                self.prefs_notice = format!("Failed to initialize Vault backups: {err}");
+                cx.notify();
+                return;
+            }
+        };
+        if let Err(err) = save_active_vault_dir(&expanded) {
+            self.prefs_notice = format!("Opened Vault, but failed to save default pointer: {err}");
+        }
+
+        // Load preferences from the new Vault (or copy current preferences if brand new Vault)
+        let new_prefs = if WriterPreferences::file_path(&expanded).exists() {
+            WriterPreferences::load_from_vault(&expanded)
+        } else {
+            let _ = self.prefs.save_to_vault(&expanded);
+            self.prefs.clone()
+        };
+
+        self.store = new_store.clone();
+        self.repo = new_repo;
+        self.backups = new_backups;
+        self.data_root = expanded.clone();
+        self.prefs = new_prefs;
+        self.secondary_session = None;
+        self.secondary_view = None;
+        self.nav_history.clear();
+        self.nav_history_index = 0;
+
+        let saved = self.repo.load_workspace_state().unwrap_or_default();
+        self.groups = self.repo.list_groups().unwrap_or_default();
+        self.projects = self.repo.list_projects().unwrap_or_default();
+        self.active_group_id = if self.groups.iter().any(|g| g.id == saved.active_group_id) {
+            saved.active_group_id
+        } else {
+            GroupId("inbox".into())
+        };
+        self.library_view = LibraryFilterView::Group(self.active_group_id.clone());
+        self.refresh_lists();
+
+        if self.sheets.is_empty() && self.repo.total_sheet_count_including_trash().unwrap_or(0) == 0
+        {
+            let _ = seed_initial_sheet(&self.store, &self.active_group_id);
+            self.refresh_lists();
+        }
+
+        if let Some(first_sid) = saved
+            .active_sheet_id
+            .filter(|id| self.sheets.iter().any(|s| &s.id == id))
+            .or_else(|| self.sheets.first().map(|s| s.id.clone()))
+        {
+            self.active_sheet_id = None;
+            self.open_sheet(first_sid, cx);
+        } else {
+            self.clear_active_sheet(cx);
+        }
+
+        self.vault_path_input.update(cx, |inp, cx| {
+            inp.set_value(expanded.display().to_string(), window, cx);
+        });
+        self.apply_preferences_to_ui(false, cx);
+        self.sync_continuous_stream(cx);
+        self.prefs_notice = format!(
+            "Active Vault switched to {} (preferences at preferences.json)",
+            expanded.display()
+        );
+        self.status_banner = format!("Vault: {}", expanded.display());
+        cx.notify();
     }
 
     /// Build the ordered continuous sheet stream for the active group/view so `EditorView`
@@ -1660,24 +1890,27 @@ impl WriterWorkspace {
             self.toggle_split_editor(cx);
             return;
         }
+        if ctrl && !shift && !alt && key == "," {
+            if self.overlay == OverlayMode::PreferencesDialog {
+                self.overlay = OverlayMode::None;
+                cx.notify();
+            } else {
+                self.open_preferences_dialog(window, cx);
+            }
+            return;
+        }
         if ctrl && !shift && !alt && key == "." {
             self.toggle_hide_interface(cx);
             return;
         }
         if ctrl && alt && !shift && key == "l" {
-            self.dark_theme = !self.dark_theme;
-            let dark = self.dark_theme;
-            self.editor_view.update(cx, |v, cx| {
-                v.dark_theme = dark;
-                cx.notify();
-            });
-            if let Some(sec) = &self.secondary_view {
-                sec.update(cx, |v, cx| {
-                    v.dark_theme = dark;
-                    cx.notify();
-                });
-            }
-            self.status_banner = if dark {
+            self.prefs.theme = if self.prefs.theme == ThemeMode::Dark {
+                ThemeMode::Light
+            } else {
+                ThemeMode::Dark
+            };
+            self.apply_preferences_to_ui(true, cx);
+            self.status_banner = if self.dark_theme {
                 "Switched to Dark theme".into()
             } else {
                 "Switched to Light theme".into()
@@ -2160,6 +2393,32 @@ impl Render for WriterWorkspace {
                                 }),
                             )
                             .child("Dashboard"),
+                    )
+                    .child(
+                        div()
+                            .id("btn-preferences")
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(4.0))
+                            .bg(if self.overlay == OverlayMode::PreferencesDialog {
+                                btn_bg
+                            } else {
+                                bg_chrome
+                            })
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    if this.overlay == OverlayMode::PreferencesDialog {
+                                        this.overlay = OverlayMode::None;
+                                        cx.notify();
+                                    } else {
+                                        this.open_preferences_dialog(window, cx);
+                                    }
+                                }),
+                            )
+                            .child("Preferences"),
                     ),
             )
             .child(
@@ -3224,7 +3483,8 @@ impl Render for WriterWorkspace {
             | OverlayMode::QuickOpen
             | OverlayMode::FindReplace
             | OverlayMode::NewProjectDialog
-            | OverlayMode::ExternalFolderDialog => {}
+            | OverlayMode::ExternalFolderDialog
+            | OverlayMode::PreferencesDialog => {}
             OverlayMode::ExportDialog => {
                 let (_ir, preview, warnings) = self.build_current_export_preview();
                 let style = self.current_export_style();
@@ -4491,6 +4751,706 @@ impl Render for WriterWorkspace {
             );
         }
 
+        // Preferences modal (Vault directory, Fonts, Theme, Markdown & Editor behavior — persisted in <vault>/preferences.json)
+        if self.overlay == OverlayMode::PreferencesDialog {
+            let modal_w = (viewport_w - 48.0).clamp(440.0, 660.0);
+            let modal_left = ((viewport_w - modal_w) * 0.5).max(16.0);
+
+            let tab_btn = |id: &'static str, label: &'static str, tab: PrefsTab| {
+                let active = self.prefs_tab == tab;
+                div()
+                    .id(id)
+                    .px(px(10.0))
+                    .py(px(4.0))
+                    .rounded(px(5.0))
+                    .bg(if active { active_bg } else { btn_bg })
+                    .text_color(if active {
+                        theme.active_selection_fg
+                    } else {
+                        fg
+                    })
+                    .cursor_pointer()
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.prefs_tab = tab;
+                            cx.notify();
+                        }),
+                    )
+                    .child(label)
+            };
+
+            let mut body = div()
+                .id("prefs-body-scroll")
+                .max_h(px(460.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(12.0));
+
+            match self.prefs_tab {
+                PrefsTab::General => {
+                    let prefs_file = WriterPreferences::file_path(&self.data_root);
+                    body = body
+                        .child(
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(6.0))
+                                .child(
+                                    div()
+                                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                        .child("Vault Directory"),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(muted)
+                                        .child("All sheets, backups, assets, and preferences.json are stored inside your Vault directory."),
+                                )
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .child(Input::new(&self.vault_path_input)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("btn-prefs-switch-vault")
+                                                .px(px(10.0))
+                                                .py(px(4.0))
+                                                .rounded(px(5.0))
+                                                .bg(active_bg)
+                                                .text_color(theme.active_selection_fg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.switch_vault_directory(window, cx);
+                                                    }),
+                                                )
+                                                .child("Use Vault"),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .text_color(muted)
+                                        .child(format!("Config file: {}", prefs_file.display())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(hairline)
+                                .child("Default Daily Word Goal")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("prefs-goal-minus")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.daily_word_goal = this
+                                                            .prefs
+                                                            .daily_word_goal
+                                                            .saturating_sub(100)
+                                                            .max(100);
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child("-100"),
+                                        )
+                                        .child(format!("{} words", self.prefs.daily_word_goal))
+                                        .child(
+                                            div()
+                                                .id("prefs-goal-plus")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.daily_word_goal =
+                                                            (this.prefs.daily_word_goal + 100)
+                                                                .min(50_000);
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child("+100"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child("Default Export Format")
+                                .child({
+                                    let mut fmt_row = div().flex().flex_wrap().gap(px(4.0));
+                                    for (key, lbl) in [
+                                        ("markdown", "Markdown"),
+                                        ("html", "HTML"),
+                                        ("pdf", "PDF"),
+                                        ("docx", "DOCX"),
+                                        ("epub", "EPUB"),
+                                        ("txt", "Text"),
+                                    ] {
+                                        let sel = self.prefs.default_export_format == key;
+                                        fmt_row = fmt_row.child(
+                                            div()
+                                                .id(gpui_kit::ElementId::Name(
+                                                    format!("prefs-exp-{key}").into(),
+                                                ))
+                                                .px(px(7.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(if sel { active_bg } else { btn_bg })
+                                                .text_color(if sel {
+                                                    theme.active_selection_fg
+                                                } else {
+                                                    fg
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.default_export_format =
+                                                            key.to_string();
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child(lbl),
+                                        );
+                                    }
+                                    fmt_row
+                                }),
+                        );
+                }
+                PrefsTab::FontsTheme => {
+                    let render_font_picker =
+                        |prefix: &'static str,
+                         title: &'static str,
+                         current: &str,
+                         presets: &'static [&'static str],
+                         kind: u8| {
+                            let mut chips = div().flex().flex_wrap().gap(px(5.0));
+                            for &fam in presets {
+                                let is_sel = current == fam;
+                                chips = chips.child(
+                                    div()
+                                        .id(gpui_kit::ElementId::Name(
+                                            format!("prefs-{prefix}-{fam}").into(),
+                                        ))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(if is_sel { active_bg } else { btn_bg })
+                                        .text_color(if is_sel {
+                                            theme.active_selection_fg
+                                        } else {
+                                            fg
+                                        })
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                match kind {
+                                                    0 => this.prefs.font_latin = fam.to_string(),
+                                                    1 => this.prefs.font_cjk = fam.to_string(),
+                                                    _ => this.prefs.font_code = fam.to_string(),
+                                                }
+                                                this.apply_preferences_to_ui(true, cx);
+                                            }),
+                                        )
+                                        .child(fam),
+                                );
+                            }
+                            div()
+                                .flex()
+                                .flex_col()
+                                .gap(px(5.0))
+                                .child(div().text_color(muted).child(title))
+                                .child(chips)
+                        };
+
+                    body = body
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child("Theme")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("prefs-theme-light")
+                                                .px(px(10.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(if self.prefs.theme == ThemeMode::Light {
+                                                    active_bg
+                                                } else {
+                                                    btn_bg
+                                                })
+                                                .text_color(
+                                                    if self.prefs.theme == ThemeMode::Light {
+                                                        theme.active_selection_fg
+                                                    } else {
+                                                        fg
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.theme = ThemeMode::Light;
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child("Light"),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("prefs-theme-dark")
+                                                .px(px(10.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(if self.prefs.theme == ThemeMode::Dark {
+                                                    active_bg
+                                                } else {
+                                                    btn_bg
+                                                })
+                                                .text_color(
+                                                    if self.prefs.theme == ThemeMode::Dark {
+                                                        theme.active_selection_fg
+                                                    } else {
+                                                        fg
+                                                    },
+                                                )
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.theme = ThemeMode::Dark;
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child("Dark"),
+                                        ),
+                                ),
+                        )
+                        .child(render_font_picker(
+                            "latin",
+                            "English / Latin Font",
+                            &self.prefs.font_latin,
+                            LATIN_FONT_PRESETS,
+                            0,
+                        ))
+                        .child(render_font_picker(
+                            "cjk",
+                            "Chinese / CJK Font",
+                            &self.prefs.font_cjk,
+                            CJK_FONT_PRESETS,
+                            1,
+                        ))
+                        .child(render_font_picker(
+                            "code",
+                            "Code Monospace Font",
+                            &self.prefs.font_code,
+                            CODE_FONT_PRESETS,
+                            2,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(hairline)
+                                .child("Font Size")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("prefs-fsize-dec")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.font_size_px =
+                                                            (this.prefs.font_size_px - 0.5)
+                                                                .clamp(12.0, 28.0);
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child("A-"),
+                                        )
+                                        .child(format!("{:.1} px", self.prefs.font_size_px))
+                                        .child(
+                                            div()
+                                                .id("prefs-fsize-inc")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.font_size_px =
+                                                            (this.prefs.font_size_px + 0.5)
+                                                                .clamp(12.0, 28.0);
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child("A+"),
+                                        ),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child("Line Spacing & Editor Width")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(6.0))
+                                        .child(
+                                            div()
+                                                .id("prefs-lh-cycle")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.line_height =
+                                                            if this.prefs.line_height < 1.5 {
+                                                                1.6
+                                                            } else if this.prefs.line_height < 1.75
+                                                            {
+                                                                1.8
+                                                            } else {
+                                                                1.4
+                                                            };
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child(format!(
+                                                    "Line: {:.1}x",
+                                                    self.prefs.line_height
+                                                )),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("prefs-width-cycle")
+                                                .px(px(8.0))
+                                                .py(px(2.0))
+                                                .rounded(px(4.0))
+                                                .bg(btn_bg)
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        this.prefs.editor_width_px =
+                                                            if this.prefs.editor_width_px < 660.0 {
+                                                                680.0
+                                                            } else if this.prefs.editor_width_px
+                                                                < 780.0
+                                                            {
+                                                                800.0
+                                                            } else {
+                                                                600.0
+                                                            };
+                                                        this.apply_preferences_to_ui(true, cx);
+                                                    }),
+                                                )
+                                                .child(format!(
+                                                    "Width: {:.0}px",
+                                                    self.prefs.editor_width_px
+                                                )),
+                                        ),
+                                ),
+                        );
+                }
+                PrefsTab::Markdown => {
+                    let toggle_row = |id: &'static str,
+                                      label: &'static str,
+                                      desc: &'static str,
+                                      enabled: bool,
+                                      field_idx: u8| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(10.0))
+                            .child(
+                                div()
+                                    .flex()
+                                    .flex_col()
+                                    .child(div().child(label))
+                                    .child(div().text_color(muted).child(desc)),
+                            )
+                            .child(
+                                div()
+                                    .id(id)
+                                    .px(px(10.0))
+                                    .py(px(3.0))
+                                    .rounded(px(4.0))
+                                    .bg(if enabled { active_bg } else { btn_bg })
+                                    .text_color(if enabled {
+                                        theme.active_selection_fg
+                                    } else {
+                                        fg
+                                    })
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            match field_idx {
+                                                0 => {
+                                                    this.prefs.continuous_mode =
+                                                        !this.prefs.continuous_mode;
+                                                }
+                                                1 => {
+                                                    this.prefs.show_math_image_preview =
+                                                        !this.prefs.show_math_image_preview;
+                                                }
+                                                2 => {
+                                                    this.prefs.show_markup_bar =
+                                                        !this.prefs.show_markup_bar;
+                                                }
+                                                3 => {
+                                                    this.prefs.focus_mode_dimming =
+                                                        !this.prefs.focus_mode_dimming;
+                                                }
+                                                4 => {
+                                                    this.prefs.smart_list_continuation =
+                                                        !this.prefs.smart_list_continuation;
+                                                }
+                                                5 => {
+                                                    this.prefs.auto_pair_brackets =
+                                                        !this.prefs.auto_pair_brackets;
+                                                }
+                                                _ => {}
+                                            }
+                                            this.apply_preferences_to_ui(true, cx);
+                                        }),
+                                    )
+                                    .child(if enabled { "On" } else { "Off" }),
+                            )
+                    };
+
+                    body = body
+                        .child(toggle_row(
+                            "prefs-md-continuous",
+                            "Continuous Group Stream",
+                            "Seamlessly scroll and transition between sheets in the same group",
+                            self.prefs.continuous_mode,
+                            0,
+                        ))
+                        .child(toggle_row(
+                            "prefs-md-preview",
+                            "Live Math & Image Preview",
+                            "Render $$...$$ equations and images when cursor is outside the block",
+                            self.prefs.show_math_image_preview,
+                            1,
+                        ))
+                        .child(toggle_row(
+                            "prefs-md-bar",
+                            "Show Markup Bar",
+                            "Display quick Markdown formatting bar at the bottom of the editor",
+                            self.prefs.show_markup_bar,
+                            2,
+                        ))
+                        .child(toggle_row(
+                            "prefs-md-focus",
+                            "Paragraph Focus Dimming",
+                            "Dim surrounding paragraphs while editing the active block",
+                            self.prefs.focus_mode_dimming,
+                            3,
+                        ))
+                        .child(toggle_row(
+                            "prefs-md-lists",
+                            "Smart List Continuation",
+                            "Automatically continue bullet and numbered lists on Enter",
+                            self.prefs.smart_list_continuation,
+                            4,
+                        ))
+                        .child(toggle_row(
+                            "prefs-md-pairs",
+                            "Auto-Pair Code Brackets",
+                            "Automatically close (), [], {} and quotes inside fenced code blocks",
+                            self.prefs.auto_pair_brackets,
+                            5,
+                        ))
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(hairline)
+                                .child("Tab Indentation Width")
+                                .child(
+                                    div()
+                                        .id("prefs-md-tabwidth")
+                                        .px(px(10.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(btn_bg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.prefs.tab_width =
+                                                    if this.prefs.tab_width == 2 { 4 } else { 2 };
+                                                this.apply_preferences_to_ui(true, cx);
+                                            }),
+                                        )
+                                        .child(format!("{} spaces", self.prefs.tab_width)),
+                                ),
+                        );
+                }
+            }
+
+            root = root.child(
+                div()
+                    .id("floating-preferences")
+                    .absolute()
+                    .top(px(52.0))
+                    .left(px(modal_left))
+                    .w(px(modal_w))
+                    .p(px(16.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_popover)
+                    .border_1()
+                    .border_color(theme.border_popover)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .child("Preferences (Ctrl+,)"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-prefs-close")
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(4.0))
+                                    .text_color(muted)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.overlay = OverlayMode::None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("✕"),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .pb(px(6.0))
+                            .border_b_1()
+                            .border_color(hairline)
+                            .child(tab_btn(
+                                "prefs-tab-general",
+                                "General & Vault",
+                                PrefsTab::General,
+                            ))
+                            .child(tab_btn(
+                                "prefs-tab-fonts",
+                                "Fonts & Theme",
+                                PrefsTab::FontsTheme,
+                            ))
+                            .child(tab_btn(
+                                "prefs-tab-md",
+                                "Markdown & Editor",
+                                PrefsTab::Markdown,
+                            )),
+                    )
+                    .child(body)
+                    .when(!self.prefs_notice.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(hairline)
+                                .text_color(muted)
+                                .child(self.prefs_notice.clone()),
+                        )
+                    }),
+            );
+        }
+
         // Floating Right-Click Context Menu overlay (Group / Sheet / Editor)
         if let Some(ctx_menu) = self.context_menu.clone() {
             let menu_bg = if dark { rgb(0x282d37) } else { rgb(0xffffff) };
@@ -4992,15 +5952,7 @@ impl Render for WriterWorkspace {
 }
 
 fn data_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.is_empty()
-    {
-        return PathBuf::from(xdg).join("writer");
-    }
-    if let Ok(home) = std::env::var("HOME") {
-        return PathBuf::from(home).join(".local/share/writer");
-    }
-    PathBuf::from("./writer-data")
+    resolve_active_vault_dir()
 }
 
 fn now_secs() -> i64 {
