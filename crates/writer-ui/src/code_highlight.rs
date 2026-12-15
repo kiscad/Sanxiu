@@ -55,25 +55,99 @@ pub fn code_ligature_features() -> FontFeatures {
     ]))
 }
 
-/// Detect the best installed programming monospace font family on the current system.
-pub fn resolve_code_font_family() -> &'static str {
-    static FONT: LazyLock<String> = LazyLock::new(|| {
+/// Cached sorted list of all font family names installed on the system (from `fc-list`).
+fn installed_font_families() -> &'static [String] {
+    static ALL_FAMILIES: LazyLock<Vec<String>> = LazyLock::new(|| {
+        let mut out = Vec::new();
         if let Ok(output) = std::process::Command::new("fc-list")
             .args([":", "family"])
             .output()
             && output.status.success()
         {
             let stdout = String::from_utf8_lossy(&output.stdout);
-            let available: Vec<&str> = stdout
+            for fam in stdout
                 .lines()
                 .flat_map(|line| line.split(','))
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .collect();
-            for &candidate in PREFERRED_CODE_FONTS {
-                if available.iter().any(|f| f.eq_ignore_ascii_case(candidate)) {
-                    return candidate.to_string();
-                }
+            {
+                out.push(fam.to_string());
+            }
+        }
+        out.sort();
+        out.dedup();
+        out
+    });
+    ALL_FAMILIES.as_slice()
+}
+
+/// Resolve a user-selected font preset name (such as `"JetBrains Mono"`, `"Maple Mono"`,
+/// `"LXGW WenKai"`, `"Noto Sans CJK SC"`) to an exact installed OpenType `name`-table family
+/// that `cosmic-text` / `fontdb` can load without falling back to the default system font.
+pub fn resolve_installed_font_family(requested: &str) -> Option<String> {
+    let req = requested.trim();
+    if req.is_empty()
+        || req.eq_ignore_ascii_case("system default")
+        || req.eq_ignore_ascii_case("auto")
+    {
+        return None;
+    }
+    let available = installed_font_families();
+    // 1. Exact case-insensitive match
+    if let Some(exact) = available.iter().find(|f| f.eq_ignore_ascii_case(req)) {
+        return Some(exact.clone());
+    }
+    // 2. Known Nerd Font / OpenType name-table aliases
+    let aliases: &[&str] = match req.to_ascii_lowercase().as_str() {
+        "jetbrains mono" => &[
+            "JetBrainsMono NFM",
+            "JetBrainsMono Nerd Font Mono",
+            "JetBrains Mono NL",
+        ],
+        "maple mono" => &["Maple Mono NF", "Maple Mono CN"],
+        "fira code" => &["FiraCode Nerd Font Mono", "FiraCode NFM", "Fira Mono"],
+        "cascadia code" => &["CaskaydiaCove NFM", "CaskaydiaMono NFM", "Cascadia Mono"],
+        "lxgw wenkai" | "霞鹜文楷" => &[
+            "LXGW WenKai GB Screen",
+            "LXGW WenKai Screen",
+            "LXGW WenKai Mono",
+        ],
+        "ubuntu mono" => &["Ubuntu Sans Mono", "Ubuntu Mono"],
+        "ubuntu" => &["Ubuntu Sans", "Ubuntu"],
+        _ => &[],
+    };
+    for &alias in aliases {
+        if let Some(found) = available.iter().find(|f| f.eq_ignore_ascii_case(alias)) {
+            return Some(found.clone());
+        }
+    }
+    // 3. Normalized alphanumeric prefix match (e.g. "JetBrains Mono" -> "JetBrainsMono NFM")
+    let norm = |s: &str| -> String {
+        s.chars()
+            .filter(|c| c.is_alphanumeric())
+            .flat_map(|c| c.to_lowercase())
+            .collect()
+    };
+    let req_norm = norm(req);
+    if !req_norm.is_empty()
+        && let Some(found) = available
+            .iter()
+            .filter(|f| norm(f).starts_with(&req_norm))
+            .min_by_key(|f| f.len())
+    {
+        return Some(found.clone());
+    }
+    // Return requested name directly so GPUI can still try system aliases like "monospace"/"serif"
+    Some(req.to_string())
+}
+
+/// Detect the best installed programming monospace font family on the current system.
+pub fn resolve_code_font_family() -> &'static str {
+    static FONT: LazyLock<String> = LazyLock::new(|| {
+        let available = installed_font_families();
+        for &candidate in PREFERRED_CODE_FONTS {
+            if available.iter().any(|f| f.eq_ignore_ascii_case(candidate)) {
+                return candidate.to_string();
             }
         }
         "monospace".to_string()

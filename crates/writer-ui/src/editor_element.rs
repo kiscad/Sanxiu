@@ -1,6 +1,6 @@
 use crate::code_highlight::{
     StyledCodeSpan, code_ligature_features, display_language_name, highlight_code_lines_styled,
-    resolve_code_font_family,
+    resolve_code_font_family, resolve_installed_font_family,
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::preview::{
@@ -1081,24 +1081,28 @@ impl Render for EditorView {
         let code_font: gpui_kit::SharedString = self
             .font_code
             .as_deref()
-            .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("auto"))
-            .map(ToString::to_string)
+            .and_then(resolve_installed_font_family)
             .unwrap_or_else(|| resolve_code_font_family().to_string())
             .into();
-        let effective_body_font: Option<gpui_kit::SharedString> = {
-            let has_cjk = session_ref
-                .snapshot
-                .text_string()
-                .chars()
-                .any(|c| ('\u{4e00}'..='\u{9fff}').contains(&c));
-            let picked = if has_cjk {
-                self.font_cjk.as_deref().or(self.font_latin.as_deref())
-            } else {
-                self.font_latin.as_deref().or(self.font_cjk.as_deref())
-            };
-            picked
-                .filter(|f| !f.is_empty() && !f.eq_ignore_ascii_case("system default"))
-                .map(|f| f.to_string().into())
+        let resolved_latin = self
+            .font_latin
+            .as_deref()
+            .and_then(resolve_installed_font_family);
+        let resolved_cjk = self
+            .font_cjk
+            .as_deref()
+            .and_then(resolve_installed_font_family);
+        let (effective_body_font, body_fallbacks): (
+            Option<gpui_kit::SharedString>,
+            Option<gpui_kit::FontFallbacks>,
+        ) = match (resolved_latin, resolved_cjk) {
+            (Some(latin), Some(cjk)) => (
+                Some(latin.into()),
+                Some(gpui_kit::FontFallbacks::from_fonts(vec![cjk])),
+            ),
+            (None, Some(cjk)) => (Some(cjk.into()), None),
+            (Some(latin), None) => (Some(latin.into()), None),
+            (None, None) => (None, None),
         };
         let code_ligatures = code_ligature_features();
         let mut inline_code_refinement = gpui_kit::StyleRefinement::default();
@@ -1396,6 +1400,9 @@ impl Render for EditorView {
             .w_full()
             .max_w(px(width_px))
             .when_some(effective_body_font.clone(), |el, fam| el.font_family(fam));
+        if let Some(fb) = body_fallbacks.clone() {
+            content_col.style().text.font_fallbacks = Some(fb);
+        }
 
         let fold_btn_color = if dark { rgb(0x9ca3af) } else { rgb(0x64748b) };
         let fold_btn_bg = if dark { rgb(0x2b313c) } else { rgb(0xeeece4) };
@@ -2065,6 +2072,7 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .gap(px(14.0))
+            .when_some(effective_body_font.clone(), |el, fam| el.font_family(fam))
             .child(
                 div()
                     .w_full()
@@ -2133,6 +2141,10 @@ impl Render for EditorView {
                         stats.words, stats.chars_with_spaces
                     )),
             );
+
+        if let Some(fb) = body_fallbacks {
+            page_col.style().text.font_fallbacks = Some(fb);
+        }
 
         let active_sheet_id = self.session.read(cx).snapshot.id.clone();
         let active_stream_pos = if self.continuous_mode && self.stream_sheets.len() > 1 {

@@ -129,6 +129,8 @@ const CJK_FONT_PRESETS: &[&str] = &[
 
 const CODE_FONT_PRESETS: &[&str] = &[
     "Auto",
+    "JetBrainsMono NFM",
+    "Maple Mono NF",
     "JetBrains Mono",
     "Fira Code",
     "Cascadia Code",
