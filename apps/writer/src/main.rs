@@ -29,10 +29,11 @@ use writer_core::{
 };
 use writer_io::{
     ExportMode, ExportScope, build_export_plan,
+    external_folder::{ExternalFolderMount, ExternalSyncEvent},
     html_rtf::{render_html, render_rtf},
     publish::{export_via_pandoc_docx, export_via_typst_pdf, write_epub3},
     render_export_ir,
-    styles::ExportStyleIr,
+    styles::{ExportStyleIr, PageSize, parse_ulss},
 };
 use writer_store::{
     backup::{BackupManager, BackupManifest},
@@ -90,6 +91,73 @@ enum OverlayMode {
     FindReplace,
     ExportDialog,
     VersionsBackups,
+    NewProjectDialog,
+    ExternalFolderDialog,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HistorySubTab {
+    Versions,
+    Backups,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProjectTemplateKind {
+    Blank,
+    Novel,
+    NonFiction,
+    AcademicPaper,
+}
+
+impl ProjectTemplateKind {
+    const ALL: [Self; 4] = [
+        Self::Blank,
+        Self::Novel,
+        Self::NonFiction,
+        Self::AcademicPaper,
+    ];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Blank => "Blank Project",
+            Self::Novel => "Novel (Chapters + Characters)",
+            Self::NonFiction => "Non-Fiction (Outline + Research)",
+            Self::AcademicPaper => "Paper (Abstract + Sections)",
+        }
+    }
+
+    fn seed_sheets(self) -> &'static [(&'static str, &'static str)] {
+        match self {
+            Self::Blank => &[("main", "")],
+            Self::Novel => &[
+                ("main", "# Chapter 1\n\nBegin your story here.\n"),
+                (
+                    "pending",
+                    "# Scene Ideas\n\n- Opening hook\n- Inciting incident\n",
+                ),
+                (
+                    "templates",
+                    "# Character Sheet\n\n## Name\n\n## Motivation\n\n## Arc\n",
+                ),
+            ],
+            Self::NonFiction => &[
+                ("main", "# Introduction\n\nState the core thesis.\n"),
+                ("pending", "# Research Notes\n\n- Key sources\n- Quotes\n"),
+                (
+                    "templates",
+                    "# Chapter Template\n\n## Key Takeaway\n\n## Evidence\n",
+                ),
+            ],
+            Self::AcademicPaper => &[
+                (
+                    "main",
+                    "# Title\n\n## Abstract\n\n## 1. Introduction\n\n## 2. Method\n\n## 3. Results\n",
+                ),
+                ("pending", "# References & Citations\n\n"),
+                ("templates", "# Literature Note\n\n- Author:\n- Finding:\n"),
+            ],
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -180,10 +248,24 @@ struct WriterWorkspace {
     nav_history_index: usize,
     saved_hide_dashboard: bool,
     saved_hide_markup_bar: bool,
-    // Export dialog state
+    // Export dialog & custom ULSS style state
     export_format: ExportFormatKind,
     export_style_idx: usize,
+    export_show_ulss_editor: bool,
+    custom_ulss_input: Entity<InputState>,
+    custom_style_override: Option<ExportStyleIr>,
+    // Project management UI state
+    expanded_projects: std::collections::HashSet<GroupId>,
+    project_name_input: Entity<InputState>,
+    project_template: ProjectTemplateKind,
+    // External Folder sync UI state (I07)
+    external_folder_input: Entity<InputState>,
+    external_mount: Option<ExternalFolderMount>,
+    external_mount_path: Option<PathBuf>,
+    external_files: Vec<PathBuf>,
+    external_sync_status: String,
     // Versions & Backups cache
+    history_tab: HistorySubTab,
     cached_versions: Vec<(String, u64, String, i64)>,
     cached_backups: Vec<BackupManifest>,
     /// Debounced background task that refreshes sidebar summaries & workspace state after rapid typing pauses.
@@ -256,6 +338,16 @@ impl WriterWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("Enter new group name..."));
         let sheet_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter sheets in group..."));
+        let project_name_input =
+            cx.new(|cx| InputState::new(window, cx).placeholder("Project name (e.g. My Novel)..."));
+        let external_folder_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Absolute folder path (e.g. /home/user/notes)...")
+        });
+        let custom_ulss_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("ULSS e.g. defaults { font-size: 11pt; line-height: 1.6; }")
+        });
 
         // Observe primary editor transactions -> non-blocking SQLite WAL queue + B05 shared-history split sync
         let store_obs = store.clone();
@@ -344,6 +436,18 @@ impl WriterWorkspace {
             saved_hide_markup_bar: true,
             export_format: ExportFormatKind::Markdown,
             export_style_idx: 0,
+            export_show_ulss_editor: false,
+            custom_ulss_input,
+            custom_style_override: None,
+            expanded_projects: std::collections::HashSet::new(),
+            project_name_input,
+            project_template: ProjectTemplateKind::Novel,
+            external_folder_input,
+            external_mount: None,
+            external_mount_path: None,
+            external_files: Vec::new(),
+            external_sync_status: String::new(),
+            history_tab: HistorySubTab::Versions,
             cached_versions: Vec::new(),
             cached_backups: Vec::new(),
             sidebar_sync_task: None,
@@ -651,14 +755,179 @@ impl WriterWorkspace {
         out
     }
 
-    fn create_new_project(&mut self, cx: &mut Context<Self>) {
+    fn open_new_project_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let idx = self.projects.len() + 1;
+        let default_name = format!("Project {idx}");
+        self.project_name_input.update(cx, |inp, cx| {
+            inp.set_value(default_name, window, cx);
+        });
+        self.overlay = OverlayMode::NewProjectDialog;
+        let fh = self.project_name_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn confirm_create_project(&mut self, cx: &mut Context<Self>) {
+        let raw_name = self.project_name_input.read(cx).value().trim().to_string();
+        let name = if raw_name.is_empty() {
+            format!("Project {}", self.projects.len() + 1)
+        } else {
+            raw_name
+        };
         let pid = GroupId(format!("proj-{}", &uuid::Uuid::new_v4().to_string()[..8]));
-        let name = format!("Project {idx}");
-        if let Ok(layout) = self.repo.create_project(pid, &name) {
-            self.status_banner = format!("Created project '{name}' (Main + Pending + Templates)");
+        if let Ok(layout) = self.repo.create_project(pid.clone(), &name) {
+            let ts = now_secs();
+            for (slot, content) in self.project_template.seed_sheets() {
+                let target_gid = match *slot {
+                    "pending" => layout.pending_group_id.clone(),
+                    "templates" => layout.templates_group_id.clone(),
+                    _ => layout.main_group_id.clone(),
+                };
+                let snap = SheetSnapshot::new(SheetId::generate(), target_gid, content);
+                let _ = self.store.create_sheet(snap, ts);
+            }
+            self.expanded_projects.insert(pid);
+            self.overlay = OverlayMode::None;
+            self.status_banner = format!(
+                "Created {} '{}' (Main + Pending + Templates)",
+                self.project_template.label(),
+                name
+            );
             self.select_library_view(LibraryFilterView::Group(layout.main_group_id), cx);
         }
+    }
+
+    fn open_external_folder_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(p) = &self.external_mount_path {
+            let s = p.display().to_string();
+            self.external_folder_input.update(cx, |inp, cx| {
+                inp.set_value(s, window, cx);
+            });
+        }
+        self.overlay = OverlayMode::ExternalFolderDialog;
+        let fh = self.external_folder_input.read(cx).focus_handle(cx);
+        window.focus(&fh, cx);
+        cx.notify();
+    }
+
+    fn mount_external_folder(&mut self, cx: &mut Context<Self>) {
+        let raw = self
+            .external_folder_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_string();
+        if raw.is_empty() {
+            self.external_sync_status = "Please enter an absolute directory path".into();
+            cx.notify();
+            return;
+        }
+        let path = PathBuf::from(&raw);
+        match ExternalFolderMount::open(&path, "md") {
+            Ok(mut mount) => {
+                let files = mount.scan().unwrap_or_default();
+                let count = files.len();
+                self.external_files = files;
+                self.external_mount_path = Some(path.clone());
+                self.external_mount = Some(mount);
+                self.external_sync_status =
+                    format!("Mounted {} ({count} .md files)", path.display());
+                self.status_banner = self.external_sync_status.clone();
+            }
+            Err(err) => {
+                self.external_sync_status = format!("Mount failed: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn rescan_external_folder(&mut self, cx: &mut Context<Self>) {
+        let Some(mount) = &mut self.external_mount else {
+            return;
+        };
+        match mount.scan() {
+            Ok(files) => {
+                let mut reloaded = 0usize;
+                let mut conflicts = 0usize;
+                for f in &files {
+                    if let Ok(ev) = mount.poll_external_change(f) {
+                        match ev {
+                            ExternalSyncEvent::ReloadedClean(_) => reloaded += 1,
+                            ExternalSyncEvent::ConflictDetected { .. } => conflicts += 1,
+                            _ => {}
+                        }
+                    }
+                }
+                let total = files.len();
+                self.external_files = files;
+                self.external_sync_status =
+                    format!("Synced {total} files ({reloaded} reloaded, {conflicts} conflicts)");
+                self.status_banner = self.external_sync_status.clone();
+            }
+            Err(err) => {
+                self.external_sync_status = format!("Sync error: {err}");
+            }
+        }
+        cx.notify();
+    }
+
+    fn import_external_file_as_sheet(&mut self, rel: PathBuf, cx: &mut Context<Self>) {
+        let content = self
+            .external_mount
+            .as_ref()
+            .and_then(|m| m.get(&rel))
+            .map(|st| st.content.clone());
+        let Some(src) = content else {
+            return;
+        };
+        let sid = SheetId::generate();
+        let snap = SheetSnapshot::new(sid.clone(), self.active_group_id.clone(), &src);
+        if self.store.create_sheet(snap, now_secs()).is_ok() {
+            self.overlay = OverlayMode::None;
+            self.refresh_lists();
+            self.open_sheet(sid, cx);
+            self.status_banner = format!("Imported {} into active group", rel.display());
+            cx.notify();
+        }
+    }
+
+    fn apply_custom_ulss(&mut self, cx: &mut Context<Self>) {
+        let src = self.custom_ulss_input.read(cx).value().to_string();
+        if src.trim().is_empty() {
+            self.custom_style_override = None;
+            self.status_banner = "Reset to built-in export style".into();
+            cx.notify();
+            return;
+        }
+        let parsed = parse_ulss("custom-ulss", "Custom ULSS", &src);
+        let warn_n = parsed.warnings.len();
+        self.custom_style_override = Some(parsed.style);
+        self.status_banner = if warn_n > 0 {
+            format!("Applied custom ULSS ({warn_n} warnings preserved)")
+        } else {
+            "Applied custom ULSS style".into()
+        };
+        cx.notify();
+    }
+
+    fn cycle_custom_page_size(&mut self, cx: &mut Context<Self>) {
+        let mut st = self.current_export_style();
+        st.page_size = match st.page_size {
+            PageSize::A4 => PageSize::Letter,
+            PageSize::Letter => PageSize::Trade6x9,
+            PageSize::Trade6x9 => PageSize::A4,
+        };
+        st.name = format!("{} (Custom)", st.name.trim_end_matches(" (Custom)"));
+        self.custom_style_override = Some(st);
+        cx.notify();
+    }
+
+    fn adjust_custom_export_font(&mut self, delta: f32, cx: &mut Context<Self>) {
+        let mut st = self.current_export_style();
+        st.font_size_pt = (st.font_size_pt + delta).clamp(8.0, 20.0);
+        st.name = format!("{} (Custom)", st.name.trim_end_matches(" (Custom)"));
+        self.custom_style_override = Some(st);
+        cx.notify();
     }
 
     fn trash_active_sheet(&mut self, cx: &mut Context<Self>) {
@@ -876,6 +1145,9 @@ impl WriterWorkspace {
     }
 
     fn current_export_style(&self) -> ExportStyleIr {
+        if let Some(custom) = &self.custom_style_override {
+            return custom.clone();
+        }
         let styles = ExportStyleIr::builtins();
         styles[self.export_style_idx % styles.len()].clone()
     }
@@ -1925,7 +2197,7 @@ impl Render for WriterWorkspace {
                 );
             }
 
-            // PROJECTS section
+            // PROJECTS section (expandable Main / Pending / Templates + New Project modal)
             lib_col = lib_col.child(
                 div()
                     .pt(px(10.0))
@@ -1944,38 +2216,113 @@ impl Render for WriterWorkspace {
                             .cursor_pointer()
                             .on_mouse_down(
                                 MouseButton::Left,
-                                cx.listener(|this, _, _, cx| this.create_new_project(cx)),
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_new_project_dialog(window, cx)
+                                }),
                             )
                             .child("+"),
                     ),
             );
             for p in &self.projects {
+                let pid = p.id.clone();
+                let pid_toggle = pid.clone();
                 let main_gid = GroupId(format!("{}-main", p.id.0));
-                let is_active = self.library_view == LibraryFilterView::Group(main_gid.clone());
+                let pending_gid = GroupId(format!("{}-pending", p.id.0));
+                let templates_gid = GroupId(format!("{}-templates", p.id.0));
+                let is_expanded = self.expanded_projects.contains(&pid);
+                let is_main_active =
+                    self.library_view == LibraryFilterView::Group(main_gid.clone());
                 lib_col = lib_col.child(
                     div()
                         .id(gpui_kit::ElementId::Name(format!("proj-{}", p.id.0).into()))
-                        .px(px(8.0))
+                        .px(px(6.0))
                         .py(px(4.0))
                         .rounded(px(5.0))
-                        .bg(if is_active { sidebar_sel_bg } else { bg_lib })
-                        .text_color(if is_active && !editor_focused {
+                        .bg(if is_main_active {
+                            sidebar_sel_bg
+                        } else {
+                            bg_lib
+                        })
+                        .text_color(if is_main_active && !editor_focused {
                             theme.active_selection_fg
                         } else {
                             fg
                         })
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
                         .cursor_pointer()
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |this, _, _, cx| {
+                                this.expanded_projects.insert(pid.clone());
                                 this.select_library_view(
                                     LibraryFilterView::Group(main_gid.clone()),
                                     cx,
                                 );
                             }),
                         )
+                        .child(
+                            div()
+                                .id(gpui_kit::ElementId::Name(
+                                    format!("proj-exp-{}", p.id.0).into(),
+                                ))
+                                .w(px(14.0))
+                                .text_xs()
+                                .text_color(muted)
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        if !this.expanded_projects.remove(&pid_toggle) {
+                                            this.expanded_projects.insert(pid_toggle.clone());
+                                        }
+                                        cx.notify();
+                                    }),
+                                )
+                                .child(if is_expanded { "▾" } else { "▸" }),
+                        )
                         .child(format!("📘 {} ({})", p.name, p.sheet_count)),
                 );
+                if is_expanded {
+                    let sub_rows = [
+                        ("main", "Main", GroupId(format!("{}-main", p.id.0))),
+                        ("pending", "Pending", pending_gid),
+                        ("templates", "Templates", templates_gid),
+                    ];
+                    for (suffix, label, sub_gid) in sub_rows {
+                        let sub_active =
+                            self.library_view == LibraryFilterView::Group(sub_gid.clone());
+                        lib_col = lib_col.child(
+                            div()
+                                .id(gpui_kit::ElementId::Name(
+                                    format!("proj-{}-{suffix}", p.id.0).into(),
+                                ))
+                                .pl(px(24.0))
+                                .pr(px(8.0))
+                                .py(px(3.0))
+                                .rounded(px(5.0))
+                                .text_xs()
+                                .bg(if sub_active { sidebar_sel_bg } else { bg_lib })
+                                .text_color(if sub_active && !editor_focused {
+                                    theme.active_selection_fg
+                                } else {
+                                    muted
+                                })
+                                .cursor_pointer()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.select_library_view(
+                                            LibraryFilterView::Group(sub_gid.clone()),
+                                            cx,
+                                        );
+                                    }),
+                                )
+                                .child(label),
+                        );
+                    }
+                }
             }
 
             // NOTES section
@@ -2054,7 +2401,12 @@ impl Render for WriterWorkspace {
                     .pr(px(8.0))
                     .py(px(4.0))
                     .rounded(px(5.0))
-                    .bg(if is_active { active_bg } else { bg_lib })
+                    .bg(if is_active { sidebar_sel_bg } else { bg_lib })
+                    .text_color(if is_active && !editor_focused {
+                        theme.active_selection_fg
+                    } else {
+                        fg
+                    })
                     .flex()
                     .items_center()
                     .gap(px(4.0))
@@ -2107,6 +2459,55 @@ impl Render for WriterWorkspace {
 
                 row = row.child(format!("{} ({})", g.name, g.sheet_count));
                 lib_col = lib_col.child(row);
+            }
+
+            // EXTERNAL FOLDERS section (I07)
+            lib_col = lib_col.child(
+                div()
+                    .pt(px(10.0))
+                    .pb(px(2.0))
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .text_xs()
+                    .text_color(muted)
+                    .child("EXTERNAL FOLDERS")
+                    .child(
+                        div()
+                            .id("btn-add-external")
+                            .px(px(5.0))
+                            .rounded(px(3.0))
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, window, cx| {
+                                    this.open_external_folder_dialog(window, cx)
+                                }),
+                            )
+                            .child("+"),
+                    ),
+            );
+            if let Some(ext_path) = &self.external_mount_path {
+                let dir_label = ext_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().to_string())
+                    .unwrap_or_else(|| ext_path.display().to_string());
+                lib_col = lib_col.child(
+                    div()
+                        .id("lib-external-folder")
+                        .px(px(8.0))
+                        .py(px(4.0))
+                        .rounded(px(5.0))
+                        .text_xs()
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                this.open_external_folder_dialog(window, cx)
+                            }),
+                        )
+                        .child(format!("📂 {dir_label} ({})", self.external_files.len())),
+                );
             }
 
             // TRASH
@@ -2746,7 +3147,11 @@ impl Render for WriterWorkspace {
         // QuickOpen (F01/V07) and FindReplace (F02) are rendered as FLOATING overlays over `panes`
         // so opening them never shifts the editor layout vertically.
         match self.overlay {
-            OverlayMode::None | OverlayMode::QuickOpen | OverlayMode::FindReplace => {}
+            OverlayMode::None
+            | OverlayMode::QuickOpen
+            | OverlayMode::FindReplace
+            | OverlayMode::NewProjectDialog
+            | OverlayMode::ExternalFolderDialog => {}
             OverlayMode::ExportDialog => {
                 let (_ir, preview, warnings) = self.build_current_export_preview();
                 let style = self.current_export_style();
@@ -2979,12 +3384,47 @@ impl Render for WriterWorkspace {
                                                 .on_mouse_down(
                                                     MouseButton::Left,
                                                     cx.listener(|this, _, _, cx| {
+                                                        this.custom_style_override = None;
                                                         this.export_style_idx =
                                                             (this.export_style_idx + 1) % 3;
                                                         cx.notify();
                                                     }),
                                                 )
                                                 .child(format!("Style: {}", style.name)),
+                                        )
+                                        .child(
+                                            div()
+                                                .id("exp-ulss-toggle")
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(if self.export_show_ulss_editor {
+                                                    active_bg
+                                                } else {
+                                                    btn_bg
+                                                })
+                                                .text_color(if self.export_show_ulss_editor {
+                                                    theme.active_selection_fg
+                                                } else {
+                                                    fg
+                                                })
+                                                .cursor_pointer()
+                                                .on_mouse_down(
+                                                    MouseButton::Left,
+                                                    cx.listener(|this, _, window, cx| {
+                                                        this.export_show_ulss_editor =
+                                                            !this.export_show_ulss_editor;
+                                                        if this.export_show_ulss_editor {
+                                                            let fh = this
+                                                                .custom_ulss_input
+                                                                .read(cx)
+                                                                .focus_handle(cx);
+                                                            window.focus(&fh, cx);
+                                                        }
+                                                        cx.notify();
+                                                    }),
+                                                )
+                                                .child("Customize ULSS"),
                                         ),
                                 )
                                 .child(
@@ -3033,6 +3473,118 @@ impl Render for WriterWorkspace {
                                         ),
                                 ),
                         )
+                        .when(self.export_show_ulss_editor, |el| {
+                            let page_label = match style.page_size {
+                                PageSize::A4 => "A4",
+                                PageSize::Letter => "Letter",
+                                PageSize::Trade6x9 => "6×9 Trade",
+                            };
+                            el.child(
+                                div()
+                                    .p(px(8.0))
+                                    .rounded(px(5.0))
+                                    .bg(bg_editor)
+                                    .border_1()
+                                    .border_color(hairline)
+                                    .flex()
+                                    .flex_col()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .id("ulss-page-size")
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(btn_bg)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.cycle_custom_page_size(cx);
+                                                        }),
+                                                    )
+                                                    .child(format!("Page: {page_label}")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ulss-font-minus")
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(btn_bg)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.adjust_custom_export_font(
+                                                                -0.5, cx,
+                                                            );
+                                                        }),
+                                                    )
+                                                    .child("A-"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(muted)
+                                                    .child(format!("{:.1}pt", style.font_size_pt)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ulss-font-plus")
+                                                    .px(px(6.0))
+                                                    .py(px(2.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(btn_bg)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.adjust_custom_export_font(0.5, cx);
+                                                        }),
+                                                    )
+                                                    .child("A+"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_color(muted)
+                                                    .child(format!("Font: {}", style.font_family)),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.0))
+                                            .child(
+                                                div()
+                                                    .flex_1()
+                                                    .child(Input::new(&self.custom_ulss_input)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("ulss-apply")
+                                                    .px(px(8.0))
+                                                    .py(px(3.0))
+                                                    .rounded(px(4.0))
+                                                    .bg(active_bg)
+                                                    .text_color(theme.active_selection_fg)
+                                                    .cursor_pointer()
+                                                    .on_mouse_down(
+                                                        MouseButton::Left,
+                                                        cx.listener(|this, _, _, cx| {
+                                                            this.apply_custom_ulss(cx);
+                                                        }),
+                                                    )
+                                                    .child("Apply ULSS"),
+                                            ),
+                                    ),
+                            )
+                        })
                         .when(!warnings.is_empty(), |el| {
                             el.child(
                                 div()
@@ -3067,7 +3619,75 @@ impl Render for WriterWorkspace {
                             .flex()
                             .items_center()
                             .justify_between()
-                            .child("READ-ONLY BACKUPS & VERSIONS (B01-B03 · Esc to close)")
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(6.0))
+                                    .child(
+                                        div()
+                                            .id("hist-tab-versions")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(if self.history_tab == HistorySubTab::Versions {
+                                                active_bg
+                                            } else {
+                                                btn_bg
+                                            })
+                                            .text_color(
+                                                if self.history_tab == HistorySubTab::Versions {
+                                                    theme.active_selection_fg
+                                                } else {
+                                                    fg
+                                                },
+                                            )
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.history_tab = HistorySubTab::Versions;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(format!(
+                                                "Sheet Versions ({})",
+                                                self.cached_versions.len()
+                                            )),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("hist-tab-backups")
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(if self.history_tab == HistorySubTab::Backups {
+                                                active_bg
+                                            } else {
+                                                btn_bg
+                                            })
+                                            .text_color(
+                                                if self.history_tab == HistorySubTab::Backups {
+                                                    theme.active_selection_fg
+                                                } else {
+                                                    fg
+                                                },
+                                            )
+                                            .cursor_pointer()
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(|this, _, _, cx| {
+                                                    this.history_tab = HistorySubTab::Backups;
+                                                    cx.notify();
+                                                }),
+                                            )
+                                            .child(format!(
+                                                "Library Backups ({})",
+                                                self.cached_backups.len()
+                                            )),
+                                    )
+                                    .child(div().text_color(muted).child("Read-Only · Esc close")),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -3126,120 +3746,145 @@ impl Render for WriterWorkspace {
                             ),
                     );
 
-                for (ver_id, rev, label, _) in &self.cached_versions {
-                    let vid = ver_id.clone();
-                    panel = panel.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(format!(
-                                "Version rev {rev} ({label}) · {}",
-                                &vid[..12.min(vid.len())]
-                            ))
-                            .child(
-                                div()
-                                    .id(gpui_kit::ElementId::Name(format!("rest-ver-{vid}").into()))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(3.0))
-                                    .bg(btn_bg)
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            if let Some(sid) = this.active_sheet_id.clone()
-                                                && let Ok(restored) = this.store.restore_version(
-                                                    &sid,
-                                                    &vid,
-                                                    now_secs(),
-                                                )
-                                            {
-                                                this.editor_session.update(cx, |s, cx| {
-                                                    s.switch_sheet(restored);
+                if self.history_tab == HistorySubTab::Versions {
+                    if self.cached_versions.is_empty() {
+                        panel = panel.child(
+                            div()
+                                .text_color(muted)
+                                .child("No saved versions for this sheet yet. Click '+ Save Version' or press Ctrl+S."),
+                        );
+                    }
+                    for (ver_id, rev, label, _) in &self.cached_versions {
+                        let vid = ver_id.clone();
+                        panel = panel.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(format!(
+                                    "Version rev {rev} ({label}) · {}",
+                                    &vid[..12.min(vid.len())]
+                                ))
+                                .child(
+                                    div()
+                                        .id(gpui_kit::ElementId::Name(
+                                            format!("rest-ver-{vid}").into(),
+                                        ))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .bg(btn_bg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                if let Some(sid) = this.active_sheet_id.clone()
+                                                    && let Ok(restored) = this
+                                                        .store
+                                                        .restore_version(&sid, &vid, now_secs())
+                                                {
+                                                    this.editor_session.update(cx, |s, cx| {
+                                                        s.switch_sheet(restored);
+                                                        cx.notify();
+                                                    });
+                                                    this.status_banner =
+                                                        "Restored version to new revision".into();
+                                                    this.overlay = OverlayMode::None;
                                                     cx.notify();
-                                                });
-                                                this.status_banner =
-                                                    "Restored version to new revision".into();
-                                                this.overlay = OverlayMode::None;
-                                                cx.notify();
-                                            }
-                                        }),
-                                    )
-                                    .child("Restore"),
-                            ),
-                    );
-                }
-
-                for bk in &self.cached_backups {
-                    let bk_id = bk.id.clone();
-                    panel = panel.child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(format!("Backup {} (locked={})", bk.id, bk.manual_locked))
-                            .child(
-                                div()
-                                    .id(gpui_kit::ElementId::Name(
-                                        format!("rest-bk-{bk_id}").into(),
-                                    ))
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(3.0))
-                                    .bg(btn_bg)
-                                    .cursor_pointer()
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            let Some(target_sid) = this.active_sheet_id.clone() else {
-                                                this.status_banner = "Select a sheet to restore from backup".into();
-                                                cx.notify();
-                                                return;
-                                            };
-                                            match this.backups.restore_sheet_as_copy(
-                                                &bk_id,
-                                                &target_sid,
-                                                GroupId("inbox".into()),
-                                            ) {
-                                                Ok(copy) => {
-                                                    let cid = copy.id.clone();
-                                                    match this.store.create_sheet(copy, now_secs()) {
-                                                        Ok(_) => {
-                                                            // B07: Verify read-back before reporting success
-                                                            match this.store.load_sheet(&cid) {
-                                                                Ok(_) => {
-                                                                    this.refresh_lists();
-                                                                    this.open_sheet(cid, cx);
-                                                                    this.status_banner =
-                                                                        "Restored sheet copy into Inbox".into();
-                                                                    this.overlay = OverlayMode::None;
-                                                                }
-                                                                Err(err) => {
-                                                                    this.status_banner = format!(
-                                                                        "Restore read-back failed: {err}"
-                                                                    );
+                                                }
+                                            }),
+                                        )
+                                        .child("Restore"),
+                                ),
+                        );
+                    }
+                } else {
+                    if self.cached_backups.is_empty() {
+                        panel = panel.child(
+                            div()
+                                .text_color(muted)
+                                .child("No backups created yet. Click '+ Create Backup Now'."),
+                        );
+                    }
+                    for bk in &self.cached_backups {
+                        let bk_id = bk.id.clone();
+                        panel = panel.child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .child(format!("Backup {} (locked={})", bk.id, bk.manual_locked))
+                                .child(
+                                    div()
+                                        .id(gpui_kit::ElementId::Name(
+                                            format!("rest-bk-{bk_id}").into(),
+                                        ))
+                                        .px(px(6.0))
+                                        .py(px(2.0))
+                                        .rounded(px(3.0))
+                                        .bg(btn_bg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(move |this, _, _, cx| {
+                                                let Some(target_sid) = this.active_sheet_id.clone()
+                                                else {
+                                                    this.status_banner =
+                                                        "Select a sheet to restore from backup"
+                                                            .into();
+                                                    cx.notify();
+                                                    return;
+                                                };
+                                                match this.backups.restore_sheet_as_copy(
+                                                    &bk_id,
+                                                    &target_sid,
+                                                    GroupId("inbox".into()),
+                                                ) {
+                                                    Ok(copy) => {
+                                                        let cid = copy.id.clone();
+                                                        match this
+                                                            .store
+                                                            .create_sheet(copy, now_secs())
+                                                        {
+                                                            Ok(_) => {
+                                                                match this.store.load_sheet(&cid) {
+                                                                    Ok(_) => {
+                                                                        this.refresh_lists();
+                                                                        this.open_sheet(cid, cx);
+                                                                        this.status_banner =
+                                                                            "Restored sheet copy into Inbox"
+                                                                                .into();
+                                                                        this.overlay =
+                                                                            OverlayMode::None;
+                                                                    }
+                                                                    Err(err) => {
+                                                                        this.status_banner =
+                                                                            format!(
+                                                                                "Restore read-back failed: {err}"
+                                                                            );
+                                                                    }
                                                                 }
                                                             }
-                                                        }
-                                                        Err(err) => {
-                                                            this.status_banner = format!(
-                                                                "Restore copy failed: {err}"
-                                                            );
+                                                            Err(err) => {
+                                                                this.status_banner = format!(
+                                                                    "Restore copy failed: {err}"
+                                                                );
+                                                            }
                                                         }
                                                     }
+                                                    Err(err) => {
+                                                        this.status_banner = format!(
+                                                            "Backup restore failed: {err}"
+                                                        );
+                                                    }
                                                 }
-                                                Err(err) => {
-                                                    this.status_banner =
-                                                        format!("Backup restore failed: {err}");
-                                                }
-                                            }
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child("Restore Copy to Inbox"),
-                            ),
-                    );
+                                                cx.notify();
+                                            }),
+                                        )
+                                        .child("Restore Copy to Inbox"),
+                                ),
+                        );
+                    }
                 }
                 root = root.child(panel);
             }
@@ -3510,6 +4155,267 @@ impl Render for WriterWorkspace {
             }
 
             root = root.child(find_box);
+        }
+
+        // L10: Floating New Project dialog with template picker
+        if self.overlay == OverlayMode::NewProjectDialog {
+            let modal_w = (viewport_w - 48.0).clamp(320.0, 460.0);
+            let modal_left = ((viewport_w - modal_w) * 0.5).max(16.0);
+            let mut tpl_col = div().flex().flex_col().gap(px(4.0));
+            for tpl in ProjectTemplateKind::ALL {
+                let is_sel = self.project_template == tpl;
+                tpl_col = tpl_col.child(
+                    div()
+                        .id(gpui_kit::ElementId::Name(
+                            format!("proj-tpl-{tpl:?}").into(),
+                        ))
+                        .px(px(10.0))
+                        .py(px(6.0))
+                        .rounded(px(5.0))
+                        .bg(if is_sel { active_bg } else { btn_bg })
+                        .text_color(if is_sel {
+                            theme.active_selection_fg
+                        } else {
+                            fg
+                        })
+                        .cursor_pointer()
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.project_template = tpl;
+                                cx.notify();
+                            }),
+                        )
+                        .child(tpl.label()),
+                );
+            }
+
+            root = root.child(
+                div()
+                    .id("floating-new-project")
+                    .absolute()
+                    .top(px(64.0))
+                    .left(px(modal_left))
+                    .w(px(modal_w))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_popover)
+                    .border_1()
+                    .border_color(theme.border_popover)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(10.0))
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .child("New Project"),
+                            )
+                            .child(div().text_color(muted).child("Esc close")),
+                    )
+                    .child(Input::new(&self.project_name_input))
+                    .child(div().text_color(muted).child("TEMPLATE"))
+                    .child(tpl_col)
+                    .child(
+                        div()
+                            .flex()
+                            .justify_end()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("btn-proj-cancel")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(btn_bg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.overlay = OverlayMode::None;
+                                            cx.notify();
+                                        }),
+                                    )
+                                    .child("Cancel"),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-proj-create")
+                                    .px(px(12.0))
+                                    .py(px(4.0))
+                                    .rounded(px(5.0))
+                                    .bg(active_bg)
+                                    .text_color(theme.active_selection_fg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.confirm_create_project(cx);
+                                        }),
+                                    )
+                                    .child("Create Project"),
+                            ),
+                    ),
+            );
+        }
+
+        // I07 / R03: Floating External Folder attach & sync wizard
+        if self.overlay == OverlayMode::ExternalFolderDialog {
+            let modal_w = (viewport_w - 48.0).clamp(360.0, 560.0);
+            let modal_left = ((viewport_w - modal_w) * 0.5).max(16.0);
+            let mut file_list = div()
+                .id("ext-files-scroll")
+                .max_h(px(220.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
+
+            if self.external_files.is_empty() {
+                file_list = file_list.child(
+                    div()
+                        .py(px(8.0))
+                        .text_color(muted)
+                        .child("No .md files scanned yet. Enter a folder path and click Attach."),
+                );
+            } else {
+                for rel in &self.external_files {
+                    let rel_clone = rel.clone();
+                    file_list = file_list.child(
+                        div()
+                            .id(gpui_kit::ElementId::Name(
+                                format!("ext-file-{}", rel.display()).into(),
+                            ))
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .rounded(px(4.0))
+                            .bg(bg_editor)
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(rel.display().to_string())
+                            .child(
+                                div()
+                                    .px(px(6.0))
+                                    .py(px(2.0))
+                                    .rounded(px(3.0))
+                                    .bg(btn_bg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.import_external_file_as_sheet(
+                                                rel_clone.clone(),
+                                                cx,
+                                            );
+                                        }),
+                                    )
+                                    .child("Import to Group"),
+                            ),
+                    );
+                }
+            }
+
+            root = root.child(
+                div()
+                    .id("floating-external-folder")
+                    .absolute()
+                    .top(px(60.0))
+                    .left(px(modal_left))
+                    .w(px(modal_w))
+                    .p(px(14.0))
+                    .rounded(px(10.0))
+                    .bg(theme.bg_popover)
+                    .border_1()
+                    .border_color(theme.border_popover)
+                    .shadow_md()
+                    .flex()
+                    .flex_col()
+                    .gap(px(8.0))
+                    .text_xs()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                    .text_sm()
+                                    .child("External Folder Sync (.md)"),
+                            )
+                            .child(div().text_color(muted).child("Esc close")),
+                    )
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .child(Input::new(&self.external_folder_input)),
+                            )
+                            .child(
+                                div()
+                                    .id("btn-ext-attach")
+                                    .px(px(10.0))
+                                    .py(px(4.0))
+                                    .rounded(px(4.0))
+                                    .bg(active_bg)
+                                    .text_color(theme.active_selection_fg)
+                                    .cursor_pointer()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|this, _, _, cx| {
+                                            this.mount_external_folder(cx);
+                                        }),
+                                    )
+                                    .child("Attach"),
+                            )
+                            .when(self.external_mount.is_some(), |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-ext-rescan")
+                                        .px(px(8.0))
+                                        .py(px(4.0))
+                                        .rounded(px(4.0))
+                                        .bg(btn_bg)
+                                        .cursor_pointer()
+                                        .on_mouse_down(
+                                            MouseButton::Left,
+                                            cx.listener(|this, _, _, cx| {
+                                                this.rescan_external_folder(cx);
+                                            }),
+                                        )
+                                        .child("Sync Now"),
+                                )
+                            }),
+                    )
+                    .when(!self.external_sync_status.is_empty(), |el| {
+                        el.child(
+                            div()
+                                .text_color(muted)
+                                .child(self.external_sync_status.clone()),
+                        )
+                    })
+                    .child(file_list),
+            );
         }
 
         // Floating Right-Click Context Menu overlay (Group / Sheet / Editor)
