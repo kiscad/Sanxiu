@@ -208,7 +208,8 @@ impl LibraryRepository {
             "SELECT n.id, n.space_id, n.parent_id, n.name, n.manual_order, n.sort_mode,
                     (SELECT COUNT(*) FROM sheets s WHERE s.group_id = n.id AND s.deleted = 0)
              FROM nodes n
-             WHERE n.deleted = 0 AND n.kind IN ('group','extras_pending','extras_templates')
+             WHERE n.deleted = 0 AND n.kind IN ('group','extras_pending','extras_templates',
+                                                'study_sources','study_notes','study_practice')
              ORDER BY n.manual_order ASC, n.name ASC",
         )?;
         let rows = stmt

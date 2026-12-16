@@ -11,7 +11,8 @@ use rusqlite::{Connection, OptionalExtension, params};
 use std::collections::{HashMap, HashSet};
 use writer_core::{FilterDefinition, GroupId, SheetId, SheetSnapshot, SortMode};
 
-/// Created project layout containing main group + Extras (Pending & Templates).
+/// Stable slots shared with legacy projects. For a study topic, main is Notes,
+/// pending is Sources, and templates is Practice (without template semantics).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectLayout {
     pub project_id: GroupId,
@@ -25,36 +26,74 @@ pub(crate) fn insert_project(
     project_id: GroupId,
     name: &str,
 ) -> Result<ProjectLayout, StoreError> {
-    let main_gid = GroupId(format!("{}-main", project_id.0));
-    let pending_gid = GroupId(format!("{}-pending", project_id.0));
-    let templates_gid = GroupId(format!("{}-templates", project_id.0));
+    insert_layout(
+        conn,
+        project_id,
+        name,
+        [
+            ("main", "group", "正文", 0),
+            ("pending", "extras_pending", "Pending", 1),
+            ("templates", "extras_templates", "Templates", 2),
+        ],
+    )
+}
 
+fn insert_layout(
+    conn: &Connection,
+    project_id: GroupId,
+    name: &str,
+    groups: [(&str, &str, &str, i64); 3],
+) -> Result<ProjectLayout, StoreError> {
     conn.execute(
-                "INSERT INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode, archived, deleted)
-                 VALUES (?1, 'projects', NULL, 'project', ?2, 0, 'manual', 0, 0)",
-                params![project_id.0, name],
-            )?;
-    conn.execute(
-                "INSERT INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode, archived, deleted)
-                 VALUES (?1, 'projects', ?2, 'group', '正文', 0, 'manual', 0, 0)",
-                params![main_gid.0, project_id.0],
-            )?;
-    conn.execute(
-                "INSERT INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode, archived, deleted)
-                 VALUES (?1, 'projects', ?2, 'extras_pending', 'Pending', 1, 'manual', 0, 0)",
-                params![pending_gid.0, project_id.0],
-            )?;
-    conn.execute(
-                "INSERT INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode, archived, deleted)
-                 VALUES (?1, 'projects', ?2, 'extras_templates', 'Templates', 2, 'manual', 0, 0)",
-                params![templates_gid.0, project_id.0],
-            )?;
+        "INSERT INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode, archived, deleted)
+         VALUES (?1, 'projects', NULL, 'project', ?2, 0, 'manual', 0, 0)",
+        params![project_id.0, name],
+    )?;
+    let ids = groups.map(|(suffix, ..)| GroupId(format!("{}-{suffix}", project_id.0)));
+    for (id, (_, kind, label, position)) in ids.iter().zip(groups) {
+        conn.execute(
+            "INSERT INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode, archived, deleted)
+             VALUES (?1, 'projects', ?2, ?3, ?4, ?5, 'manual', 0, 0)",
+            params![id.0, project_id.0, kind, label, position],
+        )?;
+    }
+    let [main_group_id, pending_group_id, templates_group_id] = ids;
     Ok(ProjectLayout {
         project_id,
-        main_group_id: main_gid,
-        pending_group_id: pending_gid,
-        templates_group_id: templates_gid,
+        main_group_id,
+        pending_group_id,
+        templates_group_id,
     })
+}
+
+impl crate::writer_queue::WriterStore {
+    /// A topic and its first empty note are created in one write transaction.
+    pub fn create_study_project(
+        &self,
+        id: GroupId,
+        name: &str,
+        now_secs: i64,
+    ) -> Result<ProjectLayout, StoreError> {
+        let name = name.to_owned();
+        self.write(move |conn| {
+            let layout = insert_layout(
+                conn,
+                id,
+                &name,
+                [
+                    ("notes", "study_notes", "笔记", 1),
+                    ("sources", "study_sources", "资料", 0),
+                    ("practice", "study_practice", "练习", 2),
+                ],
+            )?;
+            crate::writer_queue::insert_sheet(
+                conn,
+                &SheetSnapshot::new(SheetId::generate(), layout.main_group_id.clone(), ""),
+                now_secs,
+            )?;
+            Ok(layout)
+        })
+    }
 }
 
 impl LibraryRepository {
@@ -73,14 +112,23 @@ impl LibraryRepository {
 
     pub fn project_layout(&self, id: &GroupId) -> Result<ProjectLayout, StoreError> {
         let conn = self.open_conn()?;
-        let find = |kind: &str| -> Result<GroupId, StoreError> {
-            conn.query_row("SELECT id FROM nodes WHERE parent_id=?1 AND kind=?2 AND deleted=0 ORDER BY manual_order,rowid LIMIT 1",params![id.0,kind],|r|Ok(GroupId(r.get(0)?))).optional()?.ok_or_else(||StoreError::NotFound(format!("missing {kind} group in project {}",id.0)))
+        let find = |kind: &str, legacy: &str| -> Result<GroupId, StoreError> {
+            conn.query_row(
+                "SELECT id FROM nodes WHERE parent_id=?1 AND kind IN (?2,?3) AND deleted=0
+                 ORDER BY kind=?2 DESC,manual_order,rowid LIMIT 1",
+                params![id.0, kind, legacy],
+                |r| Ok(GroupId(r.get(0)?)),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                StoreError::NotFound(format!("missing {kind} group in project {}", id.0))
+            })
         };
         Ok(ProjectLayout {
             project_id: id.clone(),
-            main_group_id: find("group")?,
-            pending_group_id: find("extras_pending")?,
-            templates_group_id: find("extras_templates")?,
+            main_group_id: find("study_notes", "group")?,
+            pending_group_id: find("study_sources", "extras_pending")?,
+            templates_group_id: find("study_practice", "extras_templates")?,
         })
     }
 

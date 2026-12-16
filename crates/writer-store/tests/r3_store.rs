@@ -925,3 +925,55 @@ fn restore_refuses_unwritable_parent_and_preserves_verified_snapshot() {
         "XOriginal(fn)"
     );
 }
+
+#[test]
+fn study_topics_preserve_roles_after_copy_and_move_notes_into_practice() {
+    let (_temp, store, repo) = setup();
+    let id = GroupId("study".into());
+    let layout = store
+        .create_study_project(id.clone(), "电路设计", 1)
+        .unwrap();
+    assert_eq!(repo.project_layout(&id).unwrap(), layout);
+    let groups: Vec<_> = repo
+        .list_groups()
+        .unwrap()
+        .into_iter()
+        .filter(|g| g.parent_id.as_ref() == Some(&id))
+        .map(|g| (g.name, g.sheet_count))
+        .collect();
+    assert_eq!(
+        groups,
+        [("资料".into(), 0), ("笔记".into(), 1), ("练习".into(), 0)]
+    );
+    let note = add(
+        &store,
+        &layout.pending_group_id.0,
+        "source-note",
+        "一条线索",
+        2,
+    );
+    let practice = &layout.templates_group_id;
+    assert_eq!(
+        repo.transfer_sheet_between_groups(&note, practice, 3)
+            .unwrap(),
+        note
+    );
+    let (copy, map) = repo.duplicate_project(&id, "副本", 4).unwrap();
+    assert_eq!(map.len(), 2);
+    let copy_layout = repo.project_layout(&copy).unwrap();
+    let copied = &map[&note];
+    assert_eq!(
+        &repo
+            .transfer_sheet_between_groups(copied, &copy_layout.main_group_id, 5)
+            .unwrap(),
+        copied
+    );
+    let old = repo
+        .create_project(GroupId("classic".into()), "旧项目")
+        .unwrap();
+    assert_ne!(
+        repo.transfer_sheet_between_groups(&note, &old.templates_group_id, 6)
+            .unwrap(),
+        note
+    );
+}
