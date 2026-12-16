@@ -3,6 +3,7 @@
 
 import json
 import sqlite3
+from contextlib import contextmanager
 from pathlib import Path
 from subprocess import CalledProcessError
 from time import monotonic, sleep
@@ -29,6 +30,31 @@ Layout=
 
 
 class XimCase(Case):
+    def before_focus(self, writer, log_start):
+        # A visible window does not imply a ready XIM connection. Forcing
+        # FocusOut/FocusIn before OpenReply can trigger ResetIc(0, 0) followed
+        # by CreateIc(0). Wait for this launch's real CreateIcReply, including
+        # on restart where the previous process left replies in the same log.
+        deadline = monotonic() + 8
+        with (self.root / "console.log").open("rb") as log:
+            log.seek(log_start)
+            trace = bytearray()
+            while True:
+                trace.extend(log.read())
+                require(b"XIMClientError" not in trace, "XIMClientError before focus")
+                if b"<-: CreateIcReply" in trace:
+                    break
+                require(writer.poll() is None, "Writer exited before XIM was ready")
+                require(monotonic() < deadline, "No XIM CreateIcReply before focus")
+                sleep(0.02)
+        self.record["checks"].append(
+            {
+                "step": "xim_context_ready",
+                "launch": len(self.record["exit_codes"]) + 1,
+                "ok": True,
+            }
+        )
+
     def input_window(self):
         try:
             return self.run(
@@ -40,7 +66,7 @@ class XimCase(Case):
             raise
 
     def popup(self, label, image):
-        """Measure candidate origin and the blue insertion bar separately."""
+        """Measure candidate origin and the teal insertion bar separately."""
         popup = self.input_window()
         require(
             popup and popup.isdecimal(),
@@ -59,8 +85,8 @@ class XimCase(Case):
             (x, y)
             for x in range(530, 1190)
             for y in range(86, 205)
-            if pixels[x, y][:3] == pixels[x + 1, y][:3] == (37, 99, 235)
-            and pixels[x, y + 10][:3] == pixels[x + 1, y + 10][:3] == (37, 99, 235)
+            if pixels[x, y][:3] == pixels[x + 1, y][:3] == (20, 94, 85)
+            and pixels[x, y + 10][:3] == pixels[x + 1, y + 10][:3] == (20, 94, 85)
         ]
         require(points, f"{label} cannot locate the insertion bar")
         caret_x, last_y = points[-1]
@@ -81,7 +107,7 @@ class XimCase(Case):
     def snapshot(self, label, revision, text, note=None, cells=None):
         sleep(0.38)
         image = self.shot(label)
-        if label in ("preedit", "pre-cancel", "note-preedit", "table-preedit"):
+        if label.endswith("preedit") or label == "pre-cancel":
             self.popup(label, self.before_composition)
         else:
             self.before_composition = image
@@ -143,8 +169,10 @@ class XimCase(Case):
                 monotonic() < deadline, f"IME switch to {target} failed, active {name}"
             )
 
-    def xim(self):
-        self.env.update(XMODIFIERS="@im=fcitx")
+    @contextmanager
+    def input_method(self):
+        # Trace only in the disposable profile. Never publish keystroke logs.
+        self.env.update(XMODIFIERS="@im=fcitx", RUST_LOG="info,zed_xim::client=trace")
         config = Path(self.env["XDG_CONFIG_HOME"]) / "fcitx5"
         config.mkdir()
         (config / "profile").write_text(PROFILE)
@@ -153,12 +181,27 @@ class XimCase(Case):
             input="XIM @im=fcitx",
             profile_sha256=digest(PROFILE.encode()),
         )
+        # This Xvfb belongs to the suite and uses -noreset. The previous
+        # case's fcitx5 process has exited, but its XIM_SERVERS property can
+        # remain on the root window. Wait for a fresh registration instead.
+        if "@server=fcitx" in self.run("xprop", "-root", "XIM_SERVERS"):
+            self.run("xprop", "-root", "-remove", "XIM_SERVERS")
         with process(["fcitx5", "--disable=cloudpinyin"], self.env, self.root) as ime:
             deadline = monotonic() + 8
             while "@server=fcitx" not in self.run("xprop", "-root", "XIM_SERVERS"):
                 require(ime.poll() is None and monotonic() < deadline, "No XIM server")
                 sleep(0.1)
             self.record["checks"].append({"step": "xim_server", "ok": True})
+            yield ime
+            require(ime.poll() is None, "Fcitx5 exited during the test")
+            require(
+                "XIMClientError"
+                not in (self.root / "console.log").read_text(errors="replace"),
+                "XIMClientError during the Writer/Fcitx5 session",
+            )
+
+    def xim(self):
+        with self.input_method() as ime:
             self.seed("abc")
             with self.open():
                 self.key("End")
@@ -209,12 +252,91 @@ class XimCase(Case):
                 self.key("End")
                 self.pinyin(True)
                 self.pinyin(False)
+        self.check_positions(4)
+
+    def check_positions(self, expected):
         positions = self.record["candidate_positions"]
         near = sum(p["near_caret"] for p in positions)
         self.record["near_caret_count"] = near
         print(f"XIM candidate windows near the caret: {near}/{len(positions)}")
-        require(near == 4, "XIM candidate position did not follow the insertion bar")
+        require(
+            near == len(positions) == expected,
+            "XIM candidate position did not follow the insertion bar",
+        )
+
+    def equations(self):
+        """Candidate follows the typeset width, edits remain in XL coordinates."""
+        initial = r"- 设 $x_i=\frac{a_i}{b_i}$，$b=4$"
+        with self.input_method():
+            self.seed(initial)
+            with self.open():
+                self.key("ctrl+End")
+                self.pinyin(True)
+                self.snapshot("before", 0, initial)
+                self.type_text("nihao")
+                self.snapshot("preedit", 0, initial)
+                self.key("space")
+                self.snapshot("committed", 1, initial + "你好")
+                self.type_text("zhong")
+                self.snapshot("second-preedit", 1, initial + "你好")
+                self.key("Escape")
+                self.snapshot("cancel", 1, initial + "你好")
+                self.pinyin(False)
+                self.key("ctrl+z")
+                self.snapshot("undo", 2, initial)
+        self.check_positions(2)
+        x1, x2 = (p["caret_bottom"][0] for p in self.record["candidate_positions"])
+        require(23 < x2 - x1 < 52, "Caret did not advance by two CJK characters")
+
+    def outline(self):
+        """A nested list's first editable byte follows its hidden prefix."""
+        initial = "- 学习🙂\n  - Plan\n    - [ ] 步骤\n      - 细节\n  - Review"
+        edited = initial.replace("Plan", "你好Plan")
+        committed = edited.replace("步骤", "中文步骤")
+        with self.input_method():
+            self.seed(initial)
+            with self.open():
+                self.key("ctrl+Home", "Down", "Home")
+                self.pinyin(True)
+                self.snapshot("child-before", 0, initial)
+                self.type_text("nihao")
+                self.snapshot("child-preedit", 0, initial)
+                self.key("space")
+                self.snapshot("child-commit", 1, edited)
+                self.pinyin(False)
+
+                # Home must skip four spaces, the bullet, and the task marker.
+                self.key("Down", "Home")
+                self.pinyin(True)
+                self.snapshot("task-before", 1, edited)
+                self.type_text("zhongwen")
+                self.snapshot("task-preedit", 1, edited)
+                self.key("space")
+                self.snapshot("task-commit", 2, committed)
+                self.type_text("nihao")
+                self.snapshot("task-cancel-preedit", 2, committed)
+                self.key("Escape")
+                self.snapshot("task-cancelled", 2, committed)
+                self.pinyin(False)
+
+                self.key("ctrl+z")
+                self.snapshot("undo", 3, edited)
+                self.key("ctrl+shift+z")
+                self.snapshot("redo", 4, committed)
+            with self.open():
+                self.snapshot("reopened", 4, committed)
+        self.check_positions(3)
+        child, task, after = (
+            p["caret_bottom"] for p in self.record["candidate_positions"]
+        )
+        require(
+            task[0] > child[0] + 30
+            and task[1] > child[1]
+            and after[0] > task[0]
+            and after[1] == task[1],
+            "Expected a deeper task row and a caret advance after the committed characters",
+        )
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(XimCase, ("xim",)))
+    raise SystemExit(main(XimCase, ("xim", "outline", "equations")))

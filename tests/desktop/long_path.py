@@ -46,11 +46,11 @@ class LongPath(Case):
         require(ok, label)
 
     def caret(self, label, frame):
-        # The focused editor paints a 2 px #2563eb bar. Exclude chrome and
+        # The focused editor paints a 2 px #145e55 bar. Exclude chrome and
         # incidental coloured text pixels, and require a near-full-height bar.
         body = frame.crop((0, 48, 628, 442)).convert("RGB")
         matched = ImageChops.difference(
-            body, Image.new("RGB", body.size, "#2563eb")
+            body, Image.new("RGB", body.size, "#145e55")
         ).point(lambda d: 255 if d <= 2 else 0)
         red, green, blue = matched.split()
         mask = ImageChops.darker(ImageChops.darker(red, green), blue)

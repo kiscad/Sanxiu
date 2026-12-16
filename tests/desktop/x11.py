@@ -141,7 +141,8 @@ class Case:
         ).stdout.strip()
 
     def seed(self, *bodies):
-        for body in bodies:
+        # Arguments describe on-screen order. Each CLI insertion goes first.
+        for body in reversed(bodies):
             self.run(self.binary, "new-sheet", stdin=body)
         self.expect("seed", list(bodies))
 
@@ -210,8 +211,13 @@ class Case:
         )
         return image
 
+    def before_focus(self, writer, log_start):
+        """Allow a desktop integration to finish its handshake before synthetic focus."""
+
     @contextmanager
     def open(self):
+        log = self.root / "console.log"
+        log_start = log.stat().st_size if log.exists() else 0
         with process([self.binary], self.env, self.root) as writer:
             self.window = self.run(
                 "xdotool",
@@ -222,6 +228,7 @@ class Case:
                 str(writer.pid),
                 timeout=25,
             ).splitlines()[-1]
+            self.before_focus(writer, log_start)
             self.run("xdotool", "windowfocus", "--sync", self.window)
             self.resize(1360, 840)
             sleep(0.55)

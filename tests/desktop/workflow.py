@@ -32,6 +32,27 @@ class WorkflowCase(Case):
         sleep(0.45)
         return self.shot("empty")
 
+    def prepend(self):
+        self.seed("alpha", "bravo")
+        with self.open():
+            self.click(360, 178)
+            self.key("ctrl+n")
+            self.expect("empty_first", ["", "alpha", "bravo"])
+            self.type_text("first")
+            self.expect("typed_first", ["first", "alpha", "bravo"])
+            self.key("ctrl+n")
+            self.expect("newest_first", ["", "first", "alpha", "bravo"])
+            self.type_text("second")
+            self.expect("typed_second", ["second", "first", "alpha", "bravo"])
+            self.shot("before_close")
+        with self.open():
+            self.expect("reopened", ["second", "first", "alpha", "bravo"])
+            self.shot("reopened")
+            # Clicking the first visible row must reach the newest draft.
+            self.click(360, 108)
+            self.key("Return", "End", "x")
+            self.expect("first_row", ["secondx", "first", "alpha", "bravo"])
+
     @contextmanager
     def locked(self):
         with closing(sqlite3.connect(self.db, isolation_level=None)) as lock:
@@ -214,4 +235,6 @@ class WorkflowCase(Case):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(WorkflowCase, ("close", "retry", "drag", "narrow", "split")))
+    raise SystemExit(
+        main(WorkflowCase, ("close", "retry", "drag", "narrow", "split", "prepend"))
+    )

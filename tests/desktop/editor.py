@@ -44,7 +44,7 @@ class EditorCase(Case):
 
         def purple(color):
             r, g, b = color[:3]
-            return 90 <= r < 185 and g < 110 and b > 211
+            return max(abs(r - 108), abs(g - 81), abs(b - 165)) < 8
 
         points = [
             (x, y)

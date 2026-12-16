@@ -302,11 +302,11 @@ def wait_pixels(x, rect, predicate, proc):
     raise TimeoutError(f"timed out waiting for {rect}, writer returned {proc.poll()}")
 
 
-def blue(image):
+def teal(image):
     return sum(
         n
         for n, (r, g, b) in image.getcolors(maxcolors=100000)
-        if b > 190 and r < 100 and g < 155
+        if g > r + 50 and b > r + 40 and 80 < g < 135
     )
 
 
@@ -395,11 +395,11 @@ def measure(x, proc, start, db_path, args):
     def search(phase, n):
         x.press("Control_L", "o")
         rect = (440, 175, 167, 36)
-        ready = lambda im: blue(im) > 4000
+        ready = lambda im: teal(im) > 4000
         prev = wait_pixels(x, rect, ready, proc)
         for i in range(n):
             # Ctrl+A targets the query field. Time the replacing keystroke
-            # through the first *different* blue selected result row.
+            # through the first *different* teal selected result row.
             x.press("Control_L", "a")
             key = str(1 + i % 9)
             prev = event(
@@ -413,7 +413,7 @@ def measure(x, proc, start, db_path, args):
         x.grab().save(args.output / f"{phase}.png")
         frame_boundary(args, 3)
         x.press("Escape")
-        wait_pixels(x, rect, lambda im: blue(im) < 200, proc)
+        wait_pixels(x, rect, lambda im: teal(im) < 200, proc)
         sleep(0.12)
 
     frame_boundary(args, 1)
