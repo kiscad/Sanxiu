@@ -1,0 +1,387 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>散修 · 资料收件箱 / 离线交互样稿</title>
+<style>
+@font-face{font-family:Song;src:local("Noto Serif CJK SC")}
+@font-face{font-family:Song;src:local("Noto Serif CJK SC Bold");font-weight:700}
+@font-face{font-family:Hei;src:local("Noto Sans CJK SC")}
+@font-face{font-family:Hei;src:local("Noto Sans CJK SC Bold");font-weight:700}
+:root{--paper:#fdfcf9;--panel:#f4f5f1;--ink:#192d31;--quiet:#586964;--sea:#145e55;--faint:#e1eee8;--line:#dfe4dd;--sun:#904a21;--serif:Song,"Songti SC",serif;--sans:Arial,Hei,"Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+body{margin:0;color:var(--ink);font:14px/1.6 var(--sans);background:var(--paper);display:flex;flex-direction:column;height:100dvh;overflow:hidden}
+button,input,textarea{font:inherit;color:inherit;border:none;background:transparent}
+button{cursor:pointer;display:inline-flex;align-items:center;justify-content:center;gap:7px;border-radius:7px;padding:7px 10px;line-height:1.5}
+button:hover,button[aria-pressed=true]{background:var(--faint);color:var(--sea)}
+button:disabled{color:var(--quiet);background:var(--panel);cursor:default}
+:focus-visible{outline:2px solid var(--sun);outline-offset:2px}
+.primary{color:white;background:var(--sea);padding:8px 14px}
+.primary:enabled:hover{background:#0b453d;color:white}
+h1,h2,h3,p,figure,blockquote{margin:0}
+.icon{width:18px;height:18px;display:block;stroke:currentColor;stroke-width:1.65;fill:none;stroke-linejoin:round;stroke-linecap:round;flex:none}
+.row,header,.source-info{display:flex;align-items:center;gap:10px}
+header{padding:0 17px;height:55px;border-bottom:1px solid var(--line);background:#f7f8f4}
+.brand{display:flex;align-items:center;gap:6px;font:700 19px var(--serif);letter-spacing:.07em;margin-right:8px}
+.brand img{width:30px}
+.spacer{flex:1}
+small,.meta,.source-info,figcaption{font:13px/1.65 var(--sans);color:var(--quiet)}
+main{display:flex;min-height:0;flex:1;position:relative}
+aside{display:flex;flex-direction:column;min-width:0;width:clamp(255px,21vw,325px);background:var(--panel)}
+#inbox{border-right:1px solid var(--line)}
+#notes{border-left:1px solid var(--line);background:#f8f9f5}
+.sidehead{padding:22px 21px 16px;display:flex;align-items:center;gap:10px}
+h2{font-size:17px}
+.sidehead small{margin-left:auto}
+#items,.notes-body,#reader{overflow:auto;overscroll-behavior:contain;scrollbar-width:thin;scrollbar-color:#c9d3cc transparent}
+#items{padding:0 10px;flex:1}
+.item{padding:14px;display:block;width:100%;text-align:left;border:1px solid transparent;overflow-wrap:anywhere}
+.item+.item{margin-top:4px}
+.item[aria-current=true]{background:#deebe5;border-color:#cee1d7;color:#0f5349}
+.item b{font-size:15px;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;margin:6px 0 5px}
+.item small{display:block;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.source-info{display:flex;gap:6px;min-width:0}
+.source-info span{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.source-info time{margin-left:auto;font-size:12px}
+.source-info::before{content:"";flex:none;width:7px;height:7px;border-radius:50%;background:var(--sea)}
+[data-id^=x] .source-info::before{background:var(--ink)}
+[data-id=weibo] .source-info::before{background:#ba6536}
+[data-id=link] .source-info::before{background:none;border:1px solid var(--quiet)}
+footer{margin:0 20px;padding:14px 0;border-top:1px solid var(--line);color:var(--quiet);font-size:12px;letter-spacing:.02em}
+#reader{flex:1;min-width:0}
+article{max-width:770px;margin:auto;padding:clamp(26px,3.6vw,56px) clamp(20px,4vw,62px) 80px;overflow-wrap:anywhere}
+.eyebrow{font-size:13px;color:var(--sea);font-weight:700;letter-spacing:.04em}
+h1{font:700 clamp(26px,2.6vw,36px)/1.45 var(--serif);letter-spacing:.035em;margin:12px 0}
+.byline{display:flex;align-items:center;flex-wrap:wrap;gap:4px 14px;padding-bottom:22px;border-bottom:1px solid var(--line);margin-bottom:22px}
+.state{color:var(--sea);display:inline-flex;align-items:center;gap:5px}
+.notice{background:#f7eee0;border-left:3px solid #cb9062;padding:12px 16px;margin-bottom:24px;color:#774420}
+#body{font:17px/1.95 var(--serif);letter-spacing:.04em}
+#body p{margin:0 0 18px;white-space:pre-wrap}
+#body h3{font-size:21px;margin:24px 0 10px;letter-spacing:.02em}
+#body .meta{margin-bottom:6px;color:var(--sea)}
+#body blockquote{border-left:2px solid #b1c7bd;padding:10px 17px;background:var(--panel);margin-bottom:14px}
+#body blockquote p:last-child{margin-bottom:0}
+mark{background:#f5e7ba;color:inherit;border-radius:3px;box-shadow:0 1px 0 #d9ba75}
+::selection{background:#c2e1d9;color:var(--ink)}
+figure{margin:25px 0 22px}
+figure svg{display:block;width:100%;height:auto;border-radius:9px}
+figcaption{text-align:center;margin-top:9px}
+#toolstrip{max-width:770px;width:100%;margin:auto;padding:10px clamp(15px,4vw,62px);background:var(--paper);border-top:1px solid var(--line);justify-content:space-between}
+#quote{flex:none}
+.center{flex:1;min-width:0;display:flex;flex-direction:column}
+.notes-body{flex:1;padding:0 21px}
+.notetitle{font-size:16px;font-weight:bold;margin:6px 0}
+textarea,input{display:block;width:100%;padding:10px 12px;border:1px solid #cbd6d0;border-radius:7px;background:white}
+textarea{margin:10px 0;resize:vertical;min-height:100px;line-height:1.85;letter-spacing:.035em}
+textarea::placeholder,input::placeholder{color:#64716e}
+.note-rule{display:flex;justify-content:space-between;border-top:1px solid var(--line);padding:20px 0 12px;margin-top:22px}
+.excerpt{margin:0 0 22px;overflow-wrap:anywhere}
+.excerpt p{font:15px/1.9 var(--serif);letter-spacing:.025em;border-left:2px solid #87aa9d;padding-left:12px;white-space:pre-wrap}
+.jump{font-size:13px;padding:5px 0;color:var(--sea);margin-top:5px;text-align:left;overflow-wrap:anywhere;max-width:100%}
+dialog{color:inherit;width:min(430px,94vw);background:var(--paper);padding:23px;border:none;box-shadow:0 12px 60px #102e2529;border-radius:13px}
+dialog::backdrop,#shade{background:#112e293b}
+dialog label,dialog small{display:block;margin:16px 0 6px}
+dialog .row{justify-content:flex-end;margin-top:22px}
+dialog textarea{margin:0}
+#shade{position:absolute;inset:0;border-radius:0;z-index:1}
+.dismiss{display:none}
+@media(max-width:1050px){
+ aside.drawer{position:absolute;top:0;bottom:0;width:min(340px,90vw);z-index:2;box-shadow:0 0 30px #1331291f}
+ #notes.drawer{right:0}
+ .drawer .dismiss{display:block}
+}
+@media(max-width:730px){
+ header{padding:0 9px;height:50px;gap:3px}
+ header button{padding:8px}
+ .brand{margin-right:5px;font-size:17px}
+ header .wide{display:none}
+ #body{font-size:16px}
+ #toolstrip small{font-size:12px}
+ .byline{padding-bottom:16px;margin-bottom:16px}
+ #toolstrip .primary{padding:8px 11px}
+}
+</style>
+</head>
+<body>
+<svg xmlns="http://www.w3.org/2000/svg" style="position:absolute;width:0;height:0" aria-hidden="true">
+  <defs>
+    <symbol id="in" viewBox="0 0 24 24"><path d="m3 12 3-8h12l3 8v7a1 1 0 0 1-1 1H4a1 1 0 0 1-1-1zM3 12h5l2 3h4l2-3h5"/></symbol>
+    <symbol id="pen" viewBox="0 0 24 24"><path d="M13 4H5a2 2 0 0 0-2 2v13q0 2 2 2h13q2 0 2-2v-7M10 11l9-9 3 3-9 9-4 1z"/></symbol>
+    <symbol id="plus" viewBox="0 0 24 24"><path d="M12 4v16M4 12h16"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 9V4h5M15 4h5v5M4 15v5h5M15 20h5v-5"/></symbol>
+    <symbol id="cross" viewBox="0 0 24 24"><path d="M6 6l12 12M6 18 18 6"/></symbol>
+  </defs>
+</svg>
+<header>
+  <div class="brand"><img src="../../apps/writer/assets/sanxiu.svg" alt="">散修</div>
+  <button id="listToggle" aria-controls="inbox" aria-label="资料收件箱" title="资料收件箱"><svg class="icon"><use href="#in"/></svg></button>
+  <button id="add"><svg class="icon"><use href="#plus"/></svg>收集资料</button>
+  <span class="spacer"></span>
+  <small class="wide">离线样稿　·　刷新重置</small>
+  <button id="focus" aria-label="沉浸阅读" title="沉浸阅读"><svg class="icon"><use href="#expand"/></svg><span class="wide">沉浸阅读</span></button>
+  <button id="noteToggle" aria-controls="notes" aria-label="笔记" title="笔记"><svg class="icon"><use href="#pen"/></svg><span class="wide">笔记</span></button>
+</header>
+<main>
+  <button id="shade" aria-label="收起侧栏" hidden></button>
+  <aside id="inbox" aria-label="资料收件箱">
+    <div class="sidehead"><h2>资料收件箱</h2><small id="count"></small><button class="dismiss" aria-label="关闭收件箱"><svg class="icon"><use href="#cross"/></svg></button></div>
+    <div id="items"></div>
+    <footer>自拟示例，仅演示本地阅读</footer>
+  </aside>
+  <div class="center">
+    <section id="reader" aria-label="阅读区" tabindex="0">
+      <article>
+        <div class="eyebrow" id="source"></div>
+        <h1 id="title"></h1>
+        <div class="byline meta"><span id="author"></span><span id="date"></span><span class="state" id="state"></span></div>
+        <div id="warning" class="notice" hidden></div>
+        <div id="body"></div>
+      </article>
+    </section>
+    <div id="toolstrip" class="row">
+      <small id="hint" role="status"></small>
+      <button class="primary" id="quote">引用到笔记</button>
+    </div>
+  </div>
+  <aside id="notes" aria-label="笔记">
+    <div class="sidehead"><h2>笔记</h2><small>产品设计</small><button class="dismiss" aria-label="关闭笔记"><svg class="icon"><use href="#cross"/></svg></button></div>
+    <div class="notes-body">
+      <div class="notetitle">阅读器的视觉层级</div>
+      <textarea id="thought" rows="5" aria-label="我的想法" placeholder="写下自己的想法…">下一版先试试拉开标题和工具栏的距离，看看第一眼会落在哪里。</textarea>
+      <div class="note-rule meta"><span>引文</span><span id="total"></span></div>
+      <div id="quotes"></div>
+      <small id="empty">在正文中选一句话，再点「引用到笔记」。</small>
+    </div>
+    <footer>本次编辑仅在样稿内保留</footer>
+  </aside>
+</main>
+<dialog id="capture">
+  <form id="form">
+    <h2>收集资料</h2>
+    <small>只粘贴有权保存的内容。样稿不访问链接，刷新后清空。</small>
+    <label for="url">来源链接（可选）</label>
+    <input id="url" type="url" placeholder="https://…" pattern="https?://.+" maxlength="1000">
+    <label for="name">标题（可选）</label>
+    <input id="name" maxlength="100" placeholder="留空时使用首行或域名">
+    <label for="snippet">摘录</label>
+    <textarea id="snippet" rows="4" placeholder="只填链接时将标为「仅链接」" maxlength="10000"></textarea>
+    <div class="row"><button type="button" id="cancel">取消</button><button class="primary" id="save" disabled>放入收件箱</button></div>
+  </form>
+</dialog>
+<template id="diagram">
+  <figure>
+    <svg viewBox="0 0 600 197" role="img" aria-label="左侧三个条目等距排列，右侧将标题与正文靠近并拉开段间距离">
+      <rect width="600" height="197" fill="#ebefe9"/>
+      <path d="M300 22v153" stroke="#d1dad1"/>
+      <g fill="#fdfcf9" stroke="#d4dbd3"><rect x="41" y="17" width="218" height="136" rx="6"/><rect x="341" y="17" width="218" height="136" rx="6"/></g>
+      <g stroke-linecap="round" stroke-width="6" fill="none">
+        <path d="M68 40h65M68 93h57M368 40h65M368 105h57" stroke="#37665e" stroke-width="8"/>
+        <path d="M68 58h164M68 75h126M68 111h164M68 129h138M368 55h164M368 66h126M368 120h164M368 131h138" stroke="#c1ccc5"/>
+        <path d="M542 72v23m-4-19 4-4 4 4m-8 15 4 4 4-4" stroke="#b46339" stroke-width="1.5"/>
+      </g>
+      <g fill="#465c55" text-anchor="middle" font-size="14" font-family="var(--sans)"><text x="150" y="179">等距排列</text><text x="450" y="179">按内容分组</text></g>
+    </svg>
+    <figcaption>图 1　保持字号不变，只调整间距。</figcaption>
+  </figure>
+</template>
+<script>
+const $ = id => document.getElementById(id)
+const node = (tag, text = '', cls = '') => {
+  const el = document.createElement(tag)
+  el.textContent = text
+  el.className = cls
+  return el
+}
+const sources = [
+  { id:'substack', site:'Substack', type:'长文', title:'让留白替你说话', author:'林初 · 读与看', date:'12 月 16 日', time:'09:42', state:'全文离线', blocks:[
+    ['p','把一篇文章缩小到字都看不清，你还能分辨哪里是标题，哪里是正文吗？我常用这个小实验检查自己的排版。'],
+    ['p','留白让读者看见内容之间的关系。把相关的内容放近一点，把不同的话题分开，页面就有了节奏。'],
+    ['figure'],['h3','先挪动标题'],
+    ['p','我给两个小标题都加上同样的上下间距。读到第二节时，朋友停住了。他说，那一行字像是上一段的结论。'],
+    ['p','我保留字号和字重，只把第二个标题往下挪了几毫米。标题靠近下一段，上一段结尾就多了一点停顿。'],
+    ['h3','把界面也算进去'],['p','打开阅读器时，工具栏和标题也在争夺视线。试着把几枚不常用的按钮藏起来，再给标题上方多留一行空白。'],
+    ['p','最后将窗口缩窄，放大正文。换行改变了段落的高度，原先刚好的空隙可能消失。请朋友再读一遍，看看他在哪里停下来。']
+  ]},
+  { id:'x', site:'X', type:'帖子串', title:'在窄屏上重读自己的设计', author:'周予 · @yuzhou', date:'12 月 16 日', time:'08:15', state:'已存 2 帖 · 不完整', warning:'只保存了作者的前两帖。后续回复未收录。', blocks:[
+    ['meta','周予　·　第 1 帖'],['p','我把阅读栏从 720 像素缩到 360 像素，长标题变成两行。原来很清楚的分组一下子挤在了一起。'],
+    ['meta','周予　·　回复自己的帖子'],['p','给同一段话换三个窗口宽度，观察标题换行后与正文的距离。把这个动作加到发布前的检查清单里。']
+  ]},
+  { id:'weibo', site:'微博', type:'转发', title:'为什么把按钮放到页边？', author:'鹿川', date:'12 月 15 日', time:'昨天', state:'正文离线 · 缺图', warning:'原帖配图未保存，以下只有文字。', blocks:[
+    ['meta','鹿川　·　转发评论'],['p','这个改动让我想起书页两边的空白。做笔记要留出位置，找按钮也一样。'],
+    ['post','阿禾的读书桌　·　原帖'],['p','读一篇长文时，我更愿意在页边找笔记入口。把它放在两段话之间，每次读到那儿，我都会停下来想要不要点。']
+  ]},
+  { id:'link', site:'Substack', type:'专栏', title:'编辑手记里的三种网格', author:'读与看', date:'12 月 14 日', time:'周一', state:'仅链接', warning:'未收录正文。可以在「收集资料」中粘贴有权保存的选段。', url:'https://example.org/grid', blocks:[] },
+  { id:'x-post', site:'X', type:'单帖', title:'给自己做张校样', author:'陈然 · @chenran', date:'12 月 13 日', time:'周日', state:'单帖离线', blocks:[
+    ['p','给自己做张校样。选一段中英文混排、一个脚注、一条两行标题。每次换字体都用同一张校样比对。']
+  ]}
+]
+let current, active, immersive = false
+const narrow = matchMedia('(max-width:730px)')
+const compact = matchMedia('(max-width:1050px)')
+function layout(list, notes) {
+  $('inbox').classList.toggle('drawer',narrow.matches)
+  $('notes').classList.toggle('drawer',compact.matches)
+  $('inbox').hidden = !list
+  $('notes').hidden = !notes
+  $('listToggle').setAttribute('aria-pressed',list)
+  $('noteToggle').setAttribute('aria-pressed',notes)
+  $('focus').setAttribute('aria-pressed',immersive)
+  $('shade').hidden = !(list && narrow.matches || notes && compact.matches)
+  $('reader').parentElement.inert = !$('shade').hidden
+  $('inbox').inert = notes && compact.matches
+}
+function reset() {
+  immersive = false
+  layout(!narrow.matches,!compact.matches)
+}
+function dismiss() {
+  layout(!narrow.matches && !$('inbox').hidden,!compact.matches && !$('notes').hidden)
+}
+for(const media of [compact,narrow]) media.onchange = reset
+$('shade').onclick = dismiss
+document.addEventListener('keydown',event => {
+  if (event.key !== 'Escape' || $('capture').open) return
+  if (immersive) reset()
+  else dismiss()
+})
+document.querySelectorAll('.dismiss').forEach(b => b.onclick = dismiss)
+$('listToggle').onclick = () => { immersive = false; layout($('inbox').hidden,!compact.matches && !$('notes').hidden) }
+$('noteToggle').onclick = () => { immersive = false; layout(!narrow.matches && !$('inbox').hidden,$('notes').hidden) }
+$('focus').onclick = () => {
+  if (immersive) return reset()
+  immersive = true
+  layout(false,false)
+}
+function renderList() {
+  $('count').textContent = sources.length + ' 条'
+  $('items').replaceChildren()
+  for (const s of sources) {
+    const b = node('button','','item')
+    b.dataset.id = s.id
+    const info = node('span','','source-info')
+    info.append(node('span',s.site+' · '+s.author.split(' · ')[0]),node('time',s.time))
+    b.append(info,node('b',s.title),node('small',s.state))
+    b.onclick = () => openSource(s)
+    $('items').append(b)
+  }
+}
+function preview(s) {
+  const index = s.id === 'substack' ? 1 : s.blocks.findIndex(b => b[0] === 'p')
+  if (index < 0) return null
+  const text = s.blocks[index][1]
+  return { source:s, index, start:0, end:text.indexOf('。') + 1 || text.length }
+}
+function openSource(s, selected = preview(s), jump = false) {
+  dismiss()
+  current = s
+  active = selected
+  document.querySelectorAll('.item').forEach(b => b.setAttribute('aria-current',b.dataset.id === s.id))
+  $('source').textContent = s.site + '　/　' + s.type
+  $('title').textContent = s.title
+  $('author').textContent = s.author
+  $('date').textContent = s.date
+  $('state').textContent = s.state
+  $('warning').hidden = !s.warning
+  $('warning').textContent = s.warning || ''
+  $('quote').disabled = !selected
+  $('hint').textContent = selected ? '已选一句，可在段内重新划选' : '仅链接，暂无可引用正文'
+  $('body').replaceChildren()
+  if (s.url) $('body').append(node('div',s.url,'meta'))
+  let container = $('body')
+  s.blocks.forEach(([type,value],i) => {
+    if (type === 'figure') return container.append($('diagram').content.cloneNode(true))
+    if (type === 'post') {
+      container = node('blockquote')
+      $('body').append(container)
+    }
+    const el = type === 'p' || type === 'h3' ? node(type,value) : node('div',value,'meta')
+    if (type === 'p') el.dataset.index = i
+    if (selected && selected.index === i) {
+      const {start,end} = selected
+      el.replaceChildren(value.slice(0,start),node('mark',value.slice(start,end)),value.slice(end))
+    }
+    container.append(el)
+  })
+  $('reader').scrollTop = 0
+  if (jump) {
+    $('body').querySelector('mark').scrollIntoView({block:'center'})
+    $('hint').textContent = '已定位到引文原句'
+  }
+}
+$('body').addEventListener('mouseup', selectText)
+$('body').addEventListener('keyup', selectText)
+document.addEventListener('selectionchange',() => {
+  if (!getSelection().isCollapsed) selectText()
+})
+function selectText() {
+  const sel = getSelection()
+  if (!sel.rangeCount || sel.isCollapsed) return
+  const r = sel.getRangeAt(0)
+  if (!$('body').contains(r.startContainer)) return
+  const p = (r.startContainer.nodeType === Node.TEXT_NODE ? r.startContainer.parentElement : r.startContainer).closest('p[data-index]')
+  if (!p || !p.contains(r.endContainer) || !r.toString().trim()) {
+    active = null
+    $('hint').textContent = '样稿支持在同一正文段落内划选'
+    $('quote').disabled = true
+    return
+  }
+  const prefix = document.createRange()
+  prefix.selectNodeContents(p)
+  prefix.setEnd(r.startContainer,r.startOffset)
+  const start = prefix.toString().length
+  active = { source:current, index:Number(p.dataset.index), start, end:start+r.toString().length }
+  $('hint').textContent = '已选 ' + Array.from(r.toString()).length + ' 字'
+  $('quote').disabled = false
+}
+$('quote').onclick = () => {
+  if (!active) return
+  const ref = active
+  const {source,index,start,end} = ref
+  const item = node('div','','excerpt')
+  const attribution = source.blocks.slice(0,index).reverse().find(([type]) => type === 'post' || type === 'meta')
+  const author = attribution ? attribution[1].split('　')[0] : source.author.split(' · ')[0]
+  const jump = node('button',source.site+' · '+author+' · 回到原句 ↩','jump')
+  jump.title = source.title
+  jump.onclick = () => openSource(source,ref,true)
+  item.append(node('p',source.blocks[index][1].slice(start,end)),jump)
+  $('quotes').prepend(item)
+  $('empty').hidden = true
+  $('total').textContent = $('quotes').childElementCount
+  getSelection().removeAllRanges()
+  const top = $('reader').scrollTop
+  openSource(source,ref)
+  $('reader').scrollTop = top
+  $('hint').textContent = '已引用到「阅读器的视觉层级」'
+  immersive = false
+  layout(!narrow.matches && !$('inbox').hidden,true)
+  jump.focus()
+}
+$('add').onclick = () => $('capture').showModal()
+$('cancel').onclick = () => $('capture').close()
+$('form').oninput = () => { $('save').disabled = !($('url').value.trim() || $('snippet').value.trim()) }
+$('form').onsubmit = event => {
+  event.preventDefault()
+  const url = $('url').value.trim()
+  const text = $('snippet').value.trim()
+  const site = url ? new URL(url).hostname : '本地摘录'
+  const s = { id:'entry'+sources.length, site, url, title:$('name').value.trim() || text.split('\n')[0].slice(0,40) || site,
+    type:text ? '摘录' : '链接', author:'手动添加', date:'刚刚', time:'刚刚', state:text ? '选段离线' : '仅链接',
+    warning:text ? '' : '只保存了链接，样稿不会访问原站。', blocks:text ? text.split(/\n+/).map(line => ['p',line]) : [] }
+  sources.unshift(s)
+  $('form').reset()
+  $('save').disabled = true
+  $('capture').close()
+  reset()
+  renderList()
+  $('items').scrollTop = 0
+  openSource(s)
+}
+reset()
+renderList()
+openSource(sources[0])
+</script>
+</body>
+</html>

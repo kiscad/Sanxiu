@@ -6,7 +6,7 @@
 
 > **当前优先做日常收集和统一阅读。** 看到值得留下的 X 串文、Substack 长文或微博转发，先收进散修。晚上离线读，选一句写进笔记。即使下周网页改了，也能找到当时引用的那一段。
 
-[日常剪藏与格式规格](learning/CAPTURE.zh-CN.md)　·　[首批开发任务](#backlog)　·　[分期和验收](#phases)　·　[长期学习设计](#design)　·　[判断成效](#metrics)
+[体验资料收件箱](learning/capture.html)　·　[日常剪藏与格式规格](learning/CAPTURE.zh-CN.md)　·　[首批开发任务](#backlog)　·　[分期和验收](#phases)　·　[长期学习设计](#design)　·　[判断成效](#metrics)
 
 ![分期图，先做本地收件箱、三站收集、统一阅读与回查，之后再做离线读答和 AI](learning/figures/phases.svg)
 
