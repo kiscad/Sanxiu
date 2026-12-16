@@ -1,7 +1,9 @@
 use crate::assets::AssetStore;
-use crate::schema::{StoreError, init_schema};
+use crate::library::{WorkspaceExtras, WorkspaceState, persist_workspace};
+use crate::schema::{StoreError, init_schema_with_status};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -25,64 +27,65 @@ pub struct DurableReceipt {
     pub rev: Revision,
 }
 
-type SplitReply = Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError>;
+/// Resolves only after the SQLite transaction has committed or failed. This
+/// receipt remains bound to the originating writer even during vault changes.
+#[derive(Debug)]
+#[must_use = "queue admission is not durable storage; consume the completion"]
+pub struct PendingCommit {
+    pub sheet_id: SheetId,
+    pub tx_id: String,
+    pub base_rev: Revision,
+    rx: mpsc::Receiver<Result<DurableReceipt, StoreError>>,
+}
 
+impl PendingCommit {
+    pub fn wait(self) -> Result<DurableReceipt, StoreError> {
+        self.rx.recv().map_err(|_| writer_closed())?
+    }
+
+    pub fn try_result(&self) -> Option<Result<DurableReceipt, StoreError>> {
+        match self.rx.try_recv() {
+            Ok(result) => Some(result),
+            Err(mpsc::TryRecvError::Empty) => None,
+            Err(mpsc::TryRecvError::Disconnected) => Some(Err(writer_closed())),
+        }
+    }
+}
+
+fn writer_closed() -> StoreError {
+    StoreError::IntegrityFailed("writer closed before acknowledging request".into())
+}
+
+type WriteJob = Box<dyn FnOnce(&Connection, Result<(), StoreError>) + Send>;
 enum StoreCommand {
-    CreateSheet {
-        sheet: SheetSnapshot,
-        now_secs: i64,
-        reply: mpsc::Sender<Result<DurableReceipt, StoreError>>,
-    },
     CommitTx {
         sheet_id: SheetId,
         tx: EditTransaction,
         now_secs: i64,
         reply: mpsc::Sender<Result<DurableReceipt, StoreError>>,
+        track_failure: bool,
     },
     LoadSheet {
         sheet_id: SheetId,
         reply: mpsc::Sender<Result<SheetSnapshot, StoreError>>,
     },
-    SplitSheet {
-        sheet_id: SheetId,
-        split_byte: usize,
-        manual_order_group: bool,
-        now_secs: i64,
-        reply: mpsc::Sender<SplitReply>,
-    },
-    UnglueChain {
-        chain_id: String,
-        reply: mpsc::Sender<Result<(), StoreError>>,
-    },
-    MergeSheets {
-        left_id: SheetId,
-        right_id: SheetId,
-        separator: String,
-        now_secs: i64,
-        reply: mpsc::Sender<Result<SheetSnapshot, StoreError>>,
-    },
-    RestoreSnapshot {
-        sheet: SheetSnapshot,
-        now_secs: i64,
-        reply: mpsc::Sender<Result<DurableReceipt, StoreError>>,
-    },
+    Write(WriteJob),
+    Flush(mpsc::Sender<Result<(), StoreError>>),
     ListGluedSheets {
         chain_id: String,
         reply: mpsc::Sender<Result<Vec<SheetId>, StoreError>>,
     },
-    CreateVersion {
-        sheet_id: SheetId,
-        label: String,
-        now_secs: i64,
-        reply: mpsc::Sender<Result<String, StoreError>>,
-    },
-    RestoreVersion {
-        sheet_id: SheetId,
-        version_id: String,
-        now_secs: i64,
-        reply: mpsc::Sender<Result<SheetSnapshot, StoreError>>,
-    },
     Shutdown,
+}
+
+fn ensure_flushed(failures: &HashMap<SheetId, (String, String)>) -> Result<(), StoreError> {
+    if let Some((id, (tx, reason))) = failures.iter().next() {
+        return Err(StoreError::IntegrityFailed(format!(
+            "unsaved transaction {tx} in sheet {}: {reason}",
+            id.0
+        )));
+    }
+    Ok(())
 }
 
 /// Single-writer SQLite WAL store handle.
@@ -92,6 +95,7 @@ pub struct WriterStore {
     tx: mpsc::Sender<StoreCommand>,
     faults: Arc<Mutex<FaultInjector>>,
     read_only: bool,
+    new_library: bool,
     worker: Option<thread::JoinHandle<()>>,
 }
 
@@ -100,112 +104,60 @@ impl WriterStore {
         let root = root_dir.as_ref();
         std::fs::create_dir_all(root)?;
         let db_path = root.join("library.sqlite");
-        let assets = AssetStore::new(root.join("assets"))?;
-
         let conn = Connection::open(&db_path)?;
-        let read_only = init_schema(&conn)?;
-        drop(conn);
-
+        let (read_only, new_library) = init_schema_with_status(&conn)?;
+        let assets = AssetStore::for_vault(root.join("assets"), read_only)?;
         let faults = Arc::new(Mutex::new(FaultInjector::default()));
         let (tx, rx) = mpsc::channel::<StoreCommand>();
-        let worker_db_path = db_path.clone();
         let worker_faults = faults.clone();
-
         let worker = thread::spawn(move || {
-            let conn = Connection::open(&worker_db_path).expect("open sqlite in writer thread");
-            let _ = init_schema(&conn);
+            // A gap in an optimistic revision sequence cannot be filled by an
+            // unrelated edit that happens to have the same revision number.
+            let mut failures: HashMap<SheetId, (String, String)> = HashMap::new();
             while let Ok(cmd) = rx.recv() {
                 match cmd {
-                    StoreCommand::CreateSheet {
-                        sheet,
-                        now_secs,
-                        reply,
-                    } => {
-                        let res = handle_create_sheet(&conn, &worker_faults, &sheet, now_secs);
-                        let _ = reply.send(res);
-                    }
                     StoreCommand::CommitTx {
                         sheet_id,
                         tx,
                         now_secs,
                         reply,
+                        track_failure,
                     } => {
-                        let res = handle_commit_tx(&conn, &worker_faults, &sheet_id, &tx, now_secs);
-                        let _ = reply.send(res);
+                        let result = if let Some((id, reason)) = failures.get(&sheet_id)
+                            && id != &tx.id.0
+                        {
+                            Err(StoreError::IntegrityFailed(format!(
+                                "waiting for transaction {id}: {reason}"
+                            )))
+                        } else {
+                            let result =
+                                handle_commit_tx(&conn, &worker_faults, &sheet_id, &tx, now_secs);
+                            match &result {
+                                Ok(_) => {
+                                    failures.remove(&sheet_id);
+                                }
+                                Err(e) if track_failure => {
+                                    failures.insert(sheet_id, (tx.id.0.clone(), e.to_string()));
+                                }
+                                _ => (),
+                            }
+                            result
+                        };
+                        let _ = reply.send(result);
+                    }
+                    StoreCommand::Flush(reply) => {
+                        let _ = reply.send(ensure_flushed(&failures));
+                    }
+                    StoreCommand::Write(job) => {
+                        let ready = ensure_flushed(&failures)
+                            .and_then(|_| check_write_faults(&worker_faults));
+                        job(&conn, ready)
                     }
                     StoreCommand::LoadSheet { sheet_id, reply } => {
                         let _ = reply.send(load_sheet_from_conn(&conn, &sheet_id));
                     }
-                    StoreCommand::SplitSheet {
-                        sheet_id,
-                        split_byte,
-                        manual_order_group,
-                        now_secs,
-                        reply,
-                    } => {
-                        let res = handle_split_sheet(
-                            &conn,
-                            &worker_faults,
-                            &sheet_id,
-                            split_byte,
-                            manual_order_group,
-                            now_secs,
-                        );
-                        let _ = reply.send(res);
-                    }
-                    StoreCommand::UnglueChain { chain_id, reply } => {
-                        let res = conn
-                            .execute("DELETE FROM glue_members WHERE chain_id = ?1", [&chain_id])
-                            .map(|_| ())
-                            .map_err(StoreError::from);
-                        let _ = reply.send(res);
-                    }
-                    StoreCommand::MergeSheets {
-                        left_id,
-                        right_id,
-                        separator,
-                        now_secs,
-                        reply,
-                    } => {
-                        let res = handle_merge_sheets(
-                            &conn,
-                            &worker_faults,
-                            &left_id,
-                            &right_id,
-                            &separator,
-                            now_secs,
-                        );
-                        let _ = reply.send(res);
-                    }
-                    StoreCommand::RestoreSnapshot {
-                        sheet,
-                        now_secs,
-                        reply,
-                    } => {
-                        let res = handle_restore_snapshot(&conn, &worker_faults, &sheet, now_secs);
-                        let _ = reply.send(res);
-                    }
                     StoreCommand::ListGluedSheets { chain_id, reply } => {
-                        let res = list_glued_sheets_conn(&conn, &chain_id);
-                        let _ = reply.send(res);
-                    }
-                    StoreCommand::CreateVersion {
-                        sheet_id,
-                        label,
-                        now_secs,
-                        reply,
-                    } => {
-                        let res = handle_create_version(&conn, &sheet_id, &label, now_secs);
-                        let _ = reply.send(res);
-                    }
-                    StoreCommand::RestoreVersion {
-                        sheet_id,
-                        version_id,
-                        now_secs,
-                        reply,
-                    } => {
-                        let res = handle_restore_version(&conn, &sheet_id, &version_id, now_secs);
-                        let _ = reply.send(res);
+                        let _ = reply.send(list_glued_sheets_conn(&conn, &chain_id));
                     }
                     StoreCommand::Shutdown => break,
                 }
@@ -218,6 +170,7 @@ impl WriterStore {
             tx,
             faults,
             read_only,
+            new_library,
             worker: Some(worker),
         })
     }
@@ -230,6 +183,12 @@ impl WriterStore {
         &self.assets
     }
 
+    /// True only for the handle that created the schema. An intentionally
+    /// emptied vault must stay empty after restarting.
+    pub fn is_new_library(&self) -> bool {
+        self.new_library
+    }
+
     pub fn is_read_only(&self) -> bool {
         self.read_only || self.faults.lock().unwrap().force_read_only
     }
@@ -238,25 +197,113 @@ impl WriterStore {
         *self.faults.lock().unwrap() = f;
     }
 
+    /// Best-effort UI state shares the writer FIFO, but a failed layout save
+    /// never invalidates a content receipt or prevents later edits. A fence
+    /// or shutdown after this call will observe the write attempt.
+    pub fn enqueue_workspace(
+        &self,
+        state: WorkspaceState,
+        extras: WorkspaceExtras,
+    ) -> Result<(), StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        let job = move |conn: &Connection, ready: Result<(), StoreError>| {
+            if let Err(error) = ready.and_then(|()| persist_workspace(conn, &state, Some(extras))) {
+                // No paths, note text, IDs or SQLite user-defined error strings.
+                let kind = match error {
+                    StoreError::Sqlite(_) => "sqlite",
+                    StoreError::Serde(_) => "serialization",
+                    StoreError::ReadOnly | StoreError::NewerSchemaReadOnly { .. } => "read-only",
+                    StoreError::InjectedFault(_) => "fault",
+                    _ => "unavailable",
+                };
+                tracing::warn!(kind, "Could not save workspace layout");
+            }
+        };
+        self.tx
+            .send(StoreCommand::Write(Box::new(job)))
+            .map_err(|_| writer_closed())
+    }
+
+    /// Fence previous asynchronous submissions, including unresolved failures.
+    /// Call on the background executor before opening an independent reader.
+    pub fn flush(&self) -> Result<(), StoreError> {
+        let (reply, rx) = mpsc::channel();
+        self.tx
+            .send(StoreCommand::Flush(reply))
+            .map_err(|_| writer_closed())?;
+        rx.recv().map_err(|_| writer_closed())?
+    }
+
+    /// All structural reads and writes share one immediate transaction.
+    pub(crate) fn write<T: Send + 'static>(
+        &self,
+        f: impl FnOnce(&Connection) -> Result<T, StoreError> + Send + 'static,
+    ) -> Result<T, StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        let (reply, rx) = mpsc::channel();
+        let faults = self.faults.clone();
+        let job = move |conn: &Connection, ready: Result<(), StoreError>| {
+            let result = ready.and_then(|()| {
+                let txn = crate::schema::write_transaction(conn)?;
+                let value = f(&txn)?;
+                if faults.lock().unwrap().fail_before_commit {
+                    return Err(StoreError::InjectedFault("before_commit".into()));
+                }
+                txn.commit()?;
+                if faults.lock().unwrap().fail_after_commit_before_ack {
+                    return Err(StoreError::InjectedFault("after_commit_before_ack".into()));
+                }
+                Ok(value)
+            });
+            let _ = reply.send(result);
+        };
+        self.tx
+            .send(StoreCommand::Write(Box::new(job)))
+            .map_err(|_| writer_closed())?;
+        rx.recv().map_err(|_| writer_closed())?
+    }
+
     pub fn create_sheet(
         &self,
         sheet: SheetSnapshot,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::CreateSheet {
-                sheet,
-                now_secs,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        self.write(move |conn| insert_sheet(conn, &sheet, now_secs))
+    }
+
+    pub fn create_seeded_project(
+        &self,
+        pid: GroupId,
+        name: &str,
+        seeds: &[(&str, &str)],
+        now_secs: i64,
+    ) -> Result<crate::m04_ops::ProjectLayout, StoreError> {
+        let name = name.to_owned();
+        let seeds: Vec<_> = seeds
+            .iter()
+            .map(|(slot, body)| (slot.to_string(), body.to_string()))
+            .collect();
+        self.write(move |conn| {
+            let layout = crate::m04_ops::insert_project(conn, pid, &name)?;
+            for (slot, text) in seeds {
+                let group = match slot.as_str() {
+                    "main" => &layout.main_group_id,
+                    "pending" => &layout.pending_group_id,
+                    "templates" => &layout.templates_group_id,
+                    _ => return Err(StoreError::IntegrityFailed("unknown project slot".into())),
+                };
+                insert_sheet(
+                    conn,
+                    &SheetSnapshot::new(SheetId::generate(), group.clone(), &text),
+                    now_secs,
+                )?;
+            }
+            Ok(layout)
+        })
     }
 
     pub fn commit_transaction(
@@ -265,44 +312,45 @@ impl WriterStore {
         tx: EditTransaction,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::CommitTx {
-                sheet_id,
-                tx,
-                now_secs,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        self.submit(sheet_id, tx, now_secs, false)?.wait()
     }
 
-    /// Enqueue a transaction onto the single-writer SQLite WAL thread WITHOUT blocking the UI
-    /// thread. Ordering is preserved strictly by the FIFO channel; subsequent synchronous calls
-    /// (e.g. `load_sheet`, `flush`) automatically wait behind all enqueued commits.
     pub fn commit_transaction_async(
         &self,
         sheet_id: SheetId,
         tx: EditTransaction,
         now_secs: i64,
-    ) -> Result<(), StoreError> {
+    ) -> Result<PendingCommit, StoreError> {
+        self.submit(sheet_id, tx, now_secs, true)
+    }
+
+    fn submit(
+        &self,
+        sheet_id: SheetId,
+        tx: EditTransaction,
+        now_secs: i64,
+        track_failure: bool,
+    ) -> Result<PendingCommit, StoreError> {
         if self.is_read_only() {
             return Err(StoreError::ReadOnly);
         }
-        let (reply_tx, _reply_rx) = mpsc::channel();
+        let (reply, rx) = mpsc::channel();
+        let receipt = PendingCommit {
+            sheet_id: sheet_id.clone(),
+            tx_id: tx.id.0.clone(),
+            base_rev: tx.base_rev,
+            rx,
+        };
         self.tx
             .send(StoreCommand::CommitTx {
                 sheet_id,
                 tx,
                 now_secs,
-                reply: reply_tx,
+                reply,
+                track_failure,
             })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))
+            .map_err(|_| writer_closed())?;
+        Ok(receipt)
     }
 
     pub fn load_sheet(&self, sheet_id: &SheetId) -> Result<SheetSnapshot, StoreError> {
@@ -325,38 +373,70 @@ impl WriterStore {
         manual_order_group: bool,
         now_secs: i64,
     ) -> Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::SplitSheet {
-                sheet_id: sheet_id.clone(),
-                split_byte,
-                manual_order_group,
-                now_secs,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        let id = sheet_id.clone();
+        self.write(move |conn| {
+            handle_split_sheet(conn, &id, split_byte, manual_order_group, now_secs)
+        })
+    }
+
+    /// Apply a cursor position only to the revision it came from.
+    pub fn split_if_current(
+        &self,
+        id: &SheetId,
+        rev: u64,
+        split_byte: usize,
+        manual: bool,
+        now_secs: i64,
+    ) -> Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError> {
+        let id = id.clone();
+        self.write(move |conn| {
+            check_revisions(conn, std::slice::from_ref(&id), &[rev])?;
+            handle_split_sheet(conn, &id, split_byte, manual, now_secs)
+        })
+    }
+
+    pub fn glue_sheets(&self, ids: &[SheetId]) -> Result<String, StoreError> {
+        let ids = ids.to_vec();
+        self.write(move |conn| glue_sheets(conn, &ids))
+    }
+
+    /// Append selected sheets once, preserving the existing chain and member
+    /// order. Selecting members already in this chain is harmless.
+    pub fn extend_glue_chain(&self, chain_id: &str, ids: &[SheetId]) -> Result<(), StoreError> {
+        let cid = chain_id.to_owned();
+        let ids = ids.to_vec();
+        self.write(move |conn| {
+            let mut chain = list_glued_sheets_conn(conn, &cid)?;
+            if chain.is_empty() {
+                return Err(StoreError::NotFound(cid));
+            }
+            for id in ids {
+                if !chain.contains(&id) {
+                    chain.push(id);
+                }
+            }
+            glue_sheets(conn, &chain)?;
+            Ok(())
+        })
     }
 
     pub fn unglue_chain(&self, chain_id: &str) -> Result<(), StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::UnglueChain {
-                chain_id: chain_id.to_string(),
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        let cid = chain_id.to_owned();
+        self.write(move |conn| {
+            for id in list_glued_sheets_conn(conn, &cid)? {
+                ensure_sheet_writable(conn, &id)?;
+            }
+            conn.execute("DELETE FROM glue_members WHERE chain_id = ?1", [cid])?;
+            Ok(())
+        })
+    }
+
+    pub fn unglue_sheet(&self, sheet_id: &SheetId) -> Result<(), StoreError> {
+        let id = sheet_id.clone();
+        self.write(move |conn| {
+            ensure_sheet_writable(conn, &id)?;
+            detach_sheet(conn, &id)
+        })
     }
 
     pub fn merge_sheets(
@@ -366,22 +446,35 @@ impl WriterStore {
         separator: &str,
         now_secs: i64,
     ) -> Result<SheetSnapshot, StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::MergeSheets {
-                left_id: left_id.clone(),
-                right_id: right_id.clone(),
-                separator: separator.to_string(),
-                now_secs,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        self.merge_many(&[left_id.clone(), right_id.clone()], separator, now_secs)
+    }
+
+    pub fn merge_many(
+        &self,
+        ids: &[SheetId],
+        separator: &str,
+        now_secs: i64,
+    ) -> Result<SheetSnapshot, StoreError> {
+        let ids = ids.to_vec();
+        let separator = separator.to_owned();
+        self.write(move |conn| handle_merge_many(conn, &ids, &separator, now_secs))
+    }
+
+    /// Check the complete set before creating the first undo version.
+    pub fn merge_many_if_current(
+        &self,
+        ids: &[SheetId],
+        revs: &[u64],
+        separator: &str,
+        now_secs: i64,
+    ) -> Result<SheetSnapshot, StoreError> {
+        let ids = ids.to_vec();
+        let revs = revs.to_vec();
+        let separator = separator.to_owned();
+        self.write(move |conn| {
+            check_revisions(conn, &ids, &revs)?;
+            handle_merge_many(conn, &ids, &separator, now_secs)
+        })
     }
 
     pub fn restore_snapshot(
@@ -389,20 +482,7 @@ impl WriterStore {
         sheet: SheetSnapshot,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::RestoreSnapshot {
-                sheet,
-                now_secs,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        self.write(move |conn| handle_restore_snapshot(conn, sheet, now_secs))
     }
 
     pub fn list_glued_sheets(&self, chain_id: &str) -> Result<Vec<SheetId>, StoreError> {
@@ -424,21 +504,31 @@ impl WriterStore {
         label: &str,
         now_secs: i64,
     ) -> Result<String, StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::CreateVersion {
-                sheet_id: sheet_id.clone(),
-                label: label.to_string(),
-                now_secs,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        let (id, label) = (sheet_id.clone(), label.to_owned());
+        self.write(move |conn| {
+            ensure_sheet_writable(conn, &id)?;
+            handle_create_version(conn, &id, &label, now_secs)
+        })
+    }
+
+    pub fn restore_if_current(
+        &self,
+        id: &SheetId,
+        version: &str,
+        expected: Revision,
+        now_secs: i64,
+    ) -> Result<SheetSnapshot, StoreError> {
+        let (id, version) = (id.clone(), version.to_owned());
+        self.write(move |conn| {
+            ensure_sheet_writable(conn, &id)?;
+            let current = load_sheet_from_conn(conn, &id)?;
+            if current.rev != expected {
+                return Err(StoreError::IntegrityFailed(
+                    "sheet changed since preview".into(),
+                ));
+            }
+            handle_restore_version(conn, &id, &version, now_secs)
+        })
     }
 
     pub fn restore_version(
@@ -447,21 +537,11 @@ impl WriterStore {
         version_id: &str,
         now_secs: i64,
     ) -> Result<SheetSnapshot, StoreError> {
-        if self.is_read_only() {
-            return Err(StoreError::ReadOnly);
-        }
-        let (reply_tx, reply_rx) = mpsc::channel();
-        self.tx
-            .send(StoreCommand::RestoreVersion {
-                sheet_id: sheet_id.clone(),
-                version_id: version_id.to_string(),
-                now_secs,
-                reply: reply_tx,
-            })
-            .map_err(|_| StoreError::IntegrityFailed("writer thread closed".into()))?;
-        reply_rx
-            .recv()
-            .map_err(|_| StoreError::IntegrityFailed("writer thread dropped reply".into()))?
+        let (id, version) = (sheet_id.clone(), version_id.to_owned());
+        self.write(move |conn| {
+            ensure_sheet_writable(conn, &id)?;
+            handle_restore_version(conn, &id, &version, now_secs)
+        })
     }
 }
 
@@ -474,7 +554,7 @@ impl Drop for WriterStore {
     }
 }
 
-fn sha256_str(source: &str, objects_json: &str) -> String {
+pub(crate) fn sha256_str(source: &str, objects_json: &str) -> String {
     let mut h = Sha256::new();
     h.update(source.as_bytes());
     h.update(b"\0");
@@ -493,7 +573,7 @@ fn check_write_faults(faults: &Arc<Mutex<FaultInjector>>) -> Result<(), StoreErr
     Ok(())
 }
 
-fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Result<(), StoreError> {
+pub(crate) fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Result<(), StoreError> {
     let source = sheet.text_string();
     let objects_json = serde_json::to_string(&sheet.objects)?;
     let checksum = sha256_str(&source, &objects_json);
@@ -508,6 +588,7 @@ fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Result<(), Stor
             checksum
         ],
     )?;
+    crate::library::index_sheet(conn, sheet)?;
     conn.execute("DELETE FROM objects WHERE sheet_id = ?1", [&sheet.id.0])?;
     for obj in &sheet.objects {
         let payload = serde_json::to_string(&obj.kind)?;
@@ -536,82 +617,98 @@ fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Result<(), Stor
     Ok(())
 }
 
-fn handle_create_sheet(
+pub(crate) fn insert_sheet(
     conn: &Connection,
-    faults: &Arc<Mutex<FaultInjector>>,
     sheet: &SheetSnapshot,
     now_secs: i64,
 ) -> Result<DurableReceipt, StoreError> {
-    check_write_faults(faults)?;
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let res = (|| {
-        // Ensure parent group exists
-        conn.execute(
-            "INSERT OR IGNORE INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode)
-             VALUES (?1, 'notes', NULL, 'group', ?1, 0, 'manual')",
-            [&sheet.group_id.0],
-        )?;
-        conn.execute(
-            "INSERT INTO sheets (id, group_id, manual_order, markup, material, favorite, created_at, updated_at, head_rev, checkpoint_rev, deleted)
-             VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6, ?7, ?7, 0)",
-            params![
-                sheet.id.0,
-                sheet.group_id.0,
-                sheet.markup,
-                sheet.material as i64,
-                sheet.favorite as i64,
-                now_secs,
-                sheet.rev.0 as i64,
-            ],
-        )?;
-        write_checkpoint(conn, sheet)?;
-        if faults.lock().unwrap().fail_before_commit {
-            return Err(StoreError::InjectedFault("before_commit".into()));
-        }
-        Ok(())
-    })();
-
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            if faults.lock().unwrap().fail_after_commit_before_ack {
-                return Err(StoreError::InjectedFault("after_commit_before_ack".into()));
-            }
-            Ok(DurableReceipt {
-                sheet_id: sheet.id.clone(),
-                rev: sheet.rev,
-            })
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    conn.execute(
+        "INSERT OR IGNORE INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode)
+         VALUES (?1, 'notes', NULL, 'group', ?1, 0, 'manual')",
+        [&sheet.group_id.0],
+    )?;
+    ensure_group_writable(conn, &sheet.group_id)?;
+    conn.execute(
+        "INSERT INTO sheets (id,group_id,manual_order,markup,material,favorite,created_at,updated_at,head_rev,checkpoint_rev,deleted)
+         VALUES (?1,?2,(SELECT COALESCE(MAX(manual_order),-1)+1 FROM sheets WHERE group_id=?2),?3,?4,?5,?6,?6,?7,?7,0)",
+        params![sheet.id.0,sheet.group_id.0,sheet.markup,sheet.material,sheet.favorite,now_secs,sheet.rev.0 as i64],
+    )?;
+    write_checkpoint(conn, sheet)?;
+    Ok(DurableReceipt {
+        sheet_id: sheet.id.clone(),
+        rev: sheet.rev,
+    })
 }
 
-fn is_sheet_in_archived_node(conn: &Connection, sheet_id: &SheetId) -> Result<bool, StoreError> {
-    let mut cur: Option<String> = conn
-        .query_row(
-            "SELECT group_id FROM sheets WHERE id = ?1",
-            [&sheet_id.0],
-            |r| r.get(0),
-        )
-        .optional()?;
-    while let Some(nid) = cur {
-        let row: Option<(i64, Option<String>)> = conn
+pub(crate) fn ensure_group_writable(conn: &Connection, group: &GroupId) -> Result<(), StoreError> {
+    let mut current = Some(group.0.clone());
+    let mut visited = HashSet::new();
+    while let Some(id) = current {
+        if !visited.insert(id.clone()) {
+            return Err(StoreError::IntegrityFailed("group cycle".into()));
+        }
+        let row: Option<(bool, bool, Option<String>)> = conn
             .query_row(
-                "SELECT archived, parent_id FROM nodes WHERE id = ?1",
-                [&nid],
-                |r| Ok((r.get(0)?, r.get(1)?)),
+                "SELECT archived,deleted,parent_id FROM nodes WHERE id=?1",
+                [&id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()?;
         match row {
-            Some((1, _)) => return Ok(true),
-            Some((_, parent)) => cur = parent,
-            None => break,
+            None | Some((_, true, _)) => return Err(StoreError::NotFound(id)),
+            Some((true, _, _)) => return Err(StoreError::ReadOnly),
+            Some((_, _, parent)) => current = parent,
         }
     }
-    Ok(false)
+    Ok(())
+}
+
+pub(crate) fn ensure_sheet_writable(
+    conn: &Connection,
+    id: &SheetId,
+) -> Result<GroupId, StoreError> {
+    let group = conn
+        .query_row(
+            "SELECT group_id FROM sheets WHERE id=?1 AND deleted=0",
+            [&id.0],
+            |r| Ok(GroupId(r.get(0)?)),
+        )
+        .optional()?
+        .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+    ensure_group_writable(conn, &group)?;
+    Ok(group)
+}
+
+/// Called inside the same immediate transaction as the structural write.
+/// Never truncate an incomplete expected-revision vector via zip.
+pub(crate) fn check_revisions(
+    conn: &Connection,
+    ids: &[SheetId],
+    revs: &[u64],
+) -> Result<(), StoreError> {
+    if ids.is_empty()
+        || ids.len() != revs.len()
+        || ids.iter().collect::<HashSet<_>>().len() != ids.len()
+    {
+        return Err(StoreError::IntegrityFailed(
+            "expected one revision per distinct sheet".into(),
+        ));
+    }
+    let mut heads = conn.prepare("SELECT head_rev FROM sheets WHERE id=?1 AND deleted=0")?;
+    for (id, &expected) in ids.iter().zip(revs) {
+        let actual: u64 = heads
+            .query_row([&id.0], |r| r.get(0))
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+        if actual != expected {
+            return Err(writer_core::CoreError::RevisionMismatch {
+                expected: Revision(expected),
+                actual: Revision(actual),
+            }
+            .into());
+        }
+    }
+    Ok(())
 }
 
 fn handle_commit_tx(
@@ -622,70 +719,72 @@ fn handle_commit_tx(
     now_secs: i64,
 ) -> Result<DurableReceipt, StoreError> {
     check_write_faults(faults)?;
-    if is_sheet_in_archived_node(conn, sheet_id)? {
-        return Err(StoreError::ReadOnly);
-    }
-
-    // Idempotent deduplication by tx_id (T05 replay requirement).
-    let existing_rev: Option<i64> = conn
+    let txn = crate::schema::write_transaction(conn)?;
+    ensure_sheet_writable(&txn, sheet_id)?;
+    let tx_json = serde_json::to_string(tx)?;
+    if let Some((id, rev, payload)) = txn
         .query_row(
-            "SELECT rev FROM changes WHERE tx_id = ?1",
+            "SELECT sheet_id,rev,tx_json FROM changes WHERE tx_id=?1",
             [&tx.id.0],
-            |row| row.get(0),
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            },
         )
-        .optional()?;
-    if let Some(rev) = existing_rev {
+        .optional()?
+    {
+        if id != sheet_id.0 || payload != tx_json {
+            return Err(StoreError::IntegrityFailed(
+                "conflicting transaction id".into(),
+            ));
+        }
         return Ok(DurableReceipt {
             sheet_id: sheet_id.clone(),
             rev: Revision(rev as u64),
         });
     }
-
-    let current = load_sheet_from_conn(conn, sheet_id)?;
+    let current = load_sheet_from_conn(&txn, sheet_id)?;
     let (next, _) = apply_transaction(&current, tx)?;
-    let tx_json = serde_json::to_string(tx)?;
-
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let res = (|| {
-        conn.execute(
-            "INSERT INTO changes (sheet_id, rev, base_rev, tx_id, tx_json, created_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![
-                sheet_id.0,
-                next.rev.0 as i64,
-                tx.base_rev.0 as i64,
-                tx.id.0,
-                tx_json,
-                now_secs
-            ],
-        )?;
-        write_checkpoint(conn, &next)?;
-        conn.execute(
-            "UPDATE sheets SET head_rev = ?1, checkpoint_rev = ?1, updated_at = ?2 WHERE id = ?3",
-            params![next.rev.0 as i64, now_secs, sheet_id.0],
-        )?;
-        if faults.lock().unwrap().fail_before_commit {
-            return Err(StoreError::InjectedFault("before_commit".into()));
-        }
-        Ok(())
-    })();
-
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            if faults.lock().unwrap().fail_after_commit_before_ack {
-                return Err(StoreError::InjectedFault("after_commit_before_ack".into()));
-            }
-            Ok(DurableReceipt {
-                sheet_id: sheet_id.clone(),
-                rev: next.rev,
-            })
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
+    txn.execute(
+        "INSERT INTO changes (sheet_id,rev,base_rev,tx_id,tx_json,created_at)
+        VALUES (?1,?2,?3,?4,?5,?6)",
+        params![
+            sheet_id.0,
+            next.rev.0 as i64,
+            tx.base_rev.0 as i64,
+            tx.id.0,
+            tx_json,
+            now_secs
+        ],
+    )?;
+    save_revision(&txn, &next, now_secs)?;
+    if faults.lock().unwrap().fail_before_commit {
+        return Err(StoreError::InjectedFault("before_commit".into()));
     }
+    txn.commit()?;
+    if faults.lock().unwrap().fail_after_commit_before_ack {
+        return Err(StoreError::InjectedFault("after_commit_before_ack".into()));
+    }
+    Ok(DurableReceipt {
+        sheet_id: sheet_id.clone(),
+        rev: next.rev,
+    })
+}
+
+pub(crate) fn save_revision(
+    conn: &Connection,
+    sheet: &SheetSnapshot,
+    now_secs: i64,
+) -> Result<(), StoreError> {
+    write_checkpoint(conn, sheet)?;
+    conn.execute(
+        "UPDATE sheets SET head_rev=?1,checkpoint_rev=?1,updated_at=?2 WHERE id=?3",
+        params![sheet.rev.0 as i64, now_secs, sheet.id.0],
+    )?;
+    Ok(())
 }
 
 pub fn load_sheet_from_conn(
@@ -711,7 +810,7 @@ pub fn load_sheet_from_conn(
         .optional()?
         .ok_or_else(|| StoreError::NotFound(sheet_id.0.clone()))?;
 
-    let (group_id, markup, material, favorite, _head_rev, checkpoint_rev) = row;
+    let (group_id, markup, material, favorite, head_rev, checkpoint_rev) = row;
 
     let (source, objects_json, stored_checksum): (String, String, String) = conn.query_row(
         "SELECT source, objects_json, checksum FROM checkpoints WHERE sheet_id = ?1 AND rev = ?2",
@@ -738,13 +837,17 @@ pub fn load_sheet_from_conn(
         objects,
     };
 
-    // Replay any changes strictly after checkpoint_rev in order.
+    if head_rev == checkpoint_rev {
+        return Ok(snapshot);
+    }
+    // A later commit from a second connection belongs to another snapshot.
     let mut stmt = conn
-        .prepare("SELECT tx_json FROM changes WHERE sheet_id = ?1 AND rev > ?2 ORDER BY rev ASC")?;
+        .prepare("SELECT tx_json FROM changes WHERE sheet_id = ?1 AND rev > ?2 AND rev <= ?3 ORDER BY rev ASC")?;
     let txs = stmt
-        .query_map(params![sheet_id.0, checkpoint_rev as i64], |r| {
-            r.get::<_, String>(0)
-        })?
+        .query_map(
+            params![sheet_id.0, checkpoint_rev as i64, head_rev as i64],
+            |r| r.get::<_, String>(0),
+        )?
         .collect::<Result<Vec<_>, _>>()?;
 
     for tx_json in txs {
@@ -753,173 +856,302 @@ pub fn load_sheet_from_conn(
         snapshot = next;
     }
 
+    if snapshot.rev.0 != head_rev {
+        return Err(StoreError::IntegrityFailed(format!(
+            "missing revisions for {}",
+            sheet_id.0
+        )));
+    }
     Ok(snapshot)
+}
+
+pub(crate) fn remap_objects(objects: &mut [InlineObject]) {
+    for obj in objects {
+        obj.id = writer_core::ObjectId::generate();
+        match &mut obj.kind {
+            writer_core::ObjectKind::Footnote { body }
+            | writer_core::ObjectKind::Annotation { note: body } => {
+                remap_objects(&mut body.objects)
+            }
+            _ => (),
+        }
+    }
+}
+
+pub(crate) fn resolve_object_conflicts(
+    conn: &Connection,
+    sheet: &mut SheetSnapshot,
+) -> Result<bool, StoreError> {
+    let mut changed = false;
+    for obj in &mut sheet.objects {
+        if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM objects WHERE id=?1 AND sheet_id<>?2)",
+            params![obj.id.0, sheet.id.0],
+            |r| r.get::<_, bool>(0),
+        )? {
+            remap_objects(std::slice::from_mut(obj));
+            changed = true;
+        }
+    }
+    Ok(changed)
+}
+
+fn copy_references(conn: &Connection, old: &SheetId, new: &SheetId) -> Result<(), StoreError> {
+    conn.execute("INSERT OR IGNORE INTO asset_refs (sha256,owner_kind,owner_id,role) SELECT sha256,'sheet',?2,role FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1",params![old.0,new.0])?;
+    conn.execute("INSERT OR IGNORE INTO sheet_keywords (sheet_id,keyword_id) SELECT ?2,keyword_id FROM sheet_keywords WHERE sheet_id=?1",params![old.0,new.0])?;
+    Ok(())
+}
+
+pub(crate) fn copy_sheet(
+    conn: &Connection,
+    old: &SheetId,
+    target: &GroupId,
+    now_secs: i64,
+) -> Result<SheetId, StoreError> {
+    let mut sheet = load_sheet_from_conn(conn, old)?;
+    sheet.id = SheetId::generate();
+    sheet.group_id = target.clone();
+    sheet.rev = Revision(0);
+    remap_objects(&mut sheet.objects);
+    insert_sheet(conn, &sheet, now_secs)?;
+    copy_references(conn, old, &sheet.id)?;
+    conn.execute("INSERT INTO sheet_goals (sheet_id,words,direction) SELECT ?2,words,direction FROM sheet_goals WHERE sheet_id=?1", params![old.0,sheet.id.0])?;
+    Ok(sheet.id)
+}
+
+pub(crate) fn ordered_ids(conn: &Connection, group: &GroupId) -> Result<Vec<SheetId>, StoreError> {
+    let mut stmt=conn.prepare("SELECT id FROM sheets WHERE group_id=?1 AND deleted=0 ORDER BY manual_order,created_at,rowid")?;
+    Ok(stmt
+        .query_map([&group.0], |r| Ok(SheetId(r.get(0)?)))?
+        .collect::<Result<Vec<_>, _>>()?)
+}
+
+pub(crate) fn set_order(conn: &Connection, ids: &[SheetId]) -> Result<(), StoreError> {
+    let mut stmt =
+        conn.prepare("UPDATE sheets SET manual_order=?1 WHERE id=?2 AND manual_order<>?1")?;
+    for (index, id) in ids.iter().enumerate() {
+        stmt.execute(params![index as i64, id.0])?;
+    }
+    Ok(())
+}
+
+pub(crate) fn chain_for(conn: &Connection, id: &SheetId) -> Result<Option<String>, StoreError> {
+    Ok(conn
+        .query_row(
+            "SELECT chain_id FROM glue_members WHERE sheet_id=?1",
+            [&id.0],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+pub(crate) fn write_chain(
+    conn: &Connection,
+    cid: &str,
+    group: &GroupId,
+    ids: &[SheetId],
+) -> Result<(), StoreError> {
+    conn.execute("DELETE FROM glue_members WHERE chain_id=?1", [cid])?;
+    if ids.len() > 1 {
+        let mut stmt = conn.prepare(
+            "INSERT INTO glue_members(chain_id,group_id,sheet_id,seq) VALUES (?1,?2,?3,?4)",
+        )?;
+        for (i, id) in ids.iter().enumerate() {
+            stmt.execute(params![cid, group.0, id.0, i as i64])?;
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn detach_sheet(conn: &Connection, id: &SheetId) -> Result<(), StoreError> {
+    if let Some(cid) = chain_for(conn, id)? {
+        let group = ensure_sheet_writable(conn, id)?;
+        let mut members = list_glued_sheets_conn(conn, &cid)?;
+        members.retain(|s| s != id);
+        write_chain(conn, &cid, &group, &members)?;
+    }
+    Ok(())
+}
+
+fn selection_group(conn: &Connection, ids: &[SheetId]) -> Result<GroupId, StoreError> {
+    if ids.len() < 2 || ids.iter().collect::<HashSet<_>>().len() != ids.len() {
+        return Err(StoreError::IntegrityFailed(
+            "select at least two distinct sheets".into(),
+        ));
+    }
+    let group = ensure_sheet_writable(conn, &ids[0])?;
+    for id in &ids[1..] {
+        if ensure_sheet_writable(conn, id)? != group {
+            return Err(writer_core::CoreError::GroupMismatch.into());
+        }
+    }
+    Ok(group)
+}
+
+fn glue_sheets(conn: &Connection, ids: &[SheetId]) -> Result<String, StoreError> {
+    let group = selection_group(conn, ids)?;
+    let mode: String =
+        conn.query_row("SELECT sort_mode FROM nodes WHERE id=?1", [&group.0], |r| {
+            r.get(0)
+        })?;
+    if mode != "manual" {
+        return Err(StoreError::IntegrityFailed(
+            "switch to manual order before gluing".into(),
+        ));
+    }
+    let mut touched = HashSet::new();
+    let mut cid = None;
+    for id in ids {
+        if let Some(chain) = chain_for(conn, id)?
+            && touched.insert(chain.clone())
+        {
+            if list_glued_sheets_conn(conn, &chain)?
+                .iter()
+                .any(|s| !ids.contains(s))
+            {
+                return Err(StoreError::IntegrityFailed(
+                    "select the whole glued chain first".into(),
+                ));
+            }
+            conn.execute("DELETE FROM glue_members WHERE chain_id=?1", [&chain])?;
+            cid.get_or_insert(chain);
+        }
+    }
+    let cid = cid.unwrap_or_else(|| format!("glue-{}", uuid::Uuid::new_v4()));
+    let chosen: HashSet<_> = ids.iter().collect();
+    let mut order = ordered_ids(conn, &group)?;
+    let at = order
+        .iter()
+        .position(|id| chosen.contains(id))
+        .ok_or_else(|| StoreError::NotFound(ids[0].0.clone()))?;
+    order.retain(|s| !chosen.contains(s));
+    order.splice(at..at, ids.iter().cloned());
+    set_order(conn, &order)?;
+    write_chain(conn, &cid, &group, ids)?;
+    Ok(cid)
 }
 
 fn handle_split_sheet(
     conn: &Connection,
-    faults: &Arc<Mutex<FaultInjector>>,
-    sheet_id: &SheetId,
+    id: &SheetId,
     split_byte: usize,
     manual_order_group: bool,
     now_secs: i64,
 ) -> Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError> {
-    check_write_faults(faults)?;
-    if is_sheet_in_archived_node(conn, sheet_id)? {
-        return Err(StoreError::ReadOnly);
-    }
-    let current = load_sheet_from_conn(conn, sheet_id)?;
+    let group = ensure_sheet_writable(conn, id)?;
+    let current = load_sheet_from_conn(conn, id)?;
+    let mode: String =
+        conn.query_row("SELECT sort_mode FROM nodes WHERE id=?1", [&group.0], |r| {
+            r.get(0)
+        })?;
     let split = split_sheet(
         &current,
         writer_core::ByteOffset(split_byte),
-        manual_order_group,
+        manual_order_group && mode == "manual",
     )?;
-
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let res = (|| {
-        write_checkpoint(conn, &split.left)?;
-        conn.execute(
-            "UPDATE sheets SET head_rev = ?1, checkpoint_rev = ?1, updated_at = ?2 WHERE id = ?3",
-            params![split.left.rev.0 as i64, now_secs, split.left.id.0],
-        )?;
-        conn.execute(
-            "INSERT INTO sheets (id, group_id, manual_order, markup, material, favorite, created_at, updated_at, head_rev, checkpoint_rev, deleted)
-             VALUES (?1, ?2, 1, ?3, ?4, ?5, ?6, ?6, ?7, ?7, 0)",
-            params![
-                split.right.id.0,
-                split.right.group_id.0,
-                split.right.markup,
-                split.right.material as i64,
-                split.right.favorite as i64,
-                now_secs,
-                split.right.rev.0 as i64,
-            ],
-        )?;
-        write_checkpoint(conn, &split.right)?;
-
-        let chain_id = if split.auto_glued {
-            let cid = format!("glue-{}", uuid::Uuid::new_v4());
-            conn.execute(
-                "INSERT INTO glue_members (chain_id, group_id, sheet_id, seq) VALUES (?1, ?2, ?3, 0)",
-                params![cid, split.left.group_id.0, split.left.id.0],
-            )?;
-            conn.execute(
-                "INSERT INTO glue_members (chain_id, group_id, sheet_id, seq) VALUES (?1, ?2, ?3, 1)",
-                params![cid, split.right.group_id.0, split.right.id.0],
-            )?;
-            Some(cid)
+    handle_create_version(conn, id, "Before split", now_secs)?;
+    let mut order = ordered_ids(conn, &group)?;
+    save_revision(conn, &split.left, now_secs)?;
+    insert_sheet(conn, &split.right, now_secs)?;
+    copy_references(conn, id, &split.right.id)?;
+    let insert_after = |ids: &mut Vec<SheetId>| -> Result<(), StoreError> {
+        let at = ids
+            .iter()
+            .position(|s| s == id)
+            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+        ids.insert(at + 1, split.right.id.clone());
+        Ok(())
+    };
+    insert_after(&mut order)?;
+    set_order(conn, &order)?;
+    let chain_id = if split.auto_glued {
+        let (cid, mut ids) = if let Some(cid) = chain_for(conn, id)? {
+            let ids = list_glued_sheets_conn(conn, &cid)?;
+            (cid, ids)
         } else {
-            None
+            (format!("glue-{}", uuid::Uuid::new_v4()), vec![id.clone()])
         };
-
-        if faults.lock().unwrap().fail_before_commit {
-            return Err(StoreError::InjectedFault("before_commit".into()));
-        }
-        Ok(chain_id)
-    })();
-
-    match res {
-        Ok(chain_id) => {
-            conn.execute_batch("COMMIT")?;
-            Ok((split.left, split.right, chain_id))
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+        insert_after(&mut ids)?;
+        write_chain(conn, &cid, &group, &ids)?;
+        Some(cid)
+    } else {
+        None
+    };
+    Ok((split.left, split.right, chain_id))
 }
 
-fn handle_merge_sheets(
+fn handle_merge_many(
     conn: &Connection,
-    faults: &Arc<Mutex<FaultInjector>>,
-    left_id: &SheetId,
-    right_id: &SheetId,
+    ids: &[SheetId],
     separator: &str,
     now_secs: i64,
 ) -> Result<SheetSnapshot, StoreError> {
-    check_write_faults(faults)?;
-    let left = load_sheet_from_conn(conn, left_id)?;
-    let right = load_sheet_from_conn(conn, right_id)?;
-    let plan = merge_sheets(&left, &right, separator)?;
-
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let res = (|| {
-        conn.execute("DELETE FROM objects WHERE sheet_id = ?1", [&right_id.0])?;
-        write_checkpoint(conn, &plan.merged)?;
-        conn.execute(
-            "UPDATE sheets SET head_rev = ?1, checkpoint_rev = ?1, updated_at = ?2 WHERE id = ?3",
-            params![plan.merged.rev.0 as i64, now_secs, plan.merged.id.0],
-        )?;
-        conn.execute(
-            "DELETE FROM glue_members WHERE sheet_id = ?1 OR sheet_id = ?2",
-            params![left_id.0, right_id.0],
-        )?;
-        conn.execute(
-            "UPDATE sheets SET deleted = 1, updated_at = ?1 WHERE id = ?2",
-            params![now_secs, right_id.0],
-        )?;
-        Ok(())
-    })();
-
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(plan.merged)
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
+    selection_group(conn, ids)?;
+    let mut merged = load_sheet_from_conn(conn, &ids[0])?;
+    let next = merged.rev.next();
+    for id in &ids[1..] {
+        let rhs = load_sheet_from_conn(conn, id)?;
+        merged = merge_sheets(&merged, &rhs, separator)?.merged;
     }
+    // A multi-sheet operation produces one new, observable revision.
+    merged.rev = next;
+    handle_create_version(conn, &ids[0], "Before merge", now_secs)?;
+    let batch = uuid::Uuid::new_v4().to_string();
+    detach_sheet(conn, &ids[0])?;
+    for id in &ids[1..] {
+        copy_references(conn, id, &ids[0])?;
+        conn.execute("DELETE FROM objects WHERE sheet_id=?1", [&id.0])?;
+        trash_one(conn, id, &batch, now_secs)?;
+    }
+    save_revision(conn, &merged, now_secs)?;
+    Ok(merged)
+}
+
+pub(crate) fn trash_one(
+    conn: &Connection,
+    id: &SheetId,
+    batch: &str,
+    now_secs: i64,
+) -> Result<(), StoreError> {
+    ensure_sheet_writable(conn, id)?;
+    detach_sheet(conn, id)?;
+    conn.execute("INSERT OR REPLACE INTO trash(entity_id,entity_kind,original_parent_id,original_order,batch_id,deleted_at)
+        SELECT id,'sheet',group_id,manual_order,?2,?3 FROM sheets WHERE id=?1",params![id.0,batch,now_secs])?;
+    conn.execute(
+        "UPDATE sheets SET deleted=1,updated_at=?2 WHERE id=?1",
+        params![id.0, now_secs],
+    )?;
+    Ok(())
 }
 
 fn handle_restore_snapshot(
     conn: &Connection,
-    faults: &Arc<Mutex<FaultInjector>>,
-    sheet: &SheetSnapshot,
+    mut sheet: SheetSnapshot,
     now_secs: i64,
 ) -> Result<DurableReceipt, StoreError> {
-    check_write_faults(faults)?;
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let res = (|| {
-        conn.execute(
-            "INSERT INTO sheets (id, group_id, manual_order, markup, material, favorite, created_at, updated_at, head_rev, checkpoint_rev, deleted)
-             VALUES (?1, ?2, 0, ?3, ?4, ?5, ?6, ?6, ?7, ?7, 0)
-             ON CONFLICT(id) DO UPDATE SET
-               head_rev = excluded.head_rev,
-               checkpoint_rev = excluded.checkpoint_rev,
-               updated_at = excluded.updated_at,
-               deleted = 0",
-            params![
-                sheet.id.0,
-                sheet.group_id.0,
-                sheet.markup,
-                sheet.material as i64,
-                sheet.favorite as i64,
-                now_secs,
-                sheet.rev.0 as i64,
-            ],
-        )?;
-        write_checkpoint(conn, sheet)?;
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(DurableReceipt {
-                sheet_id: sheet.id.clone(),
-                rev: sheet.rev,
-            })
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
+    resolve_object_conflicts(conn, &mut sheet)?;
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sheets WHERE id=?1)",
+        [&sheet.id.0],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return insert_sheet(conn, &sheet, now_secs);
     }
+    ensure_sheet_writable(conn, &sheet.id)?;
+    let current = load_sheet_from_conn(conn, &sheet.id)?;
+    handle_create_version(conn, &sheet.id, "Before restore", now_secs)?;
+    sheet.rev = current.rev.next();
+    save_revision(conn, &sheet, now_secs)?;
+    Ok(DurableReceipt {
+        sheet_id: sheet.id,
+        rev: sheet.rev,
+    })
 }
 
-fn list_glued_sheets_conn(conn: &Connection, chain_id: &str) -> Result<Vec<SheetId>, StoreError> {
+pub(crate) fn list_glued_sheets_conn(
+    conn: &Connection,
+    chain_id: &str,
+) -> Result<Vec<SheetId>, StoreError> {
     let mut stmt =
         conn.prepare("SELECT sheet_id FROM glue_members WHERE chain_id = ?1 ORDER BY seq ASC")?;
     let ids = stmt
@@ -971,7 +1203,7 @@ fn handle_restore_version(
 
     let objects: Vec<InlineObject> = serde_json::from_str(&objects_json)?;
     // Restoring a version creates a NEW monotonic revision (never rolls back revision).
-    let restored = SheetSnapshot {
+    let mut restored = SheetSnapshot {
         id: current.id.clone(),
         group_id: current.group_id.clone(),
         rev: current.rev.next(),
@@ -982,23 +1214,8 @@ fn handle_restore_version(
         objects,
     };
 
-    conn.execute_batch("BEGIN IMMEDIATE")?;
-    let res = (|| {
-        write_checkpoint(conn, &restored)?;
-        conn.execute(
-            "UPDATE sheets SET head_rev = ?1, checkpoint_rev = ?1, updated_at = ?2 WHERE id = ?3",
-            params![restored.rev.0 as i64, now_secs, sheet_id.0],
-        )?;
-        Ok(())
-    })();
-    match res {
-        Ok(()) => {
-            conn.execute_batch("COMMIT")?;
-            Ok(restored)
-        }
-        Err(e) => {
-            let _ = conn.execute_batch("ROLLBACK");
-            Err(e)
-        }
-    }
+    resolve_object_conflicts(conn, &mut restored)?;
+    handle_create_version(conn, sheet_id, "Before restore", now_secs)?;
+    save_revision(conn, &restored, now_secs)?;
+    Ok(restored)
 }

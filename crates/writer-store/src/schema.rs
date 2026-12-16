@@ -1,4 +1,4 @@
-use rusqlite::Connection;
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use thiserror::Error;
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 1;
@@ -27,7 +27,45 @@ pub enum StoreError {
     NotFound(String),
 }
 
+pub(crate) fn has_newer_schema(conn: &Connection) -> Result<bool, StoreError> {
+    if !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta')",
+        [],
+        |r| r.get::<_, bool>(0),
+    )? {
+        return Ok(false);
+    }
+    let version: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key='schema_version'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?;
+    match version {
+        None => Ok(false),
+        Some(version) => Ok(version
+            .parse::<i64>()
+            .map_err(|_| StoreError::IntegrityFailed("malformed schema version".into()))?
+            > CURRENT_SCHEMA_VERSION),
+    }
+}
+
+/// Check schema compatibility after acquiring the writer lock, including writers
+/// opened before another process upgraded this library.
+pub(crate) fn write_transaction(conn: &Connection) -> Result<Transaction<'_>, StoreError> {
+    let txn = Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+    if has_newer_schema(&txn)? {
+        return Err(StoreError::ReadOnly);
+    }
+    Ok(txn)
+}
+
 pub fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+    if has_newer_schema(conn)? {
+        conn.execute_batch("PRAGMA query_only = ON")?;
+        return Ok(());
+    }
     conn.execute_batch(
         "PRAGMA journal_mode = WAL;
          PRAGMA foreign_keys = ON;
@@ -38,32 +76,28 @@ pub fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
 }
 
 pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
-    configure_connection(conn)?;
+    Ok(init_schema_with_status(conn)?.0)
+}
 
+/// Return (read_only, newly_initialized). Check this under the same write
+/// lock as the DDL so two simultaneous opens cannot both seed the library.
+pub(crate) fn init_schema_with_status(conn: &Connection) -> Result<(bool, bool), StoreError> {
+    configure_connection(conn)?;
+    if has_newer_schema(conn)? {
+        return Ok((true, false));
+    }
+    let transaction = write_transaction(conn)?;
+    let fresh: bool = transaction.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table')",
+        [],
+        |r| r.get(0),
+    )?;
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
             value TEXT NOT NULL
         );",
     )?;
-
-    let existing_version: Option<i64> = conn
-        .query_row(
-            "SELECT value FROM schema_meta WHERE key = 'schema_version'",
-            [],
-            |row| {
-                let s: String = row.get(0)?;
-                Ok(s.parse::<i64>().unwrap_or(0))
-            },
-        )
-        .ok();
-
-    if let Some(found) = existing_version
-        && found > CURRENT_SCHEMA_VERSION
-    {
-        conn.execute_batch("PRAGMA query_only = ON;")?;
-        return Ok(true); // read-only mode
-    }
 
     conn.execute_batch(
         "
@@ -186,12 +220,30 @@ pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
             UNIQUE(scope_id, match_key)
         );
 
+        CREATE TABLE IF NOT EXISTS sheet_goals (
+            sheet_id TEXT PRIMARY KEY REFERENCES sheets(id) ON DELETE CASCADE,
+            words INTEGER NOT NULL CHECK (words > 0),
+            direction TEXT NOT NULL CHECK (direction IN ('at_least','about','at_most'))
+        );
+
         CREATE TABLE IF NOT EXISTS sheet_keywords (
             sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
             keyword_id TEXT NOT NULL REFERENCES keywords(id) ON DELETE CASCADE,
             PRIMARY KEY (sheet_id, keyword_id)
         );
 
+        CREATE INDEX IF NOT EXISTS sheet_order ON sheets(group_id,manual_order);
+        CREATE INDEX IF NOT EXISTS node_parent ON nodes(parent_id);
+        CREATE INDEX IF NOT EXISTS owner_refs ON asset_refs(owner_kind,owner_id);
+        CREATE INDEX IF NOT EXISTS version_dates ON versions(sheet_id,created_at DESC);
+        CREATE TABLE IF NOT EXISTS sheet_index(
+            sheet_id TEXT PRIMARY KEY REFERENCES sheets(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            title TEXT NOT NULL,
+            preview TEXT NOT NULL,
+            title_folded TEXT NOT NULL,
+            body_folded TEXT NOT NULL
+        );
         CREATE TABLE IF NOT EXISTS filters (
             id TEXT PRIMARY KEY,
             parent_group_id TEXT REFERENCES nodes(id) ON DELETE CASCADE,
@@ -221,5 +273,7 @@ pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
         [],
     )?;
 
-    Ok(false)
+    crate::library::backfill(&transaction)?;
+    transaction.commit()?;
+    Ok((false, fresh))
 }

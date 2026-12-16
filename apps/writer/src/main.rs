@@ -409,7 +409,7 @@ impl WriterWorkspace {
                     .store
                     .commit_transaction_async(snap_copy.id.clone(), tx, now_secs())
                 {
-                    Ok(()) => {
+                    Ok(_pending) => {
                         this.save_error = None;
                         this.schedule_debounced_sidebar_sync(caret, cx);
                     }
@@ -1369,7 +1369,7 @@ impl WriterWorkspace {
                     }
                 });
                 match store_sec.commit_transaction_async(snap_copy.id.clone(), tx, now_secs()) {
-                    Ok(()) => {
+                    Ok(_pending) => {
                         this.schedule_debounced_sidebar_sync(caret, cx);
                     }
                     Err(err) => {

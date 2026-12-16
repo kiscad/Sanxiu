@@ -3,6 +3,7 @@
 
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 pub const PREFERENCES_FILENAME: &str = "preferences.json";
@@ -22,6 +23,11 @@ pub enum ThemeMode {
 pub struct WriterPreferences {
     pub schema_version: u32,
     pub theme: ThemeMode,
+    /// None follows the system locale until explicitly overridden.
+    pub chinese: Option<bool>,
+    pub high_contrast: bool,
+    pub preview_lines: u8,
+    pub show_sheet_details: bool,
     /// Preferred font family for English / Latin text (or `"System Default"`).
     pub font_latin: String,
     /// Preferred font family for Chinese / CJK text (or `"System Default"`).
@@ -49,6 +55,8 @@ pub struct WriterPreferences {
     pub tab_width: u8,
     /// Default export format (`markdown`, `html`, `pdf`, `docx`, `epub`, `txt`).
     pub default_export_format: String,
+    /// Last preview style, with its editable ULSS source if present.
+    pub last_export_style: Option<String>,
     /// Default daily/sheet word goal.
     pub daily_word_goal: u32,
 }
@@ -58,6 +66,10 @@ impl Default for WriterPreferences {
         Self {
             schema_version: 1,
             theme: ThemeMode::Light,
+            chinese: None,
+            high_contrast: false,
+            preview_lines: 2,
+            show_sheet_details: false,
             font_latin: "System Default".to_string(),
             font_cjk: "System Default".to_string(),
             font_code: "Auto".to_string(),
@@ -73,6 +85,7 @@ impl Default for WriterPreferences {
             auto_pair_brackets: true,
             tab_width: 2,
             default_export_format: "markdown".to_string(),
+            last_export_style: None,
             daily_word_goal: 500,
         }
     }
@@ -86,24 +99,52 @@ impl WriterPreferences {
 
     /// Load preferences from `<vault_dir>/preferences.json`, falling back to defaults if missing.
     pub fn load_from_vault(vault_dir: &Path) -> Self {
-        let path = Self::file_path(vault_dir);
-        match fs::read_to_string(&path) {
-            Ok(raw) => serde_json::from_str::<Self>(&raw)
-                .unwrap_or_default()
-                .clamped(),
-            Err(_) => Self::default(),
-        }
+        Self::try_load_from_vault(vault_dir).unwrap_or_default()
     }
 
-    /// Persist preferences atomically (write temp file -> rename) to `<vault_dir>/preferences.json`.
-    pub fn save_to_vault(&self, vault_dir: &Path) -> Result<PathBuf, std::io::Error> {
-        fs::create_dir_all(vault_dir)?;
+    pub fn try_load_from_vault(vault_dir: &Path) -> io::Result<Self> {
+        let path = Self::file_path(vault_dir);
+        let result = match fs::read(path) {
+            Ok(raw) => serde_json::from_slice::<Self>(&raw).map_err(io::Error::other)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Self::default(),
+            Err(e) => return Err(e),
+        };
+        result.check_version()?;
+        Ok(result.clamped())
+    }
+
+    fn check_version(&self) -> io::Result<()> {
+        if self.schema_version != Self::default().schema_version {
+            return Err(io::Error::other(format!(
+                "unsupported preference schema {}",
+                self.schema_version
+            )));
+        }
+        Ok(())
+    }
+
+    /// Reject unreadable or newer settings rather than overwriting the original.
+    /// Preserve unknown keys even for compatible minor updates.
+    pub fn save_to_vault(&self, vault_dir: &Path) -> io::Result<PathBuf> {
+        self.check_version()?;
         let target = Self::file_path(vault_dir);
-        let tmp = vault_dir.join(format!(".{PREFERENCES_FILENAME}.tmp"));
-        let json =
-            serde_json::to_string_pretty(&self.clone().clamped()).map_err(std::io::Error::other)?;
-        fs::write(&tmp, json)?;
-        fs::rename(&tmp, &target)?;
+        let mut json = serde_json::to_value(self.clone().clamped())?;
+        match fs::read(&target) {
+            Ok(raw) => {
+                let old = serde_json::from_slice::<Self>(&raw)?;
+                old.check_version()?;
+                if let serde_json::Value::Object(fields) = serde_json::from_slice(&raw)?
+                    && let Some(dest) = json.as_object_mut()
+                {
+                    for (k, v) in fields {
+                        dest.entry(k).or_insert(v);
+                    }
+                }
+            }
+            Err(e) if e.kind() == io::ErrorKind::NotFound => (),
+            Err(e) => return Err(e),
+        }
+        atomic_json(&target, &json)?;
         Ok(target)
     }
 
@@ -112,10 +153,31 @@ impl WriterPreferences {
         self.font_size_px = self.font_size_px.clamp(12.0, 28.0);
         self.line_height = self.line_height.clamp(1.2, 2.2);
         self.editor_width_px = self.editor_width_px.clamp(480.0, 1080.0);
+        self.preview_lines = self.preview_lines.min(4);
         self.tab_width = if self.tab_width >= 4 { 4 } else { 2 };
         self.daily_word_goal = self.daily_word_goal.clamp(50, 50_000);
         self
     }
+}
+
+fn atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::other("missing preferences directory"))?;
+    fs::create_dir_all(parent)?;
+    let tmp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let payload = serde_json::to_vec_pretty(value)?;
+    let mut file = fs::File::create_new(&tmp)?;
+    let result = (|| {
+        file.write_all(&payload)?;
+        file.sync_all()?;
+        fs::rename(&tmp, path)?;
+        fs::File::open(parent)?.sync_all()
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(tmp);
+    }
+    result
 }
 
 /// Minimal global bootstrap pointer stored in `~/.config/ulysses-rust/vault.json`
@@ -159,24 +221,39 @@ pub fn default_vault_dir() -> PathBuf {
     PathBuf::from("./ulysses-rust-vault")
 }
 
-/// Resolve the active Vault directory at startup:
-/// 1. `WRITER_DATA_DIR` environment variable (explicit override)
-/// 2. `~/.config/ulysses-rust/vault.json` bootstrap pointer
-/// 3. Default XDG data directory (`~/.local/share/ulysses-rust`)
+fn explicit_vault() -> Option<PathBuf> {
+    if let Some(path) = std::env::var_os("WRITER_DATA_DIR").filter(|p| !p.is_empty()) {
+        return Some(PathBuf::from(path));
+    }
+    let config: VaultBootstrap =
+        serde_json::from_slice(&fs::read(bootstrap_config_path()).ok()?).ok()?;
+    (!config.vault_path.as_os_str().is_empty()).then_some(config.vault_path)
+}
+
+pub fn legacy_vault_dir() -> PathBuf {
+    default_vault_dir().with_file_name("writer")
+}
+
+pub fn ambiguous_vaults() -> Option<(PathBuf, PathBuf)> {
+    let old = legacy_vault_dir();
+    let new = default_vault_dir();
+    (explicit_vault().is_none()
+        && old.join("library.sqlite").is_file()
+        && new.join("library.sqlite").is_file()
+        && old.canonicalize().ok() != new.canonicalize().ok())
+    .then_some((old, new))
+}
+
 pub fn resolve_active_vault_dir() -> PathBuf {
-    if let Ok(dir) = std::env::var("WRITER_DATA_DIR")
-        && !dir.trim().is_empty()
-    {
-        return PathBuf::from(dir);
-    }
-    let cfg = bootstrap_config_path();
-    if let Ok(raw) = fs::read_to_string(&cfg)
-        && let Ok(boot) = serde_json::from_str::<VaultBootstrap>(&raw)
-        && !boot.vault_path.as_os_str().is_empty()
-    {
-        return boot.vault_path;
-    }
-    default_vault_dir()
+    explicit_vault().unwrap_or_else(|| {
+        let old = legacy_vault_dir();
+        let new = default_vault_dir();
+        if old.join("library.sqlite").is_file() && !new.join("library.sqlite").exists() {
+            old
+        } else {
+            new
+        }
+    })
 }
 
 /// Persist the chosen Vault directory path to the global bootstrap pointer so future launches
@@ -187,10 +264,9 @@ pub fn save_active_vault_dir(vault_dir: &Path) -> Result<(), std::io::Error> {
         fs::create_dir_all(parent)?;
     }
     let boot = VaultBootstrap {
-        vault_path: vault_dir.to_path_buf(),
+        vault_path: vault_dir.canonicalize()?,
     };
-    let json = serde_json::to_string_pretty(&boot).map_err(std::io::Error::other)?;
-    fs::write(&cfg, json)
+    atomic_json(&cfg, &boot)
 }
 
 #[cfg(test)]

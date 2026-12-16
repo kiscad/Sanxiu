@@ -13,13 +13,21 @@ use writer_core::AssetHash;
 #[derive(Debug, Clone)]
 pub struct AssetStore {
     root: PathBuf,
+    read_only: bool,
     leases: Arc<Mutex<HashSet<String>>>,
 }
 
 impl AssetStore {
     pub fn new(root: impl AsRef<Path>) -> Result<Self, StoreError> {
-        fs::create_dir_all(root.as_ref())?;
+        Self::for_vault(root, false)
+    }
+
+    pub(crate) fn for_vault(root: impl AsRef<Path>, read_only: bool) -> Result<Self, StoreError> {
+        if !read_only {
+            fs::create_dir_all(root.as_ref())?;
+        }
         Ok(Self {
+            read_only,
             root: root.as_ref().to_path_buf(),
             leases: Arc::new(Mutex::new(HashSet::new())),
         })
@@ -50,12 +58,15 @@ impl AssetStore {
 
     /// Write immutable asset bytes safely: temp file -> sha256 -> sync_all -> atomic rename -> sync dir.
     pub fn write_blob(&self, data: &[u8]) -> Result<AssetHash, StoreError> {
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
         let mut hasher = Sha256::new();
         hasher.update(data);
         let hex = format!("{:x}", hasher.finalize());
 
         let target = self.path_for(&hex);
-        if target.exists() {
+        if target.exists() && self.verify_blob(&hex)? {
             return Ok(AssetHash(hex));
         }
 
@@ -90,6 +101,9 @@ impl AssetStore {
         role: &str,
         now_secs: i64,
     ) -> Result<(), StoreError> {
+        if crate::schema::has_newer_schema(conn)? {
+            return Err(StoreError::ReadOnly);
+        }
         conn.execute(
             "INSERT OR IGNORE INTO assets (sha256, mime, byte_len, original_name, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -117,6 +131,9 @@ impl AssetStore {
 
     /// Remove unreferenced orphan blobs when no leases are active.
     pub fn gc_orphans(&self, conn: &Connection) -> Result<usize, StoreError> {
+        if self.read_only || crate::schema::has_newer_schema(conn)? {
+            return Err(StoreError::ReadOnly);
+        }
         if self.has_active_leases() {
             return Ok(0);
         }

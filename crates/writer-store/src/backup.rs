@@ -1,10 +1,10 @@
 use crate::schema::StoreError;
-use crate::writer_queue::{WriterStore, load_sheet_from_conn};
+use crate::writer_queue::{WriterStore, load_sheet_from_conn, remap_objects, sha256_str};
 use rusqlite::{Connection, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
-use std::fs;
+use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use writer_core::{GroupId, SheetId, SheetSnapshot};
@@ -23,12 +23,22 @@ pub struct BackupManifest {
 #[derive(Debug, Clone)]
 pub struct BackupManager {
     backup_root: PathBuf,
+    read_only: bool,
 }
 
 impl BackupManager {
     pub fn new(backup_root: impl AsRef<Path>) -> Result<Self, StoreError> {
-        fs::create_dir_all(backup_root.as_ref())?;
+        Self::for_vault(backup_root, false)
+    }
+
+    /// A future-schema vault may be browsed without creating any backup
+    /// directory or rotating snapshots written by a newer application.
+    pub fn for_vault(backup_root: impl AsRef<Path>, read_only: bool) -> Result<Self, StoreError> {
+        if !read_only {
+            fs::create_dir_all(backup_root.as_ref())?;
+        }
         Ok(Self {
+            read_only,
             backup_root: backup_root.as_ref().to_path_buf(),
         })
     }
@@ -40,60 +50,42 @@ impl BackupManager {
         now_secs: i64,
         manual_locked: bool,
     ) -> Result<BackupManifest, StoreError> {
+        if self.read_only || store.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        store.flush()?;
+        let src = Connection::open_with_flags(
+            store.db_path(),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        if crate::schema::has_newer_schema(&src)? {
+            return Err(StoreError::ReadOnly);
+        }
         let backup_id = format!("bk-{}-{}", now_secs, &uuid::Uuid::new_v4().to_string()[..8]);
         let _lease = store.assets().acquire_lease(&backup_id);
 
         let tmp_dir = self.backup_root.join(format!(".tmp-{backup_id}"));
         let final_dir = self.backup_root.join(&backup_id);
-        fs::create_dir_all(tmp_dir.join("assets"))?;
+        let staging = StagingDirectory::new(&tmp_dir)?;
+        let assets_dir = tmp_dir.join("assets");
+        fs::create_dir(&assets_dir)?;
 
         let dst_db_path = tmp_dir.join("library.sqlite");
         {
-            let src = Connection::open(store.db_path())?;
             let mut dst = Connection::open(&dst_db_path)?;
             let backup = Backup::new(&src, &mut dst)?;
             backup.run_to_completion(100, Duration::from_millis(5), None)?;
         }
 
-        // Verify integrity + foreign keys on the copied database before publishing.
-        let verify_conn = Connection::open(&dst_db_path)?;
-        let integrity: String =
-            verify_conn.query_row("PRAGMA integrity_check;", [], |r| r.get(0))?;
-        if integrity != "ok" {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(StoreError::IntegrityFailed(format!(
-                "backup integrity_check failed: {integrity}"
-            )));
-        }
-        let mut fk_stmt = verify_conn.prepare("PRAGMA foreign_key_check;")?;
-        if fk_stmt.exists([])? {
-            let _ = fs::remove_dir_all(&tmp_dir);
-            return Err(StoreError::IntegrityFailed(
-                "backup foreign_key_check failed".into(),
-            ));
-        }
-
-        // Enumerate reachable assets from the backup DB and copy + verify them.
-        let mut asset_stmt = verify_conn.prepare("SELECT DISTINCT sha256 FROM asset_refs")?;
-        let asset_hashes: Vec<String> = asset_stmt
-            .query_map([], |r| r.get(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-
+        let asset_hashes = snapshot_assets(&dst_db_path)?;
         for sha in &asset_hashes {
-            let src_blob = store.assets().path_for(sha);
-            if !src_blob.exists() {
-                let _ = fs::remove_dir_all(&tmp_dir);
-                return Err(StoreError::IntegrityFailed(format!(
-                    "missing reachable asset blob {sha}"
-                )));
-            }
-            let prefix = &sha[..2.min(sha.len())];
-            let dst_parent = tmp_dir.join("assets").join(prefix);
-            fs::create_dir_all(&dst_parent)?;
-            let dst_blob = dst_parent.join(sha);
-            fs::copy(&src_blob, &dst_blob)?;
+            let dst = assets_dir.join(&sha[..2]);
+            fs::create_dir_all(&dst)?;
+            copy_blob(&store.assets().path_for(sha), &dst.join(sha), sha)?;
+            sync_dir(&dst)?;
         }
-
+        sync_dir(&assets_dir)?;
+        File::open(&dst_db_path)?.sync_all()?;
         let db_sha256 = sha256_file(&dst_db_path)?;
         let manifest = BackupManifest {
             id: backup_id,
@@ -103,10 +95,15 @@ impl BackupManager {
             assets: asset_hashes,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-        fs::write(tmp_dir.join("manifest.json"), manifest_bytes)?;
+        let manifest_path = tmp_dir.join("manifest.json");
+        fs::write(&manifest_path, manifest_bytes)?;
+        File::open(&manifest_path)?.sync_all()?;
+        sync_dir(&tmp_dir)?;
+        verify_dir(&tmp_dir, &manifest.id)?;
 
         // Atomically publish snapshot directory.
-        fs::rename(&tmp_dir, &final_dir)?;
+        staging.publish(&final_dir)?;
+        sync_dir(&self.backup_root)?;
 
         // Rotate older automatic snapshots after successful publish.
         self.rotate_backups()?;
@@ -115,15 +112,23 @@ impl BackupManager {
 
     pub fn list_backups(&self) -> Result<Vec<BackupManifest>, StoreError> {
         let mut out = Vec::new();
-        for entry in fs::read_dir(&self.backup_root)?.flatten() {
+        let entries = match fs::read_dir(&self.backup_root) {
+            Ok(entries) => entries,
+            Err(e) if self.read_only && e.kind() == std::io::ErrorKind::NotFound => return Ok(out),
+            Err(e) => return Err(e.into()),
+        };
+        for entry in entries {
+            let entry = entry?;
             let name = entry.file_name().to_string_lossy().to_string();
-            if name.starts_with(".tmp-") || !entry.path().is_dir() {
+            if !is_backup_id(&name) || !entry.file_type()?.is_dir() {
                 continue;
             }
             let mpath = entry.path().join("manifest.json");
             if mpath.exists() {
                 let raw = fs::read_to_string(mpath)?;
-                if let Ok(m) = serde_json::from_str::<BackupManifest>(&raw) {
+                if let Ok(m) = serde_json::from_str::<BackupManifest>(&raw)
+                    && m.id == name
+                {
                     out.push(m);
                 }
             }
@@ -135,6 +140,9 @@ impl BackupManager {
     /// B02 retention policy: keep 24 hourly, 14 daily, 26 weekly, and unlimited monthly snapshots.
     /// Manually locked backups are NEVER deleted by rotation.
     pub fn rotate_backups(&self) -> Result<usize, StoreError> {
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
         let all = self.list_backups()?;
         if all.is_empty() {
             return Ok(0);
@@ -182,7 +190,7 @@ impl BackupManager {
         let mut removed = 0usize;
         for m in all {
             if !keep_ids.contains(&m.id) {
-                let _ = fs::remove_dir_all(self.backup_root.join(&m.id));
+                fs::remove_dir_all(self.backup_root.join(&m.id))?;
                 removed += 1;
             }
         }
@@ -191,25 +199,10 @@ impl BackupManager {
 
     /// Verify a backup directory's DB hash, SQLite integrity, and all listed assets.
     pub fn verify_backup(&self, backup_id: &str) -> Result<BackupManifest, StoreError> {
-        let dir = self.backup_root.join(backup_id);
-        let manifest: BackupManifest =
-            serde_json::from_str(&fs::read_to_string(dir.join("manifest.json"))?)?;
-        let db_path = dir.join("library.sqlite");
-        if sha256_file(&db_path)? != manifest.db_sha256 {
-            return Err(StoreError::IntegrityFailed(
-                "backup db sha256 mismatch".into(),
-            ));
+        if !is_backup_id(backup_id) {
+            return Err(StoreError::IntegrityFailed("invalid backup id".into()));
         }
-        for sha in &manifest.assets {
-            let prefix = &sha[..2.min(sha.len())];
-            let blob = dir.join("assets").join(prefix).join(sha);
-            if !blob.exists() || sha256_file(&blob)? != *sha {
-                return Err(StoreError::IntegrityFailed(format!(
-                    "backup asset corrupted or missing: {sha}"
-                )));
-            }
-        }
-        Ok(manifest)
+        verify_dir(&self.backup_root.join(backup_id), backup_id)
     }
 
     /// B03 read-only single-sheet restore: reads from backup without mutating backup,
@@ -229,10 +222,82 @@ impl BackupManager {
         snap.id = SheetId::generate();
         snap.group_id = target_group;
         snap.rev = writer_core::Revision(0);
-        for obj in &mut snap.objects {
-            obj.id = writer_core::ObjectId::generate();
-        }
+        remap_objects(&mut snap.objects);
         Ok(snap)
+    }
+
+    /// Import a verified copy and its reachable sheet assets. Immutable blobs
+    /// must be durable before the transaction can expose the new sheet.
+    pub fn import_sheet_copy(
+        &self,
+        store: &WriterStore,
+        backup_id: &str,
+        id: &SheetId,
+        target: GroupId,
+        now_secs: i64,
+    ) -> Result<SheetSnapshot, StoreError> {
+        if self.read_only || store.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        let _lease = store
+            .assets()
+            .acquire_lease(uuid::Uuid::new_v4().to_string());
+        let copy = self.restore_sheet_as_copy(backup_id, id, target)?;
+        let dir = self.backup_root.join(backup_id);
+        let backup = Connection::open_with_flags(
+            dir.join("library.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let rows = backup
+            .prepare(
+                "SELECT a.sha256,a.mime,a.byte_len,a.original_name,r.role
+             FROM asset_refs r JOIN assets a ON a.sha256=r.sha256
+             WHERE r.owner_kind='sheet' AND r.owner_id=?1",
+            )?
+            .query_map([&id.0], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, usize>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                ))
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let assets = store.assets().clone();
+        // A second process may have upgraded the target since the preview.
+        // Check under the writer lock before copying any blobs into it.
+        store.write(move |conn| {
+            crate::writer_queue::ensure_group_writable(conn, &copy.group_id)?;
+            for (hash, _, size, _, _) in &rows {
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    return Err(StoreError::IntegrityFailed(
+                        "invalid backup asset key".into(),
+                    ));
+                }
+                let bytes = fs::read(dir.join("assets").join(&hash[..2]).join(hash))?;
+                if bytes.len() != *size || assets.write_blob(&bytes)?.0 != *hash {
+                    return Err(StoreError::IntegrityFailed(
+                        "could not verify restored asset".into(),
+                    ));
+                }
+            }
+            crate::writer_queue::insert_sheet(conn, &copy, now_secs)?;
+            for (hash, mime, size, name, role) in rows {
+                crate::assets::AssetStore::register_asset_ref(
+                    conn,
+                    &writer_core::AssetHash(hash),
+                    &mime,
+                    size,
+                    &name,
+                    "sheet",
+                    &copy.id.0,
+                    &role,
+                    now_secs,
+                )?;
+            }
+            load_sheet_from_conn(conn, &copy.id)
+        })
     }
 
     /// B03 isolated full-library restore into a clean target directory.
@@ -245,25 +310,162 @@ impl BackupManager {
         let manifest = self.verify_backup(backup_id)?;
         let src_dir = self.backup_root.join(backup_id);
         let dst = target_dir.as_ref();
-        fs::create_dir_all(dst.join("assets"))?;
-        fs::copy(src_dir.join("library.sqlite"), dst.join("library.sqlite"))?;
-
-        for sha in &manifest.assets {
-            let prefix = &sha[..2.min(sha.len())];
-            let dst_parent = dst.join("assets").join(prefix);
-            fs::create_dir_all(&dst_parent)?;
-            fs::copy(
-                src_dir.join("assets").join(prefix).join(sha),
-                dst_parent.join(sha),
-            )?;
+        if dst.exists()
+            && (!dst.symlink_metadata()?.is_dir() || fs::read_dir(dst)?.next().is_some())
+        {
+            return Err(StoreError::IntegrityFailed(
+                "restore requires a clean destination".into(),
+            ));
         }
+        let parent = dst
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        fs::create_dir_all(parent)?;
+        let stage =
+            StagingDirectory::new(&parent.join(format!(".restore-{}", uuid::Uuid::new_v4())))?;
+        let restored = &stage.0;
+        let assets = restored.join("assets");
+        fs::create_dir(&assets)?;
+        copy_blob(
+            &src_dir.join("library.sqlite"),
+            &restored.join("library.sqlite"),
+            &manifest.db_sha256,
+        )?;
+        for sha in &manifest.assets {
+            let prefix = &sha[..2];
+            let child = assets.join(prefix);
+            fs::create_dir_all(&child)?;
+            copy_blob(
+                &src_dir.join("assets").join(prefix).join(sha),
+                &child.join(sha),
+                sha,
+            )?;
+            sync_dir(&child)?;
+        }
+        sync_dir(&assets)?;
+        sync_dir(restored)?;
+        stage.publish(dst)?;
+        sync_dir(parent)?;
         WriterStore::open(dst)
     }
 }
 
+/// Only staging directories created here are removed. Never remove the
+/// existing destination, even if publication or verification fails.
+struct StagingDirectory(PathBuf);
+impl StagingDirectory {
+    fn new(path: &Path) -> Result<Self, StoreError> {
+        fs::create_dir(path)?;
+        Ok(Self(path.to_path_buf()))
+    }
+    fn publish(mut self, target: &Path) -> Result<(), StoreError> {
+        fs::rename(&self.0, target)?;
+        self.0.clear();
+        Ok(())
+    }
+}
+impl Drop for StagingDirectory {
+    fn drop(&mut self) {
+        if !self.0.as_os_str().is_empty() {
+            let _ = fs::remove_dir_all(&self.0);
+        }
+    }
+}
+
+fn sync_dir(path: &Path) -> Result<(), StoreError> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+
+fn is_backup_id(id: &str) -> bool {
+    id.starts_with("bk-") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+fn snapshot_assets(db: &Path) -> Result<Vec<String>, StoreError> {
+    let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    if crate::schema::has_newer_schema(&conn)? {
+        return Err(StoreError::ReadOnly);
+    }
+    let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
+    if integrity != "ok" || conn.prepare("PRAGMA foreign_key_check")?.exists([])? {
+        return Err(StoreError::IntegrityFailed(format!(
+            "backup integrity or foreign key check failed: {integrity}"
+        )));
+    }
+    if conn.prepare("SELECT 1 FROM sheets s LEFT JOIN checkpoints c ON c.sheet_id=s.id AND c.rev=s.checkpoint_rev WHERE c.sheet_id IS NULL")?.exists([])?{
+        return Err(StoreError::IntegrityFailed("missing current checkpoint".into()));
+    }
+    let mut stmt = conn.prepare("SELECT source,objects_json,checksum FROM checkpoints")?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let source: String = row.get(0)?;
+        let payload: String = row.get(1)?;
+        if sha256_str(&source, &payload) != row.get::<_, String>(2)? {
+            return Err(StoreError::IntegrityFailed(
+                "backup checkpoint checksum mismatch".into(),
+            ));
+        }
+        serde_json::from_str::<Vec<writer_core::InlineObject>>(&payload)?;
+    }
+    let assets = conn
+        .prepare("SELECT DISTINCT sha256 FROM asset_refs ORDER BY sha256")?
+        .query_map([], |row| row.get(0))?
+        .collect::<Result<Vec<String>, _>>()?;
+    if assets
+        .iter()
+        .any(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return Err(StoreError::IntegrityFailed("malformed asset key".into()));
+    }
+    Ok(assets)
+}
+
+fn verify_dir(dir: &Path, id: &str) -> Result<BackupManifest, StoreError> {
+    let manifest: BackupManifest = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    let db = dir.join("library.sqlite");
+    if manifest.id != id || sha256_file(&db)? != manifest.db_sha256 {
+        return Err(StoreError::IntegrityFailed(
+            "backup id or database hash mismatch".into(),
+        ));
+    }
+    let hashes = snapshot_assets(&db)?;
+    let mut listed = manifest.assets.clone();
+    listed.sort();
+    if hashes != listed {
+        return Err(StoreError::IntegrityFailed(
+            "backup asset list mismatch".into(),
+        ));
+    }
+    for sha in hashes {
+        let blob = dir.join("assets").join(&sha[..2]).join(&sha);
+        if !blob.is_file() || sha256_file(&blob)? != sha {
+            return Err(StoreError::IntegrityFailed(format!(
+                "corrupted or missing blob {sha}"
+            )));
+        }
+    }
+    Ok(manifest)
+}
+
+fn copy_blob(from: &Path, to: &Path, hash: &str) -> Result<(), StoreError> {
+    if !from.is_file() {
+        return Err(StoreError::IntegrityFailed(format!(
+            "missing source {hash}"
+        )));
+    }
+    fs::copy(from, to)?;
+    File::open(to)?.sync_all()?;
+    if sha256_file(to)? != hash {
+        return Err(StoreError::IntegrityFailed(format!(
+            "copy checksum mismatch {hash}"
+        )));
+    }
+    Ok(())
+}
+
 fn sha256_file(path: &Path) -> Result<String, StoreError> {
-    let data = fs::read(path)?;
-    let mut h = Sha256::new();
-    h.update(&data);
-    Ok(format!("{:x}", h.finalize()))
+    let mut hash = Sha256::new();
+    std::io::copy(&mut File::open(path)?, &mut hash)?;
+    Ok(format!("{:x}", hash.finalize()))
 }
