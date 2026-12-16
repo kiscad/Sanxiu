@@ -1,0 +1,331 @@
+{
+  "release_sha256": "18293642de2c758311163b84d4f8947e4d06bd216537508831e036d0b7362586",
+  "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "x11": {
+    "appearance": {
+      "suite": "appearance-18293642",
+      "passed": [
+        {
+          "case": "appearance",
+          "checks": 25,
+          "screenshots": 12,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "code_list": {
+      "suite": "code_list-18293642",
+      "passed": [
+        {
+          "case": "listing",
+          "checks": 11,
+          "screenshots": 6,
+          "normal_exits": 2
+        },
+        {
+          "case": "density",
+          "checks": 7,
+          "screenshots": 3,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "editor": {
+      "suite": "editor-18293642",
+      "passed": [
+        {
+          "case": "editor",
+          "checks": 8,
+          "screenshots": 5,
+          "normal_exits": 2
+        },
+        {
+          "case": "table",
+          "checks": 7,
+          "screenshots": 2,
+          "normal_exits": 2
+        },
+        {
+          "case": "stream",
+          "checks": 7,
+          "screenshots": 2,
+          "normal_exits": 2
+        },
+        {
+          "case": "find",
+          "checks": 5,
+          "screenshots": 3,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "elements": {
+      "suite": "elements-18293642",
+      "passed": [
+        {
+          "case": "elements",
+          "checks": 27,
+          "screenshots": 12,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "equations": {
+      "suite": "equations-18293642",
+      "passed": [
+        {
+          "case": "equations",
+          "checks": 19,
+          "screenshots": 8,
+          "normal_exits": 3
+        }
+      ]
+    },
+    "long_path": {
+      "suite": "long_path-18293642",
+      "passed": [
+        {
+          "case": "compact",
+          "checks": 18,
+          "screenshots": 11,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "outline": {
+      "suite": "outline-18293642",
+      "passed": [
+        {
+          "case": "branches",
+          "checks": 18,
+          "screenshots": 12,
+          "normal_exits": 2
+        },
+        {
+          "case": "continuation",
+          "checks": 8,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "boundaries",
+          "checks": 11,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "selection",
+          "checks": 12,
+          "screenshots": 8,
+          "normal_exits": 2
+        },
+        {
+          "case": "pointer",
+          "checks": 13,
+          "screenshots": 11,
+          "normal_exits": 2,
+          "gutter": {
+            "step": "gutter",
+            "dots": [
+              6,
+              6,
+              6,
+              6,
+              6,
+              6
+            ],
+            "halo": 16,
+            "rails": [
+              true,
+              true
+            ],
+            "ok": true
+          }
+        }
+      ]
+    },
+    "pins": {
+      "suite": "pins-18293642",
+      "passed": [
+        {
+          "case": "pins",
+          "checks": 16,
+          "screenshots": 13,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "quote": {
+      "suite": "quote-18293642",
+      "passed": [
+        {
+          "case": "quote",
+          "checks": 12,
+          "screenshots": 3,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "rails": {
+      "suite": "rails-18293642",
+      "passed": [
+        {
+          "case": "rails",
+          "checks": 15,
+          "screenshots": 9,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "table": {
+      "suite": "table-18293642",
+      "passed": [
+        {
+          "case": "grid",
+          "checks": 11,
+          "screenshots": 6,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "typography": {
+      "suite": "typography-18293642",
+      "passed": [
+        {
+          "case": "lines",
+          "checks": 7,
+          "screenshots": 3,
+          "normal_exits": 3
+        }
+      ]
+    },
+    "workflow": {
+      "suite": "workflow-18293642",
+      "passed": [
+        {
+          "case": "close",
+          "checks": 6,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "retry",
+          "checks": 10,
+          "screenshots": 8,
+          "normal_exits": 2
+        },
+        {
+          "case": "drag",
+          "checks": 4,
+          "screenshots": 5,
+          "normal_exits": 2
+        },
+        {
+          "case": "narrow",
+          "checks": 3,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "split",
+          "checks": 5,
+          "screenshots": 5,
+          "normal_exits": 2
+        },
+        {
+          "case": "prepend",
+          "checks": 7,
+          "screenshots": 2,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "x11": {
+      "suite": "x11-18293642",
+      "passed": [
+        {
+          "case": "merge",
+          "checks": 5,
+          "screenshots": 4,
+          "normal_exits": 2
+        },
+        {
+          "case": "filter",
+          "checks": 3,
+          "screenshots": 4,
+          "normal_exits": 1
+        },
+        {
+          "case": "windows",
+          "checks": 7,
+          "screenshots": 7,
+          "normal_exits": 1
+        },
+        {
+          "case": "history",
+          "checks": 8,
+          "screenshots": 5,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "xim": {
+      "suite": "xim-18293642",
+      "passed": [
+        {
+          "case": "xim",
+          "checks": 19,
+          "screenshots": 14,
+          "normal_exits": 2
+        },
+        {
+          "case": "outline",
+          "checks": 15,
+          "screenshots": 11,
+          "normal_exits": 2
+        },
+        {
+          "case": "equations",
+          "checks": 9,
+          "screenshots": 6,
+          "normal_exits": 1
+        }
+      ]
+    }
+  },
+  "wayland": {
+    "suite": "wayland-18293642.8EvKh8",
+    "checks_passed": 44,
+    "candidate_samples": 12,
+    "max_candidate_error_px": {
+      "x": 0.5,
+      "y": 0.25
+    }
+  },
+  "xwayland": {
+    "suite": "xwayland-18293642.gidFtE",
+    "checks_passed": 7
+  },
+  "x11_totals": {
+    "cases": 33,
+    "checks": 358,
+    "screenshots": 212,
+    "normal_exits": 65
+  },
+  "screenshots": {
+    "outline/fold.png": "109c44870ad4eac7eb624a34a1cb8ec9568c07b644ededb5ad71c5790bb9ce93",
+    "outline/logseq.png": "7e433057491a70272377a75aec4b28fda722f2230ee7133d25c421d93dc9206b",
+    "outline/outline.png": "29a5be014193f13e235f6e9cb39f42554330c725ee2693dd563b849d21962dbb",
+    "outline/selection.png": "755d4e512a836baa0168f9dd2b05ccb7995cbce95c4afacd5256960855459e12",
+    "outline/table.png": "e09b808e8ca0d0f4037168dcb7d37201711e57c654fb868866f024921934e3af",
+    "outline/workspace.png": "7026c71b7ec47876889c9e2b81a91e824e00a03ca8b535c3451750b190c810b0",
+    "editor/code.png": "ebf16e0bace843d4458e845b3df27f2e560c21984fe95e32c03bb63849f2820d",
+    "editor/divider-light.png": "45b41a66cbea50290344fd708447774d96acca3a30f6993a25876a781467721f",
+    "editor/heading-dark.png": "54054c350c6711c48fdbfa68c799791fb45b225858eb2d79585dd9b9446a7722",
+    "editor/outline-dark.png": "4dcf861f51670ca88a3211ee71b3e8aea15116aaa6b49798b90f59d7c4d4b8f8",
+    "editor/outline-light.png": "7ae089cff9dd295df2fd7a16d4c153277393518746748d87449eafa8a428262c",
+    "editor/paragraph-light.png": "5969186ea7c8471372944cdd6686eb7001c6801ee9d164d3d8364b9aa7a917a2",
+    "editor/pins.png": "31d33e382c91953e75b45608b81f2b44c01ae567840d29495138eb16ab05cb76",
+    "editor/quote-dark.png": "7340779a93cac7ff06264c0501f9c2ad4ff0262c9d87b6b5be30647541e7a0b7"
+  }
+}

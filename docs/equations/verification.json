@@ -1,0 +1,261 @@
+{
+  "release_sha256": "ad28ce6738b74bd4ed7abe0ab19749a8bd16b605d739d6c48c4a1a57f32e6e51",
+  "rust": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "x11": {
+    "appearance": {
+      "suite": "appearance-ad28ce67",
+      "passed": [
+        {
+          "case": "appearance",
+          "checks": 25,
+          "screenshots": 12,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "code_list": {
+      "suite": "code_list-ad28ce67",
+      "passed": [
+        {
+          "case": "listing",
+          "checks": 11,
+          "screenshots": 6,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "editor": {
+      "suite": "editor-ad28ce67",
+      "passed": [
+        {
+          "case": "editor",
+          "checks": 8,
+          "screenshots": 5,
+          "normal_exits": 2
+        },
+        {
+          "case": "table",
+          "checks": 7,
+          "screenshots": 2,
+          "normal_exits": 2
+        },
+        {
+          "case": "stream",
+          "checks": 7,
+          "screenshots": 2,
+          "normal_exits": 2
+        },
+        {
+          "case": "find",
+          "checks": 5,
+          "screenshots": 3,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "equations": {
+      "suite": "equations-ad28ce67",
+      "passed": [
+        {
+          "case": "equations",
+          "checks": 19,
+          "screenshots": 8,
+          "normal_exits": 3
+        }
+      ]
+    },
+    "long_path": {
+      "suite": "long_path-ad28ce67",
+      "passed": [
+        {
+          "case": "compact",
+          "checks": 18,
+          "screenshots": 11,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "outline": {
+      "suite": "outline-ad28ce67",
+      "passed": [
+        {
+          "case": "branches",
+          "checks": 18,
+          "screenshots": 12,
+          "normal_exits": 2
+        },
+        {
+          "case": "continuation",
+          "checks": 8,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "boundaries",
+          "checks": 11,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "selection",
+          "checks": 12,
+          "screenshots": 8,
+          "normal_exits": 2
+        },
+        {
+          "case": "pointer",
+          "checks": 13,
+          "screenshots": 11,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "quote": {
+      "suite": "quote-ad28ce67",
+      "passed": [
+        {
+          "case": "quote",
+          "checks": 12,
+          "screenshots": 3,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "rails": {
+      "suite": "rails-ad28ce67",
+      "passed": [
+        {
+          "case": "rails",
+          "checks": 15,
+          "screenshots": 9,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "table": {
+      "suite": "table-ad28ce67",
+      "passed": [
+        {
+          "case": "grid",
+          "checks": 11,
+          "screenshots": 6,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "typography": {
+      "suite": "typography-ad28ce67",
+      "passed": [
+        {
+          "case": "lines",
+          "checks": 7,
+          "screenshots": 3,
+          "normal_exits": 3
+        }
+      ]
+    },
+    "workflow": {
+      "suite": "workflow-ad28ce67",
+      "passed": [
+        {
+          "case": "close",
+          "checks": 6,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "retry",
+          "checks": 10,
+          "screenshots": 8,
+          "normal_exits": 2
+        },
+        {
+          "case": "drag",
+          "checks": 4,
+          "screenshots": 5,
+          "normal_exits": 2
+        },
+        {
+          "case": "narrow",
+          "checks": 3,
+          "screenshots": 3,
+          "normal_exits": 2
+        },
+        {
+          "case": "split",
+          "checks": 5,
+          "screenshots": 5,
+          "normal_exits": 2
+        },
+        {
+          "case": "prepend",
+          "checks": 7,
+          "screenshots": 2,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "x11": {
+      "suite": "x11-ad28ce67",
+      "passed": [
+        {
+          "case": "merge",
+          "checks": 5,
+          "screenshots": 4,
+          "normal_exits": 2
+        },
+        {
+          "case": "filter",
+          "checks": 3,
+          "screenshots": 4,
+          "normal_exits": 1
+        },
+        {
+          "case": "windows",
+          "checks": 7,
+          "screenshots": 7,
+          "normal_exits": 1
+        },
+        {
+          "case": "history",
+          "checks": 8,
+          "screenshots": 5,
+          "normal_exits": 2
+        }
+      ]
+    },
+    "xim": {
+      "suite": "xim-ad28ce67",
+      "passed": [
+        {
+          "case": "xim",
+          "checks": 19,
+          "screenshots": 14,
+          "normal_exits": 2
+        },
+        {
+          "case": "outline",
+          "checks": 15,
+          "screenshots": 11,
+          "normal_exits": 2
+        },
+        {
+          "case": "equations",
+          "checks": 9,
+          "screenshots": 6,
+          "normal_exits": 1
+        }
+      ]
+    }
+  },
+  "wayland": "wayland-ad28ce67.49vdMT",
+  "xwayland": "xwayland-ad28ce67.HYnz6P",
+  "images": {
+    "code.png": "986febb8a95868d008db280150a13f62584cbc377581869c13258e1d334bd96b",
+    "dark.png": "90c45e9c362c05df86ce48f7d04f012f02a5a164519cc70c970ffaffb9c4116e",
+    "folded.png": "bfb84e5b0c2d0dcf72f7b0e69e050e1745f18ad252988c073a38bf89af3f40a5",
+    "light.png": "900757d0b20d9bc64d1a173ecd0166fa1ef9197c934416593ef5651f22961610",
+    "list-source.png": "beeb8121845e0b09c9ee2461d13f382d1d1b0c26e41a275e130418b4071409d9",
+    "logseq.png": "09b89d53516ea9f00a267c79bf94ecbc8885d55749c334c3005445b7c503e333"
+  }
+}
