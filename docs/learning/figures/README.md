@@ -38,6 +38,14 @@
 | 留白 | 以 4 和 8 为步长。首页侧栏 224，阅读主文约 688，侧注 310–410 逻辑像素 | 原型约 940 像素切为单区。原生按内容所需最小宽度、字体、缩放与窗口实测决定 |
 | 反馈 | 合书后只剩题面与答区。揭示后先看首答，再看出处与判断依据 | 切换不要清除草稿，也不要把焦点留在隐藏区域。输入法、读屏与高对比须原生复验 |
 
+## 重建离线手册
+
+在仓库根目录执行 `uv run docs/learning/build_handbook.py`。已有 Python 3.10 以上与 `markdown-it-py==3.0.0` 时，也可以直接执行 `python3 docs/learning/build_handbook.py`。
+
+- `artifacts/learning-plan/Sanxiu.html` 内嵌路线图、开发规格、附录、图像及两份交互样稿。浏览器打开后，点左上角「体验资料收件箱」。窄窗点顶部「试收件箱」。
+- 同目录的 `Sanxiu-capture.html` 和 `Sanxiu-prototype.html` 分别是独立的收件箱与读答样稿。三份 HTML 都可以离线打开。点击外部文献需要联网，源码引用需要本地仓库。
+- 输出目录由 Git 忽略。改动 Markdown、图或样稿后重新生成。检查目录跳转、图像放大、两份交互样稿和窄窗布局，确认打开时没有网络请求。
+
 ## 图文出处
 
 - [小绿瓶](../../../apps/writer/assets/sanxiu.svg)是散修的矢量图标，轮廓参考[掌天瓶的动画形象](https://k.sina.com.cn/article_7244938450_1afd4fcd200100o49q.html)，瓶身叶纹化成书页和露滴。线性图标取自项目现有的 gpui-kit-assets 0.13.0，Lucide / Feather 许可全文内嵌于样稿源码末尾。

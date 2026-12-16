@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="zh-CN"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>散修 · 日常剪藏与统一阅读　/　学习路线图 v2</title>
+<style>
+@font-face{font-family:Hei;src:local('Noto Sans CJK SC')}
+@font-face{font-family:Hei;font-weight:bold;src:local('Noto Sans CJK SC Bold')}
+@font-face{font-family:Song;font-weight:bold;src:local('Noto Serif CJK SC Bold')}
+:root{--teal:#145e55;--ink:#172e30;--light:#576660;--line:#dfe5de;--paper:#fffefa;--panel:#f3f5f1}
+*{box-sizing:border-box}html{scroll-padding-top:26px}
+body{margin:0;font:16px/1.98 Arial,Hei,"Microsoft YaHei",sans-serif;color:var(--ink);background:var(--paper);overflow-wrap:anywhere}
+nav{position:fixed;width:255px;inset:0 auto 0 0;background:var(--panel);border-right:1px solid var(--line);padding:35px 23px;overflow:auto}
+nav a,nav button{display:block;padding:5px 14px;border-radius:8px;font-size:14px;line-height:1.75;color:#374a45;text-decoration:none}
+nav a:hover,nav a.current{background:#dcebe3;color:#0e5246}
+nav h4,.kicker{letter-spacing:.1em;font:600 13px/1.7 Hei,sans-serif;color:var(--teal)}
+nav h4{margin:16px 14px 7px;color:var(--light)}
+.brand{display:flex;gap:12px;align-items:center;margin:0 12px 20px;font:bold 23px Song,serif}
+.brand img{height:36px;width:36px}
+.brand small{font:12px Arial;letter-spacing:.11em;margin:5px 0 0 -6px;color:var(--light)}
+main{margin-left:255px}
+article{width:100%;max-width:1080px;padding:54px 64px;margin:auto}
+article+article{border-top:1px solid var(--line);margin-top:60px}
+a{color:var(--teal);text-underline-offset:.21em;text-decoration-color:#83a69e}
+a:hover{color:#8b3f22}
+a[id]{display:block}
+p{margin:1em 0}li+li{margin-top:.65em}
+h1,h2{font-family:Song,"Songti SC",serif;line-height:1.5;letter-spacing:.01em}
+h1{font-size:clamp(26px,3.1vw,44px);margin:12px 0 20px}
+h2{margin:62px 0 22px;font-size:clamp(24px,2.1vw,31px);border-top:1px solid var(--line);padding-top:28px}
+h3{font-size:20px;margin:36px 0 15px}
+blockquote{background:#f2f6f1;padding:3px 26px;margin:26px 0;border-left:3px solid #38796d}
+blockquote p{line-height:1.95}
+img{width:100%;display:block;border-radius:10px}
+article img{border:1px solid var(--line);margin:25px 0 20px;cursor:zoom-in}
+table{width:100%;border-collapse:collapse;min-width:640px;font-size:15px;line-height:1.82}
+th,td{padding:13px 15px;text-align:left;vertical-align:top;border-bottom:1px solid var(--line)}
+th{background:#ebf1eb;font-size:14px;color:#234e46}td:first-child{min-width:129px;color:#244f48;font-weight:bold}
+tr:hover td{background:#f6f7f2}.overflow{overflow:auto;margin:23px 0 30px}
+pre{white-space:pre-wrap;background:var(--panel);padding:20px;border-radius:12px;font-size:14px}
+button{font:inherit;border:0;cursor:pointer}
+nav .try,button{background:var(--teal);color:white;font-weight:600;padding:10px 14px;border-radius:8px}
+nav .try{margin:0 0 14px;text-align:center}nav .try:hover{color:white;background:#10453b}
+#bar{display:none}small{font-size:12px;color:var(--light)}
+dialog{border:0;padding:0;width:100vw;height:100dvh;max-width:100%;max-height:100dvh;color:var(--ink);background:var(--paper)}
+dialog[open]{display:flex;flex-direction:column}
+dialog .head{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 16px;border-bottom:1px solid var(--line);font-size:13px}
+dialog button{padding:6px 13px;white-space:nowrap}
+nav .secondary{margin-top:12px;color:var(--teal)}
+iframe{border:0;display:block;min-height:0;width:100%;flex:1}
+#lightbox div+div{overflow:auto;flex:1;display:grid;place-items:center;background:#e9eeea;padding:12px}
+#lightbox img{width:auto;max-width:100%;max-height:calc(100dvh - 90px);cursor:zoom-in}
+#lightbox img.full{max-width:none;max-height:none;cursor:zoom-out}
+body:has(dialog[open]){overflow:hidden}
+:focus-visible{outline:2px solid #a55120;outline-offset:3px}
+@media(max-height:780px){nav{padding-top:22px}nav a{padding:5px 13px}.brand{margin-bottom:14px}nav h4{margin-top:13px}nav .try{margin-top:12px}}
+@media(max-width:1000px){nav{width:210px;padding:18px 12px}main{margin-left:210px}article{padding:35px 26px}}
+@media(max-width:820px){
+ html{scroll-padding-top:68px}#bar{display:flex;align-items:center;justify-content:space-between;position:sticky;top:0;padding:10px 16px;background:var(--panel);border-bottom:1px solid var(--line)}
+ #bar button{padding:6px 12px;font-size:14px}nav{display:none;top:59px;box-shadow:8px 20px 35px #0022111c;width:240px}nav.show{display:block}
+ main{margin-left:0}article{padding:26px 18px;font-size:15px}blockquote{padding:1px 15px}h2{margin-top:45px}article+article{margin-top:0}.brand{display:none}
+}
+@media print{nav,#bar,dialog{display:none!important}main{margin:0}article{padding:5px;break-before:page}
+body,table,th{font-size:11pt}table{min-width:0}img,tr{break-inside:avoid}h1,h2,h3{break-after:avoid}}
+</style></head><body>
+<header id="bar"><button id="toggle">目录</button>散修 · 需求路线图<a href="#inbox">试收件箱</a></header>
+<nav><div class="brand"><img id="sanxiu" src="{{icon}}" alt="">散修<small>SANXIU</small></div>
+<a class="try" href="#inbox">体验资料收件箱　↗</a>{{nav}}<a class="secondary" href="#demo">后续读答样稿　↗</a></nav>
+<main>{{chapters}}</main>
+<dialog id="lightbox"><div class="head"><span>点击图像查看原尺寸</span><button>关闭</button></div><div><img alt=""></div></dialog>
+<dialog id="inbox"><div class="head"><span>资料收件箱　/　离线交互样稿</span><button>返回路线图</button></div><iframe title="资料收件箱样稿" sandbox="allow-scripts allow-forms" srcdoc="{{inbox}}"></iframe></dialog>
+<dialog id="demo"><div class="head"><span>电路设计　/　预设样稿，刷新重置</span><button>返回路线图</button></div><iframe title="散修交互样稿" sandbox="allow-scripts allow-modals allow-forms" srcdoc="{{demo}}"></iframe></dialog>
+<script>
+const light=document.querySelector('#lightbox'),nav=document.querySelector('nav'),image=light.querySelector('img')
+for(const link of document.querySelectorAll('a[href="#demo"],a[href="#inbox"]')){
+ link.onclick=e=>{
+  e.preventDefault()
+  nav.classList.remove('show')
+  document.querySelector(link.hash).showModal()
+ }
+}
+for(const el of document.querySelectorAll('article img')){
+ el.tabIndex=0
+ el.onclick=()=>{image.classList.remove('full');image.src=el.src;image.alt=el.alt;light.showModal()}
+ el.onkeydown=e=>{if(e.key==='Enter')el.click()}
+}
+image.onclick=()=>image.classList.toggle('full')
+document.querySelectorAll('dialog button').forEach(b=>b.onclick=()=>b.closest('dialog').close())
+document.querySelector('#toggle').onclick=()=>nav.classList.toggle('show')
+nav.addEventListener('click',()=>nav.classList.remove('show'))
+const links=[...document.querySelectorAll('nav a:not(.try,.secondary)')]
+function mark(){
+ const target=links.filter(a=>document.getElementById(a.hash.slice(1)).getBoundingClientRect().top<100).at(-1)||links[0]
+ links.forEach(a=>a.classList.toggle('current',a===target))
+}
+document.addEventListener('scroll',mark,{passive:true});mark()
+</script></body></html>
