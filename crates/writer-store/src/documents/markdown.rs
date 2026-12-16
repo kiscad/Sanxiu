@@ -1,6 +1,9 @@
 //! A deterministic, single-note projection. Use the editor's XL parser for
 //! delimiter ownership, including code and escapes. Do not run an export plan:
-//! it can expand a glued chain, filter material, or select a revision style.
+//! it can expand a glued chain or select a revision style.
+//! The reading copy always uses Final semantics, including in footnotes,
+//! tables and media captions. Editorial content stays in the editor only.
+use std::cell::LazyCell;
 use std::fmt::Write;
 use std::ops::Range;
 use writer_core::{
@@ -27,16 +30,16 @@ fn blocks(source: &str, objects: &[InlineObject], notes: &mut Vec<String>, depth
     if depth > 48 {
         return "[嵌套过深，详见原笔记]".into();
     }
-    let fence = || {
+    let fence = LazyCell::new(|| {
         let width = source.split(|c| c != '`').map(str::len).max().unwrap_or(0);
         "`".repeat((width + 1).max(3))
-    };
+    });
     let mut replacement = None;
     let mut lines = Vec::new();
     for block in parse_xl_str(source, objects).blocks {
         let raw = &source[block.source_range.clone()];
         let text = match block.kind {
-            BlockKind::LineComment => remark(notes, "评论", raw[2..].trim_start()),
+            BlockKind::LineComment => continue,
             BlockKind::CodeBlock {
                 role: CodeLineRole::SingleLine,
                 ..
@@ -62,7 +65,7 @@ fn blocks(source: &str, objects: &[InlineObject], notes: &mut Vec<String>, depth
                 let fence_start = raw[start..].trim_start();
                 if fence_start.starts_with("'''") {
                     let prefix = &raw[..raw.len() - fence_start.len()];
-                    let ticks = replacement.insert(fence());
+                    let ticks = replacement.insert(fence.as_str());
                     format!("{prefix}{ticks}{}", fence_start.trim_start_matches('\''))
                 } else {
                     raw.to_owned()
@@ -103,16 +106,10 @@ fn blocks(source: &str, objects: &[InlineObject], notes: &mut Vec<String>, depth
     lines.join("\n")
 }
 
-fn remark(notes: &mut Vec<String>, label: &str, body: &str) -> String {
-    notes.push(format!("**{label}**　{body}"));
-    format!("[^{}]", notes.len())
-}
-
-fn reference(notes: &mut Vec<String>, body: &SubDocument, label: &str, depth: u8) -> String {
+fn reference(notes: &mut Vec<String>, body: &SubDocument, depth: u8) -> String {
     let index = notes.len();
     notes.push(String::new());
-    let body = blocks(&body.source, &body.objects, notes, depth + 1);
-    notes[index] = format!("{label}{body}");
+    notes[index] = blocks(&body.source, &body.objects, notes, depth + 1);
     format!("[^{}]", index + 1)
 }
 
@@ -162,8 +159,7 @@ fn inline(
             .find(|o| o.byte_range() == full)
             .map(|o| &o.kind);
         match (&span.kind, object) {
-            (InlineSpanKind::InlineComment, _) => text.push_str(&remark(notes, "评论", inner)),
-            (InlineSpanKind::Deletion, _) => text.push_str(&remark(notes, "已删除", inner)),
+            (InlineSpanKind::InlineComment | InlineSpanKind::Deletion, _) => continue,
             (InlineSpanKind::InlineCode, _) => text.push_str(&source[full]),
             (InlineSpanKind::RawSourceInline, _) => text.push_str(inner),
             (InlineSpanKind::EquationInline, Some(ObjectKind::Equation { latex, is_block })) => {
@@ -175,7 +171,7 @@ fn inline(
             }
             (InlineSpanKind::EquationInline, _) => text.push_str(&source[full]),
             (InlineSpanKind::FootnoteRef { .. }, Some(ObjectKind::Footnote { body })) => {
-                text.push_str(&reference(notes, body, "", depth));
+                text.push_str(&reference(notes, body, depth));
             }
             (InlineSpanKind::TableRef, Some(ObjectKind::Table { caption, rows })) => {
                 table(&mut text, rows, caption, notes, depth + 1);
@@ -193,6 +189,9 @@ fn inline(
                     notes,
                     depth + 1,
                 );
+                if body.is_empty() {
+                    continue;
+                }
                 match kind {
                     InlineSpanKind::Bold => {
                         let _ = write!(text, "**{body}**");
@@ -203,12 +202,8 @@ fn inline(
                     InlineSpanKind::Highlight => {
                         let _ = write!(text, "=={body}==");
                     }
-                    InlineSpanKind::Annotation => {
-                        text.push_str(&body);
-                        if let Some(ObjectKind::Annotation { note }) = object {
-                            text.push_str(&reference(notes, note, "**批注**　", depth));
-                        }
-                    }
+                    // Preserve the visible text, never follow its private note.
+                    InlineSpanKind::Annotation => text.push_str(&body),
                     InlineSpanKind::Link { .. } => {
                         let _ = write!(text, "[{body}]");
                         if let Some(ObjectKind::Link { url: Some(url), .. }) = object

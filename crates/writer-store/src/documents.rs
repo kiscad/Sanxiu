@@ -7,12 +7,14 @@ use rusqlite::{Connection, OpenFlags, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
-use writer_core::{InlineObject, SheetId};
+use writer_core::{BlockKind, CodeLineRole, InlineObject, SheetId, xl::BlockScanner};
 
 mod markdown;
 use markdown::note_markdown;
 
-const FORMAT_VERSION: u32 = 1;
+// v1 used review-mode footnotes. Refuse that view even if its checksum
+// matches. Opening the editor rebuilds it from the original checkpoint.
+const FORMAT_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Eq, PartialEq, Serialize)]
 pub struct NoteDocument {
@@ -30,6 +32,38 @@ pub struct NoteDocument {
 #[serde(deny_unknown_fields)]
 struct Metadata {
     title: String,
+}
+
+// Match the library's heading-first rule, but inspect only the Final copy.
+// Its search index and source spans can contain private comments or edits.
+fn visible_title(markdown: &str) -> String {
+    let mut scanner = BlockScanner::default();
+    let mut first = None;
+    for line in markdown.lines() {
+        let (kind, list) = scanner.scan(line, 0, &[]);
+        match kind {
+            BlockKind::Heading { title_range, .. } => {
+                let title = line[title_range].trim();
+                if !title.is_empty() {
+                    first = Some(title);
+                    break;
+                }
+            }
+            BlockKind::CodeBlock {
+                role: CodeLineRole::FenceOpen | CodeLineRole::FenceClose,
+                ..
+            }
+            | BlockKind::Divider => {}
+            _ if first.is_none() => {
+                let text = line[list.map_or(0, |r| r.body)..].trim();
+                if !text.is_empty() && text != "(toc)" {
+                    first = Some(text);
+                }
+            }
+            _ => {}
+        }
+    }
+    first.unwrap_or("Untitled").chars().take(120).collect()
 }
 
 // Bind each document to both the exact editor snapshot and the requested ID.
@@ -55,17 +89,9 @@ pub(crate) fn persist(
     source_hash: &str,
 ) -> Result<(), StoreError> {
     let markdown = note_markdown(source, objects);
-    // Derive the title only from visible content. The editor's search index
-    // may contain private comments and revision text.
-    let title = markdown
-        .lines()
-        .map(|line| line.trim().trim_start_matches('#').trim_start())
-        .find(|line| !line.is_empty())
-        .unwrap_or("Untitled")
-        .chars()
-        .take(120)
-        .collect();
-    let metadata = serde_json::to_string(&Metadata { title })?;
+    let metadata = serde_json::to_string(&Metadata {
+        title: visible_title(&markdown),
+    })?;
     let digest = checksum(id, rev, source_hash, &metadata, &markdown);
     conn.execute(
         "INSERT OR REPLACE INTO note_documents
@@ -84,9 +110,14 @@ pub(crate) fn persist(
     Ok(())
 }
 
-/// Build missing documents once at upgrade and handle externally imported
-/// checkpoints. Do not overwrite a newer format or touch any editor data.
-pub(crate) fn backfill(conn: &Connection) -> Result<(), StoreError> {
+/// Build missing and pre-Final documents at upgrade, including externally
+/// imported checkpoints. Do not overwrite a newer format or touch editor data.
+pub(crate) fn backfill(conn: &Connection, upgrading: bool) -> Result<(), StoreError> {
+    if upgrading {
+        // Remove every old review copy, even if a stale one survived in
+        // trash. Restore-from-trash creates a new Final copy on demand.
+        conn.execute("DELETE FROM note_documents WHERE format_version=1", [])?;
+    }
     let pending = conn
         .prepare(
             "SELECT s.id FROM sheets s LEFT JOIN note_documents d ON s.id=d.sheet_id
@@ -138,7 +169,8 @@ pub fn read_document(db_path: &Path, id: &SheetId) -> Result<NoteDocument, Store
                 s.head_rev,c.rev,c.source,c.objects_json,c.checksum
          FROM sheets s JOIN note_documents d ON d.sheet_id=s.id
          JOIN checkpoints c ON c.sheet_id=s.id AND c.rev=s.checkpoint_rev
-         WHERE s.id=?1 AND s.deleted=0
+         WHERE s.id=?1 AND s.deleted=0 AND s.markup='xl-v1'
+           AND NOT EXISTS(SELECT 1 FROM trash WHERE entity_id=s.id)
            AND EXISTS(SELECT 1 FROM parents WHERE parent_id IS NULL)",
     )?;
     let mut rows = stmt.query([&id.0])?;

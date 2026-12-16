@@ -274,3 +274,42 @@ fn export_corrupt_glued_dependency_never_writes_partial_success() {
         &["Export failed", "checksum mismatch", &tail],
     );
 }
+
+#[test]
+fn read_note_is_read_only_and_returns_exactly_one_saved_document() {
+    let profile = Profile::new();
+    success(profile.run(None, &["--help"], b""));
+    failure(
+        profile.run(None, &["read-note", "absent"], b""),
+        1,
+        &["Cannot read"],
+    );
+    for args in [
+        &["read-note"][..],
+        &["read-note", "--json"],
+        &["read-note", "id", "--edit"],
+        &["read-note", "id", "--json", "junk"],
+    ] {
+        failure(profile.run(None, args, b""), 2, &["usage:"]);
+    }
+    assert!(!profile.current.exists());
+    let id = profile.create("# 记忆\n写下**自己的答案**。++私人评论++".as_bytes());
+    profile.create(b"another note");
+    let db = profile.current.join("library.sqlite");
+    let before = fs::read(&db).unwrap();
+    let md = String::from_utf8(success(profile.run(None, &["read-note", &id], b""))).unwrap();
+    let raw = success(profile.run(None, &["read-note", &id, "--json"], b""));
+    let doc: serde_json::Value = serde_json::from_slice(&raw).unwrap();
+    assert!(md.contains("自己的答案"));
+    assert!(!md.contains("私人评论") && !md.contains("another note"));
+    assert_eq!(
+        doc,
+        serde_json::json!({
+            "format_version":2, "kind":"note", "id":id, "title":"记忆",
+            "markdown":md, "tags":[], "revision":0
+        })
+    );
+    assert_eq!(fs::read(&db).unwrap(), before);
+    profile.corrupt(&id);
+    failure(profile.run(None, &["read-note", &id], b""), 1, &["corrupt"]);
+}

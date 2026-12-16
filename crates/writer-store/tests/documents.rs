@@ -4,7 +4,7 @@ use std::{fs, path::Path};
 use tempfile::TempDir;
 use writer_core::{
     ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
-    SheetId, SheetSnapshot, SubDocument, TextEdit,
+    SheetId, SheetSnapshot, SubDocument, TableCell, TextEdit,
 };
 use writer_store::{
     assets::AssetStore,
@@ -121,8 +121,9 @@ fn v1_upgrades_once_with_verified_locked_backup_without_changing_editor_bytes() 
     assert_eq!(copy.text_string(), current.text_string());
     let doc = read_document(upgraded.db_path(), &id).unwrap();
     assert_eq!(doc.revision, 1);
+    assert_eq!(doc.title, "电路🙂");
     assert!(doc.markdown.contains("脚注内容"));
-    assert!(doc.markdown.contains("**评论**　私人评论"));
+    assert!(!doc.markdown.contains("私人评论"));
 
     // Verify both that the original version restores and that its new reading
     // copy belongs to the newly assigned revision.
@@ -154,9 +155,15 @@ fn failed_preflight_never_advances_the_old_schema() {
     let id = add(&store, "a", "好");
     drop(store);
     as_v1(repo.db_path());
+    Connection::open(repo.db_path())
+        .unwrap()
+        .execute_batch("PRAGMA journal_mode=DELETE")
+        .unwrap();
+    let old_bytes = fs::read(repo.db_path()).unwrap();
     let blocked = dir.path().join("backups");
     fs::write(&blocked, "not a directory").unwrap();
     assert!(WriterStore::open(dir.path()).is_err());
+    assert_eq!(fs::read(repo.db_path()).unwrap(), old_bytes);
     assert_eq!(schema_at(repo.db_path()), 1);
     assert!(read_document(repo.db_path(), &id).is_err());
     fs::remove_file(blocked).unwrap();
@@ -164,6 +171,41 @@ fn failed_preflight_never_advances_the_old_schema() {
     assert_eq!(
         read_document(store.db_path(), &id).unwrap().markdown.trim(),
         "好"
+    );
+}
+
+#[test]
+fn migration_rolls_back_ddl_and_projection_if_backfill_fails_after_backup() {
+    let (dir, store, repo) = setup();
+    let id = add(&store, "a", "# 初稿");
+    drop(store);
+    as_v1(repo.db_path());
+    // Simulate an inconsistent head left by an external utility. This
+    // failure happens after publication of a valid SQLite snapshot.
+    Connection::open(repo.db_path())
+        .unwrap()
+        .execute("UPDATE sheets SET head_rev=1 WHERE id='a'", [])
+        .unwrap();
+    assert!(WriterStore::open(dir.path()).is_err());
+    assert_eq!(schema_at(repo.db_path()), 1);
+    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
+    let list = backups.list_backups().unwrap();
+    assert_eq!(list.len(), 1);
+    backups.verify_backup(&list[0].id).unwrap();
+    let conn = Connection::open(repo.db_path()).unwrap();
+    assert!(
+        !conn
+            .prepare("SELECT 1 FROM sqlite_master WHERE name='note_documents'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    conn.execute("UPDATE sheets SET head_rev=0 WHERE id='a'", [])
+        .unwrap();
+    let upgraded = WriterStore::open(dir.path()).unwrap();
+    assert_eq!(
+        read_document(upgraded.db_path(), &id).unwrap().title,
+        "初稿"
     );
 }
 
@@ -252,6 +294,8 @@ fn reader_never_creates_migrates_repairs_or_uses_a_stale_copy() {
         "UPDATE schema_meta SET value='99' WHERE key='schema_version'",
         "UPDATE schema_meta SET value='1' WHERE key='schema_version'",
         "UPDATE sheets SET head_rev=7 WHERE id='a'",
+        "UPDATE sheets SET markup='future' WHERE id='a'",
+        "INSERT INTO trash (entity_id,entity_kind,batch_id,deleted_at) VALUES ('a','sheet','batch',1)",
         "UPDATE checkpoints SET source='坏' WHERE sheet_id='a'",
         "UPDATE checkpoints SET objects_json='{}' WHERE sheet_id='a'",
         "UPDATE checkpoints SET checksum='坏' WHERE sheet_id='a'",
@@ -281,4 +325,261 @@ fn reader_never_creates_migrates_repairs_or_uses_a_stale_copy() {
             assert!(read_document(repo.db_path(), &other).is_ok());
         }
     }
+}
+
+#[test]
+fn trash_never_retriggers_upgrade_and_restore_recreates_only_final_copies() {
+    for stale in [false, true] {
+        let (dir, store, repo) = setup();
+        let id = add(&store, "gone", "# 留下++私密++");
+        if stale {
+            // Simulate a legacy copy imported without the cleanup trigger.
+            Connection::open(repo.db_path())
+                .unwrap()
+                .execute_batch(
+                    "DROP TRIGGER remove_trashed_note_document;
+                 UPDATE note_documents SET format_version=1,markdown='私密';",
+                )
+                .unwrap();
+        }
+        repo.trash_sheet(&id, 2).unwrap();
+        drop(store);
+        if !stale {
+            as_v1(repo.db_path());
+        }
+        let backups = BackupManager::new(dir.path().join("backups")).unwrap();
+        for _ in 0..2 {
+            let editor = WriterStore::open(dir.path()).unwrap();
+            assert_eq!(backups.list_backups().unwrap().len(), 1);
+            assert!(read_document(editor.db_path(), &id).is_err());
+            assert_eq!(
+                Connection::open(repo.db_path())
+                    .unwrap()
+                    .query_row("SELECT COUNT(*) FROM note_documents", [], |r| r
+                        .get::<_, i64>(0))
+                    .unwrap(),
+                0
+            );
+        }
+        repo.restore_trashed_sheet(&id, 3).unwrap();
+        let restored = read_document(repo.db_path(), &id).unwrap();
+        assert_eq!(restored.format_version, 2);
+        assert_eq!(restored.markdown, "# 留下");
+        let editor = WriterStore::open(dir.path()).unwrap();
+        assert_eq!(
+            editor.load_sheet(&id).unwrap().text_string(),
+            "# 留下++私密++"
+        );
+        assert_eq!(backups.list_backups().unwrap().len(), 1);
+    }
+}
+
+/// Mimic the first review-mode projection on a v2 vault. It must never be
+/// visible to a reader, even while an editor has the write lock for upgrade.
+#[test]
+fn old_projection_is_rebuilt_from_source_once_even_with_two_editors() {
+    let (dir, store, repo) = setup();
+    let id = add(&store, "a", "# 公开++隐藏++\n正文");
+    let original = store.load_sheet(&id).unwrap();
+    drop(store);
+    Connection::open(repo.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE note_documents SET format_version=1,markdown='隐藏' WHERE sheet_id='a'",
+            [],
+        )
+        .unwrap();
+    assert!(read_document(repo.db_path(), &id).is_err());
+    assert!(!dir.path().join("backups").exists());
+
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                barrier.wait();
+                let editor = WriterStore::open(dir.path()).unwrap();
+                let doc = read_document(editor.db_path(), &id).unwrap();
+                assert_eq!(doc.format_version, 2);
+                assert_eq!(doc.title, "公开");
+                assert_eq!(doc.markdown, "# 公开\n正文");
+                assert_eq!(
+                    original.text_string(),
+                    editor.load_sheet(&id).unwrap().text_string()
+                );
+            });
+        }
+    });
+    let manager = BackupManager::new(dir.path().join("backups")).unwrap();
+    let backups = manager.list_backups().unwrap();
+    assert_eq!(backups.len(), 1);
+    let old = manager.verify_backup(&backups[0].id).unwrap();
+    assert!(old.manual_locked);
+    let path = dir
+        .path()
+        .join("backups")
+        .join(old.id)
+        .join("library.sqlite");
+    assert!(read_document(&path, &id).is_err());
+    assert_eq!(
+        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
+            .unwrap()
+            .query_row(
+                "SELECT format_version FROM note_documents WHERE sheet_id='a'",
+                [],
+                |r| r.get::<_, i64>(0)
+            )
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn reader_sees_one_committed_revision_during_writes() {
+    let (_dir, store, repo) = setup();
+    let id = add(&store, "a", "读");
+    let mut competing = Connection::open(repo.db_path()).unwrap();
+    let uncommitted = competing.transaction().unwrap();
+    uncommitted
+        .execute("UPDATE note_documents SET markdown='未提交'", [])
+        .unwrap();
+    assert_eq!(read_document(repo.db_path(), &id).unwrap().markdown, "读");
+    uncommitted.rollback().unwrap();
+
+    let barrier = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            barrier.wait();
+            for rev in 0..32 {
+                let mut tx = insert("测");
+                tx.base_rev = Revision(rev);
+                store
+                    .commit_transaction(id.clone(), tx, rev as i64 + 2)
+                    .unwrap();
+            }
+        });
+        barrier.wait();
+        for _ in 0..32 {
+            let doc = read_document(repo.db_path(), &id).unwrap();
+            assert_eq!(
+                doc.markdown,
+                format!("{}读", "测".repeat(doc.revision as usize))
+            );
+            assert_eq!(doc.title, doc.markdown);
+        }
+    });
+    assert_eq!(read_document(repo.db_path(), &id).unwrap().revision, 32);
+}
+
+#[test]
+fn final_copy_preserves_math_tables_and_footnotes_without_review_payloads() {
+    let (_dir, store, repo) = setup();
+    let id = SheetId("a".into());
+    let text = concat!(
+        "%%私密行\n",
+        "#电路🙂++私密短评++\n",
+        "- **电压++私密重叠++** ||私密已删|| ::重点::\n",
+        "{标注}(fn) [资料] ![旧描述]\n",
+        "$$x$$\n",
+        "(tbl)\n",
+        "++(fn)++\n",
+        "```rust\n++代码++\n```\n",
+        "'''text\n```\n'''\n",
+        "'' 代码\n",
+        "行内 `||字面代码||`",
+    );
+    let mut note = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), text);
+    let object = |anchor: &str, kind| {
+        let start = text.find(anchor).unwrap();
+        InlineObject {
+            id: ObjectId::generate(),
+            start: ByteOffset(start),
+            end: ByteOffset(start + anchor.len()),
+            kind,
+        }
+    };
+    note.objects = vec![
+        object(
+            "{标注}",
+            ObjectKind::Annotation {
+                note: SubDocument::new("私密批注"),
+            },
+        ),
+        object(
+            "(fn)",
+            ObjectKind::Footnote {
+                body: SubDocument::new("脚注++私密短评++\n%%私密行"),
+            },
+        ),
+        object(
+            "[资料]",
+            ObjectKind::Link {
+                url: Some("https://example.org/".into()),
+                target_heading: None,
+                fallback_label: "私密旧数据".into(),
+            },
+        ),
+        object(
+            "![旧描述]",
+            ObjectKind::Image {
+                asset: Some(writer_core::AssetHash("私密资源ID".into())),
+                caption: "图片说明||私密旧图||".into(),
+            },
+        ),
+        object(
+            "$$x$$",
+            ObjectKind::Equation {
+                latex: "U=IR".into(),
+                is_block: true,
+            },
+        ),
+        object(
+            "(tbl)",
+            ObjectKind::Table {
+                caption: "标题++私密标题++".into(),
+                rows: vec![
+                    vec![TableCell::value("量"), TableCell::value("单位")],
+                    vec![
+                        TableCell::value("a|b++私密表格++"),
+                        TableCell::placeholder("私密示例"),
+                    ],
+                    vec![TableCell::placeholder("私密占位")],
+                ],
+            },
+        ),
+    ];
+    let start = text.rfind("(fn)").unwrap();
+    note.objects.push(InlineObject {
+        id: ObjectId::generate(),
+        start: ByteOffset(start),
+        end: ByteOffset(start + 4),
+        kind: ObjectKind::Footnote {
+            body: SubDocument::new("私密脚注"),
+        },
+    });
+    store.create_sheet(note, 1).unwrap();
+    let doc = read_document(repo.db_path(), &id).unwrap();
+    assert_eq!(doc.title, "电路🙂");
+    assert!(!serde_json::to_string(&doc).unwrap().contains("私密"));
+    assert!(doc.markdown.starts_with("# 电路🙂\n- **电压**  ==重点=="));
+    for expected in [
+        "标注[^1]",
+        "[^1]: 脚注",
+        "[资料](https://example.org/)",
+        "〔图片〕图片说明",
+        "$$U=IR$$",
+        "| 量 | 单位 |\n| --- | --- |\n| a\\|b |  |\n\n标题",
+        "```rust\n++代码++\n```",
+        "\n````text\n```\n````\n",
+        "\n```\n代码\n```\n",
+        "行内 `||字面代码||`",
+    ] {
+        assert!(
+            doc.markdown.contains(expected),
+            "missing {expected:?} in {:?}",
+            doc.markdown
+        );
+    }
+    assert_eq!(store.load_sheet(&id).unwrap().text_string(), text);
+    assert!(!doc.markdown.contains("旧描述"));
+    assert!(!doc.markdown.contains("[^2]"));
 }

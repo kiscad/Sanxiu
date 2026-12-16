@@ -6,6 +6,7 @@
 //! - Real interactive Find & Replace (`Ctrl+F`) and Quick Open (`Ctrl+O`) using GPUI Kit `Input`
 //! - Note sidebar (`Ctrl+4`) with outline, annotations, elements, tags and counts
 //! - Export Preview & Save to Disk (Markdown / HTML / RTF / EPUB 3) + Versions & Online Backups UI
+mod agent;
 mod brand;
 mod commands;
 mod delivery;
@@ -2941,25 +2942,6 @@ fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32>
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first()?.as_str();
     match first {
-        "--help" | "-h" => {
-            println!(
-                "{} — Personal learning and writing workspace for Linux",
-                brand::BILINGUAL_NAME
-            );
-            println!("Usage:");
-            println!("  writer                             Launch desktop GUI");
-            println!(
-                "  writer new-sheet [--group ID]      Insert stdin at the start of the group as a new sheet"
-            );
-            println!(
-                "  writer list-sheets [--group ID]    List sheets in a group (default: inbox)"
-            );
-            println!("  writer export <SHEET_ID>           Export a sheet as Markdown to stdout");
-            println!(
-                "  writer open <writer-local://...>   Validate and print local deep-link target"
-            );
-            Some(0)
-        }
         "new-sheet" => {
             use std::io::Read;
             let group_id = args
@@ -3052,6 +3034,28 @@ fn main() {
         )
         .init();
 
+    let command = std::env::args_os().nth(1);
+    if matches!(
+        command.as_deref().and_then(|s| s.to_str()),
+        Some("--help" | "-h")
+    ) {
+        println!(
+            "{} — Personal learning workspace for Linux",
+            brand::BILINGUAL_NAME
+        );
+        println!("Usage:");
+        println!("  writer                             Launch desktop GUI");
+        println!(
+            "  writer new-sheet [--group ID]      Insert stdin at the start of the group as a new note"
+        );
+        println!("  writer list-sheets [--group ID]    List notes in a group (default: inbox)");
+        println!("  writer export <SHEET_ID>           Export a note as Markdown to stdout");
+        println!(
+            "  writer read-note <ID> [--json]     Read one saved note as Markdown or JSON (read-only)"
+        );
+        println!("  writer open <writer-local://...>   Validate and print local deep-link target");
+        return;
+    }
     let choice = writer_store::preferences::ambiguous_vaults();
     if choice.is_some() && std::env::args_os().len() > 1 {
         eprintln!(
@@ -3060,7 +3064,11 @@ fn main() {
         );
         std::process::exit(2);
     }
-    if std::env::args_os().len() > 1 {
+    // The read-only endpoint must never create, upgrade or repair a library.
+    if command.as_deref() == Some(std::ffi::OsStr::new("read-note")) {
+        std::process::exit(agent::read_note(&data_dir().join("library.sqlite")));
+    }
+    if command.is_some() {
         let store = WriterStore::open(data_dir()).unwrap_or_else(|e| {
             eprintln!("Could not open library · {e}");
             std::process::exit(1)

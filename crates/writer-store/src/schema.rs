@@ -67,17 +67,25 @@ pub(crate) fn write_transaction(conn: &Connection) -> Result<Transaction<'_>, St
 }
 
 pub fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
+    if prepare_connection(conn)? {
+        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+    }
+    Ok(())
+}
+
+// Connection-local settings only. Changing the journal mode can write the
+// database header, so upgrades must finish their verified backup first.
+fn prepare_connection(conn: &Connection) -> Result<bool, StoreError> {
     if has_newer_schema(conn)? {
         conn.execute_batch("PRAGMA query_only = ON")?;
-        return Ok(());
+        return Ok(false);
     }
     conn.execute_batch(
-        "PRAGMA journal_mode = WAL;
-         PRAGMA foreign_keys = ON;
+        "PRAGMA foreign_keys = ON;
          PRAGMA synchronous = FULL;
          PRAGMA busy_timeout = 5000;",
     )?;
-    Ok(())
+    Ok(true)
 }
 
 pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
@@ -90,8 +98,7 @@ pub(crate) fn init_schema_with_status(
     conn: &Connection,
     db: Option<&std::path::Path>,
 ) -> Result<(bool, bool), StoreError> {
-    configure_connection(conn)?;
-    if has_newer_schema(conn)? {
+    if !prepare_connection(conn)? {
         return Ok((true, false));
     }
     let transaction = write_transaction(conn)?;
@@ -100,20 +107,25 @@ pub(crate) fn init_schema_with_status(
         [],
         |r| r.get(0),
     )?;
-    match schema_version(&transaction)? {
-        None if fresh => {}
-        Some(1) => {
-            let path = db.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
-                StoreError::IntegrityFailed("a file-backed vault is required for upgrade".into())
-            })?;
-            crate::backup::BackupManager::before_upgrade(path)?;
-        }
-        Some(CURRENT_SCHEMA_VERSION) => {}
+    let upgrading = match schema_version(&transaction)? {
+        None if fresh => false,
+        Some(1) => true,
+        // The first build with a documents table projected private review
+        // material too. Snapshot it before replacing the derived data.
+        Some(CURRENT_SCHEMA_VERSION) => transaction
+            .prepare("SELECT 1 FROM note_documents WHERE format_version=1 LIMIT 1")?
+            .exists([])?,
         _ => {
             return Err(StoreError::IntegrityFailed(
                 "unsupported vault schema".into(),
             ));
         }
+    };
+    if upgrading {
+        let path = db.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+            StoreError::IntegrityFailed("a file-backed vault is required for upgrade".into())
+        })?;
+        crate::backup::BackupManager::before_upgrade(path)?;
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_meta (
@@ -329,7 +341,8 @@ pub(crate) fn init_schema_with_status(
     )?;
 
     crate::library::backfill(&transaction)?;
-    crate::documents::backfill(&transaction)?;
+    crate::documents::backfill(&transaction, upgrading)?;
     transaction.commit()?;
+    conn.execute_batch("PRAGMA journal_mode = WAL;")?;
     Ok((false, fresh))
 }
