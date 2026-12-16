@@ -4,7 +4,7 @@
 //! - Sheet List with Sort modes, Multi-select, Glued chains, Favorite/Material/Trash/Put Back actions
 //! - Centered Markdown XL Editor with IME, Clipboard, Drag-select, Split View & Markup Bar
 //! - Real interactive Find & Replace (`Ctrl+F`) and Quick Open (`Ctrl+O`) using GPUI Kit `Input`
-//! - Interactive 6-tab Dashboard (`Ctrl+4`) with Favorite/Material/Keywords/Goals/Outline jump
+//! - Note sidebar (`Ctrl+4`) with outline, annotations, elements, tags and counts
 //! - Export Preview & Save to Disk (Markdown / HTML / RTF / EPUB 3) + Versions & Online Backups UI
 mod brand;
 mod commands;
@@ -43,7 +43,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use writer_core::{
-    ByteOffset, EditTransaction, GoalDirection, GroupId, InlineObject, MatchField, ObjectId,
+    ByteOffset, EditTransaction, GroupId, InlineObject, MatchField, ObjectId,
     ObjectKind, SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument,
     find_in_sheet, project_multi_selection,
 };
@@ -65,7 +65,7 @@ use writer_store::{
 use writer_ui::theme::metrics;
 use writer_ui::{
     code_highlight::{installed_cjk_fonts, installed_code_fonts, installed_latin_fonts},
-    dashboard::{DashboardAction, DashboardProps, DashboardTab, render_dashboard_panel},
+    dashboard::{DashboardAction, DashboardProps, SidebarSection, render_dashboard_panel},
     editor_element::EditorView,
     editor_session::EditorSession,
     split_view::InterfaceVisibility,
@@ -251,7 +251,6 @@ struct WriterWorkspace {
     delivery: delivery::Delivery,
     list: library_view::SheetList,
     ui: toolbar::Chrome,
-    goals: HashMap<SheetId, (usize, GoalDirection)>,
     keyword_undo: Option<(SheetId, String, bool)>,
     version_preview: Option<(String, String)>,
     history_target: Option<SheetId>,
@@ -286,9 +285,6 @@ struct WriterWorkspace {
     dashboard_width: f32,
     split_ratio: f32,
     resizing: Option<(ActiveResizeDivider, f32, f32)>,
-    dashboard_tab: DashboardTab,
-    goal_words: usize,
-    goal_direction: GoalDirection,
     sheet_filter_input: Entity<InputState>,
     show_sheet_filter: bool,
     show_toolbar: bool,
@@ -489,7 +485,6 @@ impl WriterWorkspace {
             ui: toolbar::Chrome::new(cx),
             search: Default::default(),
             dashboard: dashboard::Dashboard::new(window, cx),
-            goals: repo.load_goals().unwrap_or_default(),
             keyword_undo: None,
             version_preview: None,
             history_target: None,
@@ -522,9 +517,6 @@ impl WriterWorkspace {
             dashboard_width: writer_ui::theme::metrics::DASHBOARD_DEFAULT_WIDTH_PX,
             split_ratio: 0.5,
             resizing: None,
-            dashboard_tab: DashboardTab::Overview,
-            goal_words: 500,
-            goal_direction: GoalDirection::AtLeast,
             sheet_filter_input,
             show_sheet_filter: false,
             show_toolbar: true,
@@ -1262,23 +1254,14 @@ impl WriterWorkspace {
             return;
         }
 
-        // Exact modifier matching for all shell shortcuts (B12: Ctrl+Shift+1..6 checked BEFORE Ctrl+1..4)
-        if ctrl && shift && !alt {
-            let tab = match key {
-                "1" | "!" => Some(DashboardTab::Overview),
-                "2" | "@" => Some(DashboardTab::Progress),
-                "3" | "#" => Some(DashboardTab::Outline),
-                "4" | "$" => Some(DashboardTab::Attachments),
-                "5" | "%" => Some(DashboardTab::Annotations),
-                "6" | "^" => Some(DashboardTab::Suggestions),
-                _ => None,
-            };
-            if let Some(t) = tab {
-                self.show_pane(Pane::Dashboard, false, window, cx);
-                self.dashboard_tab = t;
-                cx.notify();
-                return;
-            }
+        // Preserve the existing section shortcuts independently of the pane toggle.
+        if ctrl && shift && !alt
+            && let Some(section) = SidebarSection::shortcut(key)
+        {
+            self.show_pane(Pane::Dashboard, false, window, cx);
+            self.dashboard.reveal(section);
+            cx.notify();
+            return;
         }
         if ctrl && alt && !shift && key == "3" {
             self.after_save(window, cx, |s, w, cx| {
@@ -1462,7 +1445,6 @@ impl Render for WriterWorkspace {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         #[cfg(feature = "frame-metrics")]
         metrics_probe::record(window, &self.repo);
-        let dark = self.dark_theme;
         self.refresh_query(cx);
         let theme = self.theme();
 
@@ -1513,22 +1495,22 @@ impl Render for WriterWorkspace {
 
             let smart_items = [
                 (
-                    "lib-all",
+                    "lib-all", "book-open",
                     self.ui.text("All", "全部"),
                     LibraryFilterView::All,
                 ),
                 (
-                    "lib-7d",
+                    "lib-7d", "calendar",
                     self.ui.text("Last 7 Days", "最近七天"),
                     LibraryFilterView::Last7Days,
                 ),
                 (
-                    "lib-fav",
+                    "lib-fav", "star",
                     self.ui.text("Favorites", "个人收藏"),
                     LibraryFilterView::Favorites,
                 ),
             ];
-            for (id, label, view) in smart_items {
+            for (id, icon, label, view) in smart_items {
                 let is_active = self.library_view == view;
                 lib_col = lib_col.child(
                     div()
@@ -1539,6 +1521,7 @@ impl Render for WriterWorkspace {
                         .py(px(4.0))
                         .rounded(px(5.0))
                         .bg(if is_active { sidebar_sel_bg } else { bg_lib })
+                        .when(!is_active, |row| row.hover(|h| h.bg(theme.bg_button_hover)))
                         .text_color(if is_active && self.ui.library_focus.is_focused(window) {
                             theme.active_selection_fg
                         } else {
@@ -1555,6 +1538,10 @@ impl Render for WriterWorkspace {
                                 });
                             }),
                         )
+                        .flex().items_center().gap(px(9.))
+                        .child(gpui_kit::svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(
+                            if is_active && self.ui.library_focus.is_focused(window) { theme.active_selection_fg } else { theme.fg_secondary }
+                        ))
                         .child(label),
                 );
             }
@@ -1615,8 +1602,8 @@ impl Render for WriterWorkspace {
                                     .px(px(6.0))
                                     .py(px(2.0))
                                     .rounded(px(3.0))
-                                    .bg(rgb(0x2563eb))
-                                    .text_color(rgb(0xffffff))
+                                    .bg(theme.active_selection_bg)
+                                    .text_color(theme.active_selection_fg)
                                     .text_xs()
                                     .cursor_pointer()
                                     .on_mouse_down(
@@ -2288,9 +2275,9 @@ impl Render for WriterWorkspace {
         }
         // Floating Right-Click Context Menu overlay (Group / Sheet / Editor)
         if let Some(ctx_menu) = self.context_menu.clone() {
-            let menu_bg = if dark { rgb(0x282d37) } else { rgb(0xffffff) };
-            let menu_hover = if dark { rgb(0x363d4a) } else { rgb(0xeef2ff) };
-            let menu_border = if dark { rgb(0x404857) } else { rgb(0xd0d7de) };
+            let menu_bg = theme.bg_popover;
+            let menu_hover = theme.bg_button_hover;
+            let menu_border = theme.border_popover;
             let menu_x = f32::from(ctx_menu.position.x).clamp(8., (viewport_w - 230.).max(8.));
             let menu_y = f32::from(ctx_menu.position.y).clamp(
                 8.,
@@ -2416,7 +2403,7 @@ impl Render for WriterWorkspace {
                                     .flex_shrink_0()
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .text_color(rgb(0xdc2626))
+                                    .text_color(theme.danger)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(menu_hover))
                                     .on_mouse_down(
@@ -2722,7 +2709,7 @@ impl Render for WriterWorkspace {
                                     .flex_shrink_0()
                                     .px(px(10.0))
                                     .py(px(6.0))
-                                    .text_color(rgb(0xdc2626))
+                                    .text_color(theme.danger)
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(menu_hover))
                                     .on_mouse_down(

@@ -1,8 +1,8 @@
 //! Dashboard actions carry the sheet and revision that were visible when
 //! their control was rendered. Metadata writes are scoped to that sheet.
 use super::*;
-use writer_core::{ProofreadSuggestion, StandardPageConfig, compute_sheet_statistics};
-use writer_ui::dashboard::DashboardIndex;
+use writer_core::{StandardPageConfig, compute_sheet_statistics};
+use writer_ui::dashboard::{DashboardIndex, SidebarState};
 
 pub(super) struct Dashboard {
     input: Entity<InputState>,
@@ -11,7 +11,7 @@ pub(super) struct Dashboard {
     renamed: Option<(SheetId, String, String)>,
     keywords: Option<(SheetId, Vec<String>)>,
     group_stats: Option<Aggregate>,
-    pending: Option<Vec<ProofreadSuggestion>>,
+    sections: SidebarState,
     keyword_request: u64,
     feedback: String,
 }
@@ -34,11 +34,15 @@ impl Dashboard {
             renamed: None,
             keywords: None,
             group_stats: None,
-            pending: None,
+            sections: SidebarState::default(),
             keyword_request: 0,
             feedback: String::new(),
         }
     }
+    pub(super) fn reveal(&mut self, section: SidebarSection) {
+        self.sections.reveal(section);
+    }
+
     fn update_keywords(&mut self, id: &SheetId, repo: &LibraryRepository, failed: &str) {
         self.keyword_request += 1;
         match repo.keywords_for_sheet(id) {
@@ -91,7 +95,7 @@ impl WriterWorkspace {
             self.repo.rename_sheet_keyword(scope, &id, from, word)
         } else if add {
             self.repo
-                .add_keyword_to_sheet(scope, &id, word, "#3b82f6")
+                .add_keyword_to_sheet(scope, &id, word, "#145e55")
                 .map(|_| ())
         } else {
             self.repo.remove_keyword_from_sheet(&id, word)
@@ -99,7 +103,7 @@ impl WriterWorkspace {
         if let Err(e) = result {
             self.dashboard.feedback = format!(
                 "{} · {e}",
-                self.ui.text("Cannot update keywords", "未能修改关键词")
+                self.ui.text("Cannot update tags", "未能修改标签")
             );
             cx.notify();
             return false;
@@ -115,7 +119,7 @@ impl WriterWorkspace {
         self.dashboard.update_keywords(
             &id,
             &self.repo,
-            self.ui.text("Cannot read keywords", "未能读取关键词"),
+            self.ui.text("Cannot read tags", "未能读取标签"),
         );
         self.invalidate_quick_open();
         self.list.invalidate();
@@ -153,7 +157,7 @@ impl WriterWorkspace {
         }
         let new = self.dashboard.input.read(cx).value().trim().to_string();
         if new.is_empty() {
-            self.dashboard.feedback = self.ui.text("Enter a keyword", "请输入关键词").into();
+            self.dashboard.feedback = self.ui.text("Enter a tag", "请输入标签").into();
             cx.notify();
             return;
         }
@@ -164,7 +168,7 @@ impl WriterWorkspace {
         }) {
             self.dashboard.feedback = self
                 .ui
-                .text("Keyword already present", "此稿件已有该关键词")
+                .text("Tag already present", "此笔记已有该标签")
                 .into();
             cx.notify();
             return;
@@ -172,30 +176,6 @@ impl WriterWorkspace {
         if self.edit_keyword(&new, from.as_deref(), true, cx) {
             self.dashboard.editing = None;
             self.focus_editor(w, cx);
-        }
-    }
-
-    fn change_goal(&mut self, id: SheetId, goal: Option<(usize, GoalDirection)>) {
-        let result = match goal {
-            Some((n, dir)) => self.repo.set_sheet_goal(&id, n, dir),
-            None => self.repo.clear_sheet_goal(&id),
-        };
-        match result {
-            Ok(()) => {
-                if let Some(goal) = goal {
-                    self.goals.insert(id, goal);
-                } else {
-                    self.goals.remove(&id);
-                }
-                self.dashboard.feedback.clear();
-            }
-            Err(e) => {
-                self.dashboard.feedback = format!(
-                    "{} · {e}",
-                    self.ui
-                        .text("Cannot update writing goal", "未能修改写作目标")
-                )
-            }
         }
     }
 
@@ -211,25 +191,16 @@ impl WriterWorkspace {
         if entity.read(cx).snapshot.id != id {
             return;
         }
-        let (n, dir) = self
-            .goals
-            .get(&id)
-            .copied()
-            .unwrap_or((self.goal_words, self.goal_direction));
         match action {
-            DashboardAction::SelectTab(t) => {
-                self.dashboard_tab = t;
-                self.dashboard.editing = None;
+            DashboardAction::ToggleSection(section) => {
+                self.dashboard.sections.toggle(section);
+                if section == SidebarSection::Tags {
+                    self.dashboard.editing = None;
+                    self.dashboard.feedback.clear();
+                }
             }
             DashboardAction::ToggleFavorite => {
                 self.change_flags(&id, Some(!entity.read(cx).snapshot.favorite), None, cx)
-            }
-            DashboardAction::ToggleMaterial => {
-                self.dashboard.group_stats = None;
-                self.change_flags(&id, None, Some(!entity.read(cx).snapshot.material), cx)
-            }
-            DashboardAction::AddQuickKeyword(kw) => {
-                self.edit_keyword(&kw, None, true, cx);
             }
             DashboardAction::RemoveKeyword(kw) => {
                 self.edit_keyword(&kw, None, false, cx);
@@ -249,41 +220,6 @@ impl WriterWorkspace {
                 s.set_selection(Selection::caret(off));
                 cx.notify();
             }),
-            DashboardAction::AdjustGoalWords(delta) => self.change_goal(
-                id,
-                Some((n.saturating_add_signed(delta).clamp(100, 100000), dir)),
-            ),
-            DashboardAction::ResetGoal => self.change_goal(id, None),
-            DashboardAction::CycleGoalDirection => {
-                let next = match dir {
-                    GoalDirection::AtLeast => GoalDirection::About,
-                    GoalDirection::About => GoalDirection::AtMost,
-                    GoalDirection::AtMost => GoalDirection::AtLeast,
-                };
-                self.change_goal(id, Some((n, next)));
-            }
-            DashboardAction::IgnoreSuggestion(item) => {
-                if let Some(pending) = &mut self.dashboard.pending {
-                    pending.retain(|p| p.id != item.id);
-                }
-            }
-            DashboardAction::ApplySuggestion(item) => {
-                if item.is_applicable(&entity.read(cx).snapshot) {
-                    let message = self.ui.text("Accept suggestion", "采纳校对建议");
-                    entity.update(cx, |s, cx| {
-                        let old = s.selection;
-                        s.set_selection(Selection::range(
-                            ByteOffset(item.byte_start),
-                            ByteOffset(item.byte_end),
-                        ));
-                        if !s.insert_text_plain(&item.replacement, message) {
-                            s.set_selection(old);
-                        }
-                        cx.notify();
-                    });
-                }
-            }
-            DashboardAction::Aggregate => self.count_range(cx),
             _ => return,
         }
         cx.notify();
@@ -318,7 +254,6 @@ impl WriterWorkspace {
                 repo.list_sheets_in_group(&group)
                     .map_err(|e| e.to_string())?
                     .into_iter()
-                    .filter(|r| !r.material)
                     .map(|r| r.id)
                     .collect()
             };
@@ -326,9 +261,6 @@ impl WriterWorkspace {
             let mut words = 0;
             for chunk in ids.chunks(64) {
                 for sheet in repo.load_for_export(chunk).map_err(|e| e.to_string())? {
-                    if sheet.material {
-                        continue;
-                    }
                     count += 1;
                     words += compute_sheet_statistics(&sheet, StandardPageConfig::default()).words;
                 }
@@ -375,6 +307,7 @@ impl WriterWorkspace {
             self.dashboard.editing = None;
             self.dashboard.keyword_request += 1;
             self.dashboard.group_stats = None;
+            self.dashboard.sections.reset_scroll();
             let target = id.clone();
             let request = self.dashboard.keyword_request;
             let generation = self.generation;
@@ -392,10 +325,8 @@ impl WriterWorkspace {
                     match result {
                         Ok(words) => ws.dashboard.keywords = Some((target, words)),
                         Err(e) => {
-                            ws.dashboard.feedback = format!(
-                                "{} · {e}",
-                                ws.ui.text("Cannot read keywords", "未能读取关键词")
-                            )
+                            ws.dashboard.feedback =
+                                format!("{} · {e}", ws.ui.text("Cannot read tags", "未能读取标签"))
                         }
                     }
                     cx.notify();
@@ -403,11 +334,6 @@ impl WriterWorkspace {
             })
             .detach();
         }
-        let (goal_words, goal_direction) = self
-            .goals
-            .get(&id)
-            .copied()
-            .unwrap_or((self.goal_words, self.goal_direction));
         let can_undo = self
             .keyword_undo
             .as_ref()
@@ -427,11 +353,11 @@ impl WriterWorkspace {
             .unwrap_or_default();
         let side_label = if self.secondary_id.is_some() {
             match side {
-                EditorPaneSide::Primary => self.ui.text("Left sheet", "左稿"),
-                EditorPaneSide::Secondary => self.ui.text("Right sheet", "右稿"),
+                EditorPaneSide::Primary => self.ui.text("Left", "左侧"),
+                EditorPaneSide::Secondary => self.ui.text("Right", "右侧"),
             }
         } else {
-            self.ui.text("Sheet", "稿件")
+            self.ui.text("Note", "笔记")
         };
         if self
             .dashboard
@@ -439,11 +365,7 @@ impl WriterWorkspace {
             .as_ref()
             .is_none_or(|i| i.id != id || i.revision != rev || i.chinese != self.ui.chinese)
         {
-            self.dashboard.pending = None;
             self.dashboard.index = Some(DashboardIndex::new(snapshot, self.ui.chinese));
-        }
-        if self.dashboard_tab == DashboardTab::Suggestions && self.dashboard.pending.is_none() {
-            self.dashboard.pending = Some(suggestions(snapshot, self.ui.chinese));
         }
         let index = self.dashboard.index.as_ref().unwrap();
         let title = if index.title.is_empty() {
@@ -460,7 +382,7 @@ impl WriterWorkspace {
         );
         let mut scope = format!("{side_label} · {holder} / {title}");
         if self.secondary_id.is_some() && self.secondary_id == self.active_sheet_id {
-            scope = format!("{} · {scope}", self.ui.text("Shared", "同稿"));
+            scope = format!("{} · {scope}", self.ui.text("Shared", "同一笔记"));
         }
         let multi = side == EditorPaneSide::Primary && self.selected_sheets.len() > 1;
         if multi {
@@ -471,7 +393,7 @@ impl WriterWorkspace {
             );
         }
         let aggregate_action = if multi {
-            self.ui.text("Count selected sheets", "统计已选稿件")
+            self.ui.text("Count selected notes", "统计已选笔记")
         } else {
             self.ui.text("Count this group", "统计当前组")
         };
@@ -491,7 +413,7 @@ impl WriterWorkspace {
                 Some(Ok(words)) => format!(
                     "{} {} · {words} {}",
                     a.count,
-                    self.ui.text("sheets", "篇"),
+                    self.ui.text("notes", "篇"),
                     self.ui.text("words", "字词")
                 ),
             });
@@ -508,14 +430,11 @@ impl WriterWorkspace {
             .map_or(&[][..], |(_, words)| words.as_slice());
         render_dashboard_panel(
             DashboardProps {
-                active_tab: self.dashboard_tab,
+                state: &mut self.dashboard.sections,
                 index,
                 snapshot,
                 selection: editor.selection,
                 keywords,
-                suggestions: self.dashboard.pending.as_deref().unwrap_or_default(),
-                goal_words,
-                goal_direction,
                 theme: self.theme(),
                 chinese: self.ui.chinese,
                 scope,
@@ -524,7 +443,6 @@ impl WriterWorkspace {
                 keyword_input,
                 can_undo,
                 feedback: &self.dashboard.feedback,
-                has_goal: self.goals.contains_key(&id),
             },
             move |action, w, cx| {
                 let _ = ws.update(cx, |s, cx| {
@@ -553,7 +471,7 @@ impl WriterWorkspace {
                         DashboardAction::EditKeyword(old) => {
                             s.dashboard.feedback.clear();
                             s.dashboard.editing = Some((id.clone(), old.clone()));
-                            let hint = s.ui.text("Keyword", "关键词");
+                            let hint = s.ui.text("Tag", "标签");
                             s.dashboard.input.update(cx, |input, cx| {
                                 input.set_placeholder(hint, w, cx);
                                 input.set_value(old.unwrap_or_default(), w, cx)
@@ -574,8 +492,7 @@ impl WriterWorkspace {
                             let focus = matches!(
                                 action,
                                 DashboardAction::JumpToOffset(_)
-                                    | DashboardAction::ApplySuggestion(_)
-                                    | DashboardAction::SelectTab(_)
+                                    | DashboardAction::ToggleSection(SidebarSection::Tags)
                             );
                             s.handle_dashboard_action(action, cx);
                             if focus {
@@ -591,74 +508,6 @@ impl WriterWorkspace {
     }
 }
 
-/// Small, deterministic offline rules. Never change fenced code, object
-/// payloads, links, formatting marks, indentation, or Markdown hard breaks.
-fn suggestions(snapshot: &SheetSnapshot, chinese: bool) -> Vec<ProofreadSuggestion> {
-    use writer_core::{BlockKind, parse_xl};
-    let src = snapshot.text_string();
-    let mut result = Vec::new();
-    for b in parse_xl(snapshot).blocks {
-        if matches!(
-            b.kind,
-            BlockKind::CodeBlock { .. } | BlockKind::RawSourceBlock | BlockKind::LineComment
-        ) {
-            continue;
-        }
-        let raw = &src[b.source_range.clone()];
-        if raw.starts_with("![") {
-            continue;
-        }
-        for (pair, one) in [
-            ("  ", " "),
-            ("，，", "，"),
-            ("。。", "。"),
-            ("、、", "、"),
-            (",,", ","),
-        ] {
-            for (i, _) in raw.match_indices(pair) {
-                let end = i + pair.len();
-                if pair == "  "
-                    && (!raw[..i].ends_with(|c: char| !c.is_whitespace())
-                        || !raw[end..].starts_with(|c: char| !c.is_whitespace()))
-                {
-                    continue;
-                }
-                let start = b.source_range.start + i;
-                let end = start + pair.len();
-                if b.spans
-                    .iter()
-                    .any(|s| start < s.full_range.end && end > s.full_range.start)
-                    || snapshot
-                        .objects
-                        .iter()
-                        .any(|o| start < o.end.0 && end > o.start.0)
-                {
-                    continue;
-                }
-                result.push(ProofreadSuggestion {
-                    id: format!("{}-{}-{start}", snapshot.id.0, snapshot.rev.0),
-                    sheet_id: snapshot.id.clone(),
-                    expected_rev: snapshot.rev,
-                    category: if chinese { "排版" } else { "Typography" }.into(),
-                    byte_start: start,
-                    byte_end: end,
-                    expected_snippet: pair.into(),
-                    replacement: one.into(),
-                    message: match (chinese, pair == "  ") {
-                        (true, true) => "重复空格",
-                        (false, true) => "Repeated space",
-                        (true, false) => "重复标点",
-                        (false, false) => "Repeated punctuation",
-                    }
-                    .into(),
-                });
-            }
-        }
-    }
-    result.sort_by_key(|s| s.byte_start);
-    result
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -666,7 +515,7 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     #[gpui_kit::test]
-    fn dashboard_goal_keyword_and_jump_are_pane_scoped(cx: &mut TestAppContext) {
+    fn dashboard_tags_and_jumps_are_pane_scoped(cx: &mut TestAppContext) {
         with_workspace(cx, |ws, window, cx| {
             use DashboardAction::*;
             let left = SheetId("left".into());
@@ -676,31 +525,30 @@ mod tests {
             ws.show_dashboard = true;
             let _ = ws.render_dashboard(cx);
 
-            ws.handle_dashboard_action(AdjustGoalWords(200), cx);
-            ws.handle_dashboard_action(CycleGoalDirection, cx);
-            let goals = ws.repo.load_goals().unwrap();
-            assert_eq!(goals.get(&right), Some(&(700, GoalDirection::About)));
-            assert!(!goals.contains_key(&left));
-            ws.handle_dashboard_action(AddQuickKeyword("Draft".into()), cx);
-            assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["Draft"]);
+            ws.dashboard.editing = Some((right.clone(), None));
+            ws.dashboard
+                .input
+                .update(cx, |input, cx| input.set_value("电路", window, cx));
+            ws.commit_keyword(window, cx);
+            assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["电路"]);
             assert!(ws.repo.keywords_for_sheet(&left).unwrap().is_empty());
 
-            ws.dashboard.editing = Some((right.clone(), Some("Draft".into())));
+            ws.dashboard.editing = Some((right.clone(), Some("电路".into())));
             ws.dashboard
                 .input
                 .update(cx, |input, cx| input.set_value("旅行", window, cx));
             ws.commit_keyword(window, cx);
             assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["旅行"]);
             ws.handle_dashboard_action(UndoKeyword, cx);
-            assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["Draft"]);
-            ws.handle_dashboard_action(RemoveKeyword("Draft".into()), cx);
+            assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["电路"]);
+            ws.handle_dashboard_action(RemoveKeyword("电路".into()), cx);
             assert!(ws.repo.keywords_for_sheet(&right).unwrap().is_empty());
             ws.active_editor_pane = EditorPaneSide::Primary;
             ws.handle_dashboard_action(UndoKeyword, cx);
             assert!(ws.repo.keywords_for_sheet(&left).unwrap().is_empty());
             ws.active_editor_pane = EditorPaneSide::Secondary;
             ws.handle_dashboard_action(UndoKeyword, cx);
-            assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["Draft"]);
+            assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["电路"]);
             let original = ws.editor_session.read(cx).selection;
             ws.handle_dashboard_action(JumpToOffset(ByteOffset(3)), cx);
             assert_eq!(
@@ -713,20 +561,6 @@ mod tests {
                 ByteOffset(3)
             );
             assert_eq!(ws.editor_session.read(cx).selection, original);
-            ws.handle_dashboard_action(ResetGoal, cx);
-            assert!(ws.repo.load_goals().unwrap().is_empty());
         });
-    }
-
-    #[test]
-    fn suggestions_keep_protected_ranges_and_recheck_snippet() {
-        let source = "中文，，hello  world  \n  indent\n~~a  b~~\n```\nfoo  bar\n```\n";
-        let mut sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), source);
-        let items = suggestions(&sheet, true);
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].byte_start, "中文".len());
-        assert!(items.iter().all(|item| item.is_applicable(&sheet)));
-        sheet.rev.0 += 1;
-        assert!(items.iter().all(|item| !item.is_applicable(&sheet)));
     }
 }

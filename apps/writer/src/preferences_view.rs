@@ -108,7 +108,7 @@ impl WriterWorkspace {
                 })
                 .cursor_pointer()
                 .tab_index(0)
-                .focus(|s| s.bg(theme.accent).text_color(theme.active_selection_fg))
+                .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
                     this.open_font_picker = None;
@@ -168,7 +168,7 @@ impl WriterWorkspace {
                                                 .bg(active_bg)
                                                 .text_color(theme.active_selection_fg)
                                                 .cursor_pointer()
-                                                .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.active_selection_fg)).on_click(cx.listener(|this, _, window, cx| {
+                                                .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.accent_ink)).on_click(cx.listener(|this, _, window, cx| {
                                                         cx.stop_propagation();
                                                         this.after_save(window,cx,Self::switch_vault_directory);
                                                     }),
@@ -190,58 +190,6 @@ impl WriterWorkspace {
                                 .pt(px(6.0))
                                 .border_t_1()
                                 .border_color(hairline)
-                                .child(self.ui.text("Default Daily Word Goal","默认每日写作目标"))
-                                .child(
-                                    div()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(
-                                            div()
-                                                .id("prefs-goal-minus").role(gpui_kit::Role::Button).aria_label(self.ui.text("Lower goal","减少目标字数"))
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(btn_bg)
-                                                .cursor_pointer()
-                                                .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.active_selection_fg)).on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.prefs.daily_word_goal = this
-                                                            .prefs
-                                                            .daily_word_goal
-                                                            .saturating_sub(100)
-                                                            .max(100);
-                                                        this.apply_preferences_to_ui(true, cx);
-                                                    }),
-                                                )
-                                                .child("-100"),
-                                        )
-                                        .child(format!("{} {}",self.prefs.daily_word_goal,self.ui.text("words","字")))
-                                        .child(
-                                            div()
-                                                .id("prefs-goal-plus").role(gpui_kit::Role::Button).aria_label(self.ui.text("Raise goal","增加目标字数"))
-                                                .px(px(8.0))
-                                                .py(px(2.0))
-                                                .rounded(px(4.0))
-                                                .bg(btn_bg)
-                                                .cursor_pointer()
-                                                .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.active_selection_fg)).on_click(cx.listener(|this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.prefs.daily_word_goal =
-                                                            (this.prefs.daily_word_goal + 100)
-                                                                .min(50_000);
-                                                        this.apply_preferences_to_ui(true, cx);
-                                                    }),
-                                                )
-                                                .child("+100"),
-                                        ),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .justify_between()
                                 .child(self.ui.text("Default Export Format","默认导出格式"))
                                 .child({
                                     let mut fmt_row = div().flex().flex_wrap().gap(px(4.0));
@@ -269,7 +217,7 @@ impl WriterWorkspace {
                                                     fg
                                                 })
                                                 .cursor_pointer()
-                                                .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.active_selection_fg)).on_click(cx.listener(move |this, _, _, cx| {
+                                                .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.accent_ink)).on_click(cx.listener(move |this, _, _, cx| {
                                                         cx.stop_propagation();
                                                         this.prefs.default_export_format =
                                                             key.to_string();
@@ -324,7 +272,7 @@ impl WriterWorkspace {
                                     .cursor_pointer()
                                     .tab_index(0)
                                     .focus(|s| {
-                                        s.bg(theme.accent).text_color(theme.active_selection_fg)
+                                        s.bg(theme.accent).text_color(theme.accent_ink)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -358,7 +306,7 @@ impl WriterWorkspace {
                                 .justify_between()
                                 .gap(px(8.0))
                                 .tab_index(0)
-                                .focus(|s| s.bg(theme.accent).text_color(theme.active_selection_fg))
+                                .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                                 .on_click(cx.listener(move |this, _, window, cx| {
                                     cx.stop_propagation();
                                     if this.open_font_picker == Some(slot) {
@@ -451,7 +399,7 @@ impl WriterWorkspace {
                                             .items_center()
                                             .justify_between()
                                             .gap(px(8.0))
-                                            .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.active_selection_fg)).on_click(cx.listener(move |this, _, _, cx| {
+                                            .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.accent_ink)).on_click(cx.listener(move |this, _, _, cx| {
                                                     cx.stop_propagation();
                                                     match slot {
                                                         FontPickerSlot::Cjk => {
@@ -548,7 +496,7 @@ impl WriterWorkspace {
                                             .tab_index(0)
                                             .focus(|s| {
                                                 s.bg(theme.accent)
-                                                    .text_color(theme.active_selection_fg)
+                                                    .text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -579,7 +527,7 @@ impl WriterWorkspace {
                                             .tab_index(0)
                                             .focus(|s| {
                                                 s.bg(theme.accent)
-                                                    .text_color(theme.active_selection_fg)
+                                                    .text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -667,7 +615,7 @@ impl WriterWorkspace {
                                             .tab_index(0)
                                             .focus(|s| {
                                                 s.bg(theme.accent)
-                                                    .text_color(theme.active_selection_fg)
+                                                    .text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -692,7 +640,7 @@ impl WriterWorkspace {
                                             .tab_index(0)
                                             .focus(|s| {
                                                 s.bg(theme.accent)
-                                                    .text_color(theme.active_selection_fg)
+                                                    .text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -734,7 +682,7 @@ impl WriterWorkspace {
                                             .tab_index(0)
                                             .focus(|s| {
                                                 s.bg(theme.accent)
-                                                    .text_color(theme.active_selection_fg)
+                                                    .text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -767,7 +715,7 @@ impl WriterWorkspace {
                                             .tab_index(0)
                                             .focus(|s| {
                                                 s.bg(theme.accent)
-                                                    .text_color(theme.active_selection_fg)
+                                                    .text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -824,7 +772,7 @@ impl WriterWorkspace {
                                 })
                                 .cursor_pointer()
                                 .tab_index(0)
-                                .focus(|s| s.bg(theme.accent).text_color(theme.active_selection_fg))
+                                .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     match field_idx {
@@ -879,8 +827,8 @@ impl WriterWorkspace {
                         "prefs-md-preview",
                         self.ui.text("Live Math & Image Preview", "公式和图片预览"),
                         self.ui.text(
-                            "Render $$...$$ equations and images when cursor is outside the block",
-                            "移出当前块后显示公式和图片预览",
+                            "Preview $…$ and $$…$$ equations and images outside the edit range",
+                            "在编辑范围外预览行内公式、独立公式和图片",
                         ),
                         self.prefs.show_math_image_preview,
                         1,
@@ -946,7 +894,7 @@ impl WriterWorkspace {
                                     .cursor_pointer()
                                     .tab_index(0)
                                     .focus(|s| {
-                                        s.bg(theme.accent).text_color(theme.active_selection_fg)
+                                        s.bg(theme.accent).text_color(theme.accent_ink)
                                     })
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
@@ -1013,7 +961,7 @@ impl WriterWorkspace {
                                 .text_color(muted)
                                 .cursor_pointer()
                                 .tab_index(0)
-                                .focus(|s| s.bg(theme.accent).text_color(theme.active_selection_fg))
+                                .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                                 .on_click(cx.listener(|this, _, window, cx| {
                                     this.leave_overlay(window, cx);
                                 }))

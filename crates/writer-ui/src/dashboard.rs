@@ -1,100 +1,94 @@
-//! D01-D06 Right-hand Dashboard panel model and interactive GPUI renderer.
-//! Supports toggling Favorite/Material, adding Keywords, clicking Outline headings to jump caret,
-//! setting Writing Goals (Progress), and inspecting Annotations/Suggestions.
-
+//! Outline-first note sidebar. The index retains source offsets for navigation,
+//! while each workspace owns the disclosure and scrolling state.
 use gpui_kit::{
-    Entity, IntoElement, MouseButton, Role,
+    Entity, IntoElement, Role, ScrollHandle,
     component::{
         input::{Input, InputState},
         scroll::ScrollableElement,
     },
     div,
     prelude::*,
-    px,
+    px, svg,
 };
 use std::rc::Rc;
 use writer_core::{
-    ByteOffset, GoalDirection, GoalProgress, GoalUnit, InlineSpanKind, ObjectKind,
-    ProofreadSuggestion, Selection, SheetSnapshot, StandardPageConfig, WritingGoal,
+    ByteOffset, InlineSpanKind, ObjectKind, Selection, SheetSnapshot, StandardPageConfig,
     compute_sheet_statistics, compute_text_statistics, parse_xl,
 };
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
-pub enum DashboardTab {
-    #[default]
-    Overview,
-    Progress,
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SidebarSection {
     Outline,
-    Attachments,
     Annotations,
-    Suggestions,
+    Elements,
+    Tags,
 }
 
-impl DashboardTab {
-    pub const ALL: [Self; 6] = [
-        Self::Overview,
-        Self::Progress,
-        Self::Outline,
-        Self::Attachments,
-        Self::Annotations,
-        Self::Suggestions,
-    ];
-
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Overview => "Overview",
-            Self::Progress => "Progress",
-            Self::Outline => "Outline",
-            Self::Attachments => "Attachments",
-            Self::Annotations => "Annotations",
-            Self::Suggestions => "Suggestions",
+impl SidebarSection {
+    pub fn shortcut(key: &str) -> Option<Self> {
+        match key {
+            "1" | "!" | "3" | "#" => Some(Self::Outline),
+            "4" | "$" => Some(Self::Elements),
+            "5" | "%" => Some(Self::Annotations),
+            _ => None,
         }
     }
 
-    pub fn icon(self) -> &'static str {
-        match self {
-            Self::Overview => "◉",
-            Self::Progress => "◔",
-            Self::Outline => "≡",
-            Self::Attachments => "📎",
-            Self::Annotations => "✎",
-            Self::Suggestions => "✓",
-        }
+    fn title(self, chinese: bool) -> &'static str {
+        let (en, zh) = match self {
+            Self::Outline => ("Outline", "大纲"),
+            Self::Annotations => ("Annotations", "批注"),
+            Self::Elements => ("In this note", "文内元素"),
+            Self::Tags => ("Tags", "标签"),
+        };
+        if chinese { zh } else { en }
     }
 }
 
-/// Interactive actions triggered from inside the Dashboard panel.
+#[derive(Default)]
+pub struct SidebarState {
+    collapsed: std::collections::HashSet<SidebarSection>,
+    scroll: ScrollHandle,
+    reveal: Option<SidebarSection>,
+}
+
+impl SidebarState {
+    pub fn toggle(&mut self, section: SidebarSection) {
+        if !self.collapsed.remove(&section) {
+            self.collapsed.insert(section);
+        }
+    }
+
+    pub fn reveal(&mut self, section: SidebarSection) {
+        self.collapsed.remove(&section);
+        self.reveal = Some(section);
+    }
+
+    pub fn reset_scroll(&self) {
+        self.scroll.scroll_to_top_of_item(0);
+    }
+}
+
 #[derive(Debug, Clone)]
 pub enum DashboardAction {
-    SelectTab(DashboardTab),
+    ToggleSection(SidebarSection),
     ToggleFavorite,
-    ToggleMaterial,
-    AddQuickKeyword(String),
     RemoveKeyword(String),
     UndoKeyword,
     JumpToOffset(ByteOffset),
-    AdjustGoalWords(isize),
-    CycleGoalDirection,
     EditKeyword(Option<String>),
     FilterKeyword(String),
     CommitKeyword,
     CancelKeyword,
-    ResetGoal,
-    IgnoreSuggestion(ProofreadSuggestion),
-    ApplySuggestion(ProofreadSuggestion),
     Aggregate,
 }
 
-/// Snapshot of data rendered in the right-hand Dashboard.
 pub struct DashboardProps<'a> {
-    pub active_tab: DashboardTab,
+    pub state: &'a mut SidebarState,
     pub index: &'a DashboardIndex,
     pub snapshot: &'a SheetSnapshot,
     pub selection: Selection,
     pub keywords: &'a [String],
-    pub suggestions: &'a [ProofreadSuggestion],
-    pub goal_words: usize,
-    pub goal_direction: GoalDirection,
     pub theme: crate::theme::WriterTheme,
     pub chinese: bool,
     pub scope: String,
@@ -103,7 +97,6 @@ pub struct DashboardProps<'a> {
     pub keyword_input: Option<Entity<InputState>>,
     pub can_undo: bool,
     pub feedback: &'a str,
-    pub has_goal: bool,
 }
 
 pub fn render_dashboard_panel<
@@ -113,477 +106,290 @@ pub fn render_dashboard_panel<
     on_action: F,
 ) -> impl IntoElement + use<F> {
     use DashboardAction::*;
+    use SidebarSection::*;
     let t = props.theme;
     let tr = |en: &'static str, zh: &'static str| if props.chinese { zh } else { en };
     let cb = Rc::new(on_action);
-    let chip = |id: String, title: String, action: DashboardAction, active: bool| {
+    let button = |id: String, name: String, action: DashboardAction| {
         let cb = cb.clone();
-        let name = match &action {
-            SelectTab(tab) => tab.translated(props.chinese).to_owned(),
-            EditKeyword(Some(keyword)) | RemoveKeyword(keyword) => format!("{title} {keyword}"),
-            FilterKeyword(keyword) => format!("{} {keyword}", tr("Filter by", "按关键词筛选")),
-            _ => title.clone(),
-        };
+        let selector = id.clone();
         div()
             .id(gpui_kit::ElementId::Name(id.into()))
+            .debug_selector(move || selector.clone().into())
             .role(Role::Button)
             .aria_label(name)
+            .tab_index(0)
             .px(px(6.))
-            .py(px(4.))
+            .py(px(5.))
             .min_w_0()
             .rounded(px(6.))
             .cursor_pointer()
-            .bg(if active {
-                t.active_selection_bg
-            } else {
-                t.bg_button
+            .hover(move |s| s.bg(t.bg_button_hover))
+            .focus(move |s| {
+                s.bg(t.active_selection_bg)
+                    .text_color(t.active_selection_fg)
             })
-            .text_color(if active {
-                t.active_selection_fg
-            } else {
-                t.fg_primary
-            })
-            .hover(move |s| if active { s } else { s.bg(t.bg_button_hover) })
-            .on_mouse_down(MouseButton::Left, move |_, w, cx| {
+            .on_click(move |_, w, cx| {
                 cx.stop_propagation();
                 cb(action.clone(), w, cx);
             })
-            .child(div().text_ellipsis().child(title))
+    };
+    let chip = |id: String, title: String, action: DashboardAction| {
+        let name = match &action {
+            EditKeyword(Some(keyword)) | RemoveKeyword(keyword) => format!("{title} {keyword}"),
+            FilterKeyword(keyword) => format!("{} {keyword}", tr("Filter by", "按标签筛选")),
+            _ => title.clone(),
+        };
+        button(id, name, action)
+            .bg(t.bg_button)
+            .child(div().truncate().child(title))
     };
     let row = || div().flex().items_center().gap(px(4.)).min_w_0();
-    let section = |s: &'static str| {
-        div()
-            .pt(px(6.))
-            .text_color(t.fg_secondary)
-            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-            .child(s)
-    };
-    let mut bar = row()
-        .flex_shrink_0()
-        .pb(px(8.))
-        .border_b_1()
-        .border_color(t.hairline);
-    for tab in DashboardTab::ALL {
-        bar = bar.child(
-            chip(
-                format!("dash-tab-{tab:?}"),
-                tab.icon().into(),
-                SelectTab(tab),
-                props.active_tab == tab,
-            )
-            .flex_1()
-            .flex()
-            .text_sm()
-            .items_center()
-            .justify_center(),
-        );
-    }
+    let index = props.index;
+    let width = px(10.);
     let mut body = div()
-        .flex()
-        .flex_col()
-        .gap(px(7.))
-        .pt(px(8.))
-        .text_xs()
-        .min_w_0();
-    if !props.feedback.is_empty() {
-        body = body.child(
-            div()
-                .text_color(t.fg_secondary)
-                .child(props.feedback.to_string()),
-        );
-    }
-    let stats = &props.index.stats;
-    let sheet = props.snapshot;
-    let pct = stats
-        .words
-        .saturating_mul(100)
-        .checked_div(props.goal_words)
-        .unwrap_or(0);
-    if matches!(
-        props.active_tab,
-        DashboardTab::Overview | DashboardTab::Progress
-    ) {
-        let value = format!(
-            "{} / {} {}",
-            stats.words,
-            props.goal_words,
-            tr("words", "字词")
-        );
-        body = body
-            .child(
-                row()
-                    .justify_between()
-                    .child(
-                        div()
-                            .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                            .child(value),
-                    )
-                    .child(format!("{pct}%")),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .h(px(5.))
-                    .rounded(px(3.))
-                    .bg(t.bg_button)
-                    .child(
-                        div()
-                            .h(px(5.))
-                            .rounded(px(3.))
-                            .w(gpui_kit::relative(pct.min(100) as f32 / 100.))
-                            .bg(t.accent),
-                    ),
-            );
-        if let Some(sel) = props
-            .index
-            .source
-            .get(props.selection.ordered_usize())
-            .filter(|v| !v.is_empty())
-        {
-            let s = compute_text_statistics(sel, StandardPageConfig::default());
-            body = body.child(format!(
-                "{} · {} {} · {} {}",
-                tr("Selection", "选区"),
-                s.words,
-                tr("words", "字词"),
-                s.chars_with_spaces,
-                tr("characters", "字符")
-            ));
+        .id("note-sections")
+        .flex_1()
+        .min_h_0()
+        .overflow_y_scroll()
+        .track_scroll(&props.state.scroll)
+        .pr(px(4.));
+    let reveal = props.state.reveal.take();
+    for (position, section) in index.sections().enumerate() {
+        if reveal == Some(section) {
+            props.state.scroll.scroll_to_top_of_item(position);
         }
-    }
-    match props.active_tab {
-        DashboardTab::Overview => {
-            body = body
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(chip(
-                            "dash-toggle-fav".into(),
-                            tr("★ Favorite", "★ 收藏").into(),
-                            ToggleFavorite,
-                            sheet.favorite,
-                        ))
-                        .child(chip(
-                            "dash-toggle-mat".into(),
-                            tr("Material", "素材").into(),
-                            ToggleMaterial,
-                            sheet.material,
-                        )),
-                )
-                .child(section(tr("Keywords", "关键词")));
-            if props.keywords.is_empty() {
-                body = body.child(div().text_color(t.fg_muted).child(tr(
-                    "Add a keyword to filter sheets.",
-                    "添加关键词后，可点击关键词筛选稿件。",
-                )));
-            }
+        let title = section.title(props.chinese);
+        let entries = match section {
+            Outline => &index.outline,
+            Annotations => &index.annotations,
+            Elements => &index.elements,
+            Tags => &[][..],
+        };
+        let count = if section == Tags {
+            props.keywords.len()
+        } else {
+            entries.len()
+        };
+        let expanded = !props.state.collapsed.contains(&section);
+        let heading = button(
+            format!("note-{section:?}"),
+            title.into(),
+            ToggleSection(section),
+        )
+        .aria_expanded(expanded)
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .text_sm()
+        .text_color(t.fg_heading)
+        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+        .child(
+            svg()
+                .path(if expanded {
+                    "icons/chevron-down.svg"
+                } else {
+                    "icons/chevron-right.svg"
+                })
+                .size(px(14.)),
+        )
+        .child(div().flex_1().child(title))
+        .when(count > 0, |header| {
+            header.child(div().text_xs().child(count.to_string()))
+        });
+        let mut block = div()
+            .py(px(7.))
+            .border_t_1()
+            .border_color(t.hairline)
+            .child(heading);
+        if expanded && section == Tags {
             for (i, kw) in props.keywords.iter().enumerate() {
-                body = body.child(
+                block = block.child(
                     row()
+                        .mt(px(5.))
                         .child(
                             chip(
                                 format!("dash-kw-{i}"),
                                 kw.clone(),
                                 FilterKeyword(kw.clone()),
-                                false,
                             )
-                            .flex_1(),
+                            .flex_1()
+                            .text_color(t.accent),
                         )
                         .child(chip(
                             format!("dash-kw-edit-{i}"),
                             tr("Edit", "编辑").into(),
                             EditKeyword(Some(kw.clone())),
-                            false,
                         ))
                         .child(chip(
                             format!("dash-kw-remove-{i}"),
                             tr("Remove", "移除").into(),
                             RemoveKeyword(kw.clone()),
-                            false,
                         )),
                 );
             }
-            if let Some(input) = props.keyword_input {
-                body = body.child(Input::new(&input)).child(
-                    row()
-                        .child(chip(
-                            "dash-kw-save".into(),
-                            tr("Apply", "确定").into(),
-                            CommitKeyword,
-                            true,
-                        ))
-                        .child(chip(
-                            "dash-kw-cancel".into(),
-                            tr("Cancel", "取消").into(),
-                            CancelKeyword,
-                            false,
-                        )),
-                );
-            } else {
-                let mut keys = row().flex_wrap().child(chip(
-                    "dash-add-kw".into(),
-                    tr("+ Keyword", "+ 关键词").into(),
-                    EditKeyword(None),
-                    false,
-                ));
-                if !props
-                    .keywords
-                    .iter()
-                    .any(|s| s.eq_ignore_ascii_case("draft"))
-                {
-                    keys = keys.child(chip(
-                        "dash-draft".into(),
-                        "+ Draft".into(),
-                        AddQuickKeyword("Draft".into()),
-                        false,
-                    ));
-                }
-                if props.can_undo {
-                    keys = keys.child(chip(
-                        "dash-kw-undo".into(),
-                        tr("Undo", "撤销").into(),
-                        UndoKeyword,
-                        false,
-                    ));
-                }
-                body = body.child(keys);
-            }
-        }
-        DashboardTab::Progress => {
-            let goal = WritingGoal {
-                unit: GoalUnit::Words,
-                target: props.goal_words,
-                direction: props.goal_direction,
-                remaining_writing_days: 1,
-            };
-            let dir = match props.goal_direction {
-                GoalDirection::About => tr("About", "约"),
-                GoalDirection::AtMost => tr("At most", "至多"),
-                GoalDirection::AtLeast => tr("At least", "至少"),
-            };
-            let status = match goal.evaluate(stats.words) {
-                GoalProgress::DailyTarget { remaining: 0, .. } => {
-                    tr("Goal reached", "已达目标").into()
-                }
-                GoalProgress::DailyTarget { remaining, .. } | GoalProgress::Due { remaining } => {
-                    format!("{remaining} {}", tr("words remaining", "字词待完成"))
-                }
-                GoalProgress::RemainingQuota { quota_left } if quota_left < 0 => format!(
-                    "{} {}",
-                    quota_left.unsigned_abs(),
-                    tr("over limit", "字词超出上限")
-                ),
-                GoalProgress::RemainingQuota { quota_left } => {
-                    format!("{quota_left} {}", tr("words within limit", "字词可用"))
-                }
-            };
-            body = body
-                .child(status)
-                .child(section(if props.has_goal {
-                    tr("Sheet goal", "稿件目标")
-                } else {
-                    tr("Default goal", "默认目标")
-                }))
-                .child(
-                    row()
-                        .flex_wrap()
-                        .child(chip(
-                            "goal-dir-cycle".into(),
-                            dir.into(),
-                            CycleGoalDirection,
-                            false,
-                        ))
-                        .child(chip(
-                            "goal-minus".into(),
-                            "−100".into(),
-                            AdjustGoalWords(-100),
-                            false,
-                        ))
-                        .child(chip(
-                            "goal-plus".into(),
-                            "+100".into(),
-                            AdjustGoalWords(100),
-                            false,
-                        )),
-                );
-            if props.has_goal {
-                body = body.child(chip(
-                    "goal-reset".into(),
-                    tr("Use default", "恢复默认目标").into(),
-                    ResetGoal,
-                    false,
-                ));
-            }
-            body = body.child(section(tr("Sheet statistics", "稿件统计")));
-            for (label, n) in [
-                (tr("Characters", "含空格字符"), stats.chars_with_spaces),
-                (
-                    tr("Without spaces", "不含空格字符"),
-                    stats.chars_without_spaces,
-                ),
-                (tr("Words", "字词"), stats.words),
-                (tr("Sentences", "句子"), stats.sentences),
-                (tr("Paragraphs", "段落"), stats.paragraphs),
-                (tr("Lines", "行数"), stats.lines),
-                (
-                    tr("Pages (60 × 30)", "标准页 (60 × 30)"),
-                    stats.standard_pages,
-                ),
-                (tr("Reading (s)", "阅读秒数"), stats.reading_avg_secs),
-                (tr("Aloud (s)", "朗读秒数"), stats.reading_aloud_secs),
-            ] {
-                body = body.child(row().justify_between().child(label).child(n.to_string()));
-            }
-            body = body
-                .child(chip(
-                    "goal-aggregate".into(),
-                    props.aggregate_action.into(),
-                    Aggregate,
-                    false,
-                ))
-                .child(
-                    div()
-                        .text_color(t.fg_muted)
-                        .child(tr("Excludes material", "不含素材稿件")),
-                );
-            if let Some(result) = props.aggregate_result {
-                body = body.child(result);
-            }
-        }
-        DashboardTab::Suggestions => {
-            body = body.child(div().text_color(t.fg_muted).child(tr(
-                "Offline · spacing and punctuation",
-                "离线检查 · 空格与标点",
-            )));
-            if props.suggestions.is_empty() {
-                body = body.child(tr("No suggestions", "暂无建议"));
-            }
-            for item in props.suggestions {
-                let snippet = |s: &str| s.replace(' ', "·");
-                body = body
-                    .child(chip(
-                        format!("suggest-jump-{}", item.id),
-                        format!(
-                            "{}  {} → {}",
-                            item.message,
-                            snippet(&item.expected_snippet),
-                            snippet(&item.replacement)
-                        ),
-                        JumpToOffset(ByteOffset(item.byte_start)),
-                        false,
-                    ))
+            if let Some(input) = props.keyword_input.as_ref() {
+                block = block
+                    .child(Input::new(input).aria_label(tr("Tag", "标签")))
                     .child(
                         row()
+                            .mt(px(5.))
                             .child(chip(
-                                format!("suggest-apply-{}", item.id),
-                                tr("Apply", "采纳").into(),
-                                ApplySuggestion(item.clone()),
-                                false,
+                                "dash-kw-save".into(),
+                                tr("Apply", "确定").into(),
+                                CommitKeyword,
                             ))
                             .child(chip(
-                                format!("suggest-ignore-{}", item.id),
-                                tr("Ignore", "忽略").into(),
-                                IgnoreSuggestion(item.clone()),
-                                false,
+                                "dash-kw-cancel".into(),
+                                tr("Cancel", "取消").into(),
+                                CancelKeyword,
                             )),
                     );
+            } else {
+                block = block.child(
+                    row()
+                        .mt(px(5.))
+                        .flex_wrap()
+                        .child(
+                            chip(
+                                "dash-add-kw".into(),
+                                tr("+ Tag", "＋ 标签").into(),
+                                EditKeyword(None),
+                            )
+                            .text_color(t.accent),
+                        )
+                        .when(props.can_undo, |row| {
+                            row.child(chip(
+                                "dash-kw-undo".into(),
+                                tr("Undo", "撤销").into(),
+                                UndoKeyword,
+                            ))
+                        }),
+                );
+            }
+        } else if expanded {
+            if entries.is_empty() {
+                block = block.child(
+                    div()
+                        .pl(px(7.))
+                        .py(px(5.))
+                        .text_color(t.fg_muted)
+                        .child(tr("Use # for a heading.", "用 # 添加标题。")),
+                );
+            }
+            let current = entries
+                .iter()
+                .rposition(|e| e.offset <= props.selection.head);
+            for (i, entry) in entries.iter().enumerate() {
+                let indent = f32::from(entry.depth.min(6)) * 9.;
+                let active = current == Some(i)
+                    && (section == Outline || entry.offset == props.selection.head);
+                let link = button(
+                    format!("note-{section:?}-{i}"),
+                    entry.title.clone(),
+                    JumpToOffset(entry.offset),
+                )
+                .when(active, |link| {
+                    link.bg(t.inactive_sheet_bg)
+                        .text_color(t.accent)
+                        .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                })
+                .child(div().truncate().child(entry.title.clone()));
+                block = block.child(div().pl(px(indent)).child(link));
             }
         }
-        _ => {}
+        body = body.child(block);
     }
-    let entries = match props.active_tab {
-        DashboardTab::Outline | DashboardTab::Overview => Some((
-            &props.index.outline,
-            tr("Use # for a heading.", "用 # 添加标题。"),
-        )),
-        DashboardTab::Attachments => Some((
-            &props.index.attachments,
-            tr("Drop an image into the editor.", "拖入图片以添加附件。"),
-        )),
-        DashboardTab::Annotations => Some((
-            &props.index.annotations,
-            tr(
-                "Add a comment or footnote in the editor.",
-                "在正文中添加批注或脚注。",
-            ),
-        )),
-        _ => None,
+    let stats = &index.stats;
+    let words = tr("words", "字词");
+    let chars = tr("chars", "字符");
+    let mut footer = div()
+        .border_t_1()
+        .border_color(t.hairline)
+        .pt(px(9.))
+        .flex_shrink_0()
+        .text_color(t.fg_secondary)
+        .child(format!(
+            "{} {words} · {} {chars}",
+            stats.words, stats.chars_with_spaces
+        ));
+    if let Some(sel) = index
+        .source
+        .get(props.selection.ordered_usize())
+        .filter(|v| !v.is_empty())
+    {
+        let s = compute_text_statistics(sel, StandardPageConfig::default());
+        footer = footer.child(format!(
+            "{} · {} {words} · {} {chars}",
+            tr("Selection", "选区"),
+            s.words,
+            s.chars_with_spaces
+        ));
+    }
+    footer = footer.child(
+        button(
+            "note-aggregate".into(),
+            props.aggregate_action.into(),
+            Aggregate,
+        )
+        .mt(px(3.))
+        .text_color(t.accent)
+        .child(props.aggregate_action),
+    );
+    if let Some(result) = props.aggregate_result {
+        footer = footer.child(result);
+    }
+    let fav_label = if props.snapshot.favorite {
+        tr("Remove from favorites", "取消收藏")
+    } else {
+        tr("Add to favorites", "加入收藏")
     };
-    if let Some((entries, empty)) = entries {
-        if props.active_tab == DashboardTab::Overview {
-            body = body.child(section(tr("Outline", "大纲")));
-        }
-        if entries.is_empty() {
-            body = body.child(div().text_color(t.fg_muted).child(empty));
-        }
-        let current = entries
-            .iter()
-            .rposition(|e| e.offset <= props.selection.head);
-        for (i, entry) in entries.iter().enumerate() {
-            let indent = f32::from(entry.depth.min(6)) * 9.;
-            body = body.child(
-                div().pl(px(indent)).child(
-                    chip(
-                        format!("dash-entry-{}-{i}", props.active_tab.label()),
-                        entry.title.clone(),
-                        JumpToOffset(entry.offset),
-                        current == Some(i),
-                    )
-                    .w_full(),
-                ),
-            );
-        }
-    }
     div()
         .id("pane-dashboard")
+        .role(Role::Group)
+        .aria_label(tr("Note sidebar", "笔记侧栏"))
         .size_full()
         .min_h_0()
         .min_w_0()
         .bg(t.bg_dashboard)
         .text_color(t.fg_primary)
-        .p(px(11.))
+        .px(width)
+        .py(px(11.))
         .flex()
         .flex_col()
-        .child(bar)
-        .child(section(props.active_tab.translated(props.chinese)).text_sm())
+        .text_xs()
         .child(
-            div()
-                .text_xs()
-                .text_color(t.fg_muted)
-                .text_ellipsis()
-                .child(props.scope),
+            row()
+                .mb(px(9.))
+                .flex_shrink_0()
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_color(t.fg_secondary)
+                        .child(props.scope),
+                )
+                .child(
+                    button("dash-toggle-fav".into(), fav_label.into(), ToggleFavorite)
+                        .text_sm()
+                        .text_color(if props.snapshot.favorite {
+                            t.accent
+                        } else {
+                            t.fg_muted
+                        })
+                        .child(if props.snapshot.favorite {
+                            "★"
+                        } else {
+                            "☆"
+                        }),
+                ),
         )
-        .child(
-            div()
-                .id(gpui_kit::ElementId::Name(
-                    format!(
-                        "pane-dashboard-scroll-{}-{}",
-                        sheet.id.0,
-                        props.active_tab.label()
-                    )
-                    .into(),
-                ))
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scrollbar()
-                .child(body),
-        )
-}
-
-impl DashboardTab {
-    fn translated(self, zh: bool) -> &'static str {
-        if !zh {
-            return self.label();
-        }
-        match self {
-            Self::Overview => "概览",
-            Self::Progress => "进度",
-            Self::Outline => "大纲",
-            Self::Attachments => "附件",
-            Self::Annotations => "批注",
-            Self::Suggestions => "建议",
-        }
-    }
+        .when(!props.feedback.is_empty(), |panel| {
+            panel.child(div().text_color(t.danger).child(props.feedback.to_string()))
+        })
+        .child(body.vertical_scrollbar(&props.state.scroll))
+        .child(footer)
 }
 
 #[derive(Debug)]
@@ -604,9 +410,20 @@ pub struct DashboardIndex {
     source: String,
     outline: Vec<Entry>,
     annotations: Vec<Entry>,
-    attachments: Vec<Entry>,
+    elements: Vec<Entry>,
 }
 impl DashboardIndex {
+    fn sections(&self) -> impl Iterator<Item = SidebarSection> + '_ {
+        use SidebarSection::*;
+        [Outline, Annotations, Elements, Tags]
+            .into_iter()
+            .filter(|section| match section {
+                Outline | Tags => true,
+                Annotations => !self.annotations.is_empty(),
+                Elements => !self.elements.is_empty(),
+            })
+    }
+
     pub fn new(snapshot: &SheetSnapshot, chinese: bool) -> Self {
         use writer_core::BlockKind;
         let parsed = parse_xl(snapshot);
@@ -621,7 +438,7 @@ impl DashboardIndex {
             .collect::<String>();
         let mut outline = vec![];
         let mut annotations = vec![];
-        let mut attachments = vec![];
+        let mut elements = vec![];
         for h in &parsed.headings {
             outline.push(Entry {
                 offset: ByteOffset(h.byte_range.start),
@@ -645,20 +462,14 @@ impl DashboardIndex {
         };
         for object in &snapshot.objects {
             let (list, label, value) = match &object.kind {
-                ObjectKind::Image { caption, .. } => {
-                    (&mut attachments, tr("Image", "图片"), caption)
-                }
-                ObjectKind::Video { caption, .. } => {
-                    (&mut attachments, tr("Video", "视频"), caption)
-                }
-                ObjectKind::Table { caption, .. } => {
-                    (&mut attachments, tr("Table", "表格"), caption)
-                }
+                ObjectKind::Image { caption, .. } => (&mut elements, tr("Image", "图片"), caption),
+                ObjectKind::Video { caption, .. } => (&mut elements, tr("Video", "视频"), caption),
+                ObjectKind::Table { caption, .. } => (&mut elements, tr("Table", "表格"), caption),
                 ObjectKind::Equation { latex, .. } => {
-                    (&mut attachments, tr("Equation", "公式"), latex)
+                    (&mut elements, tr("Equation", "公式"), latex)
                 }
                 ObjectKind::Link { fallback_label, .. } => {
-                    (&mut attachments, tr("Link", "链接"), fallback_label)
+                    (&mut elements, tr("Link", "链接"), fallback_label)
                 }
                 ObjectKind::Footnote { body } => {
                     (&mut annotations, tr("Footnote", "脚注"), &body.source)
@@ -684,13 +495,36 @@ impl DashboardIndex {
                 } else {
                     &image.alt
                 };
-                attachments.push(item(tr("Image", "图片"), label, offset));
+                elements.push(item(tr("Image", "图片"), label, offset));
+                // The image label is not a second link.
+                continue;
             }
             if block.kind == BlockKind::LineComment {
                 annotations.push(item(tr("Comment", "注释"), line, offset));
             }
+            for equation in
+                writer_core::xl::equation_spans(line, block.source_range.start, &block.spans)
+            {
+                elements.push(item(
+                    tr("Equation", "公式"),
+                    &source[equation.content_range],
+                    ByteOffset(equation.full_range.start),
+                ));
+            }
             for span in &block.spans {
                 let label = match span.kind {
+                    // Plain Markdown links have no sidecar object. Bare XL
+                    // brackets can be a task marker, so require a destination.
+                    InlineSpanKind::Link { .. }
+                        if source[span.full_range.end..block.source_range.end].starts_with('(') =>
+                    {
+                        elements.push(item(
+                            tr("Link", "链接"),
+                            &source[span.content_range.clone()],
+                            ByteOffset(span.full_range.start),
+                        ));
+                        continue;
+                    }
                     InlineSpanKind::Annotation => tr("Note", "批注"),
                     InlineSpanKind::InlineComment => tr("Comment", "注释"),
                     InlineSpanKind::Highlight => tr("Highlight", "高亮"),
@@ -703,7 +537,7 @@ impl DashboardIndex {
                 ));
             }
         }
-        for items in [&mut annotations, &mut attachments] {
+        for items in [&mut annotations, &mut elements] {
             items.sort_by_key(|e| e.offset);
             items.dedup_by_key(|e| e.offset);
         }
@@ -716,7 +550,7 @@ impl DashboardIndex {
             source,
             outline,
             annotations,
-            attachments,
+            elements,
         }
     }
 }
@@ -746,8 +580,8 @@ mod tests {
         assert_eq!(index.outline.len(), 2);
         assert_ne!(index.outline[0].offset, index.outline[1].offset);
         assert_eq!(index.outline[1].depth, 1);
-        assert_eq!(index.attachments.len(), 1);
-        assert_eq!(index.attachments[0].offset.0, source.find("![").unwrap());
+        assert_eq!(index.elements.len(), 1);
+        assert_eq!(index.elements[0].offset.0, source.find("![").unwrap());
         assert_eq!(index.annotations.len(), 1);
         assert_eq!(index.annotations[0].offset.0, note);
         assert!(index.annotations[0].title.contains("备注"));

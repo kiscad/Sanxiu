@@ -390,8 +390,8 @@ impl WriterWorkspace {
             Dashboard => (
                 "dashboard",
                 "panel-right",
-                "Dashboard · Ctrl+4",
-                "仪表板 · Ctrl+4",
+                "Note sidebar · Ctrl+4",
+                "笔记侧栏 · Ctrl+4",
                 self.ui.layout.shows(Pane::Dashboard),
                 true,
             ),
@@ -518,12 +518,13 @@ impl WriterWorkspace {
         if expanded && MENU[self.ui.current] == t {
             button = button
                 .bg(theme.active_selection_bg)
-                .text_color(rgb(0xffffff));
+                .text_color(theme.active_selection_fg);
         }
         if enabled {
+            let highlighted = expanded && MENU[self.ui.current] == t;
             button = button.cursor_pointer().hover(move |s| {
-                s.bg(if t == Close {
-                    theme.danger
+                s.bg(if highlighted { theme.active_selection_bg } else if t == Close {
+                    theme.danger.opacity(0.19)
                 } else {
                     theme.bg_button_hover
                 })
@@ -691,7 +692,7 @@ impl WriterWorkspace {
                     .gap(px(8.))
                     .items_center()
                     .p(px(6.))
-                    .bg(theme.danger)
+                    .bg(theme.danger_fill)
                     .text_color(rgb(0xffffff))
                     .text_xs()
                     .child(div().flex_1().min_w_0().child(error.clone()))

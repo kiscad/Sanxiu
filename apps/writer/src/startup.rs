@@ -82,6 +82,7 @@ impl Render for Startup {
         if let Some(ws) = &self.workspace {
             return ws.clone().into_any_element();
         }
+        let theme = WriterTheme::for_mode(false);
         let mut panel = div()
             .w(px(490.))
             .max_w_full()
@@ -90,7 +91,7 @@ impl Render for Startup {
             .gap(px(12.))
             .p(px(22.))
             .rounded(px(12.))
-            .bg(rgb(0xffffff))
+            .bg(theme.bg_popover)
             .shadow_lg()
             .child(
                 div()
@@ -120,7 +121,7 @@ impl Render for Startup {
                     .cursor_pointer()
                     .p(px(10.))
                     .rounded(px(7.))
-                    .bg(rgb(0xe7edff))
+                    .bg(theme.inactive_sheet_bg)
                     .text_sm()
                     .child(format!(
                         "{}   {}\n{}",
@@ -138,8 +139,8 @@ impl Render for Startup {
             .id("choose-vault")
             .track_focus(&self.focus)
             .size_full()
-            .bg(rgb(0xf4f4f5))
-            .text_color(rgb(0x222222))
+            .bg(theme.bg_library)
+            .text_color(theme.fg_primary)
             .flex()
             .items_center()
             .justify_center()

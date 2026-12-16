@@ -80,9 +80,6 @@ impl WriterWorkspace {
         {
             self.saved_hide_markup_bar = p.show_markup_bar;
         }
-        if old.is_none_or(|before| before.daily_word_goal != p.daily_word_goal) {
-            self.goal_words = p.daily_word_goal as usize;
-        }
         if old.is_none_or(|before| before.default_export_format != p.default_export_format) {
             self.export_format = match p.default_export_format.as_str() {
                 "txt" | "plaintext" => ExportFormatKind::PlainText,

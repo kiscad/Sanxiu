@@ -118,7 +118,7 @@ fn split_must_refresh_peer_and_stream(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn dashboard_toggle_material_targets_displayed_sheet(cx: &mut TestAppContext) {
+fn dashboard_toggle_favorite_targets_displayed_sheet(cx: &mut TestAppContext) {
     let (ws, v, _root) = setup(cx);
     v.update(|_, c| {
         ws.update(c, |ws, c| {
@@ -138,13 +138,13 @@ fn dashboard_toggle_material_targets_displayed_sheet(cx: &mut TestAppContext) {
                 .id
                 .clone();
             assert_ne!(Some(&dashboard_target), ws.active_sheet_id.as_ref());
-            ws.handle_dashboard_action(DashboardAction::ToggleMaterial, c);
+            ws.handle_dashboard_action(DashboardAction::ToggleFavorite, c);
             let primary = ws
                 .store
                 .load_sheet(ws.active_sheet_id.as_ref().unwrap())
                 .unwrap();
             let secondary = ws.store.load_sheet(&dashboard_target).unwrap();
-            assert_eq!((primary.material, secondary.material), (false, true));
+            assert_eq!((primary.favorite, secondary.favorite), (false, true));
         })
     });
 }

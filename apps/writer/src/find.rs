@@ -417,7 +417,7 @@ impl WriterWorkspace {
         for (mode, en, zh) in [
             (SearchScope::All, "Full text", "全文"),
             (SearchScope::Title, "Titles", "标题"),
-            (SearchScope::Keywords, "Keywords", "关键词"),
+            (SearchScope::Keywords, "Tags", "标签"),
         ] {
             modes = modes.child(
                 Self::button(
