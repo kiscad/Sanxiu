@@ -137,7 +137,7 @@ Zed 对 [Rope 与 SumTree](https://zed.dev/blog/zed-decoded-rope-sumtree)、[文
 
 ### 4.1 最小依赖图
 
-先做少数 crate，模块边界稳定后再拆包。下列名称用于任务和测试命令。`writer` 暂为开发代号。
+先做少数 crate，模块边界稳定后再拆包。产品现名为[散修 Sanxiu](../README.md)，下列 crate 名和 `writer` 命令保持兼容。
 
 ```text
 apps/writer            GPUI 窗口、工作区、面板、平台服务、命令分派

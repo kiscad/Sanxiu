@@ -1,0 +1,58 @@
+<img src="apps/writer/assets/sanxiu-128.png" width="88" alt="散修的书页飞鸟图标">
+
+# 散修 Sanxiu
+
+**个人学习中心 · 自选课题，读懂之后用出来。**
+
+「散修」的名字源自《凡人修仙传》，取独立求学、博采众长的意思。图标里，翻开的书页也是飞鸟的双翼。
+
+## 今天可以做什么
+
+散修目前是一款 Linux 本地写作和笔记应用。你可以按课题整理文库，分屏对照两篇笔记，给段落加脚注，在写作模式下写下自己的理解。文稿自动保存，支持全文检索、版本对比、备份和导出。
+
+按 `Ctrl+N` 新建笔记，`Ctrl+O` 搜索文库，`Ctrl+.` 进入写作模式，`Ctrl+6` 打开导出预览。按 `F10` 可切换中文和英文。
+
+![散修中文界面，左侧为文库和笔记列表，右侧连续显示三篇学习笔记](docs/sanxiu-workspace.png)
+
+## AI 学习中心的方向
+
+以下是计划中的学习流程，当前版本尚未接入 AI、社交平台采集或电子书阅读器。
+
+1. **带着问题收集。** 把 X / Twitter、Substack、微博等来源的资料整理为统一的阅读版式，保留作者、原文链接和引用位置。
+2. **边读边想。** 在 PDF 和 EPUB 上标注、记笔记。读前用 AI 梳理本章需要的背景，读后合上书，试着回答几个问题。
+3. **让 AI 追问。** 根据回答从个人文库检索原文，请苏格拉底式导师围绕一个没说清的概念继续追问。遇到分歧时，回到原文核对。
+4. **换个场景练习。** 例如，读完一篇讨论视觉层级的文章，尝试重新设计一个陌生应用的工具栏，解释每个取舍。下次复习从上次卡住的地方开始。
+
+## 在 Linux 上运行
+
+在仓库根目录构建。开发环境和系统依赖见[开发指南](docs/DEVELOPMENT_GUIDE.zh-CN.md#gui)。
+
+```bash
+cargo build --locked --release -p writer
+target/release/writer
+```
+
+如需先试用，可用下列命令在临时文库中启动。
+
+```bash
+demo=$(mktemp -d)
+WRITER_DATA_DIR="$demo/vault" XDG_CONFIG_HOME="$demo/config" target/release/writer
+```
+
+为兼容已有文库和脚本，继续使用 `writer` 命令、`WRITER_DATA_DIR` 环境变量、`writer-local://` 链接和原有的 `ulysses-rust`、`writer` 数据目录。改名无需移动文库。
+
+### 安装桌面入口
+
+以下命令将程序和图标安装到当前用户的目录。桌面会话的 `PATH` 需要包含 `$HOME/.local/bin`。桌面入口直接启动应用，命令行用法见 `writer --help`。
+
+```bash
+install -Dm755 target/release/writer "$HOME/.local/bin/writer"
+data="${XDG_DATA_HOME:-$HOME/.local/share}"
+id=io.github.kiscad.Sanxiu
+install -Dm644 "apps/writer/packaging/$id.desktop" "$data/applications/$id.desktop"
+for size in 128 512; do
+  install -Dm644 "apps/writer/assets/sanxiu-$size.png" "$data/icons/hicolor/${size}x${size}/apps/$id.png"
+done
+```
+
+[图标原图](apps/writer/assets/sanxiu.png) · [回归测试](tests/parity/README.md) · [更名前的 R3 交付记录](docs/R3_IMPLEMENTATION.zh-CN.md)
