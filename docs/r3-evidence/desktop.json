@@ -1,0 +1,573 @@
+{
+  "writer_sha256": "694f14a13ec0300aa230b489b0c38822cecbac82264e9c644ffb9d6d527c5110",
+  "source_sha256": "ec612e5bd40c39896d95dbe29488aeab516071421dc250419ea30506d6de7e0f",
+  "sessions": {
+    "x11": {
+      "evidence": "artifacts/b9ca037/x11-694f14a1",
+      "raw_manifest_sha256": "411e9db8e619bc122d0b4c75fdd2e4646f7447d742d62e6a228d0fdd27fbb05b",
+      "screenshots": 20,
+      "script_sha256": "d63665899e9dd812e8833a940e813435b9594ac7be8c659213b05608219179b3",
+      "started": "2026-12-15T14:46:59.298131+00:00",
+      "checks": 23,
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "steps": {
+        "merge": [
+          "seed",
+          "merged",
+          "x",
+          "xy",
+          "reopened"
+        ],
+        "filter": [
+          "seed",
+          "export",
+          "originals"
+        ],
+        "windows": [
+          "seed",
+          "1360x840",
+          "1024x768",
+          "880x620",
+          "640x480",
+          "restored",
+          "writing_mode_roundtrip"
+        ],
+        "history": [
+          "seed",
+          "edited",
+          "restored",
+          "versions",
+          "backup",
+          "restored-copy",
+          "edited-copy",
+          "reopened"
+        ]
+      }
+    },
+    "workflow": {
+      "evidence": "artifacts/b9ca037/workflow-694f14a1",
+      "raw_manifest_sha256": "fd8b50b97f4a1bb11a7172a48a294402db61f27147d059aa45c6363295e83493",
+      "screenshots": 24,
+      "script_sha256": "0302a1e5a50a4eac3bb081f10d16a35a205a63ea22f961bf5ac100eb0738d6e7",
+      "started": "2026-12-15T14:46:26.733198+00:00",
+      "checks": 28,
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "steps": {
+        "close": [
+          "empty",
+          "new",
+          "before-receipt",
+          "close_pending",
+          "closed",
+          "reopened"
+        ],
+        "retry": [
+          "empty",
+          "new",
+          "before-receipt",
+          "close_pending",
+          "cancelled",
+          "unchanged",
+          "retried",
+          "undone",
+          "edited",
+          "reopened"
+        ],
+        "drag": [
+          "seed",
+          "reordered",
+          "undo",
+          "reopened"
+        ],
+        "narrow": [
+          "seed",
+          "edited",
+          "reopened"
+        ],
+        "split": [
+          "seed",
+          "right",
+          "left",
+          "right-undo",
+          "reopened"
+        ]
+      }
+    },
+    "editor": {
+      "evidence": "artifacts/b9ca037/editor-694f14a1",
+      "raw_manifest_sha256": "8b07b7e856b957066180956d257332b4efa5d4dbb1fd1732df006e7ca5cda9b5",
+      "screenshots": 12,
+      "script_sha256": "8da8501a02dec3be6effda9655408511ed300bf55fe2155fdb5974eb89710361",
+      "started": "2026-12-15T14:46:00.907743+00:00",
+      "checks": 27,
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "steps": {
+        "editor": [
+          "demo",
+          "cancel_tab",
+          "typing",
+          "commit",
+          "cut",
+          "paste",
+          "edit_copy",
+          "reopen"
+        ],
+        "table": [
+          "seed",
+          "insert",
+          "draft",
+          "confirm",
+          "undo",
+          "redo",
+          "reopen"
+        ],
+        "stream": [
+          "seed",
+          "round_trips",
+          "round_trips",
+          "round_trips",
+          "round_trips",
+          "one_insert",
+          "reopened"
+        ],
+        "find": [
+          "seed",
+          "replace_all",
+          "undo_replace",
+          "second_hit",
+          "reopened"
+        ]
+      }
+    },
+    "appearance": {
+      "evidence": "artifacts/b9ca037/appearance-694f14a1",
+      "raw_manifest_sha256": "f989e1e5ff9d296583e7deae716d4f1d8b91f505c9792e8d91462d21f2cc4061",
+      "screenshots": 12,
+      "script_sha256": "66fbbad40529a713bb126a797440e99d08d9182f4e4dea75020cb9c9aa0b65cb",
+      "started": "2026-12-15T14:47:22.426612+00:00",
+      "checks": 23,
+      "exit_codes": [
+        0,
+        0
+      ],
+      "steps": {
+        "appearance": [
+          "seed",
+          "chinese",
+          "translate_sidebar",
+          "translate_markup_tools",
+          "contrast",
+          "contrast_pixels",
+          "show_general",
+          "next_fonts",
+          "next_markdown",
+          "back_fonts",
+          "same_fonts_after_reverse",
+          "show_diagnostics",
+          "restore_sidebar",
+          "no_accidental_edit",
+          "editor_after_escape",
+          "restart_preferences",
+          "restart_sidebar",
+          "restart_markup",
+          "restart_text",
+          "disable_contrast",
+          "disable_chinese",
+          "english_restored",
+          "edits_preserved"
+        ]
+      }
+    },
+    "record": {
+      "evidence": "artifacts/b9ca037/record-694f14a1",
+      "raw_manifest_sha256": "397a6175163805bb8cd6b2a694bff3cd1f19ca4a841e69e03a39a54d49079c63",
+      "screenshots": 5,
+      "script_sha256": "60c3fa86ffbe78fc7e641abdf1d195efe54fd0c42a8c9833d7acf302be5a221b",
+      "started": "2026-12-15T14:47:32.868588+00:00",
+      "video": {
+        "file": "writing.webm",
+        "sha256": "ed1ee813dab8c40472de7bde398d92f414356510c8c0d229a6d0dcf850fdbbbb",
+        "codec": "VP8",
+        "fps": 15,
+        "window": [
+          1360,
+          840
+        ],
+        "decoded_frames_at_4fps": 29
+      },
+      "checks": 10,
+      "exit_codes": [
+        0,
+        0
+      ],
+      "steps": {
+        "writing": [
+          "seed",
+          "typed",
+          "replace",
+          "undo",
+          "reopen",
+          "quick-open",
+          "writing-mode",
+          "preview",
+          "replaced",
+          "restored"
+        ]
+      }
+    },
+    "typography": {
+      "evidence": "artifacts/b9ca037/typography-694f14a1",
+      "raw_manifest_sha256": "083ce5daf3c961e2bee32248d620bd60ebc8b03501790b50a6a33dc6b413b369",
+      "screenshots": 3,
+      "script_sha256": "f478182809ed016f79d32f2203b31117d2e15079c5f613f6372283618a2afc45",
+      "started": "2026-12-15T14:47:45.068169+00:00",
+      "spacing": [
+        {
+          "step": "spacing_1.4",
+          "ok": true,
+          "first_11_line_tops": [
+            98,
+            121,
+            144,
+            167,
+            190,
+            213,
+            236,
+            259,
+            282,
+            305,
+            328
+          ],
+          "mean_advance_px": 23.0,
+          "median_advance_px": 23.0
+        },
+        {
+          "step": "spacing_1.6",
+          "ok": true,
+          "first_11_line_tops": [
+            99,
+            125,
+            151,
+            177,
+            203,
+            229,
+            255,
+            281,
+            307,
+            333,
+            359
+          ],
+          "mean_advance_px": 26.0,
+          "median_advance_px": 26.0
+        },
+        {
+          "step": "spacing_1.8",
+          "ok": true,
+          "first_11_line_tops": [
+            101,
+            131,
+            161,
+            191,
+            221,
+            251,
+            281,
+            311,
+            341,
+            371,
+            401
+          ],
+          "mean_advance_px": 30.0,
+          "median_advance_px": 30.0
+        }
+      ],
+      "checks": 7,
+      "exit_codes": [
+        0,
+        0,
+        0
+      ],
+      "steps": {
+        "lines": [
+          "seed",
+          "spacing_1.4",
+          "unchanged",
+          "spacing_1.6",
+          "unchanged",
+          "spacing_1.8",
+          "unchanged"
+        ]
+      }
+    },
+    "long_path": {
+      "evidence": "artifacts/b9ca037/long_path-694f14a1",
+      "raw_manifest_sha256": "83c5d112dd8246477e6b6afb66df52c0d2200129978d3c67643c7ba0aa4fd0f5",
+      "screenshots": 11,
+      "script_sha256": "64633dcb1eb671b76d1b8b75b5adce424fbc6451e4d02ab2bf819e867c0f4697",
+      "started": "2026-12-15T14:47:51.608165+00:00",
+      "vault_bytes": 452,
+      "title_chars": [
+        229,
+        351
+      ],
+      "viewport_change_on_restart": 0,
+      "caret_positions": [
+        [
+          153,
+          218,
+          155,
+          236
+        ],
+        [
+          153,
+          218,
+          155,
+          236
+        ],
+        [
+          163,
+          218,
+          165,
+          236
+        ]
+      ],
+      "checks": 18,
+      "exit_codes": [
+        0,
+        0
+      ],
+      "steps": {
+        "compact": [
+          "seed",
+          "dialog_visible",
+          "long_field_scrolled",
+          "restore_heading",
+          "cancel_path",
+          "first_edit",
+          "query_isolated",
+          "edit_after_cancel",
+          "hit_in_title",
+          "undo_preserves_title",
+          "second_edit",
+          "caret_before_restart",
+          "restart",
+          "restore_titlebar",
+          "caret_on_restart",
+          "restart_focus",
+          "caret_after_first_key",
+          "closed"
+        ]
+      }
+    },
+    "xim": {
+      "evidence": "artifacts/b9ca037/xim-694f14a1",
+      "raw_manifest_sha256": "b5940b877b06ef3ce5aa84ca3e4b4a1ca95008242c4e9b51c06fcf5c807b269c",
+      "screenshots": 14,
+      "script_sha256": "9afd35d39e26cad2ee9eed757b44f891c2e87a76fd4c5ded0ce445467ce006cd",
+      "started": "2026-12-15T14:48:02.536769+00:00",
+      "candidate_positions": [
+        {
+          "step": "preedit",
+          "caret_bottom": [
+            617,
+            112
+          ],
+          "popup": [
+            618,
+            130,
+            326,
+            64
+          ],
+          "offset": [
+            1,
+            18
+          ],
+          "near_caret": true
+        },
+        {
+          "step": "pre-cancel",
+          "caret_bottom": [
+            650,
+            118
+          ],
+          "popup": [
+            651,
+            130,
+            309,
+            64
+          ],
+          "offset": [
+            1,
+            12
+          ],
+          "near_caret": true
+        },
+        {
+          "step": "note-preedit",
+          "caret_bottom": [
+            1028,
+            171
+          ],
+          "popup": [
+            1030,
+            188,
+            326,
+            64
+          ],
+          "offset": [
+            2,
+            17
+          ],
+          "near_caret": true
+        },
+        {
+          "step": "table-preedit",
+          "caret_bottom": [
+            952,
+            164
+          ],
+          "popup": [
+            954,
+            180,
+            351,
+            64
+          ],
+          "offset": [
+            2,
+            16
+          ],
+          "near_caret": true
+        }
+      ],
+      "checks": 17,
+      "exit_codes": [
+        0,
+        0
+      ],
+      "steps": {
+        "xim": [
+          "xim_server",
+          "seed",
+          "before",
+          "preedit",
+          "commit",
+          "pre-cancel",
+          "cancelled",
+          "cancel_restores_pixels",
+          "note",
+          "note-preedit",
+          "note-draft",
+          "note-saved",
+          "table",
+          "table-preedit",
+          "table-draft",
+          "table-saved",
+          "reopened"
+        ]
+      }
+    },
+    "wayland": {
+      "evidence": "artifacts/b9ca037/wayland-694f14a1.1lOz0x",
+      "raw_manifest_sha256": "ee1bf81e55c7399cd9f8c8c2509b670be692296fc418a8953e49887f4141f9f9",
+      "screenshots": 45,
+      "script_sha256": "a2d1c502c96f0fdf6664ed692e03cd9265be9275a849946abfba55e876f09af2",
+      "checks": 44,
+      "steps": [
+        "abc",
+        "preedit",
+        "commit",
+        "cancel_ime",
+        "cancel_done",
+        "quick",
+        "refocus",
+        "settings",
+        "prefsdone",
+        "foot",
+        "foot-1.25",
+        "foot-1.25-pre",
+        "foot-1.5",
+        "foot-1.5-pre",
+        "foot-2",
+        "foot-2-pre",
+        "foot-1",
+        "foot-1-pre",
+        "footpre",
+        "footcommit",
+        "footdone",
+        "table",
+        "table-1.25",
+        "table-1.25-pre",
+        "table-1.5",
+        "table-1.5-pre",
+        "table-2",
+        "table-2-pre",
+        "table-1",
+        "table-1-pre",
+        "tablepre",
+        "tablecommit",
+        "tabledone",
+        "refocus_workspace",
+        "factor-1.25",
+        "factor-1.25-pre",
+        "factor-1.5",
+        "factor-1.5-pre",
+        "factor-2",
+        "factor-2-pre",
+        "factor-1",
+        "factor-1-pre",
+        "finalpre",
+        "reopen"
+      ],
+      "geometry_script_sha256": "175a585148281d54d6919ebf9094340f169b6373e02883eac2fbeccbab64decc",
+      "max_error_px": 0.5
+    },
+    "xwayland": {
+      "evidence": "artifacts/b9ca037/xwayland-694f14a1.WDNLIb",
+      "raw_manifest_sha256": "1749c85945bbac2f9bb74172f10d7d382a741be202de3e384a1bf43f2a4462d7",
+      "screenshots": 7,
+      "script_sha256": "08e269bce0442e023318db45c156b975d293de77bbea8865239cf2d30cf84579",
+      "checks": 7,
+      "steps": [
+        "abc",
+        "quick",
+        "refocus",
+        "settings",
+        "prefsdone",
+        "refocus_workspace",
+        "reopened"
+      ],
+      "focus_events": 11
+    }
+  },
+  "scale": {
+    "writer_sha256": "bb80db9a427ba8e71d3b68501e91c4b4e4e347e9b6fcfb73be689aec697d487a",
+    "evidence": "artifacts/b9ca037/scale-bb80db9a",
+    "script_sha256": "0d1158029ba75b4cf9c55a5341630acbec57326707838f4d6f9dcf60ab185c08"
+  }
+}

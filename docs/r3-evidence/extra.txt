@@ -1,0 +1,23 @@
+cargo test --locked -p writer-io --test r3_delivery -- --include-ignored
+test final_footnote_xl ... ok
+test code_literal_toc ... ok
+test invalid_ulss_is_localized_and_cannot_modify_markup ... ok
+test edited_media_metadata_replaces_stale_tokens_and_warns_before_export ... ok
+test nested_xl_final ... ok
+test typst_user_content_is_data ... ok
+test ulss_hint_accepts_shown_sample ... ok
+test rescans_and_deleted_external_files_never_drop_dirty_content ... ok
+test final_cleans_toc_cells_and_recursive_notes ... ok
+test html_epub_share_semantic_structure ... ok
+test concurrent_saves_never_replace_an_existing_file ... ok
+test real_pdf_and_docx_are_readable_and_preserve_the_same_compound_document ... ok
+test result: ok. 12 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.36s
+
+cargo test --release --locked -p writer-store --test r3_scale -- --ignored --nocapture
+R3 scale,median_ms,1,list=0.550,legacy_list_and_full_stream=0.551,four_neighbors=0.000,one_summary=0.163,quick_open_50=0.272
+R3 scale,median_ms,201,list=0.890,legacy_list_and_full_stream=4.306,four_neighbors=0.236,one_summary=0.180,quick_open_50=0.565
+R3 scale,median_ms,1000,list=2.149,legacy_list_and_full_stream=19.458,four_neighbors=0.287,one_summary=0.191,quick_open_50=1.218
+R3 scale,hot_read_p95_ms,10000,n=100,14.100
+R3 scale,median_ms,10000,list=16.399,legacy_list_and_full_stream=190.061,four_neighbors=0.376,one_summary=0.208,quick_open_50=7.861
+test compare_read_paths ... ok
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 15.71s

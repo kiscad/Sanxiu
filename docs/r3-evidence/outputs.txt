@@ -1,0 +1,32 @@
+table
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '表格', '颜色 数量', '红色 5', '', '1']
+  docx {'footnoteReference': 0, 'oMath': 0, 'tbl': 1, 'pgSz': 1} ['表格', '颜色数量红色5']
+  epub zip failed entry None ['Writer', 'Export', '表格', '颜色数量红色5']
+foot
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '卷首', '正文¹', '章 E=mc2', '', '¹脚注', '', '1']
+  docx {'footnoteReference': 1, 'oMath': 1, 'tbl': 0, 'pgSz': 1} ['卷首', '正文', '章', 'E=mc2']
+  epub zip failed entry None ['Writer', 'Export', '卷首', '正文1', '章', 'E=mc2', '脚注', '↩', '1']
+double
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '标题', '稿', '', '1']
+  docx {'footnoteReference': 0, 'oMath': 0, 'tbl': 0, 'pgSz': 1} ['标题', '稿']
+  epub zip failed entry None ['Writer', 'Export', '标题', '稿']
+symbol
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '标题', 'I paid @home', '', '1']
+  docx {'footnoteReference': 0, 'oMath': 0, 'tbl': 0, 'pgSz': 1} ['标题', 'I', 'paid', '@home']
+  epub zip failed entry None ['Writer', 'Export', '标题', 'I', 'paid', '@home']
+closing
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '标题', 'Right bracket ]', '', '1']
+  docx {'footnoteReference': 0, 'oMath': 0, 'tbl': 0, 'pgSz': 1} ['标题', 'Right', 'bracket', ']']
+  epub zip failed entry None ['Writer', 'Export', '标题', 'Right', 'bracket', ']']
+punct
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '文档', '测试 // 第二段不见了', 'Link https://example.invalid', 'A <Tag> B', '', '1']
+  docx {'footnoteReference': 0, 'oMath': 0, 'tbl': 0, 'pgSz': 1} ['文档', '测试', '//', '第二段不见了', 'Link', 'https://example.invalid', 'A', '<Tag>', 'B']
+  epub zip failed entry None ['Writer', 'Export', '文档', '测试', '//', '第二段不见了', 'Link', 'https://example.invalid', 'A', '<Tag>', 'B']
+simple
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '卷首', '正文', '章 E=mc2', '', '1']
+  docx {'footnoteReference': 0, 'oMath': 1, 'tbl': 0, 'pgSz': 1} ['卷首', '正文', '章', 'E=mc2']
+  epub zip failed entry None ['Writer', 'Export', '卷首', '正文', '章', 'E=mc2']
+unicode
+  pdf Page size:       432 x 648 pts ['Writer Export', '', 'Writer Export', '标题', '中文一二三', '', '1']
+  docx {'footnoteReference': 0, 'oMath': 0, 'tbl': 0, 'pgSz': 1} ['标题', '中文一二三']
+  epub zip failed entry None ['Writer', 'Export', '标题', '中文一二三']

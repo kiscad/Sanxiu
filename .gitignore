@@ -5,3 +5,5 @@
 **/*.sqlite-wal
 **/*.sqlite-shm
 .DS_Store
+ui-review/
+review-r3/
