@@ -1,0 +1,238 @@
+//! Exercise the installed CLI contract through the real binary. Each invocation
+//! gets a disposable user profile. Never mutate the test runner's environment.
+use rusqlite::{Connection, OpenFlags};
+use std::{
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    process::{Command, Output, Stdio},
+};
+use tempfile::TempDir;
+use writer_core::{GroupId, SheetId, SheetSnapshot};
+use writer_store::writer_queue::WriterStore;
+
+const USER_DIRS: [(&str, &str); 6] = [
+    ("HOME", "home"),
+    ("XDG_CONFIG_HOME", "config"),
+    ("XDG_DATA_HOME", "data"),
+    ("XDG_CACHE_HOME", "cache"),
+    ("XDG_STATE_HOME", "state"),
+    ("TMPDIR", "tmp"),
+];
+
+struct Profile {
+    root: TempDir,
+    legacy: PathBuf,
+    current: PathBuf,
+    pointer: PathBuf,
+}
+
+impl Profile {
+    fn new() -> Self {
+        let root = tempfile::tempdir().unwrap();
+        for (_, dir) in USER_DIRS {
+            fs::create_dir(root.path().join(dir)).unwrap();
+        }
+        Self {
+            legacy: root.path().join("data/writer"),
+            current: root.path().join("data/ulysses-rust"),
+            pointer: root.path().join("config/ulysses-rust/vault.json"),
+            root,
+        }
+    }
+
+    fn run(&self, vault: Option<&Path>, args: &[&str], input: &[u8]) -> Output {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_writer"));
+        command
+            .current_dir(self.root.path())
+            .args(args)
+            .env_clear()
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (key, dir) in USER_DIRS {
+            command.env(key, self.root.path().join(dir));
+        }
+        if let Some(dir) = vault {
+            command.env("WRITER_DATA_DIR", dir);
+        }
+        let mut child = command.spawn().unwrap();
+        child.stdin.take().unwrap().write_all(input).unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn create(&self, body: &[u8]) -> String {
+        let out = self.run(None, &["new-sheet"], body);
+        let reply = String::from_utf8(success(out)).unwrap();
+        let id = reply.strip_suffix('\n').expect("one ID line");
+        assert!(!id.is_empty() && !id.chars().any(char::is_whitespace));
+        id.to_owned()
+    }
+
+    fn export(&self, id: &str) -> Output {
+        self.run(None, &["export", id], b"")
+    }
+
+    fn corrupt(&self, id: &str) {
+        let db = Connection::open_with_flags(
+            self.current.join("library.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_WRITE,
+        )
+        .unwrap();
+        assert_eq!(
+            db.execute(
+                "UPDATE checkpoints SET checksum='BROKEN' WHERE sheet_id=?1",
+                [id],
+            )
+            .unwrap(),
+            1,
+        );
+    }
+}
+
+fn success(out: Output) -> Vec<u8> {
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    assert!(out.stderr.is_empty(), "{out:?}");
+    out.stdout
+}
+
+fn failure(out: Output, code: i32, diagnostics: &[&str]) {
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    assert!(out.stdout.is_empty(), "{out:?}");
+    let message = String::from_utf8(out.stderr).unwrap();
+    for part in diagnostics {
+        assert!(message.contains(part), "{part:?} missing from {message:?}");
+    }
+}
+
+// Seed independently from the CLI path resolver. Reuse the same IDs in the
+// two vaults to catch a command that opens the wrong one yet finds its target.
+fn seed(path: &Path, prefix: &str, n: usize) {
+    let store = WriterStore::open(path).unwrap();
+    for i in 1..=n {
+        let snapshot = SheetSnapshot::new(
+            SheetId(format!("id-{i}")),
+            GroupId("inbox".into()),
+            &format!("{prefix} {i}"),
+        );
+        store.create_sheet(snapshot, 1).unwrap();
+    }
+}
+
+#[test]
+fn legacy_only_finds_all_twelve_sheets_without_seeding_a_new_vault() {
+    let profile = Profile::new();
+    seed(&profile.legacy, "旧稿", 12);
+    let output = success(profile.run(None, &["list-sheets"], b""));
+    let listing = String::from_utf8(output).unwrap();
+    assert_eq!(listing.lines().count(), 12, "{listing}");
+    for i in 1..=12 {
+        let row = format!("id-{i}\t旧稿 {i}");
+        assert!(listing.lines().any(|line| line == row), "{listing}");
+    }
+    // Restart without a pointer. The legacy location remains usable in place.
+    assert_eq!(success(profile.export("id-12")), "旧稿 12\n".as_bytes());
+    assert!(!profile.current.exists());
+    assert!(!profile.pointer.exists());
+}
+
+#[test]
+fn ambiguous_vaults_refuse_both_read_and_write_without_touching_either() {
+    let profile = Profile::new();
+    seed(&profile.legacy, "旧稿", 12);
+    seed(&profile.current, "新稿", 1);
+    let paths = [&profile.legacy, &profile.current];
+    let before = paths.map(|dir| fs::read(dir.join("library.sqlite")).unwrap());
+    for cmd in ["list-sheets", "new-sheet"] {
+        failure(
+            profile.run(None, &[cmd], b""),
+            2,
+            &["Two libraries", "WRITER_DATA_DIR"],
+        );
+    }
+    for (path, bytes) in paths.into_iter().zip(before) {
+        assert_eq!(fs::read(path.join("library.sqlite")).unwrap(), bytes);
+        assert!(!path.join("library.sqlite-wal").exists());
+    }
+    assert!(!profile.pointer.exists());
+}
+
+#[test]
+fn explicit_vault_wins_over_conflicting_defaults_and_saved_choice() {
+    let profile = Profile::new();
+    seed(&profile.legacy, "旧稿", 12);
+    seed(&profile.current, "新稿", 1);
+    let args = ["export", "id-1"];
+    assert_eq!(
+        success(profile.run(Some(&profile.legacy), &args, b"")),
+        "旧稿 1\n".as_bytes()
+    );
+    fs::create_dir_all(profile.pointer.parent().unwrap()).unwrap();
+    // The CLI's working directory is the temporary profile root.
+    let pointer = br#"{"vault_path":"data/writer"}"#;
+    fs::write(&profile.pointer, pointer).unwrap();
+    assert_eq!(success(profile.export("id-1")), "旧稿 1\n".as_bytes());
+    assert_eq!(
+        success(profile.run(Some(&profile.current), &args, b"")),
+        "新稿 1\n".as_bytes()
+    );
+    assert_eq!(fs::read(&profile.pointer).unwrap(), pointer);
+    assert_eq!(success(profile.export("id-1")), "旧稿 1\n".as_bytes());
+}
+
+#[test]
+fn export_ignores_unrelated_damage_but_rejects_a_corrupt_target() {
+    let profile = Profile::new();
+    let good = profile.create(b"GOOD\n");
+    let aux = profile.create(b"AUX\n");
+    let before = success(profile.export(&good));
+    assert_eq!(before, b"GOOD\n\n");
+    profile.corrupt(&aux);
+    assert_eq!(success(profile.export(&good)), before);
+    failure(
+        profile.export(&aux),
+        1,
+        &["Export failed", "checksum mismatch", &aux],
+    );
+}
+
+#[test]
+fn export_missing_target_and_missing_argument_are_not_empty_successes() {
+    let profile = Profile::new();
+    profile.create(b"Other sheet");
+    failure(
+        profile.export("missing-id"),
+        1,
+        &["Export failed", "not found", "missing-id"],
+    );
+    failure(
+        profile.run(None, &["export"], b""),
+        2,
+        &["usage: writer export <SHEET_ID>"],
+    );
+}
+
+#[test]
+fn export_explicit_empty_sheet_preserves_the_cli_line_terminator() {
+    let profile = Profile::new();
+    let empty = profile.create(b"");
+    assert_eq!(success(profile.export(&empty)), b"\n");
+}
+
+#[test]
+fn export_corrupt_glued_dependency_never_writes_partial_success() {
+    let profile = Profile::new();
+    let head = profile.create("序章".as_bytes());
+    let tail = profile.create("尾声".as_bytes());
+    WriterStore::open(&profile.current)
+        .unwrap()
+        .glue_sheets(&[SheetId(head.clone()), SheetId(tail.clone())])
+        .unwrap();
+    assert_eq!(success(profile.export(&head)), "序章\n\n尾声\n".as_bytes());
+    profile.corrupt(&tail);
+    failure(
+        profile.export(&head),
+        1,
+        &["Export failed", "checksum mismatch", &tail],
+    );
+}

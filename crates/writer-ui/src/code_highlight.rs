@@ -198,54 +198,6 @@ pub fn installed_latin_fonts() -> &'static [String] {
     LATIN.as_slice()
 }
 
-/// Register user-installed fonts from `~/.local/share/fonts` (and `$XDG_DATA_HOME/fonts`)
-/// directly into GPUI's `TextSystem`.
-///
-/// Workaround for `fontdb` 0.24's `load_fontconfig()`: `/etc/fonts/fonts.conf` declares
-/// `<dir prefix="xdg">fonts</dir>`, but `fontdb` passes the raw relative `"fonts"` path
-/// instead of `Dir::calculate_path()`, so user fonts in `~/.local/share/fonts` (such as
-/// `LXGW WenKai GB Screen`, `JetBrainsMono NFM`, `Maple Mono NF`) are never loaded into
-/// `cosmic-text`'s font database unless explicitly added via `text_system().add_fonts(...)`.
-pub fn register_user_xdg_fonts(cx: &gpui_kit::App) -> usize {
-    let mut dirs = Vec::new();
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        dirs.push(std::path::PathBuf::from(xdg).join("fonts"));
-    } else if let Ok(home) = std::env::var("HOME") {
-        dirs.push(std::path::PathBuf::from(&home).join(".local/share/fonts"));
-        dirs.push(std::path::PathBuf::from(&home).join(".fonts"));
-    }
-
-    let mut font_bytes: Vec<std::borrow::Cow<'static, [u8]>> = Vec::new();
-    let mut stack = dirs;
-    while let Some(dir) = stack.pop() {
-        let Ok(entries) = std::fs::read_dir(&dir) else {
-            continue;
-        };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                stack.push(path);
-            } else if let Some(ext) = path.extension().and_then(|e| e.to_str())
-                && matches!(
-                    ext.to_ascii_lowercase().as_str(),
-                    "ttf" | "otf" | "ttc" | "otc"
-                )
-                && let Ok(bytes) = std::fs::read(&path)
-            {
-                font_bytes.push(std::borrow::Cow::Owned(bytes));
-            }
-        }
-    }
-
-    let count = font_bytes.len();
-    if count > 0 && cx.text_system().add_fonts(font_bytes).is_ok() {
-        return count;
-    }
-    0
-}
-
 /// Cached sorted list of all font family names installed on the system (from `fc-list`).
 fn installed_font_families() -> &'static [String] {
     static ALL_FAMILIES: LazyLock<Vec<String>> = LazyLock::new(|| {
@@ -328,8 +280,9 @@ pub fn resolve_installed_font_family(requested: &str) -> Option<String> {
     {
         return Some(found.clone());
     }
-    // Return requested name directly so GPUI can still try system aliases like "monospace"/"serif"
-    Some(req.to_string())
+    // Without fontconfig the platform can still try its own resolver.
+    (available.is_empty() || matches!(req, "monospace" | "serif" | "sans-serif" | "system-ui"))
+        .then(|| req.to_owned())
 }
 
 /// Detect the best installed programming monospace font family on the current system.
