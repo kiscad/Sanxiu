@@ -1,6 +1,5 @@
-//! Translate the editor's LaTeX syntax tree to a data-only subset shared by
-//! HTML/EPUB and Typst. Degrade the complete formula rather than dropping an
-//! unsupported child. Never include unescaped source in generated markup.
+//! Render the supported LaTeX subset as MathML for HTML and EPUB.
+//! Unsupported formulas fall back to their complete escaped source.
 use crate::html_rtf::escape_html;
 use latex_rust::{AccentKind, Delimiter, IntegralKind, MathNode, SpaceKind, TextItem};
 
@@ -158,28 +157,6 @@ impl Atom {
             }
         }
     }
-
-    fn typst(&self) -> String {
-        match self {
-            Self::Symbol(c) => format!("#symbol({})", quoted(&c.to_string())),
-            Self::Text(s) => format!("#text({})", quoted(s)),
-            Self::Group(items) => items.iter().map(Self::typst).collect(),
-            Self::Fraction(a, b) => format!("#math.frac([{}],[{}])", a.typst(), b.typst()),
-            Self::Overline(a) => format!("#math.overline([{}])", a.typst()),
-            Self::Root(None, a) => format!("#math.sqrt([{}])", a.typst()),
-            Self::Root(Some(i), a) => format!("#math.root([{}],[{}])", i.typst(), a.typst()),
-            Self::Scripts(base, sub, sup) => {
-                let mut args = format!("[{}]", base.typst());
-                if let Some(lo) = sub {
-                    args.push_str(&format!(",b:[{}]", lo.typst()));
-                }
-                if let Some(hi) = sup {
-                    args.push_str(&format!(",t:[{}]", hi.typst()));
-                }
-                format!("#math.attach({args})")
-            }
-        }
-    }
 }
 
 pub(super) fn supported(src: &str) -> bool {
@@ -195,32 +172,5 @@ pub(super) fn mathml(src: &str, display: bool) -> String {
         )
     } else {
         format!("<code>{}</code>", escape_html(src))
-    }
-}
-
-// Typst uses \u{...} for escapes. Never interpolate user input into markup.
-pub(super) fn quoted(text: &str) -> String {
-    let mut out = String::from("\"");
-    for c in text.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            c if c.is_control() => out.push_str(&format!("\\u{{{:x}}}", c as u32)),
-            c => out.push(c),
-        }
-    }
-    out.push('"');
-    out
-}
-
-pub(super) fn typst(src: &str, display: bool) -> String {
-    if let Some(math) = Atom::parse(src) {
-        let mut body = math.typst();
-        if display {
-            body = format!("#math.display([{body}])");
-        }
-        format!("#math.equation(block:false,[{body}])")
-    } else {
-        format!("#text({})", quoted(src))
     }
 }

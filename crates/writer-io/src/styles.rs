@@ -5,20 +5,6 @@ use crate::ExportMode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PageSize {
-    A4,
-    Letter,
-    Trade6x9,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum PreviewPageLayout {
-    Auto,
-    SinglePage,
-    TwoPageSpread,
-}
-
 /// Versioned export style IR completely decoupled from editor visual themes (T11).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExportStyleIr {
@@ -26,7 +12,6 @@ pub struct ExportStyleIr {
     pub id: String,
     pub name: String,
     pub mode: ExportModeKind,
-    pub page_size: PageSize,
     pub font_family: String,
     pub font_size_pt: f32,
     pub line_height: f32,
@@ -34,9 +19,6 @@ pub struct ExportStyleIr {
     pub toc_depth: u8,
     pub show_comments: bool,
     pub show_deletions: bool,
-    pub baseline_grid_pdf_only: bool,
-    pub header_text: String,
-    pub footer_page_number: bool,
     pub unknown_properties: BTreeMap<String, String>,
 }
 
@@ -62,7 +44,6 @@ impl ExportStyleIr {
             id: "manuscript".into(),
             name: "Manuscript".into(),
             mode: ExportModeKind::Final,
-            page_size: PageSize::A4,
             font_family: "Noto Serif CJK SC, Georgia, serif".into(),
             font_size_pt: 12.0,
             line_height: 1.65,
@@ -70,9 +51,6 @@ impl ExportStyleIr {
             toc_depth: 2,
             show_comments: false,
             show_deletions: false,
-            baseline_grid_pdf_only: false,
-            header_text: String::new(),
-            footer_page_number: true,
             unknown_properties: BTreeMap::new(),
         }
     }
@@ -83,7 +61,6 @@ impl ExportStyleIr {
             id: "book".into(),
             name: "Book".into(),
             mode: ExportModeKind::Final,
-            page_size: PageSize::Trade6x9,
             font_family: "Noto Serif CJK SC, Palatino, serif".into(),
             font_size_pt: 10.5,
             line_height: 1.5,
@@ -91,9 +68,6 @@ impl ExportStyleIr {
             toc_depth: 2,
             show_comments: false,
             show_deletions: false,
-            baseline_grid_pdf_only: true,
-            header_text: "{{title}}".into(),
-            footer_page_number: true,
             unknown_properties: BTreeMap::new(),
         }
     }
@@ -104,7 +78,6 @@ impl ExportStyleIr {
             id: "revision".into(),
             name: "Revision".into(),
             mode: ExportModeKind::Revision,
-            page_size: PageSize::A4,
             font_family: "Noto Sans CJK SC, sans-serif".into(),
             font_size_pt: 11.0,
             line_height: 1.6,
@@ -112,9 +85,6 @@ impl ExportStyleIr {
             toc_depth: 3,
             show_comments: true,
             show_deletions: true,
-            baseline_grid_pdf_only: false,
-            header_text: "REVISION DRAFT".into(),
-            footer_page_number: true,
             unknown_properties: BTreeMap::new(),
         }
     }
@@ -239,11 +209,6 @@ fn apply(style: &mut ExportStyleIr, selector: &str, raw: &str) -> Result<(), Str
             .filter(|v| range.contains(v))
             .ok_or_else(bad)
     };
-    let flag = || match val {
-        "yes" | "true" => Ok(true),
-        "no" | "false" => Ok(false),
-        _ => Err(bad()),
-    };
     match (selector, key) {
         ("defaults" | "document-settings" | "paragraph" | "", "font-family") => {
             if val.is_empty() || val.contains([';', '{', '}', '<', '>', '\\', '(', ')']) {
@@ -260,17 +225,6 @@ fn apply(style: &mut ExportStyleIr, selector: &str, raw: &str) -> Result<(), Str
         ("defaults" | "paragraph" | "", "first-line-indent") => {
             style.first_line_indent_em = number("em", 0.0..=30.)?
         }
-        ("document-settings", "paper-format") => {
-            style.page_size = match val.to_ascii_lowercase().as_str() {
-                "letter" => PageSize::Letter,
-                "trade6x9" | "6x9" => PageSize::Trade6x9,
-                "a4" => PageSize::A4,
-                _ => return Err(bad()),
-            }
-        }
-        ("document-settings", "baseline-grid") => style.baseline_grid_pdf_only = flag()?,
-        ("document-settings", "header-text") => style.header_text = val.into(),
-        ("document-settings", "footer-page-number") => style.footer_page_number = flag()?,
         ("document-settings", "toc-depth") => {
             style.toc_depth = val.parse::<u8>().ok().filter(|v| *v <= 6).ok_or_else(bad)?
         }

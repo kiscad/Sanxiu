@@ -52,9 +52,9 @@ use writer_io::{
     ExportMode, ExportScope, build_export_plan,
     external_folder::{ExternalFolderMount, ExternalSyncEvent},
     html_rtf::{render_html_with_style, render_rtf},
-    publish::{export_via_pandoc_docx_with_style, export_via_typst_pdf, write_epub3},
+    publish::write_epub3,
     render_export_ir,
-    styles::{ExportStyleIr, PageSize, parse_ulss},
+    styles::{ExportStyleIr, parse_ulss},
 };
 use writer_store::library::SearchScope;
 use writer_store::{
@@ -207,8 +207,6 @@ enum ExportFormatKind {
     Html,
     Rtf,
     Epub3,
-    Pdf,
-    Docx,
 }
 
 impl ExportFormatKind {
@@ -219,8 +217,13 @@ impl ExportFormatKind {
             Self::Html => "HTML",
             Self::Rtf => "RTF",
             Self::Epub3 => "EPUB 3",
-            Self::Pdf => "PDF (Typst)",
-            Self::Docx => "DOCX (Pandoc)",
+        }
+    }
+
+    fn preference_key(self) -> &'static str {
+        match self {
+            Self::Markdown => "markdown",
+            _ => self.ext(),
         }
     }
 
@@ -231,8 +234,6 @@ impl ExportFormatKind {
             Self::Html => "html",
             Self::Rtf => "rtf",
             Self::Epub3 => "epub",
-            Self::Pdf => "pdf",
-            Self::Docx => "docx",
         }
     }
 }
@@ -919,18 +920,6 @@ impl WriterWorkspace {
                 .text("Applied custom ULSS style", "已应用自定义 ULSS 样式")
                 .into()
         };
-        cx.notify();
-    }
-
-    fn cycle_custom_page_size(&mut self, cx: &mut Context<Self>) {
-        let mut st = self.current_export_style();
-        st.page_size = match st.page_size {
-            PageSize::A4 => PageSize::Letter,
-            PageSize::Letter => PageSize::Trade6x9,
-            PageSize::Trade6x9 => PageSize::A4,
-        };
-        st.name = format!("{} (Custom)", st.name.trim_end_matches(" (Custom)"));
-        self.custom_style_override = Some(st);
         cx.notify();
     }
 

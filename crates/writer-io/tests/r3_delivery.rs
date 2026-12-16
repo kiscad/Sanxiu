@@ -75,15 +75,12 @@ fn ulss_hint_accepts_shown_sample() {
     );
 }
 
-use std::{fs, io::Read, path::Path, sync::atomic::AtomicBool};
+use std::{fs, io::Read, path::Path};
 use writer_io::{
     external_folder::ExternalFolderMount,
     html_rtf::{render_html, render_rtf},
-    publish::{
-        atomic_write_with_cancel, export_via_pandoc_docx_with_style, export_via_typst_pdf,
-        pdf_spread, render_typst_source, write_epub3,
-    },
-    styles::{ExportStyleIr, PageSize},
+    publish::{atomic_write_with_cancel, write_epub3},
+    styles::ExportStyleIr,
 };
 
 fn compound(mode: ExportMode) -> ExportIr {
@@ -149,13 +146,34 @@ fn final_cleans_toc_cells_and_recursive_notes() {
 }
 
 #[test]
-fn typst_user_content_is_data() {
-    let src = "文字 // visible @name <Tag> ] #pagebreak()";
+fn html_and_epub_user_content_is_data() {
+    let title = r#"论证 "</title><script>title</script>" & 证明"#;
+    let author = "张三 & 李四 <作者>";
+    let src = "文字 // visible @name <script>body</script> & ]";
     let ir = final_output(src, None);
-    let typst = render_typst_source("Title", &ir, &ExportStyleIr::book());
-    assert!(typst.contains(&format!("#text(\"{src}\")")), "{typst}");
-    let escaped = render_typst_source("\" #pagebreak() \\", &ir, &ExportStyleIr::book());
-    assert!(escaped.contains("text(\"\\\" #pagebreak() \\\\\")"));
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("escaped.epub");
+    write_epub3(&path, title, author, &ir, &ExportStyleIr::book(), None).unwrap();
+    for body in [
+        render_html(&ir, true, title).content,
+        member(&path, "OEBPS/chapter1.xhtml"),
+    ] {
+        assert!(!body.contains("<script>"));
+        assert!(body.contains("&lt;/title&gt;&lt;script&gt;title&lt;/script&gt;"));
+        assert!(body.contains("文字 // visible @name &lt;script&gt;body&lt;/script&gt; &amp; ]"));
+    }
+    let meta = member(&path, "OEBPS/content.opf");
+    let metadata = roxmltree::Document::parse(&meta).unwrap();
+    for (name, text) in [("creator", author), ("title", title)] {
+        let node = metadata
+            .descendants()
+            .find(|n| n.tag_name().name() == name)
+            .unwrap();
+        assert_eq!(node.text(), Some(text));
+    }
+    let nav = member(&path, "OEBPS/nav.xhtml");
+    assert!(!nav.contains("<script>"));
+    assert!(nav.contains("&lt;/title&gt;"));
 }
 
 fn member(path: &Path, entry: &str) -> String {
@@ -193,6 +211,10 @@ fn html_epub_share_semantic_structure() {
             "<table>",
             "<th>Color</th>",
             "<td>A | B</td>",
+            "测试 // 第二段不见了",
+            "I paid @home",
+            "Right bracket ]",
+            "脚注",
             "id=\"fn-1\"",
             "href=\"#ref-1\"",
             "&lt;Tag&gt;",
@@ -231,9 +253,9 @@ fn invalid_ulss_is_localized_and_cannot_modify_markup() {
     let result = parse_ulss(
         "custom",
         "Test",
-        "defaults {\n  line-height: NaN; font-size: 10pt;\n  font-family: \"</style><script>\";\n} document-settings {paper-format: letter;}",
+        "defaults {\n  line-height: NaN; font-size: 10pt;\n  font-family: \"</style><script>\";\n} document-settings {toc-depth: 3;}",
     );
-    assert_eq!(result.style.page_size, PageSize::Letter);
+    assert_eq!(result.style.toc_depth, 3);
     assert_eq!(result.style.font_size_pt, 10.);
     assert_eq!(
         result.style.line_height,
@@ -257,59 +279,6 @@ fn rescans_and_deleted_external_files_never_drop_dirty_content() {
     assert_eq!(mount.get(rel).unwrap().content, "unsaved");
     assert!(mount.save_if_dirty(rel).is_err());
     assert!(!path.exists());
-}
-
-#[test]
-#[ignore = "Needs typst, pdfinfo, pdftoppm, pdftotext, and pandoc"]
-fn real_pdf_and_docx_are_readable_and_preserve_the_same_compound_document() {
-    let temp = tempfile::tempdir().unwrap();
-    let style = ExportStyleIr::book();
-    let doc = temp.path().join("compound.docx");
-    let pdf = temp.path().join("compound.pdf");
-    let ir = compound(ExportMode::Final);
-    export_via_pandoc_docx_with_style(&doc, &ir, &style, None).unwrap();
-    let xml = member(&doc, "word/document.xml");
-    for needle in [
-        "<w:footnoteReference",
-        "<m:oMath",
-        "<w:tbl>",
-        "w:w=\"8640\"",
-        "&lt;Tag&gt;",
-    ] {
-        assert!(xml.contains(needle), "Missing {needle} in {xml}");
-    }
-    let doc_root = roxmltree::Document::parse(&xml).unwrap();
-    let full = doc_root
-        .descendants()
-        .filter(|n| n.is_text())
-        .filter_map(|n| n.text())
-        .collect::<String>();
-    assert!(full.contains("测试 // 第二段不见了"));
-    assert!(!xml.contains("internal"));
-    let notes = member(&doc, "word/footnotes.xml");
-    assert!(notes.contains("脚注") && !notes.contains("internal"));
-    export_via_typst_pdf(&pdf, "Title", &ir, &style, None).unwrap();
-    let bytes = fs::read(&pdf).unwrap();
-    let (count, images) = pdf_spread(&bytes, 1, true, &AtomicBool::new(false)).unwrap();
-    assert_eq!(count, 2);
-    assert_eq!(images.len(), 2);
-    assert!(images.iter().all(|img| img.starts_with(b"\x89PNG")));
-    let text = std::process::Command::new("pdftotext")
-        .arg(pdf)
-        .arg("-")
-        .output()
-        .unwrap();
-    let out = String::from_utf8(text.stdout).unwrap();
-    for needle in [
-        "@home",
-        "Right bracket ]",
-        "// 第二段不见了",
-        "<Tag>",
-        "脚注",
-    ] {
-        assert!(out.contains(needle), "Missing {needle} in {out}");
-    }
-    assert!(!out.contains("internal"));
 }
 
 #[test]

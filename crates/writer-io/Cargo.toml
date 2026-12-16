@@ -13,6 +13,6 @@ thiserror.workspace = true
 writer-core.workspace = true
 
 tempfile.workspace = true
-zip = { version = "4.6", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+zip = { version = "4.6", default-features = false }
 roxmltree = "0.21"
 time = "0.3"

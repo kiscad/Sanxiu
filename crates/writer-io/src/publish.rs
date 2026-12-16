@@ -1,17 +1,10 @@
-//! E05 Pure-Rust EPUB 3 Packager and E03/E04 Controlled PDF (Typst) / DOCX (Pandoc) Adapters.
-//! Never executes embedded scripts, runs offline, and cancels cleanly without overwriting existing files (T19).
-
+//! Offline EPUB 3 packaging and atomic export writes.
 use crate::ExportIr;
-use crate::document::{Block, Inline, Line, MathStyle, Style};
 use crate::html_rtf::{escape_html as xml_escape, html_body};
-use crate::math::quoted;
-use crate::styles::{ExportStyleIr, PageSize};
+use crate::styles::ExportStyleIr;
 use std::fs;
-use std::io::Write;
-use std::io::{Cursor, Read, Seek};
+use std::io::{Cursor, Write};
 use std::path::Path;
-use std::process::Command;
-use std::process::Stdio;
 use std::sync::atomic::{AtomicBool, Ordering};
 use thiserror::Error;
 use zip::write::SimpleFileOptions;
@@ -24,14 +17,6 @@ pub enum PublishExportError {
     Io(#[from] std::io::Error),
     #[error("export cancelled before commit; existing target untouched")]
     Cancelled,
-    #[error("external converter '{tool}' is not installed on this machine")]
-    BackendUnavailable { tool: &'static str },
-    #[error("external converter '{tool}' failed with status {code}: {stderr}")]
-    BackendFailed {
-        tool: &'static str,
-        code: i32,
-        stderr: String,
-    },
 }
 
 /// E05: Build an EPUB 3 archive (valid stored ZIP with uncompressed `mimetype` first entry,
@@ -44,9 +29,7 @@ pub fn write_epub3(
     style: &ExportStyleIr,
     cancel_flag: Option<&AtomicBool>,
 ) -> Result<(), PublishExportError> {
-    if cancel_flag.is_some_and(|c| c.load(Ordering::Relaxed)) {
-        return Err(PublishExportError::Cancelled);
-    }
+    check_cancel(cancel_flag)?;
 
     let (chapter_body, mut nav_items) = html_body(ir, Some(style.toc_depth));
     let math_property = if chapter_body.contains("<math ") {
@@ -146,6 +129,7 @@ pub fn write_epub3(
 
     let mut zip = zip::ZipWriter::new(Cursor::new(Vec::<u8>::new()));
     for (name, bytes) in entries {
+        check_cancel(cancel_flag)?;
         if name.ends_with("xml") || name.ends_with("opf") || name.ends_with("xhtml") {
             let xml = std::str::from_utf8(bytes)
                 .map_err(|e| PublishExportError::Invalid(e.to_string()))?;
@@ -163,274 +147,11 @@ pub fn write_epub3(
     atomic_write_with_cancel(target_path.as_ref(), &zip_bytes, cancel_flag)
 }
 
-/// E03: Generate deterministic Typst source from `ExportIr` + `ExportStyleIr` (data-only, no user scripts).
-pub fn render_typst_source(title: &str, ir: &ExportIr, style: &ExportStyleIr) -> String {
-    let page_spec = match style.page_size {
-        PageSize::A4 => "paper: \"a4\"",
-        PageSize::Letter => "paper: \"us-letter\"",
-        PageSize::Trade6x9 => "width: 6in, height: 9in",
-    };
-    let numbering = if style.footer_page_number {
-        "\"1\""
-    } else {
-        "none"
-    };
-    let fonts = style
-        .font_family
-        .split(',')
-        .map(|s| s.trim().trim_matches('"'))
-        .filter(|s| !s.is_empty())
-        .map(quoted)
-        .collect::<Vec<_>>()
-        .join(",");
-    let mut out = format!(
-        "#set page({page_spec}, numbering: {numbering})\n#set text(font: ({fonts},), size: {}pt)\n#set par(leading: {}em, first-line-indent: {}em)\n",
-        style.font_size_pt,
-        (style.line_height - 1.).max(0.2),
-        style.first_line_indent_em
-    );
-    if !style.header_text.is_empty() {
-        out.push_str(&format!(
-            "#set page(header: text({}))\n",
-            quoted(&style.header_text.replace("{{title}}", title))
-        ));
-    }
-    if !title.is_empty() {
-        out.push_str(&format!("#heading(level: 1, text({}))\n\n", quoted(title)));
-    }
-    out.push_str(&typst_blocks(ir, &ir.blocks));
-    out
-}
-
-fn typst_inline(ir: &ExportIr, nodes: &[Inline]) -> String {
-    let mut out = String::new();
-    for node in nodes {
-        match node {
-            Inline::Text(s) => out.push_str(&format!("#text({})", quoted(s))),
-            Inline::Code(s) => out.push_str(&format!("#raw({})", quoted(s))),
-            Inline::Math { latex, style } => {
-                let math = crate::math::typst(latex, matches!(style, MathStyle::Display(_)));
-                if let MathStyle::Display(n) = style {
-                    out.push_str(&format!("#h(1fr){math}#h(1fr)#text(\"({n})\")"));
-                } else {
-                    out.push_str(&math);
-                }
-            }
-            Inline::Note(n) => out.push_str(&format!(
-                "#footnote([{}])",
-                typst_blocks(ir, &ir.notes[n - 1])
-            )),
-            Inline::Style(style, items) => {
-                let inner = typst_inline(ir, items);
-                let function = match style {
-                    Style::Strong => "strong",
-                    Style::Emphasis => "emph",
-                    Style::Deletion => "strike",
-                    Style::Highlight | Style::Comment => "highlight",
-                    Style::Link(Some(url)) if !url.starts_with('#') => {
-                        out.push_str(&format!("#link({},[{inner}])", quoted(url)));
-                        continue;
-                    }
-                    Style::Link(_) => "underline",
-                };
-                out.push_str(&format!("#{function}([{inner}])"));
-            }
-        }
-    }
-    out
-}
-
-fn typst_blocks(ir: &ExportIr, blocks: &[Block]) -> String {
-    let mut out = String::new();
-    for block in blocks {
-        match block {
-            Block::Line(line, items) => {
-                let inner = typst_inline(ir, items);
-                match line {
-                    Line::Heading(level) => {
-                        out.push_str(&format!("#heading(level:{level}, [{inner}])"))
-                    }
-                    Line::List(prefix) => {
-                        out.push_str(&format!("#text({}){inner}", quoted(prefix)))
-                    }
-                    Line::Paragraph => out.push_str(&inner),
-                }
-            }
-            Block::Quote(paragraphs) => {
-                out.push_str("#quote(block:true,[");
-                for (index, paragraph) in paragraphs.iter().enumerate() {
-                    if index > 0 {
-                        out.push_str("\n\n");
-                    }
-                    out.push_str(&typst_inline(ir, paragraph));
-                }
-                out.push_str("])");
-            }
-            Block::Table(rows) => {
-                out.push_str(&format!("#table(columns:{},", rows[0].len()));
-                for (index, row) in rows.iter().enumerate() {
-                    if index == 0 {
-                        out.push_str("table.header(");
-                    }
-                    for cell in row {
-                        out.push_str(&format!("[{}],", typst_inline(ir, cell)));
-                    }
-                    if index == 0 {
-                        out.push_str("),");
-                    }
-                }
-                out.push(')');
-            }
-            Block::Divider => out.push_str("#pagebreak()"),
-            Block::Code { text, prefix, .. } => {
-                let code = crate::document::code_with_prefix(prefix, text);
-                out.push_str(&format!("#raw({}, block:true)", quoted(&code)))
-            }
-            Block::Contents(titles) => {
-                for t in titles {
-                    out.push_str(&format!("#text({})\n\n", quoted(t)));
-                }
-            }
-        }
-        out.push_str("\n\n");
-    }
-    out
-}
-
 fn check_cancel(flag: Option<&AtomicBool>) -> Result<(), PublishExportError> {
     if flag.is_some_and(|c| c.load(Ordering::Acquire)) {
         return Err(PublishExportError::Cancelled);
     }
     Ok(())
-}
-
-// Use a private scratch directory per invocation. Spooling stderr to disk
-// lets us poll cancellation without blocking on a full process pipe.
-fn run(
-    tool: &'static str,
-    dir: &Path,
-    args: &[&str],
-    cancel: Option<&AtomicBool>,
-) -> Result<Vec<u8>, PublishExportError> {
-    check_cancel(cancel)?;
-    let stdout = tempfile::tempfile_in(dir)?;
-    let stderr = tempfile::tempfile_in(dir)?;
-    let mut child = Command::new(tool)
-        .current_dir(dir)
-        .env("LC_ALL", "C")
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(stdout.try_clone()?)
-        .stderr(stderr.try_clone()?)
-        .spawn()
-        .map_err(|e| {
-            if e.kind() == std::io::ErrorKind::NotFound {
-                PublishExportError::BackendUnavailable { tool }
-            } else {
-                e.into()
-            }
-        })?;
-    let status = loop {
-        if let Some(status) = child.try_wait()? {
-            break status;
-        }
-        if check_cancel(cancel).is_err() {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(PublishExportError::Cancelled);
-        }
-        std::thread::sleep(std::time::Duration::from_millis(12));
-    };
-    let mut stream = if status.success() { stdout } else { stderr };
-    stream.rewind()?;
-    let mut bytes = vec![];
-    stream.take(64 * 1024).read_to_end(&mut bytes)?;
-    if !status.success() {
-        return Err(PublishExportError::BackendFailed {
-            tool,
-            code: status.code().unwrap_or(-1),
-            stderr: String::from_utf8_lossy(&bytes).into_owned(),
-        });
-    }
-    Ok(bytes)
-}
-
-pub fn export_via_typst_pdf(
-    target_pdf: impl AsRef<Path>,
-    title: &str,
-    ir: &ExportIr,
-    style: &ExportStyleIr,
-    cancel_flag: Option<&AtomicBool>,
-) -> Result<(), PublishExportError> {
-    check_cancel(cancel_flag)?;
-    let dir = tempfile::tempdir()?;
-    fs::write(
-        dir.path().join("doc.typ"),
-        render_typst_source(title, ir, style),
-    )?;
-    run(
-        "typst",
-        dir.path(),
-        &["compile", "--root", ".", "doc.typ", "out.pdf"],
-        cancel_flag,
-    )?;
-    let pdf = fs::read(dir.path().join("out.pdf"))?;
-    if !pdf.starts_with(b"%PDF-") || !pdf.trim_ascii_end().ends_with(b"%%EOF") {
-        return Err(PublishExportError::Invalid("truncated PDF".into()));
-    }
-    atomic_write_with_cancel(target_pdf.as_ref(), &pdf, cancel_flag)
-}
-
-pub fn export_via_pandoc_docx(
-    target: impl AsRef<Path>,
-    ir: &ExportIr,
-    cancel: Option<&AtomicBool>,
-) -> Result<(), PublishExportError> {
-    let style = ExportStyleIr::builtins()
-        .into_iter()
-        .find(|s| s.id == ir.plan.style)
-        .unwrap_or_else(ExportStyleIr::manuscript);
-    export_via_pandoc_docx_with_style(target, ir, &style, cancel)
-}
-
-pub fn export_via_pandoc_docx_with_style(
-    target: impl AsRef<Path>,
-    ir: &ExportIr,
-    style: &ExportStyleIr,
-    cancel: Option<&AtomicBool>,
-) -> Result<(), PublishExportError> {
-    check_cancel(cancel)?;
-    let dir = tempfile::tempdir()?;
-    let api = run(
-        "pandoc",
-        dir.path(),
-        &["--from=markdown", "--to=json"],
-        cancel,
-    )?;
-    let api: serde_json::Value =
-        serde_json::from_slice(&api).map_err(|e| PublishExportError::Invalid(e.to_string()))?;
-    let version = api
-        .get("pandoc-api-version")
-        .ok_or_else(|| PublishExportError::Invalid("Missing Pandoc API version".into()))?;
-    fs::write(
-        dir.path().join("doc.json"),
-        crate::docx::document(ir, version),
-    )?;
-    run(
-        "pandoc",
-        dir.path(),
-        &[
-            "--sandbox",
-            "--from=json",
-            "--to=docx",
-            "-o",
-            "out.docx",
-            "doc.json",
-        ],
-        cancel,
-    )?;
-    let bytes = crate::docx::finish(&fs::read(dir.path().join("out.docx"))?, style)?;
-    atomic_write_with_cancel(target.as_ref(), &bytes, cancel)
 }
 
 /// Save a completed export without replacing another program's file, even
@@ -474,46 +195,4 @@ pub fn render_artifact(
     ));
     render(&path)?;
     Ok(fs::read(path)?)
-}
-
-/// Rasterize only the displayed spread with Poppler. PDF export still works
-/// on machines without Poppler.
-pub fn pdf_spread(
-    pdf: &[u8],
-    page: usize,
-    spread: bool,
-    cancel: &AtomicBool,
-) -> Result<(usize, Vec<Vec<u8>>), PublishExportError> {
-    let dir = tempfile::tempdir()?;
-    fs::write(dir.path().join("preview.pdf"), pdf)?;
-    let meta = run("pdfinfo", dir.path(), &["preview.pdf"], Some(cancel))?;
-    let pages = String::from_utf8_lossy(&meta)
-        .lines()
-        .find_map(|line| line.strip_prefix("Pages:")?.trim().parse::<usize>().ok())
-        .filter(|v| *v > 0)
-        .ok_or_else(|| PublishExportError::Invalid("Cannot determine page count".into()))?;
-    let from = page.clamp(1, pages);
-    let mut images = Vec::new();
-    for n in from..=(from + usize::from(spread)).min(pages) {
-        let prefix = format!("sheet{n}");
-        run(
-            "pdftoppm",
-            dir.path(),
-            &[
-                "-singlefile",
-                "-scale-to",
-                "1400",
-                "-png",
-                "-f",
-                &n.to_string(),
-                "-l",
-                &n.to_string(),
-                "preview.pdf",
-                &prefix,
-            ],
-            Some(cancel),
-        )?;
-        images.push(fs::read(dir.path().join(format!("{prefix}.png")))?);
-    }
-    Ok((pages, images))
 }

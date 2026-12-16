@@ -1,20 +1,18 @@
 //! Freeze the visible command target before rendering. A Save writes the
-//! preview bytes, never a second query or a re-run of an external converter.
+//! same bytes produced for the preview.
 use super::*;
-use gpui_kit::{AnyElement, Image, ImageFormat, Role, img};
+use gpui_kit::{AnyElement, Role};
 use writer_io::{
     ExportIr,
-    publish::{atomic_write_with_cancel, pdf_spread, render_artifact},
+    publish::{atomic_write_with_cancel, render_artifact},
 };
 
-const FORMATS: [ExportFormatKind; 7] = [
+pub(super) const FORMATS: [ExportFormatKind; 5] = [
     ExportFormatKind::Markdown,
     ExportFormatKind::PlainText,
     ExportFormatKind::Html,
     ExportFormatKind::Rtf,
     ExportFormatKind::Epub3,
-    ExportFormatKind::Pdf,
-    ExportFormatKind::Docx,
 ];
 
 struct Sources {
@@ -31,7 +29,7 @@ impl Sources {
         visible: Option<HashSet<SheetId>>,
     ) -> Result<Self, String> {
         if requested.is_empty() {
-            return Err("Select at least one visible sheet".into());
+            return Err("Select at least one visible note".into());
         }
         let chains = repo.list_all_glued_chains().map_err(|e| e.to_string())?;
         let mut ids = vec![];
@@ -88,25 +86,14 @@ impl Sources {
             format.label(),
             &style.id,
         );
-        if plan.excluded.iter().any(|s| s.reason != "material") {
+        if !plan.excluded.is_empty() || plan.included_ids.is_empty() {
             return Err("Export range is no longer available".into());
-        }
-        if plan.included_ids.is_empty() {
-            return Err(
-                "All selected sheets are material. Select a single sheet to include it.".into(),
-            );
         }
         let mut ir = render_export_ir(plan, &self.sheets, style.mode.into());
         if !self.hidden.is_empty() {
             ir.warnings.push(format!(
                 "{} filtered members of a glued chain excluded. Clear the filter to include them.",
                 self.hidden.len()
-            ));
-        }
-        if !ir.plan.excluded.is_empty() {
-            ir.warnings.push(format!(
-                "{} material sheets excluded",
-                ir.plan.excluded.len()
             ));
         }
         if ExportMode::from(style.mode) == ExportMode::Revision {
@@ -131,7 +118,6 @@ pub(super) struct Delivery {
     sources: Option<Arc<Sources>>,
     artifact: Option<Arc<Artifact>>,
     cancel_flag: Option<Arc<AtomicBool>>,
-    pages_flag: Option<Arc<AtomicBool>>,
     serial: u64,
     restored: bool,
     applied_source: String,
@@ -143,12 +129,6 @@ pub(super) struct Delivery {
     show_source: bool,
     fragment: bool,
     folder: Option<PathBuf>,
-    page: usize,
-    pages: usize,
-    spread: bool,
-    zoom: f32,
-    images: Vec<Arc<Image>>,
-    image_warning: Option<String>,
     show_range: bool,
 }
 
@@ -157,16 +137,9 @@ impl Delivery {
         if let Some(flag) = self.cancel_flag.take() {
             flag.store(true, Ordering::Release);
         }
-        if let Some(flag) = self.pages_flag.take() {
-            flag.store(true, Ordering::Release);
-        }
         self.rendering = false;
         self.saving = false;
         self.serial += 1;
-        self.images.clear();
-        self.image_warning = None;
-        self.pages = 0;
-        self.page = 1;
     }
     pub(super) fn cancel(&mut self) {
         self.stop_rendering();
@@ -215,17 +188,15 @@ fn render_job(
         .iter()
         .filter(|s| included.contains(&s.id))
         .map(|s| {
-            let title = s
-                .text_string()
+            s.text_string()
                 .lines()
                 .find(|l| !l.trim().is_empty())
-                .unwrap_or("Untitled")
+                .unwrap_or_default()
                 .trim_start_matches('#')
                 .trim()
                 .chars()
                 .take(52)
-                .collect::<String>();
-            format!("{title} · v{}", s.rev.0)
+                .collect::<String>()
         })
         .collect();
     // Derive the title from the sanitized text, never from unfiltered source.
@@ -252,17 +223,9 @@ fn render_job(
             write_epub3(p, &title, "", &ir, style, Some(flag))
         })
         .map_err(|e| e.to_string())?,
-        ExportFormatKind::Pdf => render_artifact("pdf", |p| {
-            export_via_typst_pdf(p, "", &ir, style, Some(flag))
-        })
-        .map_err(|e| e.to_string())?,
-        ExportFormatKind::Docx => render_artifact("docx", |p| {
-            export_via_pandoc_docx_with_style(p, &ir, style, Some(flag))
-        })
-        .map_err(|e| e.to_string())?,
     };
     if bytes.is_empty() {
-        return Err("This export is empty. Check the selected sheets and visibility mode.".into());
+        return Err("This export is empty. Check the selected notes and visibility mode.".into());
     }
     let filename = format!(
         "sanxiu-export-{}-{}.{}",
@@ -283,23 +246,20 @@ fn render_job(
 
 impl WriterWorkspace {
     /// Translate the UI at the presentation boundary. Keep CLI diagnostics,
-    /// user-supplied names, output and converter details unchanged.
+    /// user-supplied names and output unchanged.
     fn export_message(&self, message: &str) -> String {
         if !self.ui.chinese {
             return message.into();
         }
         let translated = match message {
-            "Select at least one visible sheet" => "请至少选择一篇可见稿件。",
-            "Export range is no longer available" => "导出范围已失效，请重新选择稿件。",
-            "All selected sheets are material. Select a single sheet to include it." => {
-                "所选稿件均为素材。要导出素材，请单独选择一篇。"
-            }
-            "This export is empty. Check the selected sheets and visibility mode." => {
-                "导出内容为空，请检查所选稿件和可见性设置。"
+            "Select at least one visible note" => "请至少选择一篇可见笔记。",
+            "Export range is no longer available" => "导出范围已失效，请重新选择笔记。",
+            "This export is empty. Check the selected notes and visibility mode." => {
+                "导出内容为空，请检查所选笔记和可见性设置。"
             }
             "Cancelled" => "已取消",
             "Revision includes comments and deleted text" => "修订稿将包含批注和已删除的文字。",
-            "Missing sheet in export snapshot" => "导出快照中缺少稿件。",
+            "Missing sheet in export snapshot" => "导出快照中缺少笔记。",
             "Nested content exceeds 48 levels. Deepest span omitted." => {
                 "嵌套超过 48 层，已略去最深层内容。"
             }
@@ -310,8 +270,8 @@ impl WriterWorkspace {
             "Video assets are not embedded. Safe video links are retained." => {
                 "未嵌入视频。已保留安全的视频链接。"
             }
-            "Complex LaTeX is kept as readable source in HTML, EPUB and PDF." => {
-                "复杂的 LaTeX 公式在 HTML、EPUB 和 PDF 中将保留为源码。"
+            "Complex LaTeX is kept as readable source in HTML and EPUB." => {
+                "复杂的 LaTeX 公式在 HTML 和 EPUB 中将保留为源码。"
             }
             "Unlinked footnote or table marker retained as literal text." => {
                 "未关联的脚注或表格标记将以纯文本保留。"
@@ -327,21 +287,12 @@ impl WriterWorkspace {
             }
             _ => {
                 if let Some(n) = message.strip_suffix(" filtered members of a glued chain excluded. Clear the filter to include them.") {
-                    return format!("已排除同一拼接组中被筛选隐藏的 {n} 篇稿件。清除筛选即可包含这些稿件。");
-                }
-                if let Some(n) = message.strip_suffix(" material sheets excluded") {
-                    return format!("已排除 {n} 篇素材稿件。");
+                    return format!("已排除同一拼接组中被筛选隐藏的 {n} 篇笔记。清除筛选即可包含这些笔记。");
                 }
                 if let Some(id) = message.strip_prefix("sheet ").and_then(|s| {
                     s.strip_suffix(": RTF table fidelity is degraded to plain paragraphs")
                 }) {
-                    return format!("稿件 {id} 中的表格将在 RTF 中转换为普通段落。");
-                }
-                if let Some(tool) = message
-                    .strip_prefix("external converter '")
-                    .and_then(|s| s.strip_suffix("' is not installed on this machine"))
-                {
-                    return format!("本机尚未安装导出所需的转换程序 {tool}。");
+                    return format!("笔记 {id} 中的表格将在 RTF 中转换为普通段落。");
                 }
                 message
             }
@@ -429,10 +380,7 @@ impl WriterWorkspace {
         } else {
             ""
         };
-        let format = match self.export_format {
-            ExportFormatKind::Markdown => "markdown",
-            f => f.ext(),
-        };
+        let format = self.export_format.preference_key();
         let mut prefs = self.prefs.clone();
         prefs.default_export_format = format.into();
         prefs.last_export_style = style.saved_style(source);
@@ -466,8 +414,8 @@ impl WriterWorkspace {
             self.delivery.style_warnings.push(
                 self.ui
                     .text(
-                        "Unrecognized saved style. Using Manuscript.",
-                        "无法识别已保存的样式，已使用手稿样式。",
+                        "Unrecognized saved style. Using Standard.",
+                        "无法识别已保存的样式，已使用标准样式。",
                     )
                     .into(),
             );
@@ -497,7 +445,6 @@ impl WriterWorkspace {
         );
         self.custom_ulss_input
             .update(cx, |input, cx| input.set_placeholder(hint, window, cx));
-        self.delivery.zoom = 1.;
         self.delivery.show_range = false;
         self.delivery.show_source = false;
         self.export_show_ulss_editor = false;
@@ -562,64 +509,11 @@ impl WriterWorkspace {
                         match artifact {
                             Ok(artifact) => {
                                 ws.delivery.artifact = Some(Arc::new(artifact));
-                                if format == ExportFormatKind::Pdf {
-                                    ws.delivery_pages(cx);
-                                }
                             }
                             Err(e) => ws.delivery.status = ws.export_message(&e),
                         }
                     }
                     Err(e) => ws.delivery.status = ws.export_message(&e),
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    fn delivery_pages(&mut self, cx: &mut Context<Self>) {
-        let Some(artifact) = self.delivery.artifact.clone() else {
-            return;
-        };
-        if artifact.format != ExportFormatKind::Pdf {
-            return;
-        }
-        let serial = self.delivery.serial;
-        let generation = self.generation;
-        let page = self.delivery.page;
-        let spread = self.delivery.spread;
-        let flag = Arc::new(AtomicBool::new(false));
-        if let Some(old) = self.delivery.pages_flag.replace(flag.clone()) {
-            old.store(true, Ordering::Release);
-        }
-        self.delivery.images.clear();
-        let marker = flag.clone();
-        let task =
-            cx.background_spawn(async move { pdf_spread(&artifact.bytes, page, spread, &flag) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |ws, cx| {
-                if generation != ws.generation
-                    || !ws.delivery.valid(serial)
-                    || marker.load(Ordering::Acquire)
-                {
-                    return;
-                }
-                match result {
-                    Ok((count, pages)) => {
-                        ws.delivery.pages = count;
-                        ws.delivery.images = pages
-                            .into_iter()
-                            .map(|b| Arc::new(Image::from_bytes(ImageFormat::Png, b)))
-                            .collect();
-                    }
-                    Err(e) => {
-                        ws.delivery.image_warning = Some(format!(
-                            "{} · {e}",
-                            ws.ui.text("Page preview unavailable", "无法预览页面")
-                        ))
-                    }
                 }
                 cx.notify();
             });
@@ -784,15 +678,6 @@ impl WriterWorkspace {
                 self.export_format = FORMATS[(cur + if key == "left" { n - 1 } else { 1 }) % n];
                 self.prepare_export(cx);
             }
-            "up" | "down" if self.delivery.pages > 0 => {
-                let delta = if self.delivery.spread { 2 } else { 1 };
-                self.delivery.page = if key == "up" {
-                    self.delivery.page.saturating_sub(delta).max(1)
-                } else {
-                    (self.delivery.page + delta).min(self.delivery.pages)
-                };
-                self.delivery_pages(cx);
-            }
             _ => return false,
         }
         true
@@ -809,15 +694,14 @@ impl WriterWorkspace {
         let height = (f32::from(window.viewport_size().height) - 32.).clamp(240., 760.);
         let compact = width < 660. || height < 510.;
         let padding = if compact { 10. } else { 16. };
-        let w = width - 2. * padding - 4.;
         let style = self.current_export_style();
         // Only translate the display name. Preserve the style ID and source
         // so saved preferences and export bytes are locale independent.
         let base_name = style.name.trim_end_matches(" (Custom)");
         let style_name = match base_name {
-            "Manuscript" => tr("Manuscript", "手稿"),
+            "Manuscript" => tr("Standard", "标准"),
             "Book" => tr("Book", "书籍"),
-            "Revision" => tr("Revision", "修订稿"),
+            "Revision" => tr("Review", "含批注和删节"),
             "Custom ULSS" => tr("Custom ULSS", "自定义 ULSS"),
             other => other,
         };
@@ -834,21 +718,12 @@ impl WriterWorkspace {
              action: fn(&mut WriterWorkspace, &mut Window, &mut Context<WriterWorkspace>),
              cx: &mut Context<Self>| {
                 let accessible_name = match id {
-                    "prev" => tr("Previous page", "上一页").into(),
-                    "next" => tr("Next page", "下一页").into(),
-                    "zoom-out" => tr("Zoom out", "缩小预览").into(),
-                    "zoom-in" => tr("Zoom in", "放大预览").into(),
                     "delivery-smaller" => tr("Decrease export font size", "减小导出字号").into(),
                     "delivery-larger" => tr("Increase export font size", "增大导出字号").into(),
                     "delivery-ulss" => tr("Edit ULSS style", "编辑 ULSS 样式").into(),
                     "delivery-style" => format!(
                         "{} · {style_name}{style_suffix}",
                         tr("Change style", "切换导出样式")
-                    ),
-                    "delivery-size" => format!(
-                        "{} · {}",
-                        tr("Change paper size", "切换纸张大小"),
-                        label.trim_end_matches("  ›")
                     ),
                     "delivery-targets" => format!(
                         "{} · {}",
@@ -877,7 +752,7 @@ impl WriterWorkspace {
                     .when(matches!(id, "delivery-targets" | "delivery-ulss"), |e| {
                         e.aria_expanded(active)
                     })
-                    .when(matches!(id, "spread" | "src"), |e| e.aria_selected(active))
+                    .when(id == "src", |e| e.aria_selected(active))
                     .px(px(if compact { 7. } else { 9. }))
                     .py(px(if compact { 4. } else { 5. }))
                     .text_xs()
@@ -988,31 +863,7 @@ impl WriterWorkspace {
         ));
         if matches!(
             self.export_format,
-            ExportFormatKind::Pdf | ExportFormatKind::Docx
-        ) {
-            let size = match style.page_size {
-                PageSize::A4 => "A4",
-                PageSize::Letter => tr("Letter", "美式信纸"),
-                PageSize::Trade6x9 => tr("6 × 9 in", "6 × 9 英寸"),
-            };
-            options = options.child(button(
-                "delivery-size",
-                format!("{size}  ›"),
-                false,
-                !busy,
-                |s, _, cx| {
-                    s.cycle_custom_page_size(cx);
-                    s.prepare_export(cx);
-                },
-                cx,
-            ));
-        }
-        if matches!(
-            self.export_format,
-            ExportFormatKind::Pdf
-                | ExportFormatKind::Docx
-                | ExportFormatKind::Epub3
-                | ExportFormatKind::Html
+            ExportFormatKind::Epub3 | ExportFormatKind::Html
         ) {
             options = options
                 .child(button(
@@ -1179,7 +1030,7 @@ impl WriterWorkspace {
                 if self.ui.chinese {
                     format!("{n} 篇  ›")
                 } else {
-                    format!("{n} sheet{}  ›", if n == 1 { "" } else { "s" })
+                    format!("{n} note{}  ›", if n == 1 { "" } else { "s" })
                 },
                 self.delivery.show_range,
                 true,
@@ -1190,10 +1041,12 @@ impl WriterWorkspace {
                 cx,
             ));
             if let (Some(first), Some(last)) = (a.labels.first(), a.labels.last()) {
+                let first = self.ui.note_title(first);
+                let last = self.ui.note_title(last);
                 let summary = if n > 1 {
                     format!("{first}   →   {last}")
                 } else {
-                    first.clone()
+                    first.to_owned()
                 };
                 info = info.child(div().flex_1().min_w_0().truncate().child(summary));
             }
@@ -1210,102 +1063,13 @@ impl WriterWorkspace {
                     .iter()
                     .map(|warning| self.export_message(warning)),
             );
-            if let Some(warning) = &self.delivery.image_warning {
-                warnings.push(warning.clone());
-            }
             if self.delivery.show_range {
                 for (i, item) in a.labels.iter().enumerate() {
                     preview = preview.child(div().text_sm().mb(px(6.)).child(format!(
                         "{}.  {}",
                         i + 1,
-                        item
+                        self.ui.note_title(item)
                     )));
-                }
-            } else if a.format == ExportFormatKind::Pdf && self.delivery.image_warning.is_none() {
-                let page = self.delivery.page;
-                let pages = self.delivery.pages;
-                if pages > 0 {
-                    panel = panel.child(
-                        row()
-                            .justify_center()
-                            .child(button(
-                                "prev",
-                                "‹".into(),
-                                false,
-                                page > 1,
-                                |s, w, cx| {
-                                    s.delivery_key("up", w, cx);
-                                },
-                                cx,
-                            ))
-                            .child(format!("{page} / {pages}"))
-                            .child(button(
-                                "next",
-                                "›".into(),
-                                false,
-                                page < pages,
-                                |s, w, cx| {
-                                    s.delivery_key("down", w, cx);
-                                },
-                                cx,
-                            ))
-                            .child(button(
-                                "spread",
-                                tr("Two pages", "双页").into(),
-                                self.delivery.spread,
-                                true,
-                                |s, _, cx| {
-                                    s.delivery.spread = !s.delivery.spread;
-                                    s.delivery_pages(cx);
-                                },
-                                cx,
-                            ))
-                            .child(button(
-                                "zoom-out",
-                                "−".into(),
-                                false,
-                                true,
-                                |s, _, cx| {
-                                    s.delivery.zoom = (s.delivery.zoom - 0.2).max(0.5);
-                                    cx.notify();
-                                },
-                                cx,
-                            ))
-                            .child(format!("{:.0}%", 100. * self.delivery.zoom))
-                            .child(button(
-                                "zoom-in",
-                                "+".into(),
-                                false,
-                                true,
-                                |s, _, cx| {
-                                    s.delivery.zoom = (s.delivery.zoom + 0.2).min(2.);
-                                    cx.notify();
-                                },
-                                cx,
-                            )),
-                    );
-                }
-                if self.delivery.images.is_empty() {
-                    preview = preview.child(tr("Rendering page…", "正在生成页面…"));
-                } else {
-                    let image_width =
-                        (w - 42.) * self.delivery.zoom / if self.delivery.spread { 2. } else { 1. };
-                    let ratio = match style.page_size {
-                        PageSize::A4 => 297. / 210.,
-                        PageSize::Letter => 11. / 8.5,
-                        PageSize::Trade6x9 => 1.5,
-                    };
-                    let mut paper = div().flex().items_start().gap(px(8.));
-                    for image in &self.delivery.images {
-                        paper = paper.child(
-                            img(image.clone())
-                                .w(px(image_width))
-                                .h(px(image_width * ratio))
-                                .flex_shrink_0()
-                                .object_fit(gpui_kit::ObjectFit::Contain),
-                        );
-                    }
-                    preview = preview.overflow_x_scroll().child(paper);
                 }
             } else {
                 let exact = matches!(
@@ -1471,7 +1235,7 @@ impl WriterWorkspace {
     }
 }
 
-/// Non-PDF previews share the actual output tree. The rich preview is
+/// Rich previews share the actual output tree. The rich preview is
 /// intentionally unpaginated and never reparses HTML or runs user markup.
 fn formatted_preview(
     a: &Artifact,
@@ -1772,6 +1536,38 @@ mod tests {
             let text = export_cli(&ws.repo, left).unwrap();
             assert!(text.find("Left").unwrap() < text.find("Right").unwrap());
         });
+    }
+
+    #[gpui_kit::test]
+    fn export_picker_cycles_only_supported_formats_and_renders_each(cx: &mut TestAppContext) {
+        let (ws, v, _root) = setup(cx);
+        v.update(|w, c| {
+            ws.update(c, |s, c| {
+                s.prefs.default_export_format = "docx".into();
+                s.apply_preferences_to_ui(false, c);
+                assert_eq!(s.prefs.default_export_format, "markdown");
+                s.open_export(w, c);
+            })
+        });
+        for ext in ["md", "txt", "html", "rtf", "epub", "md"] {
+            v.run_until_parked();
+            v.update(|_, c| {
+                let state = ws.read(c);
+                assert_eq!(state.export_format.ext(), ext);
+                let file = state
+                    .delivery
+                    .artifact
+                    .as_ref()
+                    .expect(&state.delivery.status);
+                assert_eq!(file.format, state.export_format);
+                assert_eq!(
+                    file.destination.extension().and_then(|s| s.to_str()),
+                    Some(ext)
+                );
+                assert!(!file.bytes.is_empty());
+            });
+            v.simulate_keystrokes("right");
+        }
     }
 
     #[gpui_kit::test]

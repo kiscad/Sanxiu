@@ -567,7 +567,7 @@ impl Builder {
 
     fn equation(&mut self, latex: &str, double: bool) -> Inline {
         if !crate::math::supported(latex) {
-            self.warn("Complex LaTeX is kept as readable source in HTML, EPUB and PDF.");
+            self.warn("Complex LaTeX is kept as readable source in HTML and EPUB.");
         }
         Inline::Math {
             latex: latex.into(),

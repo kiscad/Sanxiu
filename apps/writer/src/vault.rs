@@ -81,15 +81,10 @@ impl WriterWorkspace {
             self.saved_hide_markup_bar = p.show_markup_bar;
         }
         if old.is_none_or(|before| before.default_export_format != p.default_export_format) {
-            self.export_format = match p.default_export_format.as_str() {
-                "txt" | "plaintext" => ExportFormatKind::PlainText,
-                "html" => ExportFormatKind::Html,
-                "rtf" => ExportFormatKind::Rtf,
-                "epub" => ExportFormatKind::Epub3,
-                "pdf" => ExportFormatKind::Pdf,
-                "docx" => ExportFormatKind::Docx,
-                _ => ExportFormatKind::Markdown,
-            };
+            self.export_format = delivery::FORMATS
+                .into_iter()
+                .find(|format| format.preference_key() == p.default_export_format)
+                .unwrap_or(ExportFormatKind::Markdown);
         }
         for v in std::iter::once(&self.editor_view).chain(&self.secondary_view) {
             v.update(cx, |v, cx| {

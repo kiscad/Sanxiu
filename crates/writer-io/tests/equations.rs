@@ -7,7 +7,7 @@ use writer_core::{
 use writer_io::{
     ExportIr, ExportMode, ExportScope, build_export_plan,
     html_rtf::{render_html, render_rtf},
-    publish::{export_via_pandoc_docx, export_via_typst_pdf, render_typst_source, write_epub3},
+    publish::write_epub3,
     render_export_ir,
     styles::ExportStyleIr,
 };
@@ -79,13 +79,9 @@ fn html_and_epub_number_only_standalone_pairs_including_nested_list_items() {
         assert!(body.contains("<mfrac>") && body.contains("<msqrt>"));
         assert!(body.contains("<code>$literal$</code>，价格 $5 to $10"));
     }
-    for text in [
-        render_typst_source("", &ir, &style),
-        render_rtf(&ir, &[]).content,
-    ] {
-        for n in 1..=3 {
-            assert_eq!(text.matches(&format!("({n})")).count(), 1, "{text}");
-        }
+    let rtf = render_rtf(&ir, &[]).content;
+    for n in 1..=3 {
+        assert_eq!(rtf.matches(&format!("({n})")).count(), 1, "{rtf}");
     }
 }
 
@@ -147,8 +143,6 @@ fn bar_and_overline_in_a_sum_keep_their_own_base() {
     assert!(body.contains(r#"<mover accent="true"><mi>x</mi>"#));
     assert!(body.contains(r#"<mover accent="true"><mrow><mi>a</mi><mi>b</mi></mrow>"#));
     assert!(body.contains("<mfrac>") && body.contains("<msubsup><mo>∑</mo>"));
-    let typst = render_typst_source("", &ir, &ExportStyleIr::book());
-    assert_eq!(typst.matches("#math.overline(").count(), 2);
 }
 
 #[test]
@@ -161,39 +155,8 @@ fn unknown_or_overlong_latex_is_visible_escaped_and_still_editable() {
     assert!(!html.contains("<script>"));
     assert!(html.contains(&format!("<code>{long}</code>")));
     assert_eq!(ir.markdown, src);
-    assert_eq!(ir.warnings.len(), 1);
-}
-
-#[test]
-#[ignore = "Needs Pandoc, Typst and pdftotext"]
-fn numbered_math_survives_docx_and_pdf_conversion() {
-    let extra = r"$\sin x$ $\int_a^b f(x)\,dx$ $\left(\sqrt[3]{x}\right)$";
-    let ir = output(&[MATH, extra, VARIANCE]);
-    assert!(ir.warnings.is_empty(), "{:?}", ir.warnings);
-    let dir = tempfile::tempdir().unwrap();
-    let docx = dir.path().join("math.docx");
-    let pdf = dir.path().join("math.pdf");
-    export_via_pandoc_docx(&docx, &ir, None).unwrap();
-    let xml = member(&docx, "word/document.xml");
-    assert!(xml.contains("<m:sSup>") && xml.contains("θ"), "{xml}");
-    assert!(!xml.contains(r#"<m:accPr><m:chr m:val="‾""#));
-    assert_eq!(xml.matches(r#"w:val="EquationLine""#).count(), 4);
-    let styles = member(&docx, "word/styles.xml");
-    assert!(styles.contains(r#"<w:tab w:val="center""#));
-    assert!(styles.contains(r#"<w:tab w:val="right""#));
-    export_via_typst_pdf(&pdf, "", &ir, &ExportStyleIr::book(), None).unwrap();
-    let result = std::process::Command::new("pdftotext")
-        .arg("-layout")
-        .arg(&pdf)
-        .arg("-")
-        .output()
-        .unwrap();
-    assert!(result.status.success());
-    let text = String::from_utf8(result.stdout).unwrap();
-    assert!(text.contains(['θ', '𝜃']), "{text}");
-    for n in 1..=3 {
-        let number = format!("({n})");
-        assert!(xml.contains(&number), "{xml}");
-        assert!(text.contains(&number), "{text}");
-    }
+    assert_eq!(
+        ir.warnings,
+        ["Complex LaTeX is kept as readable source in HTML and EPUB."]
+    );
 }

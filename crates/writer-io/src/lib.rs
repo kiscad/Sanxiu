@@ -1,5 +1,5 @@
-//! M03-M06 format I/O: ExportPlan resolution (glued chains, material filtering, TOC),
-//! Plain Text / Markdown / HTML / RTF export (E01/E02), TextBundle & Native Exchange (I03/I06),
+//! M03-M07 format I/O: ExportPlan resolution (glued chains, TOC),
+//! Plain Text / Markdown / HTML / RTF / EPUB export, TextBundle & Native Exchange (I03/I06),
 //! and External Folders (I07).
 
 pub mod exchange;
@@ -9,7 +9,6 @@ pub mod publish;
 pub mod styles;
 
 pub mod document;
-mod docx;
 mod math;
 
 use document::Block;
@@ -18,9 +17,9 @@ use writer_core::{ExportExclusion, ExportPlan, GroupId, SheetId, SheetSnapshot};
 /// Scope intent when generating an `ExportPlan` (Section 10.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportScope {
-    /// Explicit single sheet (allows exporting a Material sheet).
+    /// Explicit single sheet.
     SingleSheet,
-    /// Multi-sheet selection, Group, or Project (excludes Material sheets).
+    /// Multi-sheet selection, Group, or Project.
     Collection,
 }
 
@@ -31,12 +30,12 @@ pub enum ExportMode {
     Revision,
 }
 
-/// Build an `ExportPlan` applying Section 10.1 ordering, glued-chain inclusion, and Material exclusion.
+/// Build an `ExportPlan` preserving order and glued chains, including legacy Material notes.
 pub fn build_export_plan(
     selected_ids: &[SheetId],
     all_sheets: &[SheetSnapshot],
     glued_chains: &[Vec<SheetId>],
-    scope: ExportScope,
+    _scope: ExportScope,
     format: impl Into<String>,
     style: impl Into<String>,
 ) -> ExportPlan {
@@ -76,13 +75,6 @@ pub fn build_export_plan(
             });
             continue;
         };
-        if scope == ExportScope::Collection && sheet.material {
-            excluded.push(ExportExclusion {
-                id,
-                reason: "material".into(),
-            });
-            continue;
-        }
         revisions.push((sheet.id.clone(), sheet.rev));
         included_ids.push(sheet.id.clone());
     }
@@ -106,7 +98,7 @@ pub struct ExportIr {
     pub markdown: String,
     pub warnings: Vec<String>,
     // Backend renderers consume these nodes, never a second interpretation
-    // of the user text as Markdown, Typst markup or HTML.
+    // of the user text as Markdown or HTML.
     blocks: Vec<Block>,
     notes: Vec<Vec<Block>>,
 }
@@ -148,11 +140,8 @@ mod tests {
             GroupId("G".into()),
             "## 归航\n### 尾声\n潮落",
         );
-        let mut m = SheetSnapshot::new(
-            SheetId("M".into()),
-            GroupId("G".into()),
-            "SENTINEL_MATERIAL_M",
-        );
+        let mut m =
+            SheetSnapshot::new(SheetId("M".into()), GroupId("G".into()), "已标记的学习笔记");
         m.material = true;
 
         let all = vec![a, b, m];
@@ -172,7 +161,7 @@ mod tests {
             vec![SheetId("A".into()), SheetId("B".into())]
         );
 
-        // 2. Selecting group G (A, B, M) excludes Material M
+        // 2. Selecting group G (A, B, M) includes legacy Material M
         let plan_g = build_export_plan(
             &[
                 SheetId("A".into()),
@@ -187,14 +176,17 @@ mod tests {
         );
         assert_eq!(
             plan_g.included_ids,
-            vec![SheetId("A".into()), SheetId("B".into())]
+            vec![
+                SheetId("A".into()),
+                SheetId("B".into()),
+                SheetId("M".into())
+            ]
         );
-        assert_eq!(plan_g.excluded.len(), 1);
-        assert_eq!(plan_g.excluded[0].id, SheetId("M".into()));
-        assert_eq!(plan_g.excluded[0].reason, "material");
+        assert!(plan_g.excluded.is_empty());
 
         let ir = render_export_ir(plan_g, &all, ExportMode::Final);
         assert_eq!(ir.toc_titles, vec!["潮汐", "归航"]);
+        assert!(ir.markdown.contains("已标记的学习笔记"));
         assert!(!ir.markdown.contains("内部意见"));
         assert!(ir.markdown.contains("[^1]: 海图"));
 

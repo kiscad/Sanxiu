@@ -6,7 +6,7 @@ use writer_core::{
 use writer_io::{
     ExportIr, ExportMode, ExportScope, build_export_plan,
     html_rtf::{render_html, render_rtf},
-    publish::{render_typst_source, write_epub3},
+    publish::write_epub3,
     render_export_ir,
     styles::ExportStyleIr,
 };
@@ -136,13 +136,9 @@ fn task_markers_stay_literal_across_text_exports() {
     let ir = output(src);
     assert_eq!(ir.markdown, src);
     assert_eq!(ir.plain_text, src);
-    for text in [
-        render_rtf(&ir, &[]).content,
-        render_typst_source("", &ir, &ExportStyleIr::book()),
-    ] {
-        for marker in ["- [ ] ", "- [-] ", "9. [x] ", "- [X] "] {
-            assert!(text.contains(marker), "{text}");
-        }
+    let rtf = render_rtf(&ir, &[]).content;
+    for marker in ["- [ ] ", "- [-] ", "9. [x] ", "- [X] "] {
+        assert!(rtf.contains(marker), "{rtf}");
     }
 }
 

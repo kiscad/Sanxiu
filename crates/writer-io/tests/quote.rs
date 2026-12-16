@@ -5,9 +5,7 @@ use writer_io::{
     ExportIr, ExportMode, ExportScope, build_export_plan,
     document::{Block, Line},
     html_rtf::{render_html, render_rtf},
-    publish::{
-        export_via_pandoc_docx_with_style, export_via_typst_pdf, render_typst_source, write_epub3,
-    },
+    publish::write_epub3,
     render_export_ir,
     styles::ExportStyleIr,
 };
@@ -59,37 +57,7 @@ fn adjacent_quoted_lines_are_paragraphs_but_prose_splits_quotes() {
         assert!(text.contains("<p>prose</p>\n<blockquote><p>third</p></blockquote>"));
         assert!(!text.contains("internal"));
     }
-    let typst = render_typst_source("", &ir, &style);
-    assert_eq!(typst.matches("#quote(block:true,[").count(), 2);
-    assert!(typst.contains("\n\n#text(\"second\")])"));
     let rtf = render_rtf(&ir, &[]).content;
     assert_eq!(rtf.matches("\\li360\\ri360 ").count(), 2);
     assert!(rtf.contains("first}\\par\nsecond\\par\n}prose"));
-}
-
-#[test]
-#[ignore = "Needs Pandoc, Typst and pdftotext"]
-fn quote_docx_and_pdf_preserve_both_paragraphs() {
-    let ir = output();
-    let style = ExportStyleIr::book();
-    let dir = tempfile::tempdir().unwrap();
-    let docx = dir.path().join("q.docx");
-    let pdf = dir.path().join("q.pdf");
-    export_via_pandoc_docx_with_style(&docx, &ir, &style, None).unwrap();
-    let xml = member(&docx, "word/document.xml");
-    assert_eq!(xml.matches("w:val=\"BlockText\"").count(), 3, "{xml}");
-    export_via_typst_pdf(&pdf, "", &ir, &style, None).unwrap();
-    let result = std::process::Command::new("pdftotext")
-        .arg(&pdf)
-        .arg("-")
-        .output()
-        .unwrap();
-    assert!(result.status.success());
-    let text = String::from_utf8(result.stdout).unwrap();
-    let words: Vec<_> = text
-        .lines()
-        .map(str::trim)
-        .filter(|l| matches!(*l, "first" | "second" | "third" | "prose"))
-        .collect();
-    assert_eq!(words, ["first", "second", "prose", "third"], "{text}");
 }

@@ -193,14 +193,9 @@ impl WriterWorkspace {
                                 .child(self.ui.text("Default Export Format","默认导出格式"))
                                 .child({
                                     let mut fmt_row = div().flex().flex_wrap().gap(px(4.0));
-                                    for (key, lbl) in [
-                                        ("markdown", "Markdown"),
-                                        ("html", "HTML"),
-                                        ("pdf", "PDF"),
-                                        ("docx", "DOCX"),
-                                        ("epub", "EPUB"),
-                                        ("txt", self.ui.text("Text","纯文本")),("rtf","RTF"),
-                                    ] {
+                                    for format in delivery::FORMATS {
+                                        let key = format.preference_key();
+                                        let lbl = if format == ExportFormatKind::PlainText {self.ui.text("Text","纯文本")} else {format.label()};
                                         let sel = self.prefs.default_export_format == key;
                                         fmt_row = fmt_row.child(
                                             div()

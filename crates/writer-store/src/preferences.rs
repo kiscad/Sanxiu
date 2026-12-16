@@ -53,7 +53,7 @@ pub struct WriterPreferences {
     pub auto_pair_brackets: bool,
     /// Indentation width in spaces (`2` or `4`).
     pub tab_width: u8,
-    /// Default export format (`markdown`, `html`, `pdf`, `docx`, `epub`, `txt`).
+    /// Default export format (markdown, txt, html, rtf, epub).
     pub default_export_format: String,
     /// Last preview style, with its editable ULSS source if present.
     pub last_export_style: Option<String>,
@@ -148,8 +148,13 @@ impl WriterPreferences {
         Ok(target)
     }
 
-    /// Clamp numeric preferences into safe rendering bounds.
+    /// Resolve legacy format choices and keep numeric preferences in bounds.
     pub fn clamped(mut self) -> Self {
+        match self.default_export_format.to_ascii_lowercase().as_str() {
+            "pdf" | "docx" | "md" => self.default_export_format = "markdown".to_string(),
+            "plaintext" => self.default_export_format = "txt".to_string(),
+            _ => (),
+        }
         self.font_size_px = self.font_size_px.clamp(12.0, 28.0);
         self.line_height = self.line_height.clamp(1.2, 2.2);
         self.editor_width_px = self.editor_width_px.clamp(480.0, 1080.0);
@@ -274,6 +279,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn retired_export_preferences_fall_back_without_rewriting_the_vault() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = WriterPreferences::file_path(dir.path());
+        for old in ["pdf", "docx", "PDF", "DOCX"] {
+            let data = serde_json::json!({"default_export_format":old,"daily_word_goal":1550,"last_export_style":"existing"}).to_string();
+            fs::write(&path, &data).unwrap();
+            let prefs = WriterPreferences::try_load_from_vault(dir.path()).unwrap();
+            assert_eq!(prefs.default_export_format, "markdown");
+            assert_eq!(prefs.daily_word_goal, 1550);
+            assert_eq!(fs::read_to_string(&path).unwrap(), data);
+        }
+    }
+
+    #[test]
     fn preferences_roundtrip_and_clamp_in_vault() {
         let dir = tempfile::tempdir().unwrap();
         let prefs = WriterPreferences {
@@ -291,7 +310,7 @@ mod tests {
             smart_list_continuation: true,
             auto_pair_brackets: false,
             tab_width: 4,
-            default_export_format: "pdf".into(),
+            default_export_format: "epub".into(),
             daily_word_goal: 1200,
             ..WriterPreferences::default()
         };

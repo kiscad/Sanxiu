@@ -1,5 +1,8 @@
-use std::fs;
 use std::sync::atomic::AtomicBool;
+use std::{
+    fs,
+    io::{Cursor, Read},
+};
 use tempfile::TempDir;
 use writer_core::{
     ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot, SubDocument,
@@ -7,9 +10,9 @@ use writer_core::{
 use writer_io::{
     ExportMode, ExportScope, build_export_plan,
     html_rtf::render_html,
-    publish::{PublishExportError, export_via_typst_pdf, render_typst_source, write_epub3},
+    publish::{PublishExportError, atomic_write_with_cancel, render_artifact, write_epub3},
     render_export_ir,
-    styles::{ExportStyleIr, PageSize, parse_ulss},
+    styles::{ExportStyleIr, parse_ulss},
 };
 
 /// T11: TOC depth 2, Final vs Revision export modes, editor theme independence from ExportStyleIr,
@@ -60,8 +63,7 @@ fn t11_toc_depth_final_vs_revision_and_ulss_style_ir() {
     // ULSS parser maps known keys and preserves unknown keys with warnings
     let ulss = r#"
         document-settings {
-            paper-format: Letter;
-            baseline-grid: yes;
+            toc-depth: 3;
             custom-vendor-flag: enabled;
         }
         paragraph {
@@ -70,8 +72,7 @@ fn t11_toc_depth_final_vs_revision_and_ulss_style_ir() {
         }
     "#;
     let parsed = parse_ulss("custom-1", "Custom", ulss);
-    assert_eq!(parsed.style.page_size, PageSize::Letter);
-    assert!(parsed.style.baseline_grid_pdf_only);
+    assert_eq!(parsed.style.toc_depth, 3);
     assert_eq!(parsed.style.font_size_pt, 11.5);
     assert_eq!(parsed.style.first_line_indent_em, 1.5);
     assert_eq!(
@@ -84,10 +85,30 @@ fn t11_toc_depth_final_vs_revision_and_ulss_style_ir() {
     assert_eq!(parsed.warnings.len(), 1);
 }
 
-/// T19: Multi-format export (HTML, EPUB 3 valid ZIP structure, Typst PDF source),
-/// clean cancellation preserving existing target file, and graceful missing-backend handling.
 #[test]
-fn t19_epub3_structure_typst_source_and_cancellation_preserves_target() {
+fn older_print_settings_do_not_discard_the_saved_style_or_its_source() {
+    let source = "document-settings {paper-format: Letter; baseline-grid: yes;} paragraph {font-size: 14pt;}";
+    let parsed = parse_ulss("book", "Book", source);
+    assert_eq!(parsed.style.font_size_pt, 14.);
+    assert_eq!(
+        parsed.style.unknown_properties["document-settings.paper-format"],
+        "Letter"
+    );
+    assert_eq!(
+        parsed.style.unknown_properties["document-settings.baseline-grid"],
+        "yes"
+    );
+    let mut old = serde_json::json!([ExportStyleIr::book(), source]);
+    old[0]["page_size"] = serde_json::json!("Letter");
+    old[0]["font_size_pt"] = serde_json::json!(14.);
+    let (style, original) = ExportStyleIr::from_saved_style(&old.to_string()).unwrap();
+    assert_eq!(style.font_size_pt, 14.);
+    assert_eq!(original, source);
+}
+
+/// T19 checks the preview bytes, the packaged book, and cancellation before save.
+#[test]
+fn t19_epub3_structure_and_cancellation_preserves_target() {
     let dir = TempDir::new().unwrap();
     let s = SheetSnapshot::new(
         SheetId("t19".into()),
@@ -105,24 +126,43 @@ fn t19_epub3_structure_typst_source_and_cancellation_preserves_target() {
     let ir = render_export_ir(plan, &[s], ExportMode::Final);
     let book_style = ExportStyleIr::book();
 
-    // 1. HTML output
     let html = render_html(&ir, true, "第一章");
     assert!(html.content.contains("<h1>第一章</h1>"));
     assert!(html.content.contains("<h2>潮汐</h2>"));
+    assert!(html.content.contains("<hr/>"));
 
-    // 2. EPUB 3 output: valid ZIP magic + uncompressed mimetype first + OPF/NAV/XHTML entries
+    let bytes = render_artifact("epub", |path| {
+        write_epub3(path, "海岛手记", "Author", &ir, &book_style, None)
+    })
+    .unwrap();
+    let mut book = zip::ZipArchive::new(Cursor::new(&bytes)).unwrap();
+    let mut mimetype = String::new();
+    {
+        let mut first = book.by_index(0).unwrap();
+        assert_eq!(first.name(), "mimetype");
+        assert_eq!(first.compression(), zip::CompressionMethod::Stored);
+        first.read_to_string(&mut mimetype).unwrap();
+    }
+    assert_eq!(mimetype, "application/epub+zip");
+    for name in [
+        "META-INF/container.xml",
+        "OEBPS/content.opf",
+        "OEBPS/nav.xhtml",
+        "OEBPS/style.css",
+    ] {
+        assert!(book.by_name(name).unwrap().size() > 0);
+    }
+    let mut chapter = String::new();
+    book.by_name("OEBPS/chapter1.xhtml")
+        .unwrap()
+        .read_to_string(&mut chapter)
+        .unwrap();
+    assert!(chapter.contains("<hr/>"));
+    assert!(chapter.contains("第二页正文"));
     let epub_path = dir.path().join("book.epub");
-    write_epub3(&epub_path, "海岛手记", "Author", &ir, &book_style, None).unwrap();
-    let bytes = fs::read(&epub_path).unwrap();
-    assert_eq!(&bytes[0..4], b"PK\x03\x04");
-    let raw_lossy = String::from_utf8_lossy(&bytes);
-    assert!(raw_lossy.contains("mimetypeapplication/epub+zip"));
-    assert!(raw_lossy.contains("META-INF/container.xml"));
-    assert!(raw_lossy.contains("OEBPS/content.opf"));
-    assert!(raw_lossy.contains("OEBPS/nav.xhtml"));
-    assert!(raw_lossy.contains("OEBPS/chapter1.xhtml"));
+    atomic_write_with_cancel(&epub_path, &bytes, None).unwrap();
+    assert_eq!(fs::read(&epub_path).unwrap(), bytes);
 
-    // 3. Cancelled export MUST NOT overwrite an existing file
     let existing = dir.path().join("existing.epub");
     fs::write(&existing, b"KEEP-ME-INTACT").unwrap();
     let cancelled = AtomicBool::new(true);
@@ -139,12 +179,9 @@ fn t19_epub3_structure_typst_source_and_cancellation_preserves_target() {
     ));
     assert_eq!(fs::read(&existing).unwrap(), b"KEEP-ME-INTACT");
 
-    // 4. Typst PDF source generation includes pagebreak for `----`
-    let typst_src = render_typst_source("海岛手记", &ir, &book_style);
-    assert!(typst_src.contains("#pagebreak()"));
-
-    // 5. Missing backend or cancellation fails cleanly without panic
-    let pdf_path = dir.path().join("out.pdf");
-    let pdf_res = export_via_typst_pdf(&pdf_path, "海岛手记", &ir, &book_style, Some(&cancelled));
-    assert!(matches!(pdf_res, Err(PublishExportError::Cancelled)));
+    assert!(matches!(
+        atomic_write_with_cancel(&existing, &bytes, Some(&cancelled)),
+        Err(PublishExportError::Cancelled)
+    ));
+    assert_eq!(fs::read(&existing).unwrap(), b"KEEP-ME-INTACT");
 }

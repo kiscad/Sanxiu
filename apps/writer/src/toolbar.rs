@@ -70,6 +70,13 @@ impl Chrome {
             diagnostics: false,
         }
     }
+    pub(super) fn note_title<'a>(&self, title: &'a str) -> &'a str {
+        if title.trim().is_empty() {
+            self.text("Untitled", "无标题")
+        } else {
+            title
+        }
+    }
     pub(super) fn text(&self, en: &'static str, zh: &'static str) -> &'static str {
         if self.chinese { zh } else { en }
     }
