@@ -163,8 +163,8 @@ impl WriterWorkspace {
                     s.sheet_filter_off();
                     s.status_banner =
                         s.ui.text(
-                            "Filter cleared to keep the edited sheet open",
-                            "当前稿件已不匹配，已清除筛选并保留编辑位置",
+                            "Filter cleared to keep the edited note open",
+                            "当前笔记已不匹配，已清除筛选并保留编辑位置",
                         )
                         .into();
                     s.sync_continuous_stream(cx);
@@ -358,8 +358,8 @@ impl WriterWorkspace {
                 Err(StoreError::SheetPinLimit) => {
                     s.status_banner =
                         s.ui.text(
-                            "This group has 3 pinned sheets. Unpin one first.",
-                            "每组最多置顶 3 篇稿件，请先取消一篇置顶。",
+                            "This group has 3 pinned notes. Unpin one first.",
+                            "每组最多置顶 3 篇笔记，请先取消一篇置顶。",
                         )
                         .into();
                 }
@@ -471,7 +471,7 @@ impl WriterWorkspace {
                 } else if self.library_view == LibraryFilterView::Trash {
                     self.ui.text("Trash is empty", "废纸篓为空")
                 } else {
-                    self.ui.text("No sheets yet", "暂无稿件")
+                    self.ui.text("No notes yet", "暂无笔记")
                 })
                 .into_any_element();
         }
@@ -524,14 +524,7 @@ impl WriterWorkspace {
         if row.favorite {
             title.push_str("★ ");
         }
-        if row.material {
-            title.push_str("◇ ");
-        }
-        title.push_str(if row.title.trim().is_empty() {
-            self.ui.text("Untitled", "无标题")
-        } else {
-            &row.title
-        });
+        title.push_str(self.ui.note_title(&row.title));
         let preview = self
             .list
             .snippets
@@ -701,7 +694,11 @@ impl WriterWorkspace {
                         format!("put-back-{}", row.id.0).into(),
                     ))
                     .text_xs()
-                    .text_color(if selected && focused { fg } else { theme.accent })
+                    .text_color(if selected && focused {
+                        fg
+                    } else {
+                        theme.accent
+                    })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -772,7 +769,7 @@ impl WriterWorkspace {
         let list = self.ui.list_focus.is_focused(window);
         let lib = self.ui.library_focus.is_focused(window);
         if key == "escape" && self.hidden_restore_stack.is_some() {
-            self.toggle_hide_interface(cx);
+            self.toggle_hide_interface(window, cx);
             return true;
         }
         if key == "escape" && self.ui.more {
@@ -986,7 +983,7 @@ impl WriterWorkspace {
                     copies
                 );
             }
-            Err(e) => self.status_banner = format!("Could not move sheets · {e}"),
+            Err(e) => self.status_banner = format!("Could not move notes · {e}"),
         }
         cx.notify();
     }

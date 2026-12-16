@@ -150,6 +150,73 @@ fn dashboard_toggle_favorite_targets_displayed_sheet(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn sidebar_sections_follow_the_note_and_shortcuts(cx: &mut TestAppContext) {
+    let source = "# 学习\n## 学习\n::复习::\n![示例](example.png)\n";
+    let (ws, v, _root) = setup_with_middle(cx, source.into());
+    v.simulate_resize(size(px(1360.), px(840.)));
+    v.simulate_keystrokes("ctrl-4");
+    v.run_until_parked();
+    for section in ["note-Outline", "note-Tags", "note-aggregate"] {
+        assert!(v.debug_bounds(section).is_some(), "{section}");
+    }
+    for section in ["note-Annotations", "note-Elements"] {
+        assert!(v.debug_bounds(section).is_none(), "{section}");
+    }
+    v.update(|_, c| {
+        ws.update(c, |s, c| s.open_sheet(SheetId("beta".into()), c));
+    });
+    v.run_until_parked();
+    for (section, entry, keys, anchor) in [
+        ("note-Outline", "note-Outline-1", "ctrl-shift-3", "学习"),
+        (
+            "note-Annotations",
+            "note-Annotations-0",
+            "ctrl-shift-5",
+            "::复习",
+        ),
+        ("note-Elements", "note-Elements-0", "ctrl-shift-4", "!["),
+    ] {
+        let header = v.debug_bounds(section).expect(section);
+        v.simulate_click(header.center(), Default::default());
+        v.run_until_parked();
+        assert!(v.debug_bounds(entry).is_none(), "{entry}");
+        v.simulate_keystrokes(keys);
+        v.run_until_parked();
+        let link = v.debug_bounds(entry).expect(entry);
+        v.simulate_click(link.center(), Default::default());
+        v.run_until_parked();
+        v.update(|_, c| {
+            let editor = ws.read(c).editor_session.read(c);
+            assert_eq!(
+                editor.selection.head,
+                ByteOffset(source.rfind(anchor).unwrap()),
+                "{entry}"
+            );
+        });
+    }
+    let add = v.debug_bounds("dash-add-kw").unwrap();
+    v.simulate_click(add.center(), Default::default());
+    v.run_until_parked();
+    v.simulate_input("电路");
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.update(|_, c| {
+        let repo = &ws.read(c).repo;
+        assert_eq!(
+            repo.keywords_for_sheet(&SheetId("beta".into())).unwrap(),
+            ["电路"]
+        );
+    });
+    let tags = v.debug_bounds("note-Tags").unwrap();
+    v.simulate_click(tags.center(), Default::default());
+    v.run_until_parked();
+    assert!(v.debug_bounds("dash-add-kw").is_none());
+    v.simulate_keystrokes("ctrl-4 ctrl-shift-2 ctrl-shift-6");
+    v.run_until_parked();
+    assert!(v.debug_bounds("dashboard-pane").is_none());
+}
+
+#[gpui_kit::test]
 fn quick_open_keyboard_activation(cx: &mut TestAppContext) {
     let (ws, v, _root) = setup(cx);
     v.simulate_keystrokes("ctrl-o");
@@ -399,6 +466,12 @@ fn compact_writing_mode_roundtrip(cx: &mut TestAppContext) {
             assert!(
                 b.left() >= px(0.) && b.right() <= px(w) && b.size.width >= px(30.),
                 "{id} at {b:?}"
+            );
+        }
+        for id in ["btn-backups", "btn-preferences", "btn-export"] {
+            assert!(
+                v.debug_bounds(id).is_none(),
+                "unexpected action {id} on the title bar"
             );
         }
         v.simulate_keystrokes("ctrl-.");

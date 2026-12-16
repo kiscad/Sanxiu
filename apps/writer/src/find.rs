@@ -222,7 +222,7 @@ impl WriterWorkspace {
             .collect::<Vec<_>>();
         let result = if editor.read_only || self.store.is_read_only() {
             self.ui
-                .text("Read only · skipped this sheet", "只读，已跳过此稿")
+                .text("Read only · skipped this note", "只读，已跳过这篇笔记")
                 .to_string()
         } else if editor.child_dirty()
             || editor.ime_state.is_some()
@@ -446,7 +446,7 @@ impl WriterWorkspace {
                     self.ui.text("Searching…", "正在搜索…").to_owned()
                 } else {
                     self.ui
-                        .text("No matching sheets", "没有匹配的稿件")
+                        .text("No matching notes", "没有匹配的笔记")
                         .to_owned()
                 }
             });
@@ -469,7 +469,7 @@ impl WriterWorkspace {
                 .min((f32::from(window.viewport_size().height) - 200.).clamp(64., 386.));
             let owner = cx.entity();
             uniform_list("qo-results-scroll", items.len(), move |range, _, cx| {
-                owner.update(cx, |_, cx| {
+                owner.update(cx, |workspace, cx| {
                     range
                         .map(|i| {
                             let (row, snippet) = &items[i];
@@ -512,12 +512,9 @@ impl WriterWorkspace {
                                         .items_center()
                                         .gap(px(12.))
                                         .child(
-                                            div()
-                                                .flex_1()
-                                                .min_w_0()
-                                                .truncate()
-                                                .text_sm()
-                                                .child(row.title.clone()),
+                                            div().flex_1().min_w_0().truncate().text_sm().child(
+                                                workspace.ui.note_title(&row.title).to_owned(),
+                                            ),
                                         )
                                         .child(
                                             div()
@@ -728,10 +725,10 @@ impl WriterWorkspace {
             let editor = self.target_editor_session(self.active_editor_pane);
             let k = self.search.replaceable;
             let preview = if self.command_target().is_none() {
-                self.ui.text("No active sheet", "没有活动稿件").into()
+                self.ui.text("No active note", "没有活动笔记").into()
             } else if editor.read(cx).read_only || self.store.is_read_only() {
                 self.ui
-                    .text("Read only · skipped this sheet", "只读，已跳过此稿")
+                    .text("Read only · skipped this note", "只读，已跳过这篇笔记")
                     .to_string()
             } else if self.ui.chinese {
                 format!(
@@ -740,7 +737,7 @@ impl WriterWorkspace {
                 )
             } else {
                 format!(
-                    "1 sheet · {k} of {count} editable · {} object markers skipped",
+                    "1 note · {k} of {count} editable · {} object markers skipped",
                     count - k
                 )
             };

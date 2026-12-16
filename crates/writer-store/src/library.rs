@@ -464,9 +464,13 @@ impl LibraryRepository {
         } else {
             "0"
         };
+        // Leave blank titles to the UI locale. Keep the stored index and any
+        // literal note named "Untitled" intact, including on older libraries.
         let mut stmt = conn.prepare(&format!(
             "SELECT s.id,s.group_id,s.manual_order,s.material,s.favorite,s.head_rev,
-                    s.created_at,s.updated_at,g.chain_id,i.title,i.preview,{pins}
+                    s.created_at,s.updated_at,g.chain_id,
+                    CASE WHEN i.title='Untitled' AND i.body_folded='' THEN '' ELSE i.title END,
+                    i.preview,{pins}
              FROM sheets s
              LEFT JOIN glue_members g ON g.sheet_id=s.id
              LEFT JOIN sheet_index i ON i.sheet_id=s.id AND i.rev=s.head_rev
@@ -575,7 +579,9 @@ impl LibraryRepository {
                 {keywords}
                 WHERE s.deleted=0 AND {cond}
                 ORDER BY score DESC,i.sheet_id LIMIT ?2)
-             SELECT r.sheet_id,r.title,path.label,r.score,r.keyword,
+             SELECT r.sheet_id,
+                    CASE WHEN r.title='Untitled' AND c.source='' THEN '' ELSE r.title END,
+                    path.label,r.score,r.keyword,
                     CASE WHEN r.score>=250 OR r.keyword IS NOT NULL THEN '' ELSE c.source END,
                     CASE WHEN r.score>=250 OR r.keyword IS NOT NULL THEN '' ELSE c.objects_json END
              FROM ranked r JOIN path ON path.id=r.group_id

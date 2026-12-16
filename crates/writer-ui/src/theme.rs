@@ -40,7 +40,6 @@ pub struct WriterTheme {
     pub accent_ink: Hsla,
     pub warning: Hsla,
     pub success: Hsla,
-    pub material_band: Hsla,
     pub glue_line: Hsla,
 }
 
@@ -62,10 +61,20 @@ impl WriterTheme {
             }
             .into();
             self.border_popover = self.hairline;
-            self.active_selection_bg = if self.dark { rgb(0xb8f5dd) } else { rgb(0x073b33) }.into();
+            self.active_selection_bg = if self.dark {
+                rgb(0xb8f5dd)
+            } else {
+                rgb(0x073b33)
+            }
+            .into();
             self.active_selection_fg = self.accent_ink;
             self.accent = self.active_selection_bg;
-            self.editor_selection_focused = if self.dark { rgba(0x7cf3ce66) } else { rgba(0x00705459) }.into();
+            self.editor_selection_focused = if self.dark {
+                rgba(0x7cf3ce66)
+            } else {
+                rgba(0x00705459)
+            }
+            .into();
             self.caret_color = if self.dark {
                 rgb(0xffffff)
             } else {
@@ -108,7 +117,6 @@ impl WriterTheme {
                 danger: rgb(0xffa798).into(),
                 warning: rgb(0xf3bd79).into(),
                 success: rgb(0x88d5a5).into(),
-                material_band: rgb(0xdfb077).into(),
                 glue_line: rgb(0x7ac7b0).into(),
             }
         } else {
@@ -143,7 +151,6 @@ impl WriterTheme {
                 danger: rgb(0xab3832).into(),
                 warning: rgb(0x924a21).into(),
                 success: rgb(0x236847).into(),
-                material_band: rgb(0x9e4c28).into(),
                 glue_line: rgb(0x347569).into(),
             }
         }
@@ -168,7 +175,11 @@ mod tests {
     fn luminance(color: Hsla) -> f32 {
         let c = color.to_rgb();
         let linear = |v: f32| {
-            if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            if v <= 0.04045 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
         };
         0.2126 * linear(c.r) + 0.7152 * linear(c.g) + 0.0722 * linear(c.b)
     }
@@ -181,14 +192,26 @@ mod tests {
                 let check = |ink, surface, target| {
                     let (a, b) = (luminance(ink), luminance(surface));
                     let ratio = (a.max(b) + 0.05) / (a.min(b) + 0.05);
-                    assert!(ratio >= target, "{ink:?} on {surface:?} has contrast {ratio}");
+                    assert!(
+                        ratio >= target,
+                        "{ink:?} on {surface:?} has contrast {ratio}"
+                    );
                 };
                 check(t.fg_primary, t.bg_editor, 7.0);
                 check(t.fg_marker, t.bg_editor, 4.5);
                 check(t.active_selection_fg, t.active_selection_bg, 4.5);
                 check(t.accent_ink, t.accent, 4.5);
                 check(rgb(0xffffff).into(), t.danger_fill, 4.5);
-                for surface in [t.bg_library, t.bg_sheet_list, t.bg_dashboard, t.bg_popover, t.bg_toolbar, t.bg_editor, t.inactive_sheet_bg, t.inactive_group_bg] {
+                for surface in [
+                    t.bg_library,
+                    t.bg_sheet_list,
+                    t.bg_dashboard,
+                    t.bg_popover,
+                    t.bg_toolbar,
+                    t.bg_editor,
+                    t.inactive_sheet_bg,
+                    t.inactive_group_bg,
+                ] {
                     check(t.fg_muted, surface, 4.5);
                     check(t.accent, surface, 4.5);
                     check(t.fg_secondary, surface, 4.5);

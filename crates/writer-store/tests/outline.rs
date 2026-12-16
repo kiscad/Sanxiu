@@ -81,3 +81,30 @@ fn summary_keeps_real_link_markers_at_list_start() {
     assert_eq!(row.preview, "普通任务");
     assert_eq!(store.load_sheet(&id).unwrap().objects, sheet.objects);
 }
+
+#[test]
+fn empty_note_title_can_be_localized_without_renaming_literal_untitled() {
+    let dir = tempfile::tempdir().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+    let repo = LibraryRepository::new(store.db_path());
+    for (name, source, expected) in [("blank", "", ""), ("literal", "# Untitled", "Untitled")] {
+        let id = SheetId(name.into());
+        store
+            .create_sheet(
+                SheetSnapshot::new(id.clone(), GroupId("inbox".into()), source),
+                1,
+            )
+            .unwrap();
+        assert_eq!(repo.sheet_summary(&id).unwrap().title, expected);
+        assert_eq!(
+            repo.quick_open("", 10)
+                .unwrap()
+                .iter()
+                .find(|r| r.sheet_id == id)
+                .unwrap()
+                .title,
+            expected
+        );
+        assert_eq!(store.load_sheet(&id).unwrap().text_string(), source);
+    }
+}

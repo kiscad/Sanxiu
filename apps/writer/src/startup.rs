@@ -32,7 +32,7 @@ impl Startup {
                     .map(|d| d.as_secs() / 60);
                 let details = match (count, minutes) {
                     (Some(n), Some(age)) => {
-                        format!("{n} sheets including Trash · modified {age} min ago")
+                        format!("{n} notes including Trash · modified {age} min ago")
                     }
                     _ => String::new(),
                 };

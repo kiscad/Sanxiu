@@ -183,7 +183,7 @@ impl WriterWorkspace {
     ) {
         let visible = !toggle || !self.ui.layout.shows(pane);
         if self.hidden_restore_stack.is_some() {
-            self.toggle_hide_interface(cx);
+            self.toggle_hide_interface(w, cx);
         }
         match pane {
             Pane::Library => self.show_library = visible,
@@ -293,7 +293,7 @@ impl WriterWorkspace {
             Backups => self.after_save(w, cx, Self::open_backups),
             Dashboard => self.show_pane(Pane::Dashboard, true, w, cx),
             Prefs => self.open_preferences_dialog(w, cx),
-            Hide => self.toggle_hide_interface(cx),
+            Hide => self.toggle_hide_interface(w, cx),
             More => {}
             Min => w.minimize_window(),
             Max => w.zoom_window(),
@@ -325,8 +325,8 @@ impl WriterWorkspace {
             List => (
                 "list",
                 "file-text",
-                "Sheets · Ctrl+2",
-                "稿件列表 · Ctrl+2",
+                "Notes · Ctrl+2",
+                "笔记列表 · Ctrl+2",
                 self.ui.layout.shows(Pane::Sheets),
                 true,
             ),
@@ -349,8 +349,8 @@ impl WriterWorkspace {
             New => (
                 "new-sheet",
                 "plus",
-                "New Sheet · Ctrl+N",
-                "新建稿件 · Ctrl+N",
+                "New Note · Ctrl+N",
+                "新建笔记 · Ctrl+N",
                 false,
                 !self.store.is_read_only(),
             ),
@@ -413,8 +413,8 @@ impl WriterWorkspace {
             Hide => (
                 "hide",
                 "eye-off",
-                "Writing Mode · Ctrl+.",
-                "写作模式 · Ctrl+.",
+                "Immersive Mode · Ctrl+.",
+                "沉浸模式 · Ctrl+.",
                 false,
                 true,
             ),
@@ -530,7 +530,9 @@ impl WriterWorkspace {
         if enabled {
             let highlighted = expanded && MENU[self.ui.current] == t;
             button = button.cursor_pointer().hover(move |s| {
-                s.bg(if highlighted { theme.active_selection_bg } else if t == Close {
+                s.bg(if highlighted {
+                    theme.active_selection_bg
+                } else if t == Close {
                     theme.danger.opacity(0.19)
                 } else {
                     theme.bg_button_hover
@@ -608,10 +610,10 @@ impl WriterWorkspace {
         let title = self
             .command_target()
             .and_then(|id| self.sheets.iter().find(|r| r.id == id))
-            .map(|r| r.title.as_str())
+            .map(|r| self.ui.note_title(&r.title))
             .unwrap_or_else(|| {
                 if show_name {
-                    self.ui.text("No sheet selected", "未选择稿件")
+                    self.ui.text("No note selected", "未选择笔记")
                 } else {
                     self.ui.text(brand::NAME, brand::NAME_ZH)
                 }

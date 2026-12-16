@@ -15,9 +15,6 @@ fn configure_view(v: &mut EditorView, p: &WriterPreferences, prev: Option<&Write
     if prev.is_none_or(|old| old.continuous_mode != p.continuous_mode) {
         v.continuous_mode = p.continuous_mode;
     }
-    if prev.is_none_or(|old| old.focus_mode_dimming != p.focus_mode_dimming) {
-        v.focus_mode_dimming = p.focus_mode_dimming;
-    }
     v.show_markup_bar = p.show_markup_bar && !v.hide_chrome;
     v.show_math_image_preview = p.show_math_image_preview;
 }

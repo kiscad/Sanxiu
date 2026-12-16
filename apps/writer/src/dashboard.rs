@@ -133,10 +133,15 @@ impl WriterWorkspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.overlay != OverlayMode::None
+        if !self.show_dashboard
+            || self.dashboard.editing.is_none()
+            || self.overlay != OverlayMode::None
             || !self.dashboard.input.read(cx).focus_handle(cx).is_focused(w)
         {
             return false;
+        }
+        if self.dashboard.input.read(cx).is_composing() {
+            return true;
         }
         if key == "enter" {
             self.commit_keyword(w, cx);
@@ -152,7 +157,9 @@ impl WriterWorkspace {
         let Some((id, from)) = self.dashboard.editing.clone() else {
             return;
         };
-        if self.command_target().as_ref() != Some(&id) {
+        if self.command_target().as_ref() != Some(&id)
+            || self.dashboard.input.read(cx).is_composing()
+        {
             return;
         }
         let new = self.dashboard.input.read(cx).value().trim().to_string();
@@ -200,7 +207,7 @@ impl WriterWorkspace {
                 }
             }
             DashboardAction::ToggleFavorite => {
-                self.change_flags(&id, Some(!entity.read(cx).snapshot.favorite), None, cx)
+                self.set_favorite(&id, !entity.read(cx).snapshot.favorite, cx)
             }
             DashboardAction::RemoveKeyword(kw) => {
                 self.edit_keyword(&kw, None, false, cx);
@@ -368,11 +375,7 @@ impl WriterWorkspace {
             self.dashboard.index = Some(DashboardIndex::new(snapshot, self.ui.chinese));
         }
         let index = self.dashboard.index.as_ref().unwrap();
-        let title = if index.title.is_empty() {
-            self.ui.text("Untitled", "无标题")
-        } else {
-            &index.title
-        };
+        let title = self.ui.note_title(&index.title);
         let project = self
             .project_for_group(&snapshot.group_id)
             .and_then(|id| self.projects.iter().find(|p| &p.id == id));
@@ -516,9 +519,34 @@ mod tests {
     use gpui_kit::TestAppContext;
 
     #[gpui_kit::test]
+    fn dashboard_counts_include_legacy_material_in_group_and_selection(cx: &mut TestAppContext) {
+        let (ws, v, _root) = crate::tests::interaction::setup(cx);
+        for selected in [false, true] {
+            v.update(|_, c| {
+                ws.update(c, |s, c| {
+                    let beta = SheetId("beta".into());
+                    s.repo.set_sheet_flags(&beta, None, Some(true)).unwrap();
+                    if selected {
+                        s.selected_sheets = vec![SheetId("alpha".into()), beta];
+                    }
+                    s.count_range(c);
+                });
+            });
+            v.run_until_parked();
+            v.update(|_, c| {
+                let stats = ws.read(c).dashboard.group_stats.as_ref().unwrap();
+                let expected = if selected { 2 } else { 3 };
+                assert_eq!(stats.count, expected);
+                assert_eq!(stats.words, Some(Ok(expected)));
+            });
+        }
+    }
+
+    #[gpui_kit::test]
     fn dashboard_tags_and_jumps_are_pane_scoped(cx: &mut TestAppContext) {
         with_workspace(cx, |ws, window, cx| {
             use DashboardAction::*;
+            use gpui_kit::EntityInputHandler;
             let left = SheetId("left".into());
             let right = SheetId("right".into());
             ws.open_sheet_in_secondary(right.clone(), cx);
@@ -527,9 +555,16 @@ mod tests {
             let _ = ws.render_dashboard(cx);
 
             ws.dashboard.editing = Some((right.clone(), None));
-            ws.dashboard
-                .input
-                .update(cx, |input, cx| input.set_value("电路", window, cx));
+            let handle = ws.dashboard.input.read(cx).focus_handle(cx);
+            window.focus(&handle, cx);
+            ws.dashboard.input.update(cx, |input, cx| {
+                input.replace_and_mark_text_in_range(None, "dianlu", None, window, cx);
+            });
+            assert!(ws.dashboard_input_key("enter", window, cx));
+            assert!(ws.repo.keywords_for_sheet(&right).unwrap().is_empty());
+            ws.dashboard.input.update(cx, |input, cx| {
+                input.replace_text_in_range(None, "电路", window, cx);
+            });
             ws.commit_keyword(window, cx);
             assert_eq!(ws.repo.keywords_for_sheet(&right).unwrap(), vec!["电路"]);
             assert!(ws.repo.keywords_for_sheet(&left).unwrap().is_empty());

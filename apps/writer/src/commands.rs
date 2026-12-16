@@ -250,9 +250,9 @@ impl WriterWorkspace {
                 self.refresh_lists();
                 self.sync_continuous_stream(cx);
                 self.status_banner = if chain.is_some() {
-                    "Split and glued sheets"
+                    "Split and glued notes"
                 } else {
-                    "Split sheet"
+                    "Split note"
                 }
                 .into();
             }
@@ -267,7 +267,7 @@ impl WriterWorkspace {
                 Ok(_) => {
                     self.refresh_lists();
                     self.sync_continuous_stream(cx);
-                    "Removed from glued sheets".into()
+                    "Removed from glued notes".into()
                 }
                 Err(e) => e.to_string(),
             };
@@ -279,7 +279,7 @@ impl WriterWorkspace {
             return;
         }
         if self.sort_mode != SortMode::Manual {
-            self.status_banner = "Switch to manual order to glue sheets".into();
+            self.status_banner = "Switch to manual order to glue notes".into();
             cx.notify();
             return;
         }
@@ -292,13 +292,13 @@ impl WriterWorkspace {
         let result = if let Some(chain) = existing
             && ids.len() == 1
         {
-            self.store.unglue_chain(chain).map(|_| "Unglued sheets")
+            self.store.unglue_chain(chain).map(|_| "Unglued notes")
         } else if let Some(chain) = existing {
             self.store
                 .extend_glue_chain(chain, ids)
-                .map(|_| "Extended glued sheets")
+                .map(|_| "Extended glued notes")
         } else {
-            self.store.glue_sheets(ids).map(|_| "Glued selected sheets")
+            self.store.glue_sheets(ids).map(|_| "Glued selected notes")
         };
         self.status_banner = match result {
             Ok(msg) => {
@@ -349,14 +349,8 @@ impl WriterWorkspace {
         }
         cx.notify();
     }
-    pub(super) fn change_flags(
-        &mut self,
-        id: &SheetId,
-        fav: Option<bool>,
-        mat: Option<bool>,
-        cx: &mut Context<Self>,
-    ) {
-        if let Err(e) = self.repo.set_sheet_flags(id, fav, mat) {
+    pub(super) fn set_favorite(&mut self, id: &SheetId, favorite: bool, cx: &mut Context<Self>) {
+        if let Err(e) = self.repo.set_sheet_flags(id, Some(favorite), None) {
             self.status_banner = e.to_string();
             cx.notify();
             return;
@@ -364,17 +358,12 @@ impl WriterWorkspace {
         for sess in std::iter::once(&self.editor_session).chain(&self.secondary_session) {
             if sess.read(cx).snapshot.id == *id {
                 sess.update(cx, |s, cx| {
-                    if let Some(f) = fav {
-                        s.snapshot.favorite = f;
-                    }
-                    if let Some(m) = mat {
-                        s.snapshot.material = m;
-                    }
+                    s.snapshot.favorite = favorite;
                     cx.notify();
                 });
             }
         }
-        if self.library_view == LibraryFilterView::Favorites && fav == Some(false) {
+        if self.library_view == LibraryFilterView::Favorites && !favorite {
             self.reconcile_deleted(cx);
         } else {
             self.refresh_lists();

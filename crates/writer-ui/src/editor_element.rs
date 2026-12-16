@@ -171,7 +171,10 @@ impl Element for EditorElement {
             if !selection.is_collapsed() {
                 decorations.insert(
                     1,
-                    vec![(selection.ordered_usize(), self.colors.editor_selection_focused)],
+                    vec![(
+                        selection.ordered_usize(),
+                        self.colors.editor_selection_focused,
+                    )],
                 );
             }
         }
@@ -426,7 +429,6 @@ pub struct ContinuousSheetItem {
     pub id: SheetId,
     pub title: String,
     pub source: String,
-    pub is_material: bool,
 }
 
 /// Callback invoked when the user clicks a neighboring sheet section or crosses a top/bottom
@@ -499,8 +501,6 @@ pub struct EditorView {
     pub show_markup_bar: bool,
     /// Render standalone `$$...$$` math and image previews when caret is outside the block.
     pub show_math_image_preview: bool,
-    /// E08: Paragraph focus dimming mode (dims non-active blocks while writing).
-    pub focus_mode_dimming: bool,
     /// Seamless Ulysses-style continuous sheet browsing within the active group.
     pub continuous_mode: bool,
     pub linked_stream: bool,
@@ -551,7 +551,6 @@ impl EditorView {
             hide_chrome: false,
             show_markup_bar: true,
             show_math_image_preview: true,
-            focus_mode_dimming: false,
             continuous_mode: true,
             linked_stream: false,
             stream_available: false,
@@ -633,7 +632,6 @@ impl EditorView {
                 id: sheet.id,
                 title,
                 source,
-                is_material: sheet.material,
             });
         }
         self.stream_changed |= changed || old.next().is_some();
@@ -2144,14 +2142,7 @@ impl EditorView {
                     window,
                     cx,
                 );
-                let elem = cue.group(first..idx, elem);
-                let in_quote = active_sel.start <= proj.blocks[idx - 1].source_range.end
-                    && active_sel.end >= proj.blocks[first].source_range.start;
-                if active && self.focus_mode_dimming && !in_quote {
-                    content_col = content_col.child(div().opacity(0.35).child(elem));
-                } else {
-                    content_col = content_col.child(elem);
-                }
+                content_col = content_col.child(cue.group(first..idx, elem));
                 // A grid belongs directly after its anchor, even when the
                 // next paragraph is part of the same multi-paragraph quote.
                 if let Some(grids) = tables.remove(&(idx - 1)) {
@@ -2501,15 +2492,7 @@ impl EditorView {
 
                 content_col = content_col.child(row);
             } else {
-                // E08: Paragraph focus dimming when enabled
-                let is_active_block = proj.blocks.get(idx).is_some_and(|b| {
-                    active_sel.start <= b.source_range.end && active_sel.end >= b.source_range.start
-                });
-                if active && self.focus_mode_dimming && !is_active_block {
-                    content_col = content_col.child(div().opacity(0.35).child(elem));
-                } else {
-                    content_col = content_col.child(elem);
-                }
+                content_col = content_col.child(elem);
             }
             if let Some(grids) = tables.remove(&idx) {
                 content_col = content_col.children(grids);
@@ -2556,7 +2539,8 @@ impl EditorView {
             cx,
         );
         let mut element = EditorElement::new(self.session.clone(), inner, 0.);
-        element.colors = crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
+        element.colors =
+            crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
         element.child = true;
         div()
             .id("object-text")
@@ -2688,16 +2672,7 @@ impl EditorView {
             .items_center()
             .gap(px(10.))
             .child(div().flex_1().h(px(1.)).bg(theme.hairline))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(theme.fg_muted)
-                    .child(if item.is_material {
-                        self.tr("Material", "素材")
-                    } else {
-                        "· · ·"
-                    }),
-            )
+            .child(div().text_xs().text_color(theme.fg_muted).child("· · ·"))
             .child(div().flex_1().h(px(1.)).bg(theme.hairline));
         let wrap = div().w_full().flex().flex_col();
         if above {
@@ -2964,38 +2939,8 @@ impl Render for EditorView {
                                 )
                             },
                         )
-                        .child(
-                            div()
-                                .id("btn-focus-mode")
-                                .role(Role::Switch)
-                                .aria_label(self.tr("Dim inactive paragraphs", "淡化其他段落"))
-                                .aria_toggled(self.focus_mode_dimming.into())
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(if self.focus_mode_dimming {
-                                    ui_theme.bg_button
-                                } else {
-                                    bg_color
-                                })
-                                .cursor_pointer()
-                                .on_editor_action(cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.focus_mode_dimming = !this.focus_mode_dimming;
-                                    cx.notify();
-                                }))
-                                .child(if self.focus_mode_dimming {
-                                    if self.chinese {
-                                        "专注 · 开"
-                                    } else {
-                                        "Focus: On"
-                                    }
-                                } else {
-                                    if self.chinese { "专注" } else { "Focus" }
-                                }),
-                        )
                         .child(if self.chinese {
-                            format!("{} 词 · {} 字符", stats.words, stats.chars_with_spaces)
+                            format!("{} 字词 · {} 字符", stats.words, stats.chars_with_spaces)
                         } else {
                             format!("{} words · {} chars", stats.words, stats.chars_with_spaces)
                         }),
@@ -3031,7 +2976,7 @@ impl Render for EditorView {
         let mut root = div()
             .id("writer-editor-root")
             .role(Role::Region)
-            .aria_label(self.tr("Writing pane", "写作窗格"))
+            .aria_label(self.tr("Note editor", "笔记编辑器"))
             .key_context(EDITOR_KEY_CONTEXT)
             .relative()
             .track_focus(&focus_handle)
@@ -3088,7 +3033,7 @@ impl Render for EditorView {
                 div()
                     .id("writer-editor-scroll")
                     .role(Role::MultilineTextInput)
-                    .aria_label(self.tr("Sheet text", "稿件正文"))
+                    .aria_label(self.tr("Note text", "笔记正文"))
                     .when(announce_body, |d| d.aria_active_descendant())
                     .when(read_only, |d| {
                         d.a11y_synthetic_children(|tree| tree.parent_node().set_read_only())
@@ -3633,9 +3578,7 @@ mod accessibility {
             w.draw(c).clear(c);
             let tree = w.debug_a11y_tree_json().unwrap();
             assert!(
-                tree.contains("Sheet text")
-                    && tree.contains("sample text")
-                    && tree.contains("Bold"),
+                tree.contains("Note text") && tree.contains("sample text") && tree.contains("Bold"),
                 "{tree}"
             );
             editor.update(c, |v, c| {

@@ -115,7 +115,7 @@ pub fn render_dashboard_panel<
         let selector = id.clone();
         div()
             .id(gpui_kit::ElementId::Name(id.into()))
-            .debug_selector(move || selector.clone().into())
+            .debug_selector(move || selector.clone())
             .role(Role::Button)
             .aria_label(name)
             .tab_index(0)
@@ -146,7 +146,6 @@ pub fn render_dashboard_panel<
     };
     let row = || div().flex().items_center().gap(px(4.)).min_w_0();
     let index = props.index;
-    let width = px(10.);
     let mut body = div()
         .id("note-sections")
         .flex_1()
@@ -353,7 +352,7 @@ pub fn render_dashboard_panel<
         .min_w_0()
         .bg(t.bg_dashboard)
         .text_color(t.fg_primary)
-        .px(width)
+        .px(px(10.))
         .py(px(11.))
         .flex()
         .flex_col()
@@ -429,13 +428,16 @@ impl DashboardIndex {
         let parsed = parse_xl(snapshot);
         let source = snapshot.text_string();
         let tr = |en: &'static str, zh: &'static str| if chinese { zh } else { en };
-        let title = parsed
-            .derived_title(&source)
-            .trim_start_matches('#')
-            .trim()
-            .chars()
-            .take(90)
-            .collect::<String>();
+        let title = if source.trim().is_empty() {
+            ""
+        } else {
+            parsed.derived_title(&source)
+        }
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(90)
+        .collect::<String>();
         let mut outline = vec![];
         let mut annotations = vec![];
         let mut elements = vec![];
@@ -484,7 +486,8 @@ impl DashboardIndex {
             if matches!(
                 block.kind,
                 BlockKind::CodeBlock { .. } | BlockKind::RawSourceBlock
-            ) {
+            ) || block.list.is_some_and(|line| line.code.is_some())
+            {
                 continue;
             }
             let line = &source[block.source_range.clone()];
@@ -559,6 +562,32 @@ impl DashboardIndex {
 mod tests {
     use super::*;
     use writer_core::{GroupId, InlineObject, ObjectId, SheetId, SubDocument};
+
+    #[test]
+    fn sidebar_index_omits_empty_sections_and_ignores_code() {
+        use SidebarSection::*;
+        let index = |source: &str| {
+            let note = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), source);
+            DashboardIndex::new(&note, true)
+        };
+        let bare =
+            index("# 复习\n- [x] 已做\n```\n[示例](a) $x$ ::标签::\n```\n- ```\n  $b$\n  ```");
+        assert_eq!(bare.sections().collect::<Vec<_>>(), [Outline, Tags]);
+        let source = "# 复习\n::例题:: $x^2$ [讲解](example.org)";
+        let rich = index(source);
+        assert_eq!(
+            rich.sections().collect::<Vec<_>>(),
+            [Outline, Annotations, Elements, Tags]
+        );
+        assert_eq!(rich.annotations.len(), 1);
+        assert_eq!(rich.annotations[0].offset.0, source.find("::").unwrap());
+        assert_eq!(rich.elements.len(), 2);
+        assert_eq!(rich.elements[0].offset.0, source.find('$').unwrap());
+        assert_eq!(rich.elements[1].offset.0, source.find('[').unwrap());
+        for key in ["2", "@", "6", "^"] {
+            assert_eq!(SidebarSection::shortcut(key), None);
+        }
+    }
 
     #[test]
     fn dashboard_entries_keep_distinct_heading_and_attachment_anchors() {

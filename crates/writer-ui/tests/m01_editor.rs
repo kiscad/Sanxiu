@@ -1063,19 +1063,16 @@ fn continuous_group_stream_renders_neighbors_and_crosses_boundaries(cx: &mut Tes
                 id: s1.clone(),
                 title: "Day 1".into(),
                 source: "# Day 1\nMorning tasks".into(),
-                is_material: false,
             },
             ContinuousSheetItem {
                 id: s2.clone(),
                 title: "Day 2".into(),
                 source: "# Day 2\nMiddle".into(),
-                is_material: false,
             },
             ContinuousSheetItem {
                 id: s3.clone(),
                 title: "Day 3".into(),
                 source: "# Day 3\nEvening wrap-up".into(),
-                is_material: false,
             },
         ]);
         ev.set_on_activate_sheet(move |target, at_end, _, _| {

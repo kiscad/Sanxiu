@@ -41,8 +41,6 @@ pub struct WriterPreferences {
     pub editor_width_px: f32,
     /// Seamless Ulysses-style continuous browsing across sheets in a group.
     pub continuous_mode: bool,
-    /// Paragraph focus dimming mode.
-    pub focus_mode_dimming: bool,
     /// Show bottom Markdown markup toolbar in editor.
     pub show_markup_bar: bool,
     /// Render standalone `$$...$$` math equations & images when caret is outside the block.
@@ -78,7 +76,6 @@ impl Default for WriterPreferences {
             line_height: 1.6,
             editor_width_px: 680.0,
             continuous_mode: true,
-            focus_mode_dimming: false,
             show_markup_bar: true,
             show_math_image_preview: true,
             smart_list_continuation: true,
@@ -279,6 +276,19 @@ mod tests {
     use super::*;
 
     #[test]
+    fn obsolete_paragraph_dimming_does_not_reset_other_preferences() {
+        let old = r#"{"focus_mode_dimming":true,"line_height":1.8}"#;
+        let prefs: WriterPreferences = serde_json::from_str(old).unwrap();
+        assert_eq!(prefs.line_height, 1.8);
+        assert!(
+            serde_json::to_value(&prefs)
+                .unwrap()
+                .get("focus_mode_dimming")
+                .is_none()
+        );
+    }
+
+    #[test]
     fn retired_export_preferences_fall_back_without_rewriting_the_vault() {
         let dir = tempfile::tempdir().unwrap();
         let path = WriterPreferences::file_path(dir.path());
@@ -304,7 +314,6 @@ mod tests {
             line_height: 1.75,
             editor_width_px: 760.0,
             continuous_mode: true,
-            focus_mode_dimming: true,
             show_markup_bar: false,
             show_math_image_preview: true,
             smart_list_continuation: true,

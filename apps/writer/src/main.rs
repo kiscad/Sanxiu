@@ -1,7 +1,7 @@
 //! Sanxiu · 散修 — Linux workspace for learning and writing (GPUI + Rust)
 //! Features:
-//! - Full Library sidebar (All, Last 7 Days, Favorites, Projects, Notes, Trash) + New Group / Project
-//! - Sheet List with Sort modes, Multi-select, Glued chains, Favorite/Material/Trash/Put Back actions
+//! - Full Library sidebar (All, Last 7 Days, Favorites, Topics, Notes, Trash) + New Group / Topic
+//! - Sheet List with Sort modes, Multi-select, Glued chains, Favorite/Trash/Put Back actions
 //! - Centered Markdown XL Editor with IME, Clipboard, Drag-select, Split View & Markup Bar
 //! - Real interactive Find & Replace (`Ctrl+F`) and Quick Open (`Ctrl+O`) using GPUI Kit `Input`
 //! - Note sidebar (`Ctrl+4`) with outline, annotations, elements, tags and counts
@@ -44,9 +44,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use writer_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, MatchField, ObjectId,
-    ObjectKind, SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument,
-    find_in_sheet, project_multi_selection,
+    ByteOffset, EditTransaction, GroupId, InlineObject, MatchField, ObjectId, ObjectKind,
+    SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument, find_in_sheet,
+    project_multi_selection,
 };
 use writer_io::{
     ExportMode, ExportScope, build_export_plan,
@@ -320,7 +320,7 @@ impl WriterWorkspace {
             .and_then(|id| match store.load_sheet(id) {
                 Ok(snap) => Some(snap),
                 Err(e) => {
-                    initial_error = format!("Cannot open saved sheet · {e}");
+                    initial_error = format!("Cannot open saved note · {e}");
                     None
                 }
             })
@@ -352,12 +352,12 @@ impl WriterWorkspace {
             InputState::new(window, cx).placeholder("Type title or text to Quick Open...")
         });
         let find_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Find in current sheet..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Find in current note..."));
         let replace_input = cx.new(|cx| InputState::new(window, cx).placeholder("Replace with..."));
         let rename_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Enter new group name..."));
         let sheet_filter_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter sheets in group..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes in group..."));
         let project_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Topic name, e.g. Circuit design"));
         let external_folder_input = cx.new(|cx| {
@@ -660,7 +660,7 @@ impl WriterWorkspace {
         let group = target.as_ref().unwrap_or(&self.active_group_id).clone();
         let snap = SheetSnapshot::new(new_id.clone(), group.clone(), "");
         if let Err(e) = self.store.create_sheet_at_start(snap, now_secs()) {
-            self.status_banner = format!("New sheet failed · {e}");
+            self.status_banner = format!("New note failed · {e}");
             cx.notify();
         } else {
             let filtered = self.show_sheet_filter;
@@ -680,8 +680,8 @@ impl WriterWorkspace {
             self.status_banner = if filtered {
                 self.ui
                     .text(
-                        "Filter cleared to show the new sheet",
-                        "已清除筛选并显示新稿件",
+                        "Filter cleared to show the new note",
+                        "已清除筛选并显示新笔记",
                     )
                     .into()
             } else {
@@ -781,7 +781,7 @@ impl WriterWorkspace {
             Ok(new_id) => {
                 self.refresh_lists();
                 self.open_sheet(new_id, cx);
-                self.status_banner = self.ui.text("Duplicated sheet", "已复制稿件").into();
+                self.status_banner = self.ui.text("Duplicated note", "已复制笔记").into();
             }
             Err(e) => self.status_banner = format!("Cannot duplicate · {e}"),
         }
@@ -857,7 +857,7 @@ impl WriterWorkspace {
 
     fn put_back_trashed_sheet(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
         if let Ok(target_group) = self.repo.restore_trashed_sheet(&sheet_id, now_secs()) {
-            self.status_banner = format!("Restored sheet to '{}'", target_group.0);
+            self.status_banner = format!("Restored note to '{}'", target_group.0);
             self.refresh_lists();
             cx.notify();
         }
@@ -901,7 +901,7 @@ impl WriterWorkspace {
             self.active_editor_pane = EditorPaneSide::Secondary;
             self.status_banner = self
                 .ui
-                .text("Opened sheet in Secondary Editor", "已在副编辑器打开稿件")
+                .text("Opened note in Secondary Editor", "已在副编辑器打开笔记")
                 .into();
             cx.notify();
             return;
@@ -960,7 +960,7 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn toggle_hide_interface(&mut self, cx: &mut Context<Self>) {
+    fn toggle_hide_interface(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ui.peek = false;
         if let Some(saved) = self.hidden_restore_stack.take() {
             self.show_library = saved.show_library;
@@ -981,6 +981,9 @@ impl WriterWorkspace {
                 });
             }
         } else {
+            // A hidden pane cannot receive Escape or any subsequent key events.
+            // Move focus before the library, list and sidebar leave the tree.
+            self.focus_editor(window, cx);
             self.hidden_restore_stack = Some(InterfaceVisibility {
                 show_library: self.show_library,
                 show_sheet_list: self.show_sheet_list,
@@ -1135,7 +1138,7 @@ impl WriterWorkspace {
             return;
         }
         if key == "escape" && self.hidden_restore_stack.is_some() {
-            self.toggle_hide_interface(cx);
+            self.toggle_hide_interface(window, cx);
             return;
         }
         if self
@@ -1174,7 +1177,9 @@ impl WriterWorkspace {
         }
 
         // Preserve the existing section shortcuts independently of the pane toggle.
-        if ctrl && shift && !alt
+        if ctrl
+            && shift
+            && !alt
             && let Some(section) = SidebarSection::shortcut(key)
         {
             self.show_pane(Pane::Dashboard, false, window, cx);
@@ -1199,7 +1204,7 @@ impl WriterWorkspace {
             return;
         }
         if ctrl && !shift && !alt && key == "." {
-            self.toggle_hide_interface(cx);
+            self.toggle_hide_interface(window, cx);
             return;
         }
         if ctrl && alt && !shift && key == "l" {
@@ -1425,17 +1430,20 @@ impl Render for WriterWorkspace {
 
             let smart_items = [
                 (
-                    "lib-all", "book-open",
+                    "lib-all",
+                    "book-open",
                     self.ui.text("All", "全部"),
                     LibraryFilterView::All,
                 ),
                 (
-                    "lib-7d", "calendar",
+                    "lib-7d",
+                    "calendar",
                     self.ui.text("Last 7 Days", "最近七天"),
                     LibraryFilterView::Last7Days,
                 ),
                 (
-                    "lib-fav", "star",
+                    "lib-fav",
+                    "star",
                     self.ui.text("Favorites", "个人收藏"),
                     LibraryFilterView::Favorites,
                 ),
@@ -1468,10 +1476,21 @@ impl Render for WriterWorkspace {
                                 });
                             }),
                         )
-                        .flex().items_center().gap(px(9.))
-                        .child(gpui_kit::svg().path(format!("icons/{icon}.svg")).size(px(15.)).text_color(
-                            if is_active && self.ui.library_focus.is_focused(window) { theme.active_selection_fg } else { theme.fg_secondary }
-                        ))
+                        .flex()
+                        .items_center()
+                        .gap(px(9.))
+                        .child(
+                            gpui_kit::svg()
+                                .path(format!("icons/{icon}.svg"))
+                                .size(px(15.))
+                                .text_color(
+                                    if is_active && self.ui.library_focus.is_focused(window) {
+                                        theme.active_selection_fg
+                                    } else {
+                                        theme.fg_secondary
+                                    },
+                                ),
+                        )
                         .child(label),
                 );
             }
@@ -1755,7 +1774,7 @@ impl Render for WriterWorkspace {
                 .debug_selector(|| "sheets-pane".into())
                 .id("pane-sheets-scroll")
                 .role(gpui_kit::Role::ListBox)
-                .aria_label(self.ui.text("Sheets", "稿件列表"))
+                .aria_label(self.ui.text("Notes", "笔记列表"))
                 .track_focus(&self.ui.list_focus)
                 .w(px(layout.sheets))
                 .flex_shrink_0()
@@ -1776,7 +1795,7 @@ impl Render for WriterWorkspace {
                             .text_color(muted)
                             .child(format!(
                                 "{} · {}",
-                                self.ui.text("SHEETS", "稿件"),
+                                self.ui.text("NOTES", "笔记"),
                                 self.list.visible.len()
                             ))
                             .child(
@@ -1788,7 +1807,7 @@ impl Render for WriterWorkspace {
                                         div()
                                             .id("btn-toggle-sheet-filter")
                                             .role(gpui_kit::Role::Button)
-                                            .aria_label(self.ui.text("Filter sheets", "筛选稿件"))
+                                            .aria_label(self.ui.text("Filter notes", "筛选笔记"))
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(3.0))
@@ -1828,7 +1847,7 @@ impl Render for WriterWorkspace {
                                         div()
                                             .id("btn-cycle-sort")
                                             .role(gpui_kit::Role::Button)
-                                            .aria_label(self.ui.text("Sort sheets", "稿件排序"))
+                                            .aria_label(self.ui.text("Sort notes", "笔记排序"))
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(3.0))
@@ -1918,7 +1937,7 @@ impl Render for WriterWorkspace {
                     div()
                         .text_sm()
                         .text_color(muted)
-                        .child(self.ui.text("No Sheet Selected", "未选择稿件")),
+                        .child(self.ui.text("No Note Selected", "未选择笔记")),
                 )
                 .child(
                     div()
@@ -1936,7 +1955,7 @@ impl Render for WriterWorkspace {
                                 this.after_save(window, cx, Self::create_new_sheet);
                             }),
                         )
-                        .child(self.ui.text("+ New Sheet", "＋ 新建稿件")),
+                        .child(self.ui.text("+ New Note", "＋ 新建笔记")),
                 )
                 .into_any_element()
         } else {
@@ -2278,7 +2297,7 @@ impl Render for WriterWorkspace {
                                         });
                                     }),
                                 )
-                                .child(self.ui.text("New Sheet", "新建稿件")),
+                                .child(self.ui.text("New Note", "新建笔记")),
                         )
                         .child(
                             div()
@@ -2375,13 +2394,11 @@ impl Render for WriterWorkspace {
                     } else {
                         let id_dup = id.clone();
                         let id_fav = id.clone();
-                        let id_mat = id.clone();
                         let id_split = id.clone();
                         let id_trash = id.clone();
                         let in_selection = self.selected_sheets.contains(&id);
                         let summary = self.sheets.iter().find(|s| s.id == id).cloned();
                         let is_fav = summary.as_ref().is_some_and(|s| s.favorite);
-                        let is_mat = summary.as_ref().is_some_and(|s| s.material);
 
                         menu_box = menu_box
                             .child(
@@ -2416,7 +2433,7 @@ impl Render for WriterWorkspace {
                                         cx.listener(move |this, _, _, cx| {
                                             cx.stop_propagation();
                                             this.context_menu = None;
-                                            this.change_flags(&id_fav, Some(!is_fav), None, cx);
+                                            this.set_favorite(&id_fav, !is_fav, cx);
                                             cx.notify();
                                         }),
                                     )
@@ -2424,30 +2441,6 @@ impl Render for WriterWorkspace {
                                         self.ui.text("Remove from Favorites", "从收藏中移除")
                                     } else {
                                         self.ui.text("Mark as Favorite", "加入收藏")
-                                    }),
-                            )
-                            .child(
-                                div()
-                                    .id("ctx-sheet-mat")
-                                    .role(gpui_kit::Role::MenuItem)
-                                    .flex_shrink_0()
-                                    .px(px(10.0))
-                                    .py(px(6.0))
-                                    .cursor_pointer()
-                                    .hover(move |s| s.bg(menu_hover))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.context_menu = None;
-                                            this.change_flags(&id_mat, None, Some(!is_mat), cx);
-                                            cx.notify();
-                                        }),
-                                    )
-                                    .child(if is_mat {
-                                        self.ui.text("Unmark Material", "取消素材标记")
-                                    } else {
-                                        self.ui.text("Mark as Material", "标记为素材")
                                     }),
                             )
                             .child(
@@ -2503,7 +2496,7 @@ impl Render for WriterWorkspace {
                                             )
                                             .child(
                                                 self.ui.text(
-                                                    "Remove from glued sheets",
+                                                    "Remove from glued notes",
                                                     "从接合中移除",
                                                 ),
                                             ),
@@ -2555,12 +2548,12 @@ impl Render for WriterWorkspace {
                                         )
                                         .child(if self.ui.chinese {
                                             format!(
-                                                "接合所选 {} 篇稿件",
+                                                "接合所选 {} 篇笔记",
                                                 self.selected_sheets.len()
                                             )
                                         } else {
                                             format!(
-                                                "Glue {} Selected Sheets",
+                                                "Glue {} Selected Notes",
                                                 self.selected_sheets.len()
                                             )
                                         }),
@@ -2592,7 +2585,7 @@ impl Render for WriterWorkspace {
                                             )
                                         } else {
                                             format!(
-                                                "Merge {} into one sheet",
+                                                "Merge {} into one note",
                                                 self.selected_sheets.len()
                                             )
                                         }),
@@ -2805,7 +2798,7 @@ impl Render for WriterWorkspace {
                                         });
                                     }),
                                 )
-                                .child(self.ui.text("Split Sheet Here", "在此分断稿件")),
+                                .child(self.ui.text("Split Note Here", "在此分断笔记")),
                         );
                 }
             }
@@ -2905,7 +2898,12 @@ fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32>
             match repo.list_sheets_in_group(&group_id) {
                 Ok(list) => {
                     for s in list {
-                        println!("{}\t{}", s.id.0, s.title);
+                        let title = if s.title.is_empty() {
+                            "Untitled"
+                        } else {
+                            &s.title
+                        };
+                        println!("{}\t{}", s.id.0, title);
                     }
                     Some(0)
                 }

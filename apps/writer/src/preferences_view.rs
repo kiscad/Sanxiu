@@ -12,14 +12,14 @@ impl WriterWorkspace {
             ),
             (
                 &self.find_input,
-                "Find in current sheet...",
-                "在当前稿件中查找…",
+                "Find in current note...",
+                "在当前笔记中查找…",
             ),
             (&self.replace_input, "Replace with...", "替换为…"),
             (&self.rename_input, "Enter new group name...", "输入组名…"),
             (
                 &self.sheet_filter_input,
-                "Filter sheets in group...",
+                "Filter notes in group...",
                 "筛选当前组…",
             ),
             (
@@ -147,7 +147,7 @@ impl WriterWorkspace {
                                 .child(
                                     div()
                                         .text_color(muted)
-                                        .child(self.ui.text("All sheets, backups, assets, and preferences.json are stored inside your Vault directory.","文库目录内包含稿件、备份、资源和 preferences.json 设置文件。")),
+                                        .child(self.ui.text("All notes, backups, assets, and preferences.json are stored inside your Vault directory.","文库目录内包含笔记、备份、资源和 preferences.json 设置文件。")),
                                 )
                                 .child(
                                     div()
@@ -266,9 +266,7 @@ impl WriterWorkspace {
                                     })
                                     .cursor_pointer()
                                     .tab_index(0)
-                                    .focus(|s| {
-                                        s.bg(theme.accent).text_color(theme.accent_ink)
-                                    })
+                                    .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.prefs.code_ligatures = !this.prefs.code_ligatures;
@@ -490,8 +488,7 @@ impl WriterWorkspace {
                                             .cursor_pointer()
                                             .tab_index(0)
                                             .focus(|s| {
-                                                s.bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
+                                                s.bg(theme.accent).text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -521,8 +518,7 @@ impl WriterWorkspace {
                                             .cursor_pointer()
                                             .tab_index(0)
                                             .focus(|s| {
-                                                s.bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
+                                                s.bg(theme.accent).text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -609,8 +605,7 @@ impl WriterWorkspace {
                                             .cursor_pointer()
                                             .tab_index(0)
                                             .focus(|s| {
-                                                s.bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
+                                                s.bg(theme.accent).text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -634,8 +629,7 @@ impl WriterWorkspace {
                                             .cursor_pointer()
                                             .tab_index(0)
                                             .focus(|s| {
-                                                s.bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
+                                                s.bg(theme.accent).text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -676,8 +670,7 @@ impl WriterWorkspace {
                                             .cursor_pointer()
                                             .tab_index(0)
                                             .focus(|s| {
-                                                s.bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
+                                                s.bg(theme.accent).text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -709,8 +702,7 @@ impl WriterWorkspace {
                                             .cursor_pointer()
                                             .tab_index(0)
                                             .focus(|s| {
-                                                s.bg(theme.accent)
-                                                    .text_color(theme.accent_ink)
+                                                s.bg(theme.accent).text_color(theme.accent_ink)
                                             })
                                             .on_click(cx.listener(|this, _, _, cx| {
                                                 cx.stop_propagation();
@@ -784,14 +776,10 @@ impl WriterWorkspace {
                                                 !this.prefs.show_markup_bar;
                                         }
                                         3 => {
-                                            this.prefs.focus_mode_dimming =
-                                                !this.prefs.focus_mode_dimming;
-                                        }
-                                        4 => {
                                             this.prefs.smart_list_continuation =
                                                 !this.prefs.smart_list_continuation;
                                         }
-                                        5 => {
+                                        4 => {
                                             this.prefs.auto_pair_brackets =
                                                 !this.prefs.auto_pair_brackets;
                                         }
@@ -812,8 +800,8 @@ impl WriterWorkspace {
                         "prefs-md-continuous",
                         self.ui.text("Continuous Group Stream", "连续阅读"),
                         self.ui.text(
-                            "Seamlessly scroll and transition between sheets in the same group",
-                            "滚动或使用方向键切换同组稿件",
+                            "Seamlessly scroll and transition between notes in the same group",
+                            "滚动或使用方向键切换同组笔记",
                         ),
                         self.prefs.continuous_mode,
                         0,
@@ -839,16 +827,6 @@ impl WriterWorkspace {
                         2,
                     ))
                     .child(toggle_row(
-                        "prefs-md-focus",
-                        self.ui.text("Paragraph Focus Dimming", "段落聚焦"),
-                        self.ui.text(
-                            "Dim surrounding paragraphs while editing the active block",
-                            "降低其他段落的显示亮度",
-                        ),
-                        self.prefs.focus_mode_dimming,
-                        3,
-                    ))
-                    .child(toggle_row(
                         "prefs-md-lists",
                         self.ui.text("Smart List Continuation", "智能列表续行"),
                         self.ui.text(
@@ -856,7 +834,7 @@ impl WriterWorkspace {
                             "按回车键继续项目符号或编号列表",
                         ),
                         self.prefs.smart_list_continuation,
-                        4,
+                        3,
                     ))
                     .child(toggle_row(
                         "prefs-md-pairs",
@@ -866,7 +844,7 @@ impl WriterWorkspace {
                             "在代码块内自动补全括号和引号",
                         ),
                         self.prefs.auto_pair_brackets,
-                        5,
+                        4,
                     ))
                     .child(
                         div()
@@ -888,9 +866,7 @@ impl WriterWorkspace {
                                     .bg(btn_bg)
                                     .cursor_pointer()
                                     .tab_index(0)
-                                    .focus(|s| {
-                                        s.bg(theme.accent).text_color(theme.accent_ink)
-                                    })
+                                    .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         cx.stop_propagation();
                                         this.prefs.tab_width =

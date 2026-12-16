@@ -454,7 +454,7 @@ impl WriterWorkspace {
                 match self.repo.load_for_export(std::slice::from_ref(&id)) {
                     Ok(mut items) if items.len() == 1 => items.remove(0),
                     _ => {
-                        self.status_banner = "Cannot open sheet · missing or damaged data".into();
+                        self.status_banner = "Cannot open note · missing or damaged data".into();
                         cx.notify();
                         return;
                     }
