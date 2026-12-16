@@ -34,6 +34,7 @@ gpui-kit = { version = "=0.13.0", features = [
     "tree-sitter-yaml",
     "tree-sitter-markdown",
 ] }
+latex-rust = "=3.0.3"
 ropey = "1.6"
 unicode-segmentation = "1.12"
 rusqlite = { version = "0.32", features = ["bundled", "backup"] }

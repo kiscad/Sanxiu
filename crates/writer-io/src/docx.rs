@@ -1,7 +1,7 @@
 //! Pass data to Pandoc via its native AST. This prevents user text being
 //! reinterpreted as HTML, metadata, Markdown attributes, or resource paths.
 use crate::ExportIr;
-use crate::document::{Block, Inline, Line, Style};
+use crate::document::{Block, Inline, Line, MathStyle, Style};
 use crate::html_rtf::escape_html;
 use crate::publish::PublishExportError;
 use crate::styles::{ExportStyleIr, PageSize};
@@ -21,7 +21,17 @@ fn inlines(ir: &ExportIr, nodes: &[Inline]) -> Vec<Value> {
         .map(|node| match node {
             Inline::Text(s) => json!({"t":"Str","c":s}),
             Inline::Code(s) => json!({"t":"Code","c":[["",[],[]],s]}),
-            Inline::Math(s) => json!({"t":"Math","c":[{"t":"InlineMath"},s]}),
+            Inline::Math { latex, style } => {
+                let math = json!({"t":"Math","c":[{"t":"InlineMath"},latex]});
+                if let MathStyle::Display(n) = style {
+                    // An inline OMML equation keeps the number and any list
+                    // prefix in the same paragraph in Word and LibreOffice.
+                    let tab = json!({"t":"RawInline","c":["openxml","<w:r><w:tab/></w:r>"]});
+                    json!({"t":"Span","c":[["",[],[]],[tab,math,tab,{"t":"Str","c":format!("({n})") }]]})
+                } else {
+                    math
+                }
+            }
             Inline::Note(n) => json!({"t":"Note","c":blocks(ir,&ir.notes[*n-1])}),
             Inline::Style(style, children) => {
                 let inside = inlines(ir, children);
@@ -61,16 +71,23 @@ fn blocks(ir: &ExportIr, nodes: &[Block]) -> Vec<Value> {
         body.push(match node {
             Block::Line(line,items)=>{
                 let mut content=inlines(ir,items);
-                match line{
-                    Line::Heading(level)=>json!({"t":"Header","c":[level,["",[],[]],content]}),
-                    Line::Quote=>json!({"t":"BlockQuote","c":[{"t":"Para","c":content}]}),
-                    Line::List(prefix)=>{
-                        content.insert(0,json!({"t":"Str","c":prefix}));
-                        json!({"t":"Para","c":content})
-                    }
-                    Line::Paragraph if items.is_empty()=>continue,
-                    Line::Paragraph=>json!({"t":"Para","c":content}),
+                if let Line::List(prefix) = line {
+                    content.insert(0,json!({"t":"Str","c":prefix}));
                 }
+                if let Line::Heading(level) = line {
+                    json!({"t":"Header","c":[level,["",[],[]],content]})
+                } else if content.is_empty() {
+                    continue;
+                } else if items.iter().any(|item| item.equation_number().is_some()) {
+                    let paragraph = json!({"t":"Para","c":content});
+                    json!({"t":"Div","c":[["",[],[["custom-style","EquationLine"]]],[paragraph]]})
+                } else {
+                    json!({"t":"Para","c":content})
+                }
+            }
+            Block::Quote(paragraphs) => {
+                let children = paragraphs.iter().map(|p| json!({"t":"Para","c":inlines(ir, p)})).collect::<Vec<_>>();
+                json!({"t":"BlockQuote","c":children})
             }
             Block::Table(rows)=>table(ir,rows),
             Block::Contents(titles)=>{
@@ -79,7 +96,7 @@ fn blocks(ir: &ExportIr, nodes: &[Block]) -> Vec<Value> {
                 }
                 continue;
             }
-            Block::Code{text,..}=>json!({"t":"CodeBlock","c":[["",[],[]],text]}),
+            Block::Code{text,prefix,..}=>json!({"t":"CodeBlock","c":[["",[],[]],crate::document::code_with_prefix(prefix,text)]}),
             Block::Divider=>json!({"t":"RawBlock","c":["openxml",r#"<w:p><w:r><w:br w:type="page"/></w:r></w:p>"#]}),
         });
     }
@@ -95,12 +112,12 @@ fn invalid(e: impl std::fmt::Display) -> PublishExportError {
 fn style_xml(name: &str, src: &str, style: &ExportStyleIr) -> Result<String, PublishExportError> {
     let doc = roxmltree::Document::parse(src).map_err(invalid)?;
     let mut changes = vec![];
+    let (w, h) = match style.page_size {
+        PageSize::A4 => (11906, 16838),
+        PageSize::Letter => (12240, 15840),
+        PageSize::Trade6x9 => (8640, 12960),
+    };
     if name == "word/document.xml" {
-        let (w, h) = match style.page_size {
-            PageSize::A4 => (11906, 16838),
-            PageSize::Letter => (12240, 15840),
-            PageSize::Trade6x9 => (8640, 12960),
-        };
         let page = format!(r#"<w:pgSz w:w="{w}" w:h="{h}"/>"#);
         let mut updated = false;
         for sect in doc
@@ -126,7 +143,35 @@ fn style_xml(name: &str, src: &str, style: &ExportStyleIr) -> Result<String, Pub
         if !updated {
             return Err(invalid("missing section properties"));
         }
+        // Pandoc emits a spacing overline for \bar. LibreOffice interprets
+        // it as an acute accent in OMML. Use the combining macron for
+        // accent runs alone, leaving literal overline characters intact.
+        for chr in doc.descendants().filter(|n| {
+            n.tag_name().name() == "chr"
+                && n.parent_element()
+                    .is_some_and(|p| p.tag_name().name() == "accPr")
+                && n.attributes()
+                    .any(|a| a.name() == "val" && a.value() == "‾")
+        }) {
+            changes.push((chr.range(), src[chr.range()].replace('‾', "\u{304}")));
+        }
     } else if name == "word/styles.xml" {
+        // Center the editable native math and align its label with the
+        // right margin. Pandoc's default document uses one-inch margins.
+        if let Some(eq) = doc.descendants().find(|n| {
+            n.attributes()
+                .any(|a| a.name() == "styleId" && a.value() == "EquationLine")
+        }) {
+            let right = w - 2 * 1440;
+            let center = right / 2;
+            let prop = format!(
+                r#"<w:pPr><w:tabs><w:tab w:val="center" w:pos="{center}"/><w:tab w:val="right" w:pos="{right}"/></w:tabs><w:ind w:firstLine="0"/></w:pPr>"#
+            );
+            if let Some(offset) = src[eq.range()].rfind("</w:style>") {
+                let pos = eq.range().start + offset;
+                changes.push((pos..pos, prop));
+            }
+        }
         let font = escape_html(
             style
                 .font_family

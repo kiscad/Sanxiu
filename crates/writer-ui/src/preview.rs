@@ -1,9 +1,7 @@
-//! Preview-mode parsing & rendering helpers for Math Equations (`$$...$$`) and Images
+//! Plain-text equation fallbacks for export previews, and editor helpers for images
 //! (`![alt](path)` / `(img)` inline objects).
 //!
-//! When the editor caret/selection is NOT inside a math or image block, `EditorView` renders
-//! a clean preview card; clicking the preview places the caret inside that block to immediately
-//! switch back to raw Markdown XL editing.
+//! Editor math uses native inline atoms with STIX Two Math glyphs in editor_element/equations.
 
 use std::path::{Path, PathBuf};
 
@@ -114,6 +112,13 @@ pub enum MathNode {
 /// Convert a LaTeX math expression into structured preview nodes with rich Unicode math
 /// typography (Greek letters, operators, arrows, superscripts, subscripts, `\frac`, `\sqrt`).
 pub fn parse_latex_preview(latex: &str) -> Vec<MathNode> {
+    parse_nodes(latex, 0)
+}
+
+fn parse_nodes(latex: &str, depth: usize) -> Vec<MathNode> {
+    if depth >= 32 || latex.len() > 4096 {
+        return vec![MathNode::Text(latex.into())];
+    }
     let mut nodes = Vec::new();
     let mut buf = String::new();
     let chars: Vec<char> = latex.chars().collect();
@@ -147,8 +152,8 @@ pub fn parse_latex_preview(latex: &str) -> Vec<MathNode> {
                     if let Some((den_raw, end_k)) = take_group(&chars, k) {
                         flush_text(&mut nodes, &mut buf);
                         nodes.push(MathNode::Frac {
-                            num: render_latex_unicode(&num_raw),
-                            den: render_latex_unicode(&den_raw),
+                            num: render_plain(&num_raw, depth + 1),
+                            den: render_plain(&den_raw, depth + 1),
                         });
                         i = end_k;
                         continue;
@@ -160,7 +165,7 @@ pub fn parse_latex_preview(latex: &str) -> Vec<MathNode> {
                 let k = skip_ws(&chars, j);
                 if let Some((body_raw, end_k)) = take_group(&chars, k) {
                     flush_text(&mut nodes, &mut buf);
-                    nodes.push(MathNode::Sqrt(render_latex_unicode(&body_raw)));
+                    nodes.push(MathNode::Sqrt(render_plain(&body_raw, depth + 1)));
                     i = end_k;
                     continue;
                 }
@@ -201,7 +206,7 @@ pub fn parse_latex_preview(latex: &str) -> Vec<MathNode> {
             let is_sup = chars[i] == '^';
             let k = skip_ws(&chars, i + 1);
             if let Some((group, end_k)) = take_group(&chars, k) {
-                let expanded = render_latex_unicode(&group);
+                let expanded = render_plain(&group, depth + 1);
                 if is_sup {
                     buf.push_str(&to_superscript(&expanded));
                 } else {
@@ -229,7 +234,11 @@ pub fn parse_latex_preview(latex: &str) -> Vec<MathNode> {
 /// Render a LaTeX expression into a flat Unicode math string (useful for inline preview,
 /// fraction numerators/denominators, and tests).
 pub fn render_latex_unicode(latex: &str) -> String {
-    let nodes = parse_latex_preview(latex);
+    render_plain(latex, 0)
+}
+
+fn render_plain(latex: &str, depth: usize) -> String {
+    let nodes = parse_nodes(latex, depth);
     let mut out = String::new();
     for node in nodes {
         match node {
@@ -319,6 +328,7 @@ fn to_superscript(s: &str) -> String {
             '=' => Some('⁼'),
             '(' => Some('⁽'),
             ')' => Some('⁾'),
+            'θ' => Some('ᶿ'),
             'n' => Some('ⁿ'),
             'i' => Some('ⁱ'),
             'x' => Some('ˣ'),

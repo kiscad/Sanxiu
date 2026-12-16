@@ -2,7 +2,7 @@
 //! Never executes embedded scripts, runs offline, and cancels cleanly without overwriting existing files (T19).
 
 use crate::ExportIr;
-use crate::document::{Block, Inline, Line, Style};
+use crate::document::{Block, Inline, Line, MathStyle, Style};
 use crate::html_rtf::{escape_html as xml_escape, html_body};
 use crate::math::quoted;
 use crate::styles::{ExportStyleIr, PageSize};
@@ -208,7 +208,14 @@ fn typst_inline(ir: &ExportIr, nodes: &[Inline]) -> String {
         match node {
             Inline::Text(s) => out.push_str(&format!("#text({})", quoted(s))),
             Inline::Code(s) => out.push_str(&format!("#raw({})", quoted(s))),
-            Inline::Math(s) => out.push_str(&crate::math::typst(s)),
+            Inline::Math { latex, style } => {
+                let math = crate::math::typst(latex, matches!(style, MathStyle::Display(_)));
+                if let MathStyle::Display(n) = style {
+                    out.push_str(&format!("#h(1fr){math}#h(1fr)#text(\"({n})\")"));
+                } else {
+                    out.push_str(&math);
+                }
+            }
             Inline::Note(n) => out.push_str(&format!(
                 "#footnote([{}])",
                 typst_blocks(ir, &ir.notes[n - 1])
@@ -246,9 +253,18 @@ fn typst_blocks(ir: &ExportIr, blocks: &[Block]) -> String {
                     Line::List(prefix) => {
                         out.push_str(&format!("#text({}){inner}", quoted(prefix)))
                     }
-                    Line::Quote => out.push_str(&format!("#quote(block:true,[{inner}])")),
                     Line::Paragraph => out.push_str(&inner),
                 }
+            }
+            Block::Quote(paragraphs) => {
+                out.push_str("#quote(block:true,[");
+                for (index, paragraph) in paragraphs.iter().enumerate() {
+                    if index > 0 {
+                        out.push_str("\n\n");
+                    }
+                    out.push_str(&typst_inline(ir, paragraph));
+                }
+                out.push_str("])");
             }
             Block::Table(rows) => {
                 out.push_str(&format!("#table(columns:{},", rows[0].len()));
@@ -266,8 +282,9 @@ fn typst_blocks(ir: &ExportIr, blocks: &[Block]) -> String {
                 out.push(')');
             }
             Block::Divider => out.push_str("#pagebreak()"),
-            Block::Code { text, .. } => {
-                out.push_str(&format!("#raw({}, block:true)", quoted(text)))
+            Block::Code { text, prefix, .. } => {
+                let code = crate::document::code_with_prefix(prefix, text);
+                out.push_str(&format!("#raw({}, block:true)", quoted(&code)))
             }
             Block::Contents(titles) => {
                 for t in titles {

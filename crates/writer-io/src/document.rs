@@ -5,23 +5,44 @@ use crate::{ExportIr, ExportMode};
 use std::collections::HashMap;
 use writer_core::{
     BlockKind, CodeLineRole, ExportPlan, InlineObject, InlineSpanKind, ObjectKind, SheetSnapshot,
-    parse_xl_str, xl::parse_inline_spans,
+    parse_xl_str,
+    xl::{list_prefix, parse_inline_spans},
 };
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Block {
     Line(Line, Vec<Inline>),
+    /// Consecutive XL quote lines, each a separate paragraph.
+    Quote(Vec<Vec<Inline>>),
     Table(Vec<Vec<Vec<Inline>>>),
-    Code { language: String, text: String },
+    Code {
+        /// Empty for standalone code. Pure indentation continues the last item.
+        prefix: String,
+        language: String,
+        text: String,
+    },
     Divider,
     Contents(Vec<String>),
+}
+
+/// Add list indentation outside literal code, including the closing fence.
+/// A task checkbox is content and contributes no continuation padding.
+pub fn code_with_prefix(prefix: &str, code: &str) -> String {
+    if prefix.is_empty() {
+        return code.to_owned();
+    }
+    let marker = prefix.trim_start_matches([' ', '\t']);
+    let leading = &prefix[..prefix.len() - marker.len()];
+    let padding = " ".repeat(marker.find(' ').map_or(0, |n| n + 1));
+    let indented = code.replace('\n', &format!("\n{leading}{padding}"));
+    format!("{prefix}{indented}")
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Line {
     Paragraph,
     Heading(u8),
-    Quote,
+    /// Source indentation, bullet or ordinal, and optional task state.
     List(String),
 }
 
@@ -29,9 +50,31 @@ pub enum Line {
 pub enum Inline {
     Text(String),
     Code(String),
-    Math(String),
+    Math { latex: String, style: MathStyle },
     Style(Style, Vec<Inline>),
     Note(usize),
+}
+
+/// A double-dollar pair can occur inside prose as well as on a line of
+/// its own. Preserve the delimiter for Markdown and freeze the sheet-local
+/// equation number here so preview and all publishing backends agree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MathStyle {
+    Single,
+    Double,
+    Display(usize),
+}
+
+impl Inline {
+    pub fn equation_number(&self) -> Option<usize> {
+        match self {
+            Self::Math {
+                style: MathStyle::Display(n),
+                ..
+            } => Some(*n),
+            _ => None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -122,11 +165,13 @@ impl Builder {
 
     fn blocks(&mut self, src: &str, objects: &[InlineObject], depth: usize) -> Vec<Block> {
         let mut blocks = Vec::new();
+        let mut equation_number = 0;
         let mut fence = None;
         for block in parse_xl_str(src, objects).blocks {
             let start = block.source_range.start;
             let end = block.source_range.end;
             let raw = &src[start..end];
+            let quoting = matches!(block.kind, BlockKind::BlockQuote);
             let (kind, content) = match block.kind {
                 BlockKind::LineComment if self.mode == ExportMode::Final => continue,
                 BlockKind::LineComment => {
@@ -141,21 +186,26 @@ impl Builder {
                 }
                 BlockKind::CodeBlock { fence_lang, role } => {
                     match role {
-                        CodeLineRole::FenceOpen => fence = Some((fence_lang, Vec::new())),
+                        CodeLineRole::FenceOpen => {
+                            let prefix = block.list.map_or("", |row| &src[start..row.body]);
+                            fence = Some((prefix.to_owned(), fence_lang, Vec::new()));
+                        }
                         CodeLineRole::Body => {
-                            if let Some((_, lines)) = &mut fence {
-                                lines.push(raw);
+                            if let Some((_, _, lines)) = &mut fence {
+                                lines.push(block.list.map_or(raw, |row| &src[row.body..end]));
                             }
                         }
                         CodeLineRole::FenceClose => {
-                            if let Some((language, lines)) = fence.take() {
+                            if let Some((prefix, language, lines)) = fence.take() {
                                 blocks.push(Block::Code {
+                                    prefix,
                                     language,
                                     text: lines.join("\n"),
                                 });
                             }
                         }
                         CodeLineRole::SingleLine => blocks.push(Block::Code {
+                            prefix: String::new(),
                             language: String::new(),
                             text: raw[2..].strip_prefix(' ').unwrap_or(&raw[2..]).into(),
                         }),
@@ -173,11 +223,9 @@ impl Builder {
                 BlockKind::Heading { level, title_range } => {
                     (Line::Heading(level), title_range.start)
                 }
-                BlockKind::BlockQuote => (Line::Quote, start + raw.len().min(2)),
+                BlockKind::BlockQuote => (Line::Paragraph, start + raw.len().min(2)),
                 BlockKind::UnorderedList { .. } | BlockKind::OrderedList { .. } => {
-                    let prefix = raw.len() - raw.trim_start().len()
-                        + raw.trim_start().find(' ').unwrap_or(0)
-                        + 1;
+                    let prefix = list_prefix(raw, start, objects).len_bytes;
                     (Line::List(raw[..prefix].to_owned()), start + prefix)
                 }
                 BlockKind::RawSourceBlock => {
@@ -205,10 +253,12 @@ impl Builder {
                     continue;
                 };
                 if cursor < span.full_range.start {
-                    blocks.push(Block::Line(
+                    push_paragraph(
+                        &mut blocks,
+                        quoting,
                         kind.clone(),
                         self.inline(src, cursor, span.full_range.start, objects, depth),
-                    ));
+                    );
                 }
                 let mut rows: Vec<_> = rows.iter().collect();
                 while rows
@@ -241,14 +291,38 @@ impl Builder {
                 cursor = span.full_range.end;
             }
             if cursor == content || cursor < end {
-                blocks.push(Block::Line(
-                    kind,
-                    self.inline(src, cursor, end, objects, depth),
-                ));
+                let mut items = self.inline(src, cursor, end, objects, depth);
+                // Use the exact source interval: stripping comments can make
+                // an inline equation appear to occupy the entire paragraph.
+                if depth == 0
+                    && cursor == content
+                    && !quoting
+                    && !matches!(kind, Line::Heading(_))
+                    && let Some(Inline::Math { style, .. }) =
+                        items.iter_mut().find(|i| matches!(i, Inline::Math { .. }))
+                    && *style == MathStyle::Double
+                {
+                    let body = &src[content..end];
+                    let first = end - body.trim_start().len();
+                    let full = first..first + body.trim().len();
+                    // A block object may use a placeholder or a single-dollar
+                    // token. Its payload and presentation override that token.
+                    if block.spans.iter().any(|span| {
+                        span.kind == InlineSpanKind::EquationInline && span.full_range == full
+                    }) || objects.iter().any(|object| {
+                        object.byte_range() == full
+                            && matches!(object.kind, ObjectKind::Equation { .. })
+                    }) {
+                        equation_number += 1;
+                        *style = MathStyle::Display(equation_number);
+                    }
+                }
+                push_paragraph(&mut blocks, quoting, kind, items);
             }
         }
-        if let Some((language, lines)) = fence {
+        if let Some((prefix, language, lines)) = fence {
             blocks.push(Block::Code {
+                prefix,
                 language,
                 text: lines.join("\n"),
             });
@@ -365,13 +439,9 @@ impl Builder {
                         ));
                         continue;
                     }
-                    Some(ObjectKind::Equation { latex, .. }) => {
-                        if !crate::math::supported(latex) {
-                            self.warn(
-                                "Complex LaTeX is kept as readable source in HTML, EPUB and PDF.",
-                            );
-                        }
-                        out.push(Inline::Math(latex.clone()));
+                    Some(ObjectKind::Equation { latex, is_block }) => {
+                        let double = *is_block || src[range].starts_with("$$");
+                        out.push(self.equation(latex, double));
                         continue;
                     }
                     _ => {}
@@ -392,12 +462,7 @@ impl Builder {
                 InlineSpanKind::InlineCode => Inline::Code(inner.into()),
                 InlineSpanKind::RawSourceInline => Inline::Text(inner.into()),
                 InlineSpanKind::EquationInline => {
-                    if !crate::math::supported(inner) {
-                        self.warn(
-                            "Complex LaTeX is kept as readable source in HTML, EPUB and PDF.",
-                        );
-                    }
-                    Inline::Math(inner.into())
+                    self.equation(inner, span.content_range.start - span.full_range.start == 2)
                 }
                 InlineSpanKind::FootnoteRef { .. } => {
                     if let Some(ObjectKind::Footnote { body }) = object() {
@@ -499,6 +564,30 @@ impl Builder {
         }
         out
     }
+
+    fn equation(&mut self, latex: &str, double: bool) -> Inline {
+        if !crate::math::supported(latex) {
+            self.warn("Complex LaTeX is kept as readable source in HTML, EPUB and PDF.");
+        }
+        Inline::Math {
+            latex: latex.into(),
+            style: if double {
+                MathStyle::Double
+            } else {
+                MathStyle::Single
+            },
+        }
+    }
+}
+
+fn push_paragraph(blocks: &mut Vec<Block>, quoting: bool, kind: Line, body: Vec<Inline>) {
+    if !quoting {
+        blocks.push(Block::Line(kind, body));
+    } else if let Some(Block::Quote(paragraphs)) = blocks.last_mut() {
+        paragraphs.push(body);
+    } else {
+        blocks.push(Block::Quote(vec![body]));
+    }
 }
 
 fn safe_link(url: &str) -> bool {
@@ -514,12 +603,17 @@ pub(super) fn text(inlines: &[Inline], markdown: bool) -> String {
         match item {
             Inline::Text(s) => out.push_str(s),
             Inline::Code(s) if markdown => out.push_str(&format!("`{s}`")),
-            Inline::Math(s) if markdown => {
-                out.push_str("$$");
-                out.push_str(s);
-                out.push_str("$$");
+            Inline::Math { latex, style } if markdown => {
+                let marker = if *style == MathStyle::Single {
+                    "$"
+                } else {
+                    "$$"
+                };
+                out.push_str(marker);
+                out.push_str(latex);
+                out.push_str(marker);
             }
-            Inline::Code(s) | Inline::Math(s) => out.push_str(s),
+            Inline::Code(s) | Inline::Math { latex: s, .. } => out.push_str(s),
             Inline::Note(n) => out.push_str(&format!("[{}{n}]", if markdown { "^" } else { "" })),
             Inline::Style(style, children) => {
                 let inner = text(children, markdown);
@@ -550,20 +644,41 @@ pub(super) fn text(inlines: &[Inline], markdown: bool) -> String {
 
 fn lines(blocks: &[Block], markdown: bool) -> String {
     let mut lines = vec![];
-    for block in blocks {
+    for (index, block) in blocks.iter().enumerate() {
         match block {
             Block::Line(kind, items) => {
                 let prefix = match kind {
                     Line::Heading(level) if markdown => format!("{} ", "#".repeat(*level as usize)),
                     Line::List(prefix) => prefix.clone(),
-                    Line::Quote => "> ".into(),
                     _ => String::new(),
                 };
                 lines.push(prefix + &text(items, markdown));
             }
+            Block::Quote(paragraphs) => {
+                for (i, paragraph) in paragraphs.iter().enumerate() {
+                    if markdown && i > 0 {
+                        // An explicitly quoted blank line separates paragraphs
+                        // without starting another Markdown blockquote.
+                        lines.push(">".into());
+                    }
+                    lines.push(format!("> {}", text(paragraph, markdown)));
+                }
+                // Otherwise Markdown would treat the following prose as a
+                // lazy continuation of the final quoted paragraph.
+                if markdown
+                    && let Some(Block::Line(Line::Paragraph, items)) = blocks.get(index + 1)
+                    && !items.is_empty()
+                {
+                    lines.push(String::new());
+                }
+            }
             Block::Divider => lines.push("----".into()),
             Block::Contents(titles) => lines.extend(titles.iter().map(|t| format!("- {t}"))),
-            Block::Code { language, text } => {
+            Block::Code {
+                prefix,
+                language,
+                text,
+            } => {
                 if markdown {
                     let fence = "`".repeat(
                         text.split(|c| c != '`')
@@ -573,9 +688,10 @@ fn lines(blocks: &[Block], markdown: bool) -> String {
                             .max(2)
                             + 1,
                     );
-                    lines.push(format!("{fence}{language}\n{text}\n{fence}"));
+                    let code = format!("{fence}{language}\n{text}\n{fence}");
+                    lines.push(code_with_prefix(prefix, &code));
                 } else {
-                    lines.push(text.clone());
+                    lines.push(code_with_prefix(prefix, text));
                 }
             }
             Block::Table(rows) => {

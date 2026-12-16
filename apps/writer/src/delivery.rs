@@ -1479,7 +1479,7 @@ fn formatted_preview(
     theme: WriterTheme,
     chinese: bool,
 ) -> AnyElement {
-    use writer_io::document::{Block, Line};
+    use writer_io::document::{Block, Inline, Line};
     let font = style
         .font_family
         .split(',')
@@ -1540,13 +1540,56 @@ fn formatted_preview(
                         }
                         Line::Paragraph => (line, ""),
                         Line::List(prefix) => (line, prefix.as_str()),
-                        Line::Quote => (
-                            line.pl(px(em)).border_l_2().border_color(theme.hairline),
-                            "",
-                        ),
                     };
-                    column =
-                        column.child(line.child(styled_text(items, prefix, theme, &mut remaining)));
+                    if let Some(n) = items.iter().find_map(Inline::equation_number) {
+                        column = column.child(
+                            line.flex()
+                                .items_center()
+                                .child(prefix.to_owned())
+                                .child(div().flex_1().min_w_0().text_center().child(styled_text(
+                                    items,
+                                    "",
+                                    theme,
+                                    &mut remaining,
+                                )))
+                                .child(
+                                    div()
+                                        .text_sm()
+                                        .text_color(theme.fg_secondary)
+                                        .child(format!("({n})")),
+                                ),
+                        );
+                    } else {
+                        column = column.child(line.child(styled_text(
+                            items,
+                            prefix,
+                            theme,
+                            &mut remaining,
+                        )));
+                    }
+                }
+                Block::Quote(paragraphs) => {
+                    let mut quote = line
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .pl(px(em))
+                        .border_l_2()
+                        .border_color(theme.hairline);
+                    for (i, items) in paragraphs.iter().enumerate() {
+                        if remaining == 0 || (i > 0 && rows >= 320) {
+                            remaining = 0;
+                            break;
+                        }
+                        rows += usize::from(i > 0);
+                        quote = quote.child(div().min_h(px(lead)).child(styled_text(
+                            items,
+                            "",
+                            theme,
+                            &mut remaining,
+                        )));
+                    }
+                    column = column.child(quote);
                 }
                 Block::Divider => column = column.child(line.h(px(1.)).bg(theme.hairline)),
                 Block::Table(table) => {
@@ -1592,12 +1635,13 @@ fn formatted_preview(
                         );
                     }
                 }
-                Block::Code { text, .. } => {
+                Block::Code { prefix, text, .. } => {
+                    let sample = excerpt(text, &mut remaining);
                     column = column.child(
                         line.font_family("monospace")
                             .p(px(7.))
                             .bg(theme.bg_code)
-                            .child(excerpt(text, &mut remaining).to_owned()),
+                            .child(writer_io::document::code_with_prefix(prefix, sample)),
                     )
                 }
             }
@@ -1652,9 +1696,14 @@ fn styled_text(
             let mut attrs = style;
             match item {
                 Inline::Text(s) => text.push_str(excerpt(s, budget)),
-                Inline::Code(s) | Inline::Math(s) => {
+                Inline::Code(s) => {
                     attrs.background_color = Some(theme.bg_code);
                     text.push_str(excerpt(s, budget));
+                }
+                Inline::Math { latex, .. } => {
+                    attrs.font_style = Some(gpui_kit::FontStyle::Italic);
+                    let math = writer_ui::preview::render_latex_unicode(excerpt(latex, budget));
+                    text.push_str(&math);
                 }
                 Inline::Note(n) => {
                     attrs.color = Some(theme.accent);
