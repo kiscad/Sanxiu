@@ -14,7 +14,7 @@ use gpui_kit::{
         BlockNode, FlowPosition, InlineNode, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
     },
-    component::scroll::ScrollableElement,
+    component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode},
     div, fill, img,
     prelude::*,
     px, rgb, rgba, size,
@@ -1027,6 +1027,25 @@ impl EditorView {
 
         let before_head = self.session.read(cx).selection.head;
         let active_id_before = self.session.read(cx).snapshot.id.clone();
+
+        // Explicit document navigation must also scroll when manual scrolling
+        // has left an unchanged caret offscreen. Do not jump past neighbors in
+        // continuous reading: Home/End still refer to the current note.
+        if ctrl && matches!(key, "home" | "end") {
+            let (prev, next) = if !self.hide_chrome && (self.continuous_mode || self.linked_stream)
+            {
+                self.adjacent_stream_sheets(&active_id_before)
+            } else {
+                (None, None)
+            };
+            if key == "home" && prev.is_none() {
+                self.scroll.set_offset(Default::default());
+            } else if key == "end" && next.is_none() {
+                self.scroll.scroll_to_bottom();
+            } else {
+                self.last_position = None;
+            }
+        }
 
         self.session.update(cx, |sess, cx| match key {
             "left" => {
@@ -3093,12 +3112,41 @@ impl Render for EditorView {
                     .flex_col()
                     .items_center()
                     .px(px(42.0))
-                    .pt(px(20.0))
-                    .pb(px(180.0))
+                    .pt(px(if self.hide_chrome { 20.0 } else { 15.0 }))
+                    .pb(px(20.0))
                     .child(page_col)
                     .overflow_y_scroll()
-                    .track_scroll(&self.scroll)
-                    .vertical_scrollbar(&self.scroll),
+                    .track_scroll(&self.scroll),
+            )
+            // A child of the padded scroller would count towards its content
+            // height and move out of view with the text. As a sibling the bar
+            // uses the handle's viewport, excluding the markup toolbar.
+            .child(
+                Scrollbar::vertical(&self.scroll)
+                    .id("writer-editor-scrollbar")
+                    .mode(if self.hide_chrome {
+                        ScrollbarMode::Hover
+                    } else {
+                        ScrollbarMode::Always
+                    })
+                    .styles(|styles| {
+                        styles
+                            .track(|track| track.width(px(14.)))
+                            .thumb(|thumb| {
+                                thumb
+                                    .width(px(5.))
+                                    .inset(px(4.))
+                                    .radius(px(4.))
+                                    .min_length(px(36.))
+                                    .bg(ui_theme.fg_muted.opacity(if self.high_contrast {
+                                        0.9
+                                    } else {
+                                        0.45
+                                    }))
+                            })
+                            .thumb_hover(|thumb| thumb.width(px(8.)).bg(ui_theme.fg_muted))
+                            .thumb_active(|thumb| thumb.width(px(8.)).bg(ui_theme.accent))
+                    }),
             );
 
         // Keep formatting tools quiet until the pointer reaches them.

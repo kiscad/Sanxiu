@@ -656,7 +656,15 @@ fn provisional_tall_window_cannot_lose_saved_bottom_offset(cx: &mut TestAppConte
         });
     });
     redraw(vcx);
-    let saved = vcx.update(|_, c| view.read(c).scroll_offset() + 90.);
+    // Leave the caret a few lines above the bottom. A plain caret reveal
+    // on resize would now lose the saved offset by those same lines.
+    let saved = vcx.update(|_, c| view.read(c).scroll_offset());
+    vcx.simulate_keystrokes("up up up");
+    redraw(vcx);
+    vcx.update(|_, c| {
+        assert!(s.read(c).selection.head.0 < body.len());
+        assert!((view.read(c).scroll_offset() - saved).abs() <= 1.);
+    });
     vcx.simulate_resize(size(px(640.), px(840.)));
     vcx.update(|_, c| {
         view.update(c, |v, c| {
