@@ -76,17 +76,12 @@ impl DocumentProjection {
         let mut blocks = Vec::with_capacity(para_ranges.len());
         let mut ime_text = String::with_capacity(source.len());
 
+        let mut objects = snapshot.objects.iter().collect::<Vec<&InlineObject>>();
+        objects.sort_by_key(|o| o.start);
+        let mut objects = objects.into_iter().peekable();
         for (block_index, para_range) in para_ranges.iter().enumerate() {
             let mut display_text = String::new();
             let mut segments = Vec::new();
-
-            // Collect objects overlapping this paragraph.
-            let mut objs: Vec<&InlineObject> = snapshot
-                .objects
-                .iter()
-                .filter(|o| o.start.0 >= para_range.start && o.end.0 <= para_range.end)
-                .collect();
-            objs.sort_by_key(|o| o.start.0);
 
             let mut cursor = para_range.start;
 
@@ -99,7 +94,20 @@ impl DocumentProjection {
                 if let Some(comp) = preedit {
                     let cs = comp.replace_source_range.start;
                     let ce = comp.replace_source_range.end;
-                    if cs >= from && cs <= to && ce <= para_range.end {
+                    if cs < from && ce > from {
+                        let start = ce.min(to);
+                        if start < to {
+                            let d_start = display_text.len();
+                            display_text.push_str(&source[start..to]);
+                            ime_text.push_str(&source[start..to]);
+                            segments.push(ProjectedSegment::Text {
+                                source_range: start..to,
+                                display_range: d_start..display_text.len(),
+                            });
+                        }
+                        return;
+                    }
+                    if cs >= from && cs <= to {
                         if cs > from {
                             let d_start = display_text.len();
                             let slice = &source[from..cs];
@@ -142,8 +150,17 @@ impl DocumentProjection {
                 }
             };
 
-            for obj in objs {
-                if obj.start.0 > cursor {
+            while let Some(obj) = objects.next_if(|o| o.start.0 <= para_range.end) {
+                if obj.start.0 < cursor || obj.end.0 > para_range.end {
+                    continue;
+                }
+                if let Some(state) = preedit
+                    && state.replace_source_range.start < obj.end.0
+                    && state.replace_source_range.end > obj.start.0
+                {
+                    continue;
+                }
+                if obj.start.0 >= cursor {
                     emit_plain(
                         cursor,
                         obj.start.0,
@@ -193,6 +210,22 @@ impl DocumentProjection {
             ime_text,
             total_source_bytes,
         }
+    }
+
+    /// Byte in the visible composition. Used by both caret and IME candidate
+    /// positioning, including insertions at the exact end of a text segment.
+    pub fn composition_position(&self, byte: usize) -> Option<(usize, usize)> {
+        for block in &self.blocks {
+            for segment in &block.segments {
+                if let ProjectedSegment::Composition { display_range, .. } = segment {
+                    return Some((
+                        block.block_index,
+                        (display_range.start + byte).min(display_range.end),
+                    ));
+                }
+            }
+        }
+        None
     }
 
     /// Map a source byte offset to `(block_index, display_byte_offset)`.
@@ -251,7 +284,7 @@ impl DocumentProjection {
         let Some(block) = self.blocks.get(block_index) else {
             return ByteOffset(self.total_source_bytes);
         };
-        let clamped = display_byte.min(block.display_text.len());
+        let clamped = writer_core::clamp_to_grapheme_boundary(&block.display_text, display_byte);
         for seg in &block.segments {
             match seg {
                 ProjectedSegment::Text {

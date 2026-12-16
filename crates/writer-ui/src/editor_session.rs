@@ -11,6 +11,98 @@ use writer_core::{
     clamp_to_grapheme_boundary, next_grapheme_boundary, prev_grapheme_boundary, utf16_to_byte,
 };
 
+struct LocalFragment {
+    scope: String,
+    token: String,
+    text: String,
+    objects: Vec<writer_core::InlineObject>,
+}
+
+impl gpui_kit::Global for LocalFragment {}
+
+fn has_asset_references(objects: &[writer_core::InlineObject]) -> bool {
+    objects.iter().any(|obj| match &obj.kind {
+        ObjectKind::Image { asset: Some(_), .. } => true,
+        ObjectKind::Footnote { body } | ObjectKind::Annotation { note: body } => {
+            has_asset_references(&body.objects)
+        }
+        _ => false,
+    })
+}
+
+fn regenerate_object_ids(object: &mut writer_core::InlineObject) {
+    object.id = ObjectId::generate();
+    if let ObjectKind::Footnote { body } | ObjectKind::Annotation { note: body } = &mut object.kind
+    {
+        for child in &mut body.objects {
+            regenerate_object_ids(child);
+        }
+    }
+}
+
+/// Snap selections to complete graphemes and object atoms. A committed
+/// replacement can join the following character (e.g. an emoji ZWJ). Keep a
+/// downstream insertion point *after* the newly formed cluster in that case.
+fn snap_selection(text: &str, objects: &[writer_core::InlineObject], sel: Selection) -> Selection {
+    let snap = |pos: ByteOffset, right: bool| {
+        if let Some(obj) = objects.iter().find(|o| o.start <= pos && pos < o.end) {
+            if pos > obj.start && right {
+                obj.end
+            } else {
+                obj.start
+            }
+        } else if objects.iter().any(|o| o.end == pos) {
+            pos
+        } else if (right
+            || sel.is_collapsed() && sel.affinity == writer_core::CaretAffinity::Downstream)
+            && !writer_core::is_grapheme_boundary(text, pos.0)
+        {
+            ByteOffset(next_grapheme_boundary(text, pos.0))
+        } else {
+            ByteOffset(clamp_to_grapheme_boundary(text, pos.0))
+        }
+    };
+    Selection {
+        anchor: snap(sel.anchor, sel.anchor > sel.head),
+        head: snap(sel.head, sel.head > sel.anchor),
+        affinity: sel.affinity,
+    }
+}
+
+/// Unlike a raw Unicode step, movement may cross a badge or stop between a
+/// badge and an adjacent combining mark. Body and child editors agree on this.
+fn step_boundary(
+    text: &str,
+    objects: &[writer_core::InlineObject],
+    pos: usize,
+    right: bool,
+) -> usize {
+    if let Some(obj) = objects.iter().find(|o| {
+        if right {
+            o.start.0 == pos
+        } else {
+            o.end.0 == pos
+        }
+    }) {
+        return if right { obj.end.0 } else { obj.start.0 };
+    }
+    let target = if right {
+        next_grapheme_boundary(text, pos)
+    } else {
+        prev_grapheme_boundary(text, pos)
+    };
+    if let Some(obj) = objects
+        .iter()
+        .find(|o| o.start.0 <= target && target < o.end.0)
+    {
+        if (right && obj.start.0 < target) || (!right && obj.end.0 < pos) {
+            return obj.end.0;
+        }
+        return obj.start.0;
+    }
+    target
+}
+
 /// Active IME composition state bound to `(sheet_id, focus_generation, base_rev)`.
 #[derive(Debug, Clone)]
 pub struct ImeSessionState {
@@ -52,10 +144,12 @@ pub enum SlashCommandKind {
     Toc,
     BulletList,
     OrderedList,
+    Annotation,
+    Link,
 }
 
 impl SlashCommandKind {
-    pub const ALL: [Self; 12] = [
+    pub const ALL: [Self; 14] = [
         Self::Heading1,
         Self::Heading2,
         Self::CodeBlock,
@@ -68,6 +162,8 @@ impl SlashCommandKind {
         Self::Toc,
         Self::BulletList,
         Self::OrderedList,
+        Self::Annotation,
+        Self::Link,
     ];
 
     pub fn label(self) -> &'static str {
@@ -84,6 +180,8 @@ impl SlashCommandKind {
             Self::Toc => "Table of Contents",
             Self::BulletList => "Bullet List",
             Self::OrderedList => "Numbered List",
+            Self::Annotation => "Annotation",
+            Self::Link => "Link",
         }
     }
 
@@ -101,6 +199,8 @@ impl SlashCommandKind {
             Self::Toc => "(toc)",
             Self::BulletList => "- Item",
             Self::OrderedList => "1. Item",
+            Self::Annotation => "{text}",
+            Self::Link => "[text]",
         }
     }
 }
@@ -123,6 +223,16 @@ pub struct ActiveTableEditor {
     pub return_selection: Selection,
 }
 
+/// History confined to the open draft. GPUI and menu actions operate on the
+/// same cursor and history. Nothing is sent to the store before confirmation.
+#[derive(Clone)]
+struct ChildState {
+    note: Option<ActiveFootnotePopover>,
+    table: Option<ActiveTableEditor>,
+    objects: Vec<writer_core::InlineObject>,
+    selection: Selection,
+}
+
 /// Core interactive GPUI entity for the writing editor.
 pub struct EditorSession {
     pub snapshot: SheetSnapshot,
@@ -131,18 +241,47 @@ pub struct EditorSession {
     pub focus_handle: FocusHandle,
     pub focus_generation: u64,
     pub layout_generation: u64,
+    /// Local line identities move with edits. Heading names and line numbers
+    /// alone are ambiguous after an insertion or a rename.
+    pub(crate) block_ids: Vec<u64>,
+    next_block_id: u64,
     pub hit_map: HitMap,
     pub desired_x_px: Option<f32>,
     pub ime_state: Option<ImeSessionState>,
     pub active_footnote: Option<ActiveFootnotePopover>,
     pub active_table: Option<ActiveTableEditor>,
     pub slash_menu: Option<SlashMenuState>,
+    /// Last operation for clients that inspect a single edit. The workspace
+    /// must drain pending_transactions instead, as GPUI coalesces notifications.
     pub last_tx: Option<EditTransaction>,
+    pub read_only: bool,
+    /// Search matches in source bytes for this revision. Invalidated on edits.
+    pub find_ranges: Vec<Range<usize>>,
+    /// Opaque vault identity. Local resource references are valid only here.
+    pub clipboard_scope: String,
+    pub(crate) paste_options: Option<(gpui_kit::ClipboardItem, usize)>,
+    /// Selection local to a child popover, in UTF-8 bytes.
+    child_selection: Selection,
+    pub(crate) child_geometry: Option<LeafGeometry>,
+    pub(crate) ime_spot: std::cell::Cell<Option<Bounds<Pixels>>>,
+    child_undo: Vec<ChildState>,
+    child_redo: Vec<ChildState>,
+    child_objects: Vec<writer_core::InlineObject>,
+    pending_transactions: Vec<(SheetId, EditTransaction)>,
+    tab_width: usize,
+    smart_list_continuation: bool,
+    auto_pair_brackets: bool,
+    /// Draft of a child removed or changed by another view. Never apply it
+    /// automatically to a different object.
+    pub interrupted_draft: Option<ObjectKind>,
 }
 
 impl EditorSession {
     pub fn new(snapshot: SheetSnapshot, cx: &mut Context<Self>) -> Self {
+        let n_lines = snapshot.text_string().split('\n').count() as u64;
         Self {
+            block_ids: (0..n_lines).collect(),
+            next_block_id: n_lines,
             snapshot,
             history: HistoryStack::new(),
             selection: Selection::caret(ByteOffset::ZERO),
@@ -156,25 +295,110 @@ impl EditorSession {
             active_table: None,
             slash_menu: None,
             last_tx: None,
+            read_only: false,
+            find_ranges: Vec::new(),
+            clipboard_scope: String::new(),
+            paste_options: None,
+            child_selection: Selection::default(),
+            child_geometry: None,
+            ime_spot: std::cell::Cell::new(None),
+            child_undo: Vec::new(),
+            child_redo: Vec::new(),
+            child_objects: Vec::new(),
+            pending_transactions: Vec::new(),
+            tab_width: 2,
+            smart_list_continuation: true,
+            auto_pair_brackets: true,
+            interrupted_draft: None,
         }
     }
 
+    pub fn set_input_preferences(
+        &mut self,
+        tab_width: usize,
+        smart_list_continuation: bool,
+        auto_pair_brackets: bool,
+    ) {
+        self.tab_width = tab_width.clamp(1, 8);
+        self.smart_list_continuation = smart_list_continuation;
+        self.auto_pair_brackets = auto_pair_brackets;
+    }
+
+    pub fn take_pending_transactions(&mut self) -> Vec<(SheetId, EditTransaction)> {
+        self.last_tx = None;
+        std::mem::take(&mut self.pending_transactions)
+    }
+
+    fn relocate_blocks(&mut self, tx: &EditTransaction) {
+        if tx.edits.is_empty() {
+            return;
+        }
+        // Source coordinates always describe the pre-edit snapshot.
+        let mut edits = tx.edits.iter().collect::<Vec<_>>();
+        edits.sort_by_key(|e| (e.start, e.end));
+        let mut source = None;
+        for e in edits.into_iter().rev() {
+            if e.start == e.end && !e.replacement.contains('\n') {
+                continue;
+            }
+            let text = source.get_or_insert_with(|| self.snapshot.text_string());
+            let Some(old) = text.get(e.start.0..e.end.0) else {
+                continue;
+            };
+            let removed = old.matches('\n').count();
+            let added = e.replacement.matches('\n').count();
+            if removed == added {
+                continue;
+            }
+            let start = text[..e.start.0].matches('\n').count();
+            let at_line_start = e.start.0 == 0 || text.as_bytes()[e.start.0 - 1] == b'\n';
+            let at = start + usize::from(!at_line_start);
+            if at + removed > self.block_ids.len() {
+                continue;
+            }
+            let ids = self.next_block_id..self.next_block_id + added as u64;
+            self.next_block_id = ids.end;
+            self.block_ids.splice(at..at + removed, ids);
+        }
+    }
+
+    fn record_transaction(&mut self, tx: EditTransaction) {
+        self.pending_transactions
+            .push((self.snapshot.id.clone(), tx.clone()));
+        self.last_tx = Some(tx);
+        self.find_ranges.clear();
+    }
+
     pub fn projection(&self) -> DocumentProjection {
-        let overlay = self.ime_state.as_ref().map(|s| &s.overlay);
+        let overlay = self
+            .ime_state
+            .as_ref()
+            .filter(|_| !self.child_active())
+            .map(|s| &s.overlay);
         DocumentProjection::build(&self.snapshot, overlay)
     }
 
+    pub(crate) fn display_caret(&self, proj: &DocumentProjection) -> (usize, usize) {
+        if !self.child_active()
+            && let Some(state) = &self.ime_state
+        {
+            let byte = bytes_for_utf16(
+                &state.overlay.text,
+                state.overlay.selected_utf16_in_preedit.clone(),
+            )
+            .end;
+            if let Some(at) = proj.composition_position(byte) {
+                return at;
+            }
+        }
+        proj.source_to_display(self.selection.head)
+    }
+
     pub fn set_selection(&mut self, sel: Selection) {
-        let text = self.snapshot.text_string();
-        let anchor = ByteOffset(clamp_to_grapheme_boundary(&text, sel.anchor.0));
-        let head = ByteOffset(clamp_to_grapheme_boundary(&text, sel.head.0));
-        self.selection = Selection {
-            anchor,
-            head,
-            affinity: sel.affinity,
-        };
+        self.selection = snap_selection(&self.snapshot.text_string(), &self.snapshot.objects, sel);
         self.desired_x_px = None;
         self.slash_menu = None;
+        self.paste_options = None;
     }
 
     pub fn dismiss_slash_menu(&mut self) {
@@ -203,33 +427,8 @@ impl EditorSession {
         let e = ByteOffset(slash_end);
 
         match kind {
-            SlashCommandKind::Footnote => {
-                let obj_id = ObjectId::generate();
-                let fn_end = ByteOffset(slash_start + 4);
-                let obj = writer_core::InlineObject {
-                    id: obj_id.clone(),
-                    start: s,
-                    end: fn_end,
-                    kind: ObjectKind::Footnote {
-                        body: SubDocument::new(""),
-                    },
-                };
-                let tx = EditTransaction {
-                    id: writer_core::TransactionId::generate(),
-                    base_rev: self.snapshot.rev,
-                    edits: vec![TextEdit::replace(s, e, "(fn)")],
-                    object_ops: vec![ObjectOp::Insert(obj)],
-                    selection_before: self.selection,
-                    selection_after: Selection::caret(fn_end),
-                    mergeable: false,
-                    label: "slash footnote".into(),
-                };
-                if self.commit_transaction(tx) {
-                    self.open_footnote(&obj_id);
-                    true
-                } else {
-                    false
-                }
+            SlashCommandKind::Footnote | SlashCommandKind::Annotation | SlashCommandKind::Link => {
+                self.insert_labeled_object(s.0..e.0, kind, "")
             }
             SlashCommandKind::Table => {
                 let obj_id = ObjectId::generate();
@@ -264,7 +463,10 @@ impl EditorSession {
                     SlashCommandKind::Toc => ("(toc)\n", 6),
                     SlashCommandKind::BulletList => ("- ", 2),
                     SlashCommandKind::OrderedList => ("1. ", 3),
-                    SlashCommandKind::Footnote | SlashCommandKind::Table => unreachable!(),
+                    SlashCommandKind::Footnote
+                    | SlashCommandKind::Table
+                    | SlashCommandKind::Link
+                    | SlashCommandKind::Annotation => unreachable!(),
                 };
                 let caret_after = ByteOffset(slash_start + caret_rel);
                 let tx = EditTransaction::simple_text(
@@ -310,9 +512,16 @@ impl EditorSession {
         if expected_generation != self.hit_map.generation {
             return None;
         }
-        let proj = self.projection();
+        Self::hit_in_projection(&self.projection(), &self.hit_map.leaves, point)
+    }
+
+    pub(crate) fn hit_in_projection(
+        proj: &DocumentProjection,
+        leaves: &HashMap<u64, LeafGeometry>,
+        point: Point<Pixels>,
+    ) -> Option<(ByteOffset, Option<ObjectId>)> {
         for block in &proj.blocks {
-            if let Some(geom) = self.hit_map.leaves.get(&block.leaf_key) {
+            if let Some(geom) = leaves.get(&block.leaf_key) {
                 let bounds = geom.bounds();
                 if point.y >= bounds.origin.y && point.y <= bounds.origin.y + bounds.size.height {
                     let display_idx = geom.index_for_position(point);
@@ -326,7 +535,7 @@ impl EditorSession {
         // pick the vertically nearest rendered paragraph so drag-selection stays smooth.
         let mut nearest: Option<(f32, usize, &LeafGeometry)> = None;
         for block in &proj.blocks {
-            if let Some(geom) = self.hit_map.leaves.get(&block.leaf_key) {
+            if let Some(geom) = leaves.get(&block.leaf_key) {
                 let bounds = geom.bounds();
                 let top = f32::from(bounds.origin.y);
                 let bottom = f32::from(bounds.origin.y + bounds.size.height);
@@ -361,6 +570,15 @@ impl EditorSession {
         None
     }
 
+    fn step(&self, right: bool) -> usize {
+        step_boundary(
+            &self.snapshot.text_string(),
+            &self.snapshot.objects,
+            self.selection.head.0,
+            right,
+        )
+    }
+
     /// Move caret left by one grapheme or jump across an inline object atomically.
     /// When a selection is active and `extend_selection` is false, collapses caret to selection start.
     pub fn move_left(&mut self, extend_selection: bool) {
@@ -370,12 +588,7 @@ impl EditorSession {
             self.selection = Selection::caret(start);
             return;
         }
-        let text = self.snapshot.text_string();
-        let mut target = prev_grapheme_boundary(&text, self.selection.head.0);
-        // Never land inside an inline object.
-        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(target)) {
-            target = obj.start.0;
-        }
+        let target = self.step(false);
         if extend_selection {
             self.selection.head = ByteOffset(target);
         } else {
@@ -392,11 +605,7 @@ impl EditorSession {
             self.selection = Selection::caret(end);
             return;
         }
-        let text = self.snapshot.text_string();
-        let mut target = next_grapheme_boundary(&text, self.selection.head.0);
-        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(target)) {
-            target = obj.end.0;
-        }
+        let target = self.step(true);
         if extend_selection {
             self.selection.head = ByteOffset(target);
         } else {
@@ -416,19 +625,7 @@ impl EditorSession {
             if self.selection.head.0 == 0 {
                 return false;
             }
-            // If caret is immediately after an object, delete the entire object atomically.
-            if let Some(obj) = self
-                .snapshot
-                .objects
-                .iter()
-                .find(|o| o.end == self.selection.head)
-            {
-                (obj.start, obj.end)
-            } else {
-                let text = self.snapshot.text_string();
-                let prev = prev_grapheme_boundary(&text, self.selection.head.0);
-                (ByteOffset(prev), self.selection.head)
-            }
+            (ByteOffset(self.step(false)), self.selection.head)
         };
 
         let tx = EditTransaction::simple_text(
@@ -455,18 +652,7 @@ impl EditorSession {
             if self.selection.head.0 >= len {
                 return false;
             }
-            if let Some(obj) = self
-                .snapshot
-                .objects
-                .iter()
-                .find(|o| o.start == self.selection.head)
-            {
-                (obj.start, obj.end)
-            } else {
-                let text = self.snapshot.text_string();
-                let next = next_grapheme_boundary(&text, self.selection.head.0);
-                (self.selection.head, ByteOffset(next))
-            }
+            (self.selection.head, ByteOffset(self.step(true)))
         };
         let tx = EditTransaction::simple_text(
             self.snapshot.rev,
@@ -612,6 +798,210 @@ impl EditorSession {
         self.commit_transaction(tx)
     }
 
+    pub fn copy_or_cut(&mut self, cut: bool, cx: &mut Context<Self>) -> bool {
+        let child = self.child_active();
+        let (text, range, objects) = if child {
+            let range = self.child_selection.ordered_usize();
+            let Some(text) = self.child_text().and_then(|s| s.get(range)) else {
+                return false;
+            };
+            (
+                text.to_owned(),
+                self.child_selection.ordered_range(),
+                &self.child_objects,
+            )
+        } else {
+            (
+                self.selected_text(),
+                self.selection.ordered_range(),
+                &self.snapshot.objects,
+            )
+        };
+        if text.is_empty() {
+            return false;
+        }
+        let objects = objects
+            .iter()
+            .filter(|o| o.start >= range.start && o.end <= range.end)
+            .map(|o| {
+                let mut obj = o.clone();
+                obj.start.0 -= range.start.0;
+                obj.end.0 -= range.start.0;
+                obj
+            })
+            .collect();
+        if cut {
+            let removed = if child {
+                self.edit_child(range.start.0..range.end.0, "")
+            } else {
+                self.cut_selection().is_some()
+            };
+            if !removed {
+                return false;
+            }
+        }
+        // Native clipboard metadata is an opaque ownership token. A plain
+        // external copy of the same bytes must never resurrect private notes.
+        let token = format!("writer/v1/{}", ObjectId::generate().0);
+        cx.set_global(LocalFragment {
+            scope: self.clipboard_scope.clone(),
+            token: token.clone(),
+            text: text.clone(),
+            objects,
+        });
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string_with_metadata(
+            text, token,
+        ));
+        cx.notify();
+        true
+    }
+
+    pub(crate) const PASTE_MODES: [&'static str; 4] = [
+        "Original · keep objects",
+        "Plain text",
+        "Blockquote",
+        "Code block",
+    ];
+
+    pub fn show_paste_options(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.read_only || self.child_active() || self.ime_state.is_some() {
+            return false;
+        }
+        let Some(item) = cx
+            .read_from_clipboard()
+            .filter(|item| item.text().is_some())
+        else {
+            return false;
+        };
+        self.slash_menu = None;
+        self.paste_options = Some((item, 0));
+        cx.notify();
+        true
+    }
+
+    pub(crate) fn paste_option_key(&mut self, key: &str, shift: bool, cx: &mut Context<Self>) {
+        let Some((item, index)) = self.paste_options.take() else {
+            return;
+        };
+        match key {
+            "up" | "down" | "tab" => {
+                let n = Self::PASTE_MODES.len();
+                let step = if key == "up" || (key == "tab" && shift) {
+                    n - 1
+                } else {
+                    1
+                };
+                self.paste_options = Some((item, (index + step) % n));
+            }
+            "enter" if cx.read_from_clipboard().as_ref() == Some(&item) => {
+                if let Some(text) = item.text() {
+                    match index {
+                        0 | 1 => {
+                            self.paste_item(&item, index == 1, cx);
+                        }
+                        2 => {
+                            let quote = text
+                                .lines()
+                                .map(|line| format!("> {line}"))
+                                .collect::<Vec<_>>()
+                                .join("\n");
+                            self.insert_text_plain(&quote, "paste quote");
+                        }
+                        _ => {
+                            let mut fence = "```".to_owned();
+                            while text.contains(&fence) {
+                                fence.push('`');
+                            }
+                            self.insert_text_plain(
+                                &format!("{fence}\n{text}\n{fence}"),
+                                "paste code",
+                            );
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        cx.notify();
+    }
+
+    pub fn paste(&mut self, plain: bool, cx: &mut Context<Self>) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(item) = cx.read_from_clipboard() else {
+            return false;
+        };
+        self.paste_item(&item, plain, cx)
+    }
+
+    fn paste_item(
+        &mut self,
+        item: &gpui_kit::ClipboardItem,
+        plain: bool,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(text) = item.text() else {
+            return false;
+        };
+        self.cancel_ime_composition();
+        let mut objects = Vec::new();
+        let sel = if self.child_active() {
+            self.child_selection
+        } else {
+            self.selection
+        }
+        .ordered_range();
+        if !plain
+            && let Some(fragment) = cx.try_global::<LocalFragment>()
+            && item.metadata() == Some(&fragment.token)
+            && text == fragment.text
+            && (self.clipboard_scope == fragment.scope || !has_asset_references(&fragment.objects))
+        {
+            for mut obj in fragment.objects.clone() {
+                regenerate_object_ids(&mut obj);
+                obj.start.0 += sel.start.0;
+                obj.end.0 += sel.start.0;
+                objects.push(ObjectOp::Insert(obj));
+            }
+        }
+        let changed = if self.child_active() {
+            // Only notes and annotations carry nested object references.
+            let nested = self
+                .active_footnote
+                .as_ref()
+                .and_then(|note| self.snapshot.object_by_id(&note.object_id))
+                .is_some_and(|obj| {
+                    matches!(
+                        &obj.kind,
+                        ObjectKind::Footnote { .. } | ObjectKind::Annotation { .. }
+                    )
+                });
+            self.edit_child_with_objects(
+                sel.start.0..sel.end.0,
+                &text,
+                if nested { objects } else { Vec::new() },
+            )
+        } else if !objects.is_empty() {
+            let mut tx = EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::replace(sel.start, sel.end, &text),
+                self.selection,
+                Selection::caret(ByteOffset(sel.start.0 + text.len())),
+                false,
+                "paste with objects",
+            );
+            tx.object_ops = objects;
+            self.commit_transaction(tx)
+        } else {
+            self.insert_text_plain(&text, "paste text")
+        };
+        if changed {
+            cx.notify();
+        }
+        changed
+    }
+
     /// Cut current selection and return the cut text.
     pub fn cut_selection(&mut self) -> Option<String> {
         if self.selection.is_collapsed() {
@@ -688,7 +1078,9 @@ impl EditorSession {
                 pos = prev;
             }
         }
-        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(pos)) {
+        if let Some(obj) = self.snapshot.object_at_offset(ByteOffset(pos))
+            && obj.start.0 < pos
+        {
             pos = if forward { obj.end.0 } else { obj.start.0 };
         }
         if extend_selection {
@@ -772,13 +1164,14 @@ impl EditorSession {
                 (Some('{'), Some('}')) | (Some('('), Some(')')) | (Some('['), Some(']'))
             );
 
+            let tab = " ".repeat(self.tab_width);
             let (insert_text, caret_offset) = if between_pair {
                 // Split `{|}` -> `{\n  |\n}` with caret on the indented middle line
-                let text = format!("\n{base_indent}  \n{base_indent}");
-                let caret = r.start.0 + 1 + base_indent.len() + 2;
+                let text = format!("\n{base_indent}{tab}\n{base_indent}");
+                let caret = r.start.0 + 1 + base_indent.len() + self.tab_width;
                 (text, caret)
             } else if opens_block {
-                let text = format!("\n{base_indent}  ");
+                let text = format!("\n{base_indent}{tab}");
                 let caret = r.start.0 + text.len();
                 (text, caret)
             } else {
@@ -805,7 +1198,9 @@ impl EditorSession {
         let indent = &line_prefix[..indent_len];
         let rest = &line_prefix[indent_len..];
 
-        let continuation = if rest == "- " || rest == "* " {
+        let continuation = if !self.smart_list_continuation {
+            "\n".to_string()
+        } else if rest == "- " || rest == "* " {
             // Empty list item -> exit list
             let tx = EditTransaction::simple_text(
                 self.snapshot.rev,
@@ -837,7 +1232,7 @@ impl EditorSession {
                     return self.commit_transaction(tx);
                 }
                 if let Ok(num) = rest[..digits].parse::<u32>() {
-                    format!("\n{indent}{}. ", num + 1)
+                    format!("\n{indent}{}. ", num.saturating_add(1))
                 } else {
                     "\n".to_string()
                 }
@@ -867,6 +1262,17 @@ impl EditorSession {
             return false;
         }
         let src = self.snapshot.text_string();
+        let tab = " ".repeat(self.tab_width);
+        let outdent_count = |line: &str| {
+            if line.starts_with('\t') {
+                1
+            } else {
+                line.bytes()
+                    .take(self.tab_width)
+                    .take_while(|b| *b == b' ')
+                    .count()
+            }
+        };
         let ordered = self.selection.ordered_range();
 
         // Multi-line selection: indent or outdent every line intersecting the selection (E07)
@@ -877,13 +1283,7 @@ impl EditorSession {
             let mut total_delta: isize = 0;
             while cursor < ordered.end.0 {
                 if outdent {
-                    let remove_len = if src[cursor..].starts_with("  ") {
-                        2
-                    } else if src[cursor..].starts_with('\t') || src[cursor..].starts_with(' ') {
-                        1
-                    } else {
-                        0
-                    };
+                    let remove_len = outdent_count(&src[cursor..]);
                     if remove_len > 0 {
                         edits.push(TextEdit::delete(
                             ByteOffset(cursor),
@@ -892,8 +1292,8 @@ impl EditorSession {
                         total_delta -= remove_len as isize;
                     }
                 } else {
-                    edits.push(TextEdit::insert(ByteOffset(cursor), "  "));
-                    total_delta += 2;
+                    edits.push(TextEdit::insert(ByteOffset(cursor), &tab));
+                    total_delta += self.tab_width as isize;
                 }
                 match src[cursor..].find('\n') {
                     Some(rel) => cursor += rel + 1,
@@ -931,13 +1331,7 @@ impl EditorSession {
         let cur_line = &src[line_start..line_end];
 
         if outdent {
-            let remove_len = if src[line_start..].starts_with("  ") {
-                2
-            } else if src[line_start..].starts_with('\t') || src[line_start..].starts_with(' ') {
-                1
-            } else {
-                0
-            };
+            let remove_len = outdent_count(&src[line_start..]);
             if remove_len == 0 {
                 return false;
             }
@@ -962,19 +1356,19 @@ impl EditorSession {
                     list_line_indent_cols(&src[prev_start..prev_end])
                 };
                 let max_allowed_cols = match prev_indent_cols {
-                    Some(prev) => prev + 2,
+                    Some(prev) => prev + self.tab_width,
                     None => 0,
                 };
-                if cur_indent_cols + 2 > max_allowed_cols {
+                if cur_indent_cols + self.tab_width > max_allowed_cols {
                     return false;
                 }
             }
 
             let tx = EditTransaction::simple_text(
                 self.snapshot.rev,
-                TextEdit::insert(ByteOffset(line_start), "  "),
+                TextEdit::insert(ByteOffset(line_start), &tab),
                 self.selection,
-                Selection::caret(ByteOffset(pos + 2)),
+                Selection::caret(ByteOffset(pos + self.tab_width)),
                 false,
                 "indent line",
             );
@@ -991,10 +1385,19 @@ impl EditorSession {
         }
         let r = self.selection.ordered_range();
         let src = self.snapshot.text_string();
-        let selected = &src[r.start.0..r.end.0];
-
+        if prefix.is_empty() || suffix.is_empty() {
+            return false;
+        }
+        let doc = writer_core::parse_xl_str(&src, &self.snapshot.objects);
         // Collapsed caret: insert `prefix + suffix` and place caret between delimiters (E06)
         if r.start == r.end {
+            if !doc.blocks.iter().any(|b| {
+                b.source_range.start <= r.start.0
+                    && r.end.0 <= b.source_range.end
+                    && body_start(b, &src).is_some()
+            }) {
+                return false;
+            }
             let pair = format!("{prefix}{suffix}");
             let caret_mid = ByteOffset(r.start.0 + prefix.len());
             let tx = EditTransaction::simple_text(
@@ -1008,121 +1411,200 @@ impl EditorSession {
             return self.commit_transaction(tx);
         }
 
-        // Unwrap if selection is already wrapped with `prefix`..`suffix` (preserving inner objects!)
-        let min_wrapped = prefix.len() + suffix.len();
-        if selected.len() >= min_wrapped
-            && selected.starts_with(prefix)
-            && selected.ends_with(suffix)
-        {
-            let prefix_end = ByteOffset(r.start.0 + prefix.len());
-            let suffix_start = ByteOffset(r.end.0 - suffix.len());
-            let new_end = ByteOffset(r.end.0 - min_wrapped);
-            let tx = EditTransaction {
-                id: writer_core::TransactionId::generate(),
-                base_rev: self.snapshot.rev,
-                edits: vec![
-                    TextEdit::delete(r.start, prefix_end),
-                    TextEdit::delete(suffix_start, r.end),
-                ],
-                object_ops: Vec::new(),
-                selection_before: self.selection,
-                selection_after: Selection::range(r.start, new_end),
-                mergeable: false,
-                label: label.to_string(),
+        let mut parts = Vec::new();
+        for block in &doc.blocks {
+            let Some(body_start) = body_start(block, &src) else {
+                continue;
             };
-            return self.commit_transaction(tx);
+            let mut a = body_start.max(r.start.0);
+            let mut b = block.source_range.end.min(r.end.0);
+            if a >= b {
+                continue;
+            }
+            // Keep indentation, whitespace and structural markers outside spans.
+            let segment = &src[a..b];
+            if segment.trim().is_empty() {
+                continue;
+            }
+            a += segment.len() - segment.trim_start().len();
+            b -= segment.len() - segment.trim_end().len();
+            let wrapped = b - a >= prefix.len() + suffix.len()
+                && src[a..b].starts_with(prefix)
+                && src[a..b].ends_with(suffix);
+            parts.push((a, b, wrapped));
         }
-
-        // Wrap by inserting `prefix` before `r.start` and `suffix` after `r.end`:
-        // zero bytes inside `[r.start, r.end)` are deleted, so all inline objects (footnotes,
-        // tables, images, links) are relocated intact with zero data loss!
-        let new_end = ByteOffset(r.end.0 + prefix.len() + suffix.len());
-        let tx = EditTransaction {
-            id: writer_core::TransactionId::generate(),
-            base_rev: self.snapshot.rev,
-            edits: vec![
-                TextEdit::insert(r.start, prefix),
-                TextEdit::insert(r.end, suffix),
-            ],
-            object_ops: Vec::new(),
-            selection_before: self.selection,
-            selection_after: Selection::range(r.start, new_end),
-            mergeable: false,
-            label: label.to_string(),
-        };
-        self.commit_transaction(tx)
+        let remove = parts.iter().all(|p| p.2);
+        let mut edits = Vec::new();
+        for (a, b, wrapped) in parts {
+            if remove {
+                edits.push(TextEdit::delete(
+                    ByteOffset(a),
+                    ByteOffset(a + prefix.len()),
+                ));
+                edits.push(TextEdit::delete(
+                    ByteOffset(b - suffix.len()),
+                    ByteOffset(b),
+                ));
+            } else if !wrapped {
+                edits.push(TextEdit::insert(ByteOffset(a), prefix));
+                edits.push(TextEdit::insert(ByteOffset(b), suffix));
+            }
+        }
+        self.format_edits(edits, label)
     }
 
-    /// Toggle a Markdown block-level prefix (e.g. `"## "`, `"> "`, `"- "`) at the start of
-    /// the current line without replacing selected text or destroying inline objects (B04 / E06).
+    /// Apply a block command across each selected line. An existing heading
+    /// changes level in place. Fences and code contents are never modified.
     pub fn toggle_line_prefix(&mut self, prefix: &str, label: &str) -> bool {
-        if self.ime_state.is_some() {
+        if self.ime_state.is_some() || prefix.is_empty() {
             return false;
         }
         let src = self.snapshot.text_string();
-        let pos = self.selection.head.0.min(src.len());
-        let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
-        let line_rest = &src[line_start..];
-        if line_rest.starts_with(prefix) {
-            let new_pos = pos.saturating_sub(prefix.len()).max(line_start);
-            let tx = EditTransaction::simple_text(
-                self.snapshot.rev,
-                TextEdit::delete(
-                    ByteOffset(line_start),
-                    ByteOffset(line_start + prefix.len()),
-                ),
-                self.selection,
-                Selection::caret(ByteOffset(new_pos)),
-                false,
-                label,
-            );
-            self.commit_transaction(tx)
+        let sel = self.selection.ordered_usize();
+        let doc = writer_core::parse_xl_str(&src, &self.snapshot.objects);
+        let mut lines = Vec::new();
+        for b in &doc.blocks {
+            let start = b.source_range.start;
+            let end = b.source_range.end;
+            if sel.start > end || start > sel.end || (start == sel.end && !sel.is_empty()) {
+                continue;
+            }
+            let Some(body) = body_start(b, &src) else {
+                continue;
+            };
+            if !sel.is_empty() && src[start..end].trim().is_empty() {
+                continue;
+            }
+            let current = &src[start..body];
+            let same = current == prefix
+                || prefix.starts_with('#') && current.trim_end() == prefix.trim_end();
+            lines.push((start, body, same));
+        }
+        let remove = lines.iter().all(|line| line.2);
+        let edits = lines
+            .into_iter()
+            .filter(|line| remove || !line.2)
+            .map(|(start, body, _)| {
+                TextEdit::replace(
+                    ByteOffset(start),
+                    ByteOffset(body),
+                    if remove { "" } else { prefix },
+                )
+            })
+            .collect();
+        self.format_edits(edits, label)
+    }
+
+    fn format_edits(&mut self, edits: Vec<TextEdit>, label: &str) -> bool {
+        if edits.is_empty() {
+            return false;
+        }
+        let mut after = self.selection;
+        for edit in edits.iter().rev() {
+            for position in [&mut after.anchor, &mut after.head] {
+                let bias = if !self.selection.is_collapsed()
+                    && *position == self.selection.ordered_range().start
+                {
+                    writer_core::AnchorBias::Left
+                } else {
+                    writer_core::AnchorBias::Right
+                };
+                *position = writer_core::coords::relocate_offset(
+                    *position,
+                    bias,
+                    edit.start,
+                    edit.end,
+                    edit.replacement.len(),
+                );
+            }
+        }
+        self.commit_transaction(EditTransaction {
+            id: writer_core::TransactionId::generate(),
+            base_rev: self.snapshot.rev,
+            edits,
+            object_ops: Vec::new(),
+            selection_before: self.selection,
+            selection_after: after,
+            mergeable: false,
+            label: label.to_string(),
+        })
+    }
+
+    /// Insert the note at the end of a selection, preserving its contents.
+    pub fn insert_footnote(&mut self) -> bool {
+        let at = self.selection.ordered_range().end.0;
+        self.insert_labeled_object(at..at, SlashCommandKind::Footnote, "")
+    }
+
+    pub fn insert_link(&mut self) -> bool {
+        let selection = self.selection.ordered_usize();
+        if self.selected_text().contains('\n')
+            || self
+                .snapshot
+                .objects
+                .iter()
+                .any(|o| selection.start < o.end.0 && selection.end > o.start.0)
+        {
+            self.toggle_inline_wrapper("[", "]", "toggle link")
         } else {
-            let tx = EditTransaction::simple_text(
-                self.snapshot.rev,
-                TextEdit::insert(ByteOffset(line_start), prefix),
-                self.selection,
-                Selection::caret(ByteOffset(pos + prefix.len())),
-                false,
-                label,
-            );
-            self.commit_transaction(tx)
+            self.insert_labeled_object(selection, SlashCommandKind::Link, &self.selected_text())
         }
     }
 
-    /// Insert a new footnote `(fn)` at caret and immediately open its popover.
-    pub fn insert_footnote(&mut self) -> bool {
-        if self.ime_state.is_some() {
+    fn insert_labeled_object(
+        &mut self,
+        range: Range<usize>,
+        kind: SlashCommandKind,
+        label: &str,
+    ) -> bool {
+        if self.ime_state.is_some() || self.child_active() {
             return false;
         }
-        let r = self.selection.ordered_range();
-        let fn_start = r.start;
-        let fn_end = ByteOffset(fn_start.0 + 4);
-        let obj_id = ObjectId::generate();
-        let obj = writer_core::InlineObject {
-            id: obj_id.clone(),
-            start: fn_start,
-            end: fn_end,
-            kind: ObjectKind::Footnote {
-                body: SubDocument::new(""),
-            },
+        let (source, payload) = match kind {
+            SlashCommandKind::Footnote => (
+                "(fn)".to_string(),
+                ObjectKind::Footnote {
+                    body: SubDocument::new(""),
+                },
+            ),
+            SlashCommandKind::Annotation => (
+                "{Note}".to_string(),
+                ObjectKind::Annotation {
+                    note: SubDocument::new(""),
+                },
+            ),
+            SlashCommandKind::Link => {
+                let label = if label.is_empty() { "Link" } else { label };
+                (
+                    format!("[{label}]"),
+                    ObjectKind::Link {
+                        target_heading: None,
+                        url: None,
+                        fallback_label: label.into(),
+                    },
+                )
+            }
+            _ => return false,
         };
-        let tx = EditTransaction {
-            id: writer_core::TransactionId::generate(),
-            base_rev: self.snapshot.rev,
-            edits: vec![TextEdit::replace(r.start, r.end, "(fn)")],
-            object_ops: vec![ObjectOp::Insert(obj)],
-            selection_before: self.selection,
-            selection_after: Selection::caret(fn_end),
-            mergeable: false,
-            label: "insert footnote".to_string(),
-        };
-        if self.commit_transaction(tx) {
-            self.open_footnote(&obj_id);
-            true
-        } else {
-            false
-        }
+        let start = ByteOffset(range.start);
+        let end = ByteOffset(range.start + source.len());
+        let id = ObjectId::generate();
+        let mut tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::replace(start, ByteOffset(range.end), source),
+            self.selection,
+            Selection::caret(end),
+            false,
+            format!("insert {}", kind.label()),
+        );
+        tx.object_ops
+            .push(ObjectOp::Insert(writer_core::InlineObject {
+                id: id.clone(),
+                start,
+                end,
+                kind: payload,
+            }));
+        self.commit_transaction(tx) && self.open_footnote(&id)
     }
 
     /// Move caret up/down by one VISUAL (wrapped) line using collected `LeafGeometry`,
@@ -1229,32 +1711,365 @@ impl EditorSession {
         }
     }
 
-    /// Open a footnote popover for `object_id` while saving the return selection.
-    pub fn open_footnote(&mut self, object_id: &ObjectId) -> bool {
+    pub fn child_dirty(&self) -> bool {
+        !self.child_undo.is_empty()
+    }
+
+    pub fn child_active(&self) -> bool {
+        self.active_table.is_some() || self.active_footnote.is_some()
+    }
+
+    fn child_text(&self) -> Option<&str> {
+        if let Some(note) = &self.active_footnote {
+            return Some(&note.draft_body);
+        }
+        let t = self.active_table.as_ref()?;
+        let cell = t.rows.get(t.active_row)?.get(t.active_col)?;
+        Some(if cell.is_placeholder { "" } else { &cell.text })
+    }
+
+    fn child_state(&self) -> ChildState {
+        ChildState {
+            note: self.active_footnote.clone(),
+            table: self.active_table.clone(),
+            objects: self.child_objects.clone(),
+            selection: self.child_selection,
+        }
+    }
+
+    fn checkpoint_child(&mut self) {
+        self.child_undo.push(self.child_state());
+        self.child_redo.clear();
+    }
+
+    fn restore_child(&mut self, redo: bool) -> bool {
+        if self.read_only || !self.child_active() {
+            return false;
+        }
+        let stack = if redo {
+            &mut self.child_redo
+        } else {
+            &mut self.child_undo
+        };
+        let Some(state) = stack.pop() else {
+            return false;
+        };
+        let previous = self.child_state();
+        if redo {
+            self.child_undo.push(previous);
+        } else {
+            self.child_redo.push(previous);
+        }
+        let ret = self
+            .active_footnote
+            .as_ref()
+            .map(|n| n.return_selection)
+            .or_else(|| self.active_table.as_ref().map(|t| t.return_selection))
+            .unwrap();
+        self.active_table = state.table;
+        if let Some(t) = &mut self.active_table {
+            t.return_selection = ret;
+        }
+        self.active_footnote = state.note;
+        if let Some(n) = &mut self.active_footnote {
+            n.return_selection = ret;
+        }
+        self.child_objects = state.objects;
+        self.child_selection = state.selection;
+        self.child_geometry = None;
+        self.ime_state = None;
+        true
+    }
+
+    /// Search results use source bytes inside the active note or table cell.
+    pub fn select_child_range(&mut self, range: Range<usize>) {
+        if let Some(text) = self.child_text() {
+            self.child_selection = snap_selection(
+                text,
+                &self.child_objects,
+                Selection::range(ByteOffset(range.start), ByteOffset(range.end)),
+            );
+        }
+    }
+
+    fn edit_child(&mut self, range: Range<usize>, text: &str) -> bool {
+        self.edit_child_with_objects(range, text, Vec::new())
+    }
+
+    fn edit_child_with_objects(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        object_ops: Vec<ObjectOp>,
+    ) -> bool {
+        if self.read_only {
+            return false;
+        }
+        let Some(src) = self.child_text() else {
+            return false;
+        };
+        if range.is_empty() && text.is_empty() {
+            return false;
+        }
+        let mut draft = SheetSnapshot::new(
+            self.snapshot.id.clone(),
+            self.snapshot.group_id.clone(),
+            src,
+        );
+        if self.active_footnote.is_some() {
+            draft.objects = self.child_objects.clone();
+        }
+        let after = Selection::caret(ByteOffset(range.start + text.len()));
+        let mut tx = EditTransaction::simple_text(
+            draft.rev,
+            TextEdit::replace(ByteOffset(range.start), ByteOffset(range.end), text),
+            self.child_selection,
+            after,
+            false,
+            "edit object draft",
+        );
+        tx.object_ops = object_ops;
+        let Ok((next, _)) = apply_transaction(&draft, &tx) else {
+            return false;
+        };
+        self.checkpoint_child();
+        if let Some(note) = self.active_footnote.as_mut() {
+            note.draft_body = next.text_string();
+            self.child_objects = next.objects;
+        } else if let Some(t) = self.active_table.as_mut() {
+            t.rows[t.active_row][t.active_col] = writer_core::TableCell::value(next.text_string());
+        } else {
+            return false;
+        }
+        self.select_child_range(after.ordered_usize());
+        true
+    }
+
+    fn reset_child(&mut self) {
+        self.child_undo.clear();
+        self.child_redo.clear();
+        self.child_geometry = None;
+        self.child_objects.clear();
+        self.paste_options = None;
+        self.slash_menu = None;
+    }
+
+    fn enter_child(&mut self) {
+        self.ime_state = None;
+        self.child_selection = Selection::caret(ByteOffset(self.child_text().map_or(0, str::len)));
+        self.child_geometry = None;
+        self.focus_generation += 1;
+    }
+
+    pub fn select_table_cell(&mut self, row: usize, col: usize) {
+        if let Some(t) = &mut self.active_table
+            && t.rows.get(row).is_some_and(|r| col < r.len())
+        {
+            t.active_row = row;
+            t.active_col = col;
+            self.enter_child();
+        }
+    }
+
+    pub(crate) fn child_key(&mut self, key: &str, ctrl: bool, shift: bool) {
+        let table = self.active_table.is_some();
         if self.ime_state.is_some() {
+            if key == "escape" {
+                self.cancel_ime_composition();
+            }
+            return;
+        }
+        if ctrl && key == "z" {
+            self.restore_child(shift);
+            return;
+        }
+        if key == "escape" || (key == "enter" && ctrl) {
+            if table {
+                self.close_table(key == "enter");
+            } else {
+                self.close_footnote(key == "enter");
+            }
+            return;
+        }
+        if let Some(table) = &self.active_table {
+            match key {
+                "tab" => {
+                    let cols = table.rows.first().map_or(0, Vec::len);
+                    if cols == 0 {
+                        return;
+                    }
+                    let i = (table.active_row * cols + table.active_col)
+                        .saturating_add_signed(if shift { -1 } else { 1 });
+                    self.select_table_cell(i / cols, i % cols);
+                    return;
+                }
+                "up" | "down" | "enter" | "left" | "right" if !shift && !ctrl => {
+                    let (dy, dx) = match key {
+                        "up" => (-1, 0),
+                        "left" => (0, -1),
+                        "right" => (0, 1),
+                        _ => (1, 0),
+                    };
+                    self.table_move_cell(dy, dx);
+                    return;
+                }
+                _ => {}
+            }
+        }
+        let Some(src) = self.child_text() else {
+            return;
+        };
+        let pos = self.child_selection.head.0;
+        let range = self.child_selection.ordered_usize();
+        let step = |right| step_boundary(src, &self.child_objects, pos, right);
+        let target = match key {
+            "a" if ctrl => {
+                self.child_selection = Selection::range(ByteOffset::ZERO, ByteOffset(src.len()));
+                return;
+            }
+            "left" if !shift && !range.is_empty() => range.start,
+            "right" if !shift && !range.is_empty() => range.end,
+            "left" => step(false),
+            "right" => step(true),
+            "home" if !ctrl => src[..pos].rfind('\n').map_or(0, |i| i + 1),
+            "end" if !ctrl => src[pos..].find('\n').map_or(src.len(), |i| pos + i),
+            "up" | "down" if !ctrl && self.child_geometry.is_some() => {
+                let g = self.child_geometry.as_ref().unwrap();
+                let mut point = g.position_for_index(pos.min(g.len()));
+                point.y += g.line_height() * if key == "up" { -0.5 } else { 1.5 };
+                clamp_to_grapheme_boundary(src, g.index_for_position(point))
+            }
+            "home" | "up" => 0,
+            "end" | "down" => src.len(),
+            "backspace" | "delete" => {
+                let remove = if !range.is_empty() {
+                    range
+                } else if key == "backspace" {
+                    step(false)..pos
+                } else {
+                    pos..step(true)
+                };
+                self.edit_child(remove, "");
+                return;
+            }
+            "enter" | "tab" => {
+                self.edit_child(range, if key == "enter" { "\n" } else { "\t" });
+                return;
+            }
+            _ => return,
+        };
+        let anchor = if shift {
+            self.child_selection.anchor.0
+        } else {
+            target
+        };
+        self.select_child_range(anchor..target);
+    }
+
+    pub(crate) fn child_display(&self) -> (String, Selection) {
+        let mut text = self.child_text().unwrap_or_default().to_owned();
+        let cursor = if let Some(state) = &self.ime_state {
+            let range = state.overlay.replace_source_range.clone();
+            text.replace_range(range.clone(), &state.overlay.text);
+            let selection = bytes_for_utf16(
+                &state.overlay.text,
+                state.overlay.selected_utf16_in_preedit.clone(),
+            );
+            Selection::range(
+                ByteOffset(range.start + selection.start),
+                ByteOffset(range.start + selection.end),
+            )
+        } else {
+            self.child_selection
+        };
+        (text, cursor)
+    }
+
+    pub(crate) fn child_hit(&mut self, point: Point<Pixels>, extend: bool) {
+        if let Some(geometry) = &self.child_geometry {
+            let byte = geometry.index_for_position(point);
+            let anchor = if extend {
+                self.child_selection.anchor.0
+            } else {
+                byte
+            };
             self.cancel_ime_composition();
+            self.select_child_range(anchor..byte);
+        }
+    }
+
+    /// Non-table objects share the draft editor. Only the editable field
+    /// changes. Asset references, labels, and equation mode stay intact.
+    pub fn open_footnote(&mut self, object_id: &ObjectId) -> bool {
+        if self.child_dirty() {
+            return false;
         }
         let Some(obj) = self.snapshot.object_by_id(object_id) else {
             return false;
         };
-        if let ObjectKind::Footnote { body } = &obj.kind {
-            self.active_footnote = Some(ActiveFootnotePopover {
-                object_id: obj.id.clone(),
-                draft_body: body.source.clone(),
-                return_selection: Selection::range(obj.start, obj.end),
-            });
-            self.focus_generation += 1;
-            true
-        } else {
-            false
+        let mut nested = Vec::new();
+        let draft_body = match &obj.kind {
+            ObjectKind::Footnote { body } | ObjectKind::Annotation { note: body } => {
+                nested = body.objects.clone();
+                body.source.clone()
+            }
+            ObjectKind::Link { url, .. } => url.clone().unwrap_or_default(),
+            ObjectKind::Image { caption, .. } => caption.clone(),
+            ObjectKind::Video { url, .. } => url.clone(),
+            ObjectKind::Equation { latex, .. } => latex.clone(),
+            ObjectKind::Table { .. } => return false,
+        };
+        let note = ActiveFootnotePopover {
+            object_id: obj.id.clone(),
+            draft_body,
+            return_selection: Selection::range(obj.start, obj.end),
+        };
+        self.cancel_ime_composition();
+        self.reset_child();
+        self.active_table = None;
+        self.child_objects = nested;
+        self.active_footnote = Some(note);
+        self.enter_child();
+        true
+    }
+
+    pub(crate) fn child_title(&self) -> &'static str {
+        match self
+            .active_footnote
+            .as_ref()
+            .and_then(|n| self.snapshot.object_by_id(&n.object_id))
+            .map(|o| &o.kind)
+        {
+            Some(ObjectKind::Annotation { .. }) => "Annotation",
+            Some(ObjectKind::Link { .. }) => "Link · URL or #heading",
+            Some(ObjectKind::Image { .. }) => "Image caption",
+            Some(ObjectKind::Video { .. }) => "Video URL",
+            Some(ObjectKind::Equation { .. }) => "Equation · LaTeX",
+            _ => "Footnote",
         }
     }
 
-    /// Commit footnote edits into the parent sheet's transaction/undo stack and restore focus.
-    /// Per B02 / 9.1:
-    /// - `commit == true` (Ctrl+Enter): commits draft body and places caret immediately AFTER the footnote object.
-    /// - `commit == false` (Esc): discards draft without mutating parent sheet and leaves the footnote object selected.
+    fn edited_kind(&self, note: &ActiveFootnotePopover) -> Option<ObjectKind> {
+        let mut kind = self.snapshot.object_by_id(&note.object_id)?.kind.clone();
+        let text = note.draft_body.clone();
+        match &mut kind {
+            ObjectKind::Footnote { body } | ObjectKind::Annotation { note: body } => {
+                *body = SubDocument {
+                    source: text,
+                    objects: self.child_objects.clone(),
+                };
+            }
+            ObjectKind::Link { url, .. } => *url = (!text.trim().is_empty()).then_some(text),
+            ObjectKind::Image { caption, .. } => *caption = text,
+            ObjectKind::Video { url, .. } => *url = text,
+            ObjectKind::Equation { latex, .. } => *latex = text,
+            ObjectKind::Table { .. } => return None,
+        }
+        Some(kind)
+    }
+
     pub fn close_footnote(&mut self, commit: bool) {
+        self.cancel_ime_composition();
         let Some(popover) = self.active_footnote.take() else {
             return;
         };
@@ -1263,28 +2078,72 @@ impl EditorSession {
         } else {
             popover.return_selection
         };
-        if commit {
+        if commit
+            && let Some(kind) = self.edited_kind(&popover)
+            && self
+                .snapshot
+                .object_by_id(&popover.object_id)
+                .is_some_and(|obj| obj.kind != kind)
+        {
             let tx = EditTransaction {
                 id: writer_core::TransactionId::generate(),
                 base_rev: self.snapshot.rev,
                 edits: Vec::new(),
-                object_ops: vec![ObjectOp::UpdateFootnoteBody {
+                object_ops: vec![ObjectOp::UpdateKind {
                     id: popover.object_id,
-                    body: SubDocument::new(popover.draft_body),
+                    kind: kind.clone(),
                 }],
                 selection_before: self.selection,
                 selection_after: after_sel,
                 mergeable: false,
-                label: "edit footnote".to_string(),
+                label: "Edit object".into(),
             };
-            let _ = self.commit_transaction(tx);
+            if !self.commit_transaction(tx) {
+                self.interrupted_draft = Some(kind);
+            }
         }
-        self.selection = after_sel;
+        self.set_selection(after_sel);
+        self.reset_child();
         self.focus_generation += 1;
+    }
+
+    pub(crate) fn copy_interrupted(&mut self, cx: &mut Context<Self>) {
+        let Some(kind) = self.interrupted_draft.take() else {
+            return;
+        };
+        let source = match &kind {
+            ObjectKind::Footnote { .. } => "(fn)".to_owned(),
+            ObjectKind::Table { .. } => "(tbl)".to_owned(),
+            ObjectKind::Annotation { .. } => "{Note}".to_owned(),
+            ObjectKind::Link { fallback_label, .. } => format!("[{fallback_label}]"),
+            ObjectKind::Equation { latex, .. } => format!("$${latex}$$"),
+            ObjectKind::Image { caption, .. } => format!("![{caption}]"),
+            ObjectKind::Video { url, .. } => url.clone(),
+        };
+        let token = format!("writer/v1/{}", ObjectId::generate().0);
+        let objects = vec![writer_core::InlineObject {
+            id: ObjectId::generate(),
+            start: ByteOffset::ZERO,
+            end: ByteOffset(source.len()),
+            kind,
+        }];
+        cx.set_global(LocalFragment {
+            scope: self.clipboard_scope.clone(),
+            token: token.clone(),
+            text: source.clone(),
+            objects,
+        });
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string_with_metadata(
+            source, token,
+        ));
+        cx.notify();
     }
 
     /// Open interactive Table editor popover for a `(tbl)` object (O04).
     pub fn open_table(&mut self, object_id: &ObjectId) -> bool {
+        if self.child_dirty() {
+            return false;
+        }
         let Some((id, start, end, caption, rows)) =
             self.snapshot.object_by_id(object_id).and_then(|obj| {
                 if let ObjectKind::Table { caption, rows } = &obj.kind {
@@ -1303,6 +2162,7 @@ impl EditorSession {
             return false;
         };
         self.cancel_ime_composition();
+        self.reset_child();
         self.active_footnote = None;
         self.slash_menu = None;
         self.active_table = Some(ActiveTableEditor {
@@ -1313,12 +2173,13 @@ impl EditorSession {
             active_col: 0,
             return_selection: Selection::range(start, end),
         });
-        self.focus_generation += 1;
+        self.enter_child();
         true
     }
 
     /// Close interactive Table editor; `commit == true` persists cells into an atomic undoable transaction.
     pub fn close_table(&mut self, commit: bool) {
+        self.cancel_ime_composition();
         let Some(tbl) = self.active_table.take() else {
             return;
         };
@@ -1327,63 +2188,49 @@ impl EditorSession {
         } else {
             tbl.return_selection
         };
-        if commit {
+        let kind = ObjectKind::Table {
+            caption: tbl.caption,
+            rows: tbl.rows,
+        };
+        if commit
+            && self
+                .snapshot
+                .object_by_id(&tbl.object_id)
+                .is_some_and(|obj| obj.kind != kind)
+        {
             let tx = EditTransaction {
                 id: writer_core::TransactionId::generate(),
                 base_rev: self.snapshot.rev,
                 edits: Vec::new(),
                 object_ops: vec![ObjectOp::UpdateKind {
                     id: tbl.object_id,
-                    kind: ObjectKind::Table {
-                        caption: tbl.caption,
-                        rows: tbl.rows,
-                    },
+                    kind: kind.clone(),
                 }],
                 selection_before: self.selection,
                 selection_after: after_sel,
                 mergeable: false,
                 label: "edit table".to_string(),
             };
-            let _ = self.commit_transaction(tx);
+            if !self.commit_transaction(tx) {
+                self.interrupted_draft = Some(kind);
+            }
         }
-        self.selection = after_sel;
+        self.set_selection(after_sel);
+        self.reset_child();
         self.focus_generation += 1;
     }
 
     /// Type text into the currently active cell of the open Table editor (clears placeholder on first edit).
     pub fn table_input_text(&mut self, text: &str) -> bool {
-        let Some(tbl) = &mut self.active_table else {
-            return false;
-        };
-        if let Some(row) = tbl.rows.get_mut(tbl.active_row)
-            && let Some(cell) = row.get_mut(tbl.active_col)
-        {
-            if cell.is_placeholder {
-                cell.text.clear();
-                cell.is_placeholder = false;
-            }
-            cell.text.push_str(text);
-            return true;
-        }
-        false
+        self.active_table.is_some() && self.edit_child(self.child_selection.ordered_usize(), text)
     }
 
     pub fn table_backspace(&mut self) -> bool {
-        let Some(tbl) = &mut self.active_table else {
+        if self.active_table.is_none() {
             return false;
-        };
-        if let Some(row) = tbl.rows.get_mut(tbl.active_row)
-            && let Some(cell) = row.get_mut(tbl.active_col)
-        {
-            if cell.is_placeholder {
-                cell.text.clear();
-                cell.is_placeholder = false;
-            } else {
-                cell.text.pop();
-            }
-            return true;
         }
-        false
+        self.child_key("backspace", false, false);
+        true
     }
 
     pub fn table_move_cell(&mut self, d_row: isize, d_col: isize) -> bool {
@@ -1397,10 +2244,15 @@ impl EditorSession {
         }
         tbl.active_row = (tbl.active_row as isize + d_row).clamp(0, n_rows as isize - 1) as usize;
         tbl.active_col = (tbl.active_col as isize + d_col).clamp(0, n_cols as isize - 1) as usize;
+        self.enter_child();
         true
     }
 
     pub fn table_add_row(&mut self) {
+        if self.read_only || self.active_table.is_none() {
+            return;
+        }
+        self.checkpoint_child();
         if let Some(tbl) = &mut self.active_table {
             let cols = tbl.rows.first().map_or(3, Vec::len);
             let r_idx = tbl.rows.len() + 1;
@@ -1410,10 +2262,15 @@ impl EditorSession {
                     .collect(),
             );
             tbl.active_row = tbl.rows.len() - 1;
+            self.enter_child();
         }
     }
 
     pub fn table_add_col(&mut self) {
+        if self.read_only || self.active_table.is_none() {
+            return;
+        }
+        self.checkpoint_child();
         if let Some(tbl) = &mut self.active_table {
             for (r, row) in tbl.rows.iter_mut().enumerate() {
                 let c = row.len() + 1;
@@ -1452,10 +2309,15 @@ impl EditorSession {
     /// Switch active sheet safely: converge any active IME session first so late events cannot leak.
     pub fn switch_sheet(&mut self, next: SheetSnapshot) {
         self.cancel_ime_composition();
+        self.reset_child();
         self.active_footnote = None;
         self.active_table = None;
         self.slash_menu = None;
+        self.paste_options = None;
+        self.next_block_id = next.text_string().split('\n').count() as u64;
+        self.block_ids = (0..self.next_block_id).collect();
         self.snapshot = next;
+        self.find_ranges.clear();
         self.history = HistoryStack::new();
         self.selection = Selection::caret(ByteOffset::ZERO);
         self.focus_generation += 1;
@@ -1496,41 +2358,101 @@ impl EditorSession {
         peer_history: HistoryStack,
         peer_tx: &EditTransaction,
     ) {
+        self.apply_peer_sync_batch(next_snapshot, peer_history, std::slice::from_ref(peer_tx));
+    }
+
+    pub fn apply_peer_sync_batch(
+        &mut self,
+        next_snapshot: SheetSnapshot,
+        peer_history: HistoryStack,
+        peer_txs: &[EditTransaction],
+    ) {
         if self.snapshot.id != next_snapshot.id || self.snapshot.rev >= next_snapshot.rev {
             return;
         }
         self.cancel_ime_composition();
-        // Relocate our independent selection through the peer's text edits
-        let mut anchor = self.selection.anchor.0;
-        let mut head = self.selection.head.0;
-        for edit in &peer_tx.edits {
-            let s = edit.start.0;
-            let e = edit.end.0;
-            let rep_len = edit.replacement.len();
-            let relocate = |pos: usize| -> usize {
-                if pos < s {
-                    pos
-                } else if pos >= e {
-                    s + rep_len + (pos - e)
-                } else {
-                    s + rep_len
+        let mut sel = self.selection;
+        let base_rev = self.snapshot.rev;
+        for tx in peer_txs.iter().filter(|tx| tx.base_rev >= base_rev) {
+            // Each transaction is expressed in *pre-edit* coordinates.
+            // Relocate right to left within a transaction, oldest tx first.
+            let mut edits: Vec<_> = tx.edits.iter().collect();
+            edits.sort_by_key(|e| (e.start, e.end));
+            for e in edits.into_iter().rev() {
+                for position in [&mut sel.head, &mut sel.anchor] {
+                    *position = writer_core::coords::relocate_offset(
+                        *position,
+                        writer_core::AnchorBias::Right,
+                        e.start,
+                        e.end,
+                        e.replacement.len(),
+                    );
                 }
-            };
-            anchor = relocate(anchor);
-            head = relocate(head);
+            }
+        }
+        let unchanged = |snapshot: &SheetSnapshot, id: &ObjectId| {
+            let new = next_snapshot.object_by_id(id)?;
+            (snapshot.object_by_id(id)?.kind == new.kind)
+                .then(|| Selection::range(new.start, new.end))
+        };
+        if let Some(mut note) = self.active_footnote.take() {
+            if let Some(range) = unchanged(&self.snapshot, &note.object_id) {
+                note.return_selection = range;
+                self.active_footnote = Some(note);
+            } else {
+                self.interrupted_draft = self.edited_kind(&note);
+                self.reset_child();
+                self.focus_generation += 1;
+            }
+        }
+        if let Some(mut table) = self.active_table.take() {
+            if let Some(range) = unchanged(&self.snapshot, &table.object_id) {
+                table.return_selection = range;
+                self.active_table = Some(table);
+            } else {
+                self.interrupted_draft = Some(ObjectKind::Table {
+                    caption: table.caption,
+                    rows: table.rows,
+                });
+                self.reset_child();
+                self.focus_generation += 1;
+            }
+        }
+        let edits: Vec<_> = peer_txs
+            .iter()
+            .filter(|tx| tx.base_rev >= base_rev)
+            .collect();
+        for (i, tx) in edits.iter().enumerate() {
+            self.relocate_blocks(tx);
+            if i + 1 < edits.len()
+                && let Ok((next, _)) = apply_transaction(&self.snapshot, tx)
+            {
+                self.snapshot = next;
+            }
+        }
+        let count = next_snapshot.text_string().split('\n').count();
+        if self.block_ids.len() != count {
+            self.block_ids = (self.next_block_id..self.next_block_id + count as u64).collect();
+            self.next_block_id += count as u64;
         }
         self.snapshot = next_snapshot;
+        self.find_ranges.clear();
         self.history = peer_history;
-        self.set_selection(Selection::range(ByteOffset(anchor), ByteOffset(head)));
+        self.set_selection(sel);
+        self.hit_map = HitMap::default();
     }
 
     pub fn undo(&mut self) -> bool {
+        if self.read_only || self.child_active() {
+            return false;
+        }
         self.cancel_ime_composition();
         match self.history.undo(&self.snapshot) {
             Ok(Some((next, sel, tx))) => {
+                self.relocate_blocks(&tx);
                 self.snapshot = next;
-                self.selection = sel;
-                self.last_tx = Some(tx);
+                self.set_selection(sel);
+                self.record_transaction(tx);
                 true
             }
             _ => false,
@@ -1538,12 +2460,16 @@ impl EditorSession {
     }
 
     pub fn redo(&mut self) -> bool {
+        if self.read_only || self.child_active() {
+            return false;
+        }
         self.cancel_ime_composition();
         match self.history.redo(&self.snapshot) {
             Ok(Some((next, sel, tx))) => {
+                self.relocate_blocks(&tx);
                 self.snapshot = next;
-                self.selection = sel;
-                self.last_tx = Some(tx);
+                self.set_selection(sel);
+                self.record_transaction(tx);
                 true
             }
             _ => false,
@@ -1551,29 +2477,104 @@ impl EditorSession {
     }
 
     pub fn commit_transaction(&mut self, tx: EditTransaction) -> bool {
+        if self.read_only || self.child_active() {
+            return false;
+        }
         match apply_transaction(&self.snapshot, &tx) {
             Ok((next, entry)) => {
+                self.relocate_blocks(&tx);
                 self.snapshot = next;
-                self.selection = tx.selection_after;
+                self.set_selection(tx.selection_after);
                 self.history.push(entry);
-                self.last_tx = Some(tx);
+                self.record_transaction(tx);
                 true
             }
             Err(_) => false,
         }
     }
 
-    fn utf16_range_to_source_bytes(&self, range_utf16: Range<usize>) -> Range<usize> {
-        let s = utf16_to_byte(&self.snapshot.rope, Utf16Offset(range_utf16.start)).0;
-        let e = utf16_to_byte(&self.snapshot.rope, Utf16Offset(range_utf16.end)).0;
-        s..e
+    fn source_bytes_to_utf16_range(&self, r: Range<usize>) -> Range<usize> {
+        if let Some(src) = self.child_text() {
+            let convert = |i: usize| src[..src.floor_char_boundary(i)].encode_utf16().count();
+            return convert(r.start)..convert(r.end);
+        }
+        byte_to_utf16(&self.snapshot.rope, ByteOffset(r.start)).0
+            ..byte_to_utf16(&self.snapshot.rope, ByteOffset(r.end)).0
     }
 
-    fn source_bytes_to_utf16_range(&self, range_bytes: Range<usize>) -> Range<usize> {
-        let s = byte_to_utf16(&self.snapshot.rope, ByteOffset(range_bytes.start)).0;
-        let e = byte_to_utf16(&self.snapshot.rope, ByteOffset(range_bytes.end)).0;
-        s..e
+    fn input_range(&self, requested: Option<Range<usize>>) -> Range<usize> {
+        let mut range = match requested {
+            Some(r) => r,
+            None => {
+                return self
+                    .ime_state
+                    .as_ref()
+                    .map(|s| s.overlay.replace_source_range.clone())
+                    .unwrap_or_else(|| {
+                        if self.child_active() {
+                            self.child_selection
+                        } else {
+                            self.selection
+                        }
+                        .ordered_usize()
+                    });
+            }
+        };
+        if let Some(state) = &self.ime_state {
+            // IMEs send offsets in the *displayed* string. The preedit overlay
+            // may be longer or shorter than the original selection.
+            let old = self.source_bytes_to_utf16_range(state.overlay.replace_source_range.clone());
+            let end = old.start + state.overlay.text.encode_utf16().count();
+            let map = |offset: usize, right: bool| {
+                if offset <= old.start {
+                    offset
+                } else if offset >= end {
+                    old.end.saturating_add(offset - end)
+                } else if right {
+                    old.end
+                } else {
+                    old.start
+                }
+            };
+            range = map(range.start, false)..map(range.end, true);
+        }
+        if let Some(text) = self.child_text() {
+            return bytes_for_utf16(text, range);
+        }
+        let convert = |i| utf16_to_byte(&self.snapshot.rope, Utf16Offset(i)).0;
+        convert(range.start)..convert(range.end.max(range.start))
     }
+}
+
+/// Byte after structural XL markers. Parsing decides which lines are editable.
+fn body_start(block: &writer_core::ParsedBlock, text: &str) -> Option<usize> {
+    use writer_core::BlockKind;
+    let line = &text[block.source_range.clone()];
+    let at = block.source_range.start;
+    match &block.kind {
+        BlockKind::Paragraph => Some(at),
+        BlockKind::Heading { title_range, .. } => Some(title_range.start),
+        BlockKind::BlockQuote => Some(at + line.len().min(2)),
+        BlockKind::UnorderedList { .. } | BlockKind::OrderedList { .. } => {
+            let marker = line.trim_start_matches([' ', '\t']);
+            Some(at + line.len() - marker.len() + marker.find(' ')? + 1)
+        }
+        _ => None,
+    }
+}
+
+fn bytes_for_utf16(text: &str, r: Range<usize>) -> Range<usize> {
+    let to_byte = |i| {
+        let mut offset = 0;
+        for (byte, ch) in text.char_indices() {
+            offset += ch.len_utf16();
+            if offset > i {
+                return byte;
+            }
+        }
+        text.len()
+    };
+    to_byte(r.start)..to_byte(r.end.max(r.start))
 }
 
 impl Focusable for EditorSession {
@@ -1590,14 +2591,21 @@ impl EntityInputHandler for EditorSession {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<String> {
-        let len_u16 = self.snapshot.rope.len_utf16_cu();
-        let clamped_start = range_utf16.start.min(len_u16);
-        let clamped_end = range_utf16.end.min(len_u16).max(clamped_start);
-        let byte_range = self.utf16_range_to_source_bytes(clamped_start..clamped_end);
-        let actual_u16 = self.source_bytes_to_utf16_range(byte_range.clone());
-        *adjusted_range = Some(actual_u16);
-        let text = self.snapshot.text_string();
-        Some(text[byte_range].to_string())
+        let mut text = self
+            .child_text()
+            .map(str::to_string)
+            .unwrap_or_else(|| self.snapshot.text_string());
+        if let Some(state) = &self.ime_state {
+            text.replace_range(
+                state.overlay.replace_source_range.clone(),
+                &state.overlay.text,
+            );
+        }
+        let bytes = bytes_for_utf16(&text, range_utf16);
+        let start = text[..bytes.start].encode_utf16().count();
+        let selected = &text[bytes];
+        *adjusted_range = Some(start..start + selected.encode_utf16().count());
+        Some(selected.to_owned())
     }
 
     fn selected_text_range(
@@ -1607,11 +2615,9 @@ impl EntityInputHandler for EditorSession {
         _cx: &mut Context<Self>,
     ) -> Option<UTF16Selection> {
         if let Some(state) = &self.ime_state {
-            let base_u16 = byte_to_utf16(
-                &self.snapshot.rope,
-                ByteOffset(state.overlay.replace_source_range.start),
-            )
-            .0;
+            let base_u16 = self
+                .source_bytes_to_utf16_range(state.overlay.replace_source_range.clone())
+                .start;
             let s = base_u16 + state.overlay.selected_utf16_in_preedit.start;
             let e = base_u16 + state.overlay.selected_utf16_in_preedit.end;
             return Some(UTF16Selection {
@@ -1619,11 +2625,14 @@ impl EntityInputHandler for EditorSession {
                 reversed: false,
             });
         }
-        let ordered = self.selection.ordered_usize();
-        let range = self.source_bytes_to_utf16_range(ordered);
+        let sel = if self.child_active() {
+            self.child_selection
+        } else {
+            self.selection
+        };
         Some(UTF16Selection {
-            range,
-            reversed: self.selection.is_reversed(),
+            range: self.source_bytes_to_utf16_range(sel.ordered_usize()),
+            reversed: sel.is_reversed(),
         })
     }
 
@@ -1633,42 +2642,17 @@ impl EntityInputHandler for EditorSession {
         _cx: &mut Context<Self>,
     ) -> Option<Range<usize>> {
         let state = self.ime_state.as_ref()?;
-        let base_u16 = byte_to_utf16(
-            &self.snapshot.rope,
-            ByteOffset(state.overlay.replace_source_range.start),
-        )
-        .0;
+        let base_u16 = self
+            .source_bytes_to_utf16_range(state.overlay.replace_source_range.clone())
+            .start;
         let preedit_u16_len = state.overlay.text.encode_utf16().count();
         Some(base_u16..base_u16 + preedit_u16_len)
     }
 
     fn unmark_text(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
-        // Commit retained preedit text as a single undoable transaction if non-empty.
-        if let Some(state) = self.ime_state.take() {
-            if state.sheet_id != self.snapshot.id
-                || state.focus_generation != self.focus_generation
-                || state.base_rev != self.snapshot.rev
-            {
-                cx.notify();
-                return;
-            }
-            if !state.overlay.text.is_empty() {
-                let start = ByteOffset(state.overlay.replace_source_range.start);
-                let end = ByteOffset(state.overlay.replace_source_range.end);
-                let after = ByteOffset(start.0 + state.overlay.text.len());
-                let tx = EditTransaction::simple_text(
-                    self.snapshot.rev,
-                    TextEdit::replace(start, end, state.overlay.text),
-                    state.original_selection,
-                    Selection::caret(after),
-                    false,
-                    "ime unmark commit",
-                );
-                let _ = self.commit_transaction(tx);
-            } else {
-                self.selection = state.original_selection;
-            }
-            cx.notify();
+        if let Some(state) = self.ime_state.as_ref() {
+            let text = state.overlay.text.clone();
+            self.replace_text_in_range(None, &text, _window, cx);
         }
     }
 
@@ -1679,109 +2663,46 @@ impl EntityInputHandler for EditorSession {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        // When a footnote popover is open, route direct text input (and IME commits) exclusively
-        // into the popover's draft_body so nothing leaks into the parent sheet body (B02).
-        if let Some(pop) = &mut self.active_footnote {
-            let _ = self.ime_state.take();
-            if !new_text.is_empty() {
-                pop.draft_body.push_str(new_text);
-            }
-            cx.notify();
+        if self.read_only || self.paste_options.is_some() {
             return;
         }
-
-        // O04: When an interactive Table editor popover is open, route text into the active cell.
-        if self.active_table.is_some() {
-            let _ = self.ime_state.take();
-            if !new_text.is_empty() {
-                self.table_input_text(new_text);
-            }
-            cx.notify();
-            return;
-        }
-
-        let active_ime = self.ime_state.take();
-
-        // Reject stale IME commit if sheet/focus/rev changed mid-composition.
-        if let Some(ref state) = active_ime
-            && (state.sheet_id != self.snapshot.id
-                || state.focus_generation != self.focus_generation
-                || state.base_rev != self.snapshot.rev)
-        {
-            cx.notify();
-            return;
-        }
-
-        // Direct IME commit dismisses any open `/` picker.
         self.slash_menu = None;
-
-        // Handling active IME composition commit or cancellation (B03):
-        // Wayland/X11 backends may cancel preedit by passing either `range_utf16 = None` OR
-        // `range_utf16 = Some(marked_range)` with `new_text = ""`. In both cases, map the
-        // marked range back to `state.overlay.replace_source_range`; if `new_text` is empty
-        // and the original replace range was collapsed (caret), treat it as pure cancellation
-        // (restore original selection, zero snapshot mutation, zero undo history).
-        if let Some(state) = active_ime {
-            let base_u16 = byte_to_utf16(
-                &self.snapshot.rope,
-                ByteOffset(state.overlay.replace_source_range.start),
-            )
-            .0;
-            let marked_u16_end = base_u16 + state.overlay.text.encode_utf16().count();
-            let marked_u16 = base_u16..marked_u16_end;
-
-            let matches_marked = range_utf16.is_none() || range_utf16.as_ref() == Some(&marked_u16);
-            if new_text.is_empty() && matches_marked {
-                // Pure cancellation of preedit (even if original selection was non-empty, canceling
-                // composition restores original selection without deleting underlying source text).
+        let range = self.input_range(range_utf16);
+        let ime = self.ime_state.take();
+        if let Some(state) = &ime {
+            if state.sheet_id != self.snapshot.id
+                || state.focus_generation != self.focus_generation
+                || state.base_rev != self.snapshot.rev
+            {
+                cx.notify();
+                return;
+            }
+            if new_text.is_empty() && range == state.overlay.replace_source_range {
                 self.selection = state.original_selection;
                 cx.notify();
                 return;
             }
-            let byte_range = if matches_marked {
-                state.overlay.replace_source_range
-            } else {
-                let r = range_utf16.unwrap();
-                // Translate coordinates past the temporary preedit overlay back to source UTF-16
-                let preedit_len = marked_u16.end - marked_u16.start;
-                let orig_u16 =
-                    self.source_bytes_to_utf16_range(state.overlay.replace_source_range.clone());
-                let orig_len = orig_u16.end - orig_u16.start;
-                let remap = |u: usize| -> usize {
-                    if u <= marked_u16.start {
-                        u
-                    } else if u >= marked_u16.end {
-                        orig_u16.end + (u - marked_u16.end)
-                    } else {
-                        orig_u16.start + (u - marked_u16.start).min(orig_len)
-                    }
-                };
-                let _ = preedit_len;
-                self.utf16_range_to_source_bytes(remap(r.start)..remap(r.end))
-            };
-            let start = ByteOffset(byte_range.start);
-            let end = ByteOffset(byte_range.end);
-            let after = ByteOffset(start.0 + new_text.len());
+        }
+        if self.child_active() {
+            self.edit_child(range, new_text);
+            cx.notify();
+            return;
+        }
+        let start = ByteOffset(range.start);
+        let end = ByteOffset(range.end);
+        if let Some(state) = ime {
             let tx = EditTransaction::simple_text(
                 self.snapshot.rev,
                 TextEdit::replace(start, end, new_text),
                 state.original_selection,
-                Selection::caret(after),
+                Selection::caret(ByteOffset(start.0 + new_text.len())),
                 false,
                 "ime commit",
             );
-            let _ = self.commit_transaction(tx);
+            self.commit_transaction(tx);
             cx.notify();
             return;
         }
-
-        // Direct text input (non-composition).
-        let byte_range = match range_utf16 {
-            Some(r) => self.utf16_range_to_source_bytes(r),
-            None => self.selection.ordered_usize(),
-        };
-        let start = ByteOffset(byte_range.start);
-        let end = ByteOffset(byte_range.end);
 
         // IDE-style editing inside fenced CodeBlock bodies:
         // 1. Typing `}`, `)`, or `]` on an indentation-only line auto-outdents 2 spaces.
@@ -1789,13 +2710,15 @@ impl EntityInputHandler for EditorSession {
         // 3. Typing a closing delimiter when the same delimiter is immediately ahead skips over it.
         // 4. Typing `/` inside a CodeBlock stays literal (does NOT pop up the Markdown `/` picker).
         let in_code_body = self.code_block_language_at(start.0).is_some();
-        if in_code_body && start == end && new_text.len() == 1 {
+        if self.auto_pair_brackets && start == end && new_text.len() == 1 {
             let src = self.snapshot.text_string();
             let ch = new_text.as_bytes()[0] as char;
             let next_ch = src[start.0..].chars().next();
 
             // Skip-over existing closing delimiter: `}` `)` `]` `"` `'` `` ` ``
-            if matches!(ch, '}' | ')' | ']' | '"' | '\'' | '`') && next_ch == Some(ch) {
+            if (matches!(ch, '}' | ')' | ']') || (in_code_body && matches!(ch, '"' | '\'' | '`')))
+                && next_ch == Some(ch)
+            {
                 self.set_selection(Selection::caret(ByteOffset(start.0 + 1)));
                 self.slash_menu = None;
                 cx.notify();
@@ -1803,11 +2726,11 @@ impl EntityInputHandler for EditorSession {
             }
 
             // Auto-dedent closing bracket when typed at the start of an indented line
-            if matches!(ch, '}' | ')' | ']') {
+            if in_code_body && matches!(ch, '}' | ')' | ']') {
                 let line_start = src[..start.0].rfind('\n').map_or(0, |i| i + 1);
                 let before_caret = &src[line_start..start.0];
-                if before_caret.len() >= 2 && before_caret.bytes().all(|b| b == b' ') {
-                    let dedent_start = ByteOffset(start.0 - 2);
+                if before_caret.len() >= self.tab_width && before_caret.bytes().all(|b| b == b' ') {
+                    let dedent_start = ByteOffset(start.0 - self.tab_width);
                     let after = ByteOffset(dedent_start.0 + 1);
                     let tx = EditTransaction::simple_text(
                         self.snapshot.rev,
@@ -1837,6 +2760,7 @@ impl EntityInputHandler for EditorSession {
                 n.is_whitespace() || matches!(n, ')' | ']' | '}' | ',' | ';' | ':')
             });
             if let Some(close) = closing_pair
+                && (in_code_body || matches!(ch, '(' | '[' | '{'))
                 && ok_to_close
             {
                 let pair = format!("{ch}{close}");
@@ -1903,20 +2827,15 @@ impl EntityInputHandler for EditorSession {
             .map(|r| r.start.min(preedit_u16_len)..r.end.min(preedit_u16_len))
             .unwrap_or(preedit_u16_len..preedit_u16_len);
 
+        if self.read_only || self.paste_options.is_some() {
+            return;
+        }
+        let replace_source_range = self.input_range(range_utf16);
         if let Some(existing) = &mut self.ime_state {
-            // Update existing composition overlay in place; never append key-by-key.
-            if let Some(r) = range_utf16 {
-                let s = utf16_to_byte(&self.snapshot.rope, Utf16Offset(r.start)).0;
-                let e = utf16_to_byte(&self.snapshot.rope, Utf16Offset(r.end)).0;
-                existing.overlay.replace_source_range = s..e;
-            }
+            existing.overlay.replace_source_range = replace_source_range;
             existing.overlay.text = new_text.to_string();
             existing.overlay.selected_utf16_in_preedit = selected_in_preedit;
         } else {
-            let replace_source_range = match range_utf16 {
-                Some(r) => self.utf16_range_to_source_bytes(r),
-                None => self.selection.ordered_usize(),
-            };
             self.ime_state = Some(ImeSessionState {
                 sheet_id: self.snapshot.id.clone(),
                 focus_generation: self.focus_generation,
@@ -1939,14 +2858,36 @@ impl EntityInputHandler for EditorSession {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
+        if self.child_active() {
+            let (text, _) = self.child_display();
+            let geometry = self.child_geometry.as_ref()?;
+            let byte = bytes_for_utf16(&text, range_utf16).start;
+            return Some(Bounds::new(
+                geometry.position_for_index(byte.min(geometry.len())),
+                gpui_kit::size(px(2.), geometry.line_height()),
+            ));
+        }
         let proj = self.projection();
-        let src_start = utf16_to_byte(&self.snapshot.rope, Utf16Offset(range_utf16.start));
-        let (block_idx, display_idx) = proj.source_to_display(src_start);
+        let mut position = None;
+        if let Some(state) = &self.ime_state {
+            let start = self
+                .source_bytes_to_utf16_range(state.overlay.replace_source_range.clone())
+                .start;
+            if let Some(i) = range_utf16.start.checked_sub(start)
+                && i <= state.overlay.text.encode_utf16().count()
+            {
+                position =
+                    proj.composition_position(bytes_for_utf16(&state.overlay.text, i..i).start);
+            }
+        }
+        let (block_idx, display_idx) = position.unwrap_or_else(|| {
+            proj.source_to_display(ByteOffset(self.input_range(Some(range_utf16)).start))
+        });
         if let Some(block) = proj.blocks.get(block_idx)
             && let Some(geom) = self.hit_map.leaves.get(&block.leaf_key)
         {
             let pt = geom.position_for_index(display_idx);
-            return Some(Bounds::new(pt, gpui_kit::size(px(2.0), px(22.0))));
+            return Some(Bounds::new(pt, gpui_kit::size(px(2.0), geom.line_height())));
         }
         Some(Bounds::new(
             bounds.origin,
@@ -1960,6 +2901,11 @@ impl EntityInputHandler for EditorSession {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) -> Option<usize> {
+        if self.child_active() {
+            let (text, _) = self.child_display();
+            let i = self.child_geometry.as_ref()?.index_for_position(point);
+            return Some(text[..text.floor_char_boundary(i)].encode_utf16().count());
+        }
         let (src_offset, _) = self.hit_test(self.hit_map.generation, point)?;
         Some(byte_to_utf16(&self.snapshot.rope, src_offset).0)
     }

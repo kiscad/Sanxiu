@@ -7,12 +7,12 @@ use crate::preview::{
     MathNode, parse_display_equation_line, parse_latex_preview, parse_markdown_image_line,
     resolve_image_path,
 };
-use crate::projection::ProjectedSegment;
+use crate::projection::{DocumentProjection, ProjectedSegment};
 use gpui_kit::{
-    AnyElement, App, Bounds, ClipboardItem, Context, DragMoveEvent, Element, ElementId,
+    AccessibleAction, AnyElement, App, Bounds, Context, DragMoveEvent, Element, ElementId,
     ElementInputHandler, Entity, ExternalPaths, GlobalElementId, Hsla, InspectorElementId,
     KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Render, Window, actions,
+    ObjectFit, Pixels, Render, Role, Window, actions,
     base::text::editor_host::{
         BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
@@ -46,6 +46,48 @@ pub fn init_editor_keybindings(cx: &mut App) {
     ]);
 }
 
+/// Keep mouse-down behavior for inline controls: the root should never
+/// relocate the caret before applying a command. AccessKit dispatches the
+/// same command directly, without synthesizing a pointer event.
+trait EditorCommandElement {
+    fn on_editor_action(self, listener: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self;
+}
+
+impl EditorCommandElement for gpui_kit::Stateful<gpui_kit::Div> {
+    fn on_editor_action(self, listener: impl Fn(&(), &mut Window, &mut App) + 'static) -> Self {
+        let pointer = Rc::new(listener);
+        let accessible = pointer.clone();
+        self.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+            pointer(&(), window, cx)
+        })
+        .on_a11y_action(AccessibleAction::Click, move |_, window, cx| {
+            accessible(&(), window, cx)
+        })
+    }
+}
+
+fn slash_title(kind: SlashCommandKind, chinese: bool) -> &'static str {
+    if !chinese {
+        return kind.label();
+    }
+    match kind {
+        SlashCommandKind::Heading1 => "一级标题",
+        SlashCommandKind::Heading2 => "二级标题",
+        SlashCommandKind::CodeBlock => "代码块",
+        SlashCommandKind::MathEquation => "数学公式",
+        SlashCommandKind::Image => "图片",
+        SlashCommandKind::Table => "表格",
+        SlashCommandKind::Footnote => "脚注",
+        SlashCommandKind::BlockQuote => "引用",
+        SlashCommandKind::Divider => "分隔线",
+        SlashCommandKind::Toc => "目录",
+        SlashCommandKind::BulletList => "无序列表",
+        SlashCommandKind::OrderedList => "有序列表",
+        SlashCommandKind::Annotation => "批注",
+        SlashCommandKind::Link => "链接",
+    }
+}
+
 /// Custom GPUI Element wrapping `editor_host` blocks, collecting `LeafGeometry`,
 /// painting multi-line selection highlight + caret, and registering `ElementInputHandler`.
 pub struct EditorElement {
@@ -53,6 +95,9 @@ pub struct EditorElement {
     inner: Option<AnyElement>,
     captured_leaves: Rc<RefCell<HashMap<u64, LeafGeometry>>>,
     width_px: f32,
+    passive: bool,
+    child: bool,
+    reveal: Option<(gpui_kit::ScrollHandle, Reveal)>,
 }
 
 impl EditorElement {
@@ -62,6 +107,9 @@ impl EditorElement {
             inner: Some(inner),
             captured_leaves: Rc::new(RefCell::new(HashMap::new())),
             width_px,
+            passive: false,
+            child: false,
+            reveal: None,
         }
     }
 }
@@ -99,8 +147,67 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
-        let (_, leaves) = collect_leaf_geometry(HashMap::new(), || inner.prepaint(window, cx));
+        let mut decorations = HashMap::new();
+        if self.child {
+            let (_, selection) = self.session.read(cx).child_display();
+            if !selection.is_collapsed() {
+                decorations.insert(
+                    1,
+                    vec![(selection.ordered_usize(), rgba(0x2563eb3a).into())],
+                );
+            }
+        }
+        if !self.child && !self.passive && !self.session.read(cx).find_ranges.is_empty() {
+            let session = self.session.read(cx);
+            let projection = session.projection();
+            for range in &session.find_ranges {
+                let (i, start) = projection.source_to_display(ByteOffset(range.start));
+                let (j, end) = projection.source_to_display(ByteOffset(range.end));
+                if i == j && start < end {
+                    decorations
+                        .entry(projection.blocks[i].leaf_key)
+                        .or_default()
+                        .push((start..end, rgba(0xffb40066).into()));
+                }
+            }
+        }
+        let (_, leaves) = collect_leaf_geometry(decorations, || inner.prepaint(window, cx));
+        if self.child {
+            self.session
+                .update(cx, |s, _| s.child_geometry = leaves.get(&1).cloned());
+            return;
+        }
         self.captured_leaves.replace(leaves.clone());
+        if self.passive {
+            return;
+        }
+        if let Some((scroll, reveal)) = &self.reveal {
+            let session = self.session.read(cx);
+            let projection = session.projection();
+            let (i, byte) = session.display_caret(&projection);
+            if let Some(geometry) = leaves.get(&projection.blocks[i].leaf_key) {
+                let caret = geometry.position_for_index(byte.min(geometry.len()));
+                let view = scroll.bounds();
+                let margin = px(20.0);
+                let bottom = view.bottom() - geometry.line_height() - margin;
+                let top = view.top() + margin;
+                let target = match reveal {
+                    Reveal::Preserve(y) => *y,
+                    Reveal::Offset(offset) => {
+                        (caret.y - *offset - scroll.offset().y).clamp(top, bottom.max(top))
+                    }
+                    Reveal::Activate => top + px(28.),
+                    Reveal::EnsureVisible => caret.y.clamp(top, bottom.max(top)),
+                };
+                let mut offset = scroll.offset();
+                let y = (offset.y + target - caret.y).clamp(-scroll.max_offset().y, px(0.));
+                if (y - offset.y).abs() > px(0.5) {
+                    offset.y = y;
+                    scroll.set_offset(offset);
+                    window.on_next_frame(|window, _| window.refresh());
+                }
+            }
+        }
         let width_px = self.width_px;
         self.session.update(cx, |sess, _| {
             sess.update_hit_map(width_px, leaves);
@@ -117,6 +224,25 @@ impl Element for EditorElement {
         window: &mut Window,
         cx: &mut App,
     ) {
+        if self.passive {
+            inner.paint(window, cx);
+            return;
+        }
+        if self.child {
+            inner.paint(window, cx);
+            let session = self.session.read(cx);
+            let (_, selection) = session.child_display();
+            if let Some(geometry) = &session.child_geometry
+                && session.focus_handle.is_focused(window)
+            {
+                let point = geometry.position_for_index(selection.head.0.min(geometry.len()));
+                window.paint_quad(fill(
+                    Bounds::new(point, size(px(2.), geometry.caret_height())),
+                    rgb(0x2563eb),
+                ));
+            }
+            return;
+        }
         let focus_handle = self.session.read(cx).focus_handle.clone();
         window.handle_input(
             &focus_handle,
@@ -130,7 +256,41 @@ impl Element for EditorElement {
         };
         let leaves = self.captured_leaves.borrow();
 
-        let is_focused = focus_handle.is_focused(window);
+        let is_focused = focus_handle.is_focused(window) && !self.session.read(cx).child_active();
+        // XIM freezes the preedit spot during composition. Publish the new
+        // insertion rectangle *before* the first key, including when a child
+        // takes over this same input handler. GPUI reads it on the next frame.
+        if cx.compositor_name() == "X11" && window.is_window_active() {
+            let session = self.session.read(cx);
+            let spot = if !focus_handle.is_focused(window) {
+                None
+            } else if session.child_active() {
+                let (_, selection) = session.child_display();
+                session.child_geometry.as_ref().map(|g| {
+                    Bounds::new(
+                        g.position_for_index(selection.head.0.min(g.len())),
+                        size(px(2.), g.line_height()),
+                    )
+                })
+            } else {
+                let (i, byte) = session.display_caret(&proj);
+                proj.blocks
+                    .get(i)
+                    .and_then(|b| leaves.get(&b.leaf_key))
+                    .map(|g| {
+                        Bounds::new(
+                            g.position_for_index(byte.min(g.len())),
+                            size(px(2.), g.line_height()),
+                        )
+                    })
+            };
+            // FocusIn creates the XIM input context with the initial bounds.
+            // Sending SetICValues before CreateICReply can break the connection.
+            let old = session.ime_spot.replace(spot);
+            if old.is_some() && old != spot && spot.is_some() {
+                window.invalidate_character_coordinates();
+            }
+        }
         let sel_bg = if is_focused {
             rgba(0x2563eb3a)
         } else {
@@ -138,7 +298,7 @@ impl Element for EditorElement {
         };
 
         // Paint selection highlight per block (supporting wrapped multi-line blocks; muted when unfocused — E03/W03).
-        if !sel.is_collapsed() {
+        if !sel.is_collapsed() && !has_ime {
             let ordered = sel.ordered_range();
             let (s_blk, s_idx) = proj.source_to_display(ordered.start);
             let (e_blk, e_idx) = proj.source_to_display(ordered.end);
@@ -193,7 +353,7 @@ impl Element for EditorElement {
         // E03 / W03: Paint caret bar ONLY when this editor pane has keyboard focus AND
         // selection is collapsed (or active IME composition is in progress).
         if is_focused && (sel.is_collapsed() || has_ime) {
-            let (head_blk, head_idx) = proj.source_to_display(sel.head);
+            let (head_blk, head_idx) = self.session.read(cx).display_caret(&proj);
             if let Some(block) = proj.blocks.get(head_blk)
                 && let Some(geom) = leaves.get(&block.leaf_key)
             {
@@ -227,11 +387,43 @@ pub struct ContinuousSheetItem {
 /// `false` places caret at the start (when moving downward or clicking).
 pub type SheetActivateCallback = Rc<dyn Fn(SheetId, bool, &mut Window, &mut App) + 'static>;
 
+#[derive(Clone, Copy)]
+enum Reveal {
+    Activate,
+    EnsureVisible,
+    Preserve(Pixels),
+    Offset(Pixels),
+}
+
+struct Neighbor {
+    projection: DocumentProjection,
+    parsed: ParsedDocument,
+    version: Revision,
+}
+
+struct SheetLayout<'a> {
+    parsed: &'a ParsedDocument,
+    projection: &'a DocumentProjection,
+    selection: Option<Range<usize>>,
+}
+
+fn heading_size(level: u8, body: f32) -> Pixels {
+    px(body
+        * match level {
+            1 => 2.0,
+            2 => 1.50,
+            3 => 1.25,
+            4 => 1.12,
+            _ => 1.0,
+        })
+}
+
 struct CachedRenderAnalysis {
     sheet_id: SheetId,
     rev: Revision,
     parsed: ParsedDocument,
     stats: TextStatistics,
+    block_ids: Vec<u64>,
 }
 
 /// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard,
@@ -250,6 +442,7 @@ pub struct EditorView {
     /// Enable OpenType programming ligatures (`calt`, `liga`, `dlig`) in code blocks & inline code.
     pub code_ligatures: bool,
     pub dark_theme: bool,
+    pub hide_chrome: bool,
     pub show_markup_bar: bool,
     /// Render standalone `$$...$$` math and image previews when caret is outside the block.
     pub show_math_image_preview: bool,
@@ -257,13 +450,27 @@ pub struct EditorView {
     pub focus_mode_dimming: bool,
     /// Seamless Ulysses-style continuous sheet browsing within the active group.
     pub continuous_mode: bool,
+    pub linked_stream: bool,
+    pub stream_available: bool,
+    pub chinese: bool,
+    pub high_contrast: bool,
     /// Ordered list of sheets in the current group/view for continuous stream rendering.
     pub stream_sheets: Vec<ContinuousSheetItem>,
+    neighbors: HashMap<SheetId, Neighbor>,
+    scroll: gpui_kit::ScrollHandle,
+    picker_scroll: gpui_kit::ScrollHandle,
+    focus_subscription: Option<gpui_kit::Subscription>,
+    last_position: Option<(SheetId, Revision, Selection)>,
+    last_viewport: Option<gpui_kit::Size<Pixels>>,
+    click_anchor: Rc<RefCell<Option<Pixels>>>,
+    stream_changed: bool,
+    restore_scroll: Option<Pixels>,
+    clamped_restore: Option<Pixels>,
     /// Callback to activate a neighboring sheet when clicked or crossed via keyboard.
     pub on_activate_sheet: Option<SheetActivateCallback>,
     pub folded_headings: HashSet<usize>,
-    /// E07: Stable fold keys `(heading_or_list_line_text)` so inserting blocks above preserves folds.
-    folded_keys: HashSet<String>,
+    /// Session-local IDs, independent of heading text or ordinal.
+    folded_keys: HashSet<u64>,
     folded_sheet_id: Option<SheetId>,
     dragging_selection: bool,
     /// Block index (`0..=blocks.len()`) where an externally dragged image will be inserted.
@@ -283,11 +490,26 @@ impl EditorView {
             font_code: None,
             code_ligatures: true,
             dark_theme: false,
+            hide_chrome: false,
             show_markup_bar: true,
             show_math_image_preview: true,
             focus_mode_dimming: false,
             continuous_mode: true,
+            linked_stream: false,
+            stream_available: false,
+            chinese: false,
+            high_contrast: false,
             stream_sheets: Vec::new(),
+            neighbors: HashMap::new(),
+            scroll: gpui_kit::ScrollHandle::new(),
+            picker_scroll: gpui_kit::ScrollHandle::new(),
+            focus_subscription: None,
+            last_position: None,
+            last_viewport: None,
+            click_anchor: Rc::default(),
+            stream_changed: false,
+            restore_scroll: None,
+            clamped_restore: None,
             on_activate_sheet: None,
             folded_headings: HashSet::new(),
             folded_keys: HashSet::new(),
@@ -300,7 +522,53 @@ impl EditorView {
 
     /// Update the ordered list of sheets in the active group for seamless continuous browsing.
     pub fn set_stream_sheets(&mut self, sheets: Vec<ContinuousSheetItem>) {
+        let snapshots = sheets
+            .iter()
+            .map(|s| {
+                writer_core::SheetSnapshot::new(
+                    s.id.clone(),
+                    writer_core::GroupId(String::new()),
+                    &s.source,
+                )
+            })
+            .collect::<Vec<_>>();
+        self.set_stream_snapshots(snapshots);
         self.stream_sheets = sheets;
+    }
+
+    /// Keep object ranges and block parsing identical on both sides of an
+    /// activation. The workspace bounds the read-ahead window.
+    pub fn set_stream_snapshots(&mut self, sheets: Vec<writer_core::SheetSnapshot>) {
+        let mut previous = std::mem::take(&mut self.neighbors);
+        let mut old = std::mem::take(&mut self.stream_sheets).into_iter();
+        let mut changed = false;
+        for sheet in sheets {
+            let source = sheet.text_string();
+            let before = old.next();
+            let same = before
+                .as_ref()
+                .is_some_and(|prior| prior.id == sheet.id && prior.source == source);
+            let neighbor = previous
+                .remove(&sheet.id)
+                .filter(|n| same && n.version == sheet.rev)
+                .unwrap_or_else(|| {
+                    changed = true;
+                    Neighbor {
+                        projection: DocumentProjection::build(&sheet, None),
+                        parsed: parse_xl(&sheet),
+                        version: sheet.rev,
+                    }
+                });
+            let title = neighbor.parsed.derived_title(&source).to_string();
+            self.neighbors.insert(sheet.id.clone(), neighbor);
+            self.stream_sheets.push(ContinuousSheetItem {
+                id: sheet.id,
+                title,
+                source,
+                is_material: sheet.material,
+            });
+        }
+        self.stream_changed |= changed || old.next().is_some();
     }
 
     /// Register the callback invoked when the user transitions to a neighboring sheet.
@@ -341,45 +609,45 @@ impl EditorView {
         Self::new(session, editor_width_px)
     }
 
+    pub fn scroll_offset(&self) -> f32 {
+        f32::from(-self.scroll.offset().y)
+    }
+
+    pub fn restore_scroll_offset(&mut self, offset: f32) {
+        self.restore_scroll = Some(px(offset.max(0.)));
+    }
+
     pub fn toggle_heading_fold(&mut self, block_index: usize) {
-        if !self.folded_headings.remove(&block_index) {
+        let id = self
+            .cached_analysis
+            .as_ref()
+            .and_then(|cache| cache.block_ids.get(block_index));
+        if self.folded_headings.remove(&block_index) {
+            if let Some(id) = id {
+                self.folded_keys.remove(id);
+            }
+        } else {
             self.folded_headings.insert(block_index);
+            if let Some(id) = id {
+                self.folded_keys.insert(*id);
+            }
         }
     }
 
-    pub fn toggle_fold_with_key(&mut self, block_index: usize, key: String) {
-        if self.folded_headings.remove(&block_index) {
-            self.folded_keys.remove(&key);
-        } else {
-            self.folded_headings.insert(block_index);
-            self.folded_keys.insert(key);
-        }
+    pub fn toggle_fold_with_key(&mut self, block_index: usize, _key: String) {
+        self.toggle_heading_fold(block_index);
     }
 
     fn handle_tab_action(&mut self, outdent: bool, cx: &mut Context<Self>) {
-        // O04: If Table editor popover is open, Tab / Shift+Tab moves between cells
-        if self.session.read(cx).active_table.is_some() {
-            self.session.update(cx, |sess, cx| {
-                if let Some(tbl) = &mut sess.active_table {
-                    let n_rows = tbl.rows.len();
-                    let n_cols = tbl.rows.first().map_or(0, Vec::len);
-                    if n_rows > 0 && n_cols > 0 {
-                        if outdent {
-                            if tbl.active_col > 0 {
-                                tbl.active_col -= 1;
-                            } else if tbl.active_row > 0 {
-                                tbl.active_row -= 1;
-                                tbl.active_col = n_cols - 1;
-                            }
-                        } else if tbl.active_col + 1 < n_cols {
-                            tbl.active_col += 1;
-                        } else if tbl.active_row + 1 < n_rows {
-                            tbl.active_row += 1;
-                            tbl.active_col = 0;
-                        }
-                    }
-                    cx.notify();
-                }
+        if self.session.read(cx).paste_options.is_some() {
+            self.session
+                .update(cx, |s, cx| s.paste_option_key("tab", outdent, cx));
+            return;
+        }
+        if self.session.read(cx).child_active() {
+            self.session.update(cx, |s, cx| {
+                s.child_key("tab", false, outdent);
+                cx.notify();
             });
             return;
         }
@@ -401,6 +669,42 @@ impl EditorView {
         });
     }
 
+    fn request_navigation(
+        &self,
+        target: SheetId,
+        at_end: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(callback) = self.on_activate_sheet.clone() else {
+            return;
+        };
+        let session = self.session.clone();
+        let current = session.read(cx);
+        if current.ime_state.is_some() {
+            return;
+        }
+        let origin = (
+            current.snapshot.id.clone(),
+            current.snapshot.rev,
+            current.focus_generation,
+        );
+        window.defer(cx, move |window, cx| {
+            let active = session.read(cx);
+            if active.focus_handle.is_focused(window)
+                && active.ime_state.is_none()
+                && origin
+                    == (
+                        active.snapshot.id.clone(),
+                        active.snapshot.rev,
+                        active.focus_generation,
+                    )
+            {
+                callback(target, at_end, window, cx);
+            }
+        });
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -412,79 +716,71 @@ impl EditorView {
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
 
-        // O04: If interactive Table editor popover is open, route navigation/commit/cancel here.
-        if self.session.read(cx).active_table.is_some() {
-            cx.stop_propagation();
-            self.session.update(cx, |sess, cx| {
-                match key {
-                    "escape" => sess.close_table(false),
-                    "enter" if ctrl => sess.close_table(true),
-                    "enter" => {
-                        sess.table_move_cell(1, 0);
+        // Consume navigation and actions here, but leave printable keys to
+        // the platform input handler (including composing IMEs and AltGr).
+        if self.session.read(cx).child_active() {
+            if ctrl && !alt
+                || matches!(
+                    key,
+                    "escape"
+                        | "enter"
+                        | "up"
+                        | "down"
+                        | "left"
+                        | "right"
+                        | "home"
+                        | "end"
+                        | "delete"
+                        | "backspace"
+                        | "tab"
+                )
+            {
+                cx.stop_propagation();
+                self.session.update(cx, |s, cx| {
+                    match key {
+                        "c" | "x" if ctrl => {
+                            s.copy_or_cut(key == "x", cx);
+                        }
+                        "v" if ctrl => {
+                            s.paste(shift, cx);
+                        }
+                        _ => s.child_key(key, ctrl, shift),
                     }
-                    "up" => {
-                        sess.table_move_cell(-1, 0);
-                    }
-                    "down" => {
-                        sess.table_move_cell(1, 0);
-                    }
-                    "left" => {
-                        sess.table_move_cell(0, -1);
-                    }
-                    "right" => {
-                        sess.table_move_cell(0, 1);
-                    }
-                    "backspace" => {
-                        sess.table_backspace();
-                    }
-                    _ => {}
-                }
-                cx.notify();
-            });
+                    cx.notify();
+                });
+            }
             return;
         }
 
-        // If Footnote popover is open, route Escape / Ctrl+Enter / Backspace / Ctrl+V here
-        // and let `EntityInputHandler::replace_text_in_range` handle ordinary & IME characters
-        // exclusively into `draft_body` (no double-write into both draft and parent sheet! B02).
-        let footnote_open = self.session.read(cx).active_footnote.is_some();
-        if footnote_open {
-            cx.stop_propagation();
-            if ctrl && !shift && key == "v" {
-                if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                    self.session.update(cx, |sess, cx| {
-                        if let Some(pop) = &mut sess.active_footnote {
-                            pop.draft_body.push_str(&text);
-                        }
-                        cx.notify();
-                    });
-                }
-                return;
+        if self.session.read(cx).ime_state.is_some() {
+            if key == "escape" {
+                cx.stop_propagation();
+                self.session.update(cx, |s, cx| {
+                    s.cancel_ime_composition();
+                    cx.notify();
+                });
             }
-            self.session.update(cx, |sess, cx| {
-                if key == "escape" {
-                    sess.close_footnote(false);
-                    cx.notify();
-                    return;
-                }
-                if ctrl && key == "enter" {
-                    sess.close_footnote(true);
-                    cx.notify();
-                    return;
-                }
-                if key == "backspace" {
-                    if let Some(pop) = &mut sess.active_footnote {
-                        pop.draft_body.pop();
-                    }
-                    cx.notify();
-                }
-            });
+            return;
+        }
+
+        if self.session.read(cx).paste_options.is_some() {
+            cx.stop_propagation();
+            self.session
+                .update(cx, |s, cx| s.paste_option_key(key, shift, cx));
+            return;
+        }
+        if ctrl && shift && !alt && key == "v" {
+            cx.stop_propagation();
+            self.session.update(cx, |s, cx| s.show_paste_options(cx));
             return;
         }
 
         // If `/` Slash Picker is open: Up/Down navigates, Enter/Tab confirms, Esc/Left/Right/Backspace dismisses.
         let slash_open = self.session.read(cx).slash_menu.is_some();
         if slash_open {
+            if matches!(key, "enter" | "escape" | "up" | "down" | "tab") {
+                cx.stop_propagation();
+            }
             match key {
                 "up" => {
                     self.session.update(cx, |sess, cx| {
@@ -528,38 +824,15 @@ impl EditorView {
             }
         }
 
-        // System Clipboard: exact modifier matching so Ctrl+Shift+V / Ctrl+Alt+C never trigger plain clipboard (B12)
-        if ctrl && !shift && !alt && key == "c" {
+        if ctrl && !alt && !shift && matches!(key, "c" | "x" | "v") {
             cx.stop_propagation();
-            let selected = self.session.read(cx).selected_text();
-            if !selected.is_empty() {
-                cx.write_to_clipboard(ClipboardItem::new_string(selected));
-            }
-            return;
-        }
-        if ctrl && !shift && !alt && key == "x" {
-            cx.stop_propagation();
-            let cut = self.session.update(cx, |sess, cx| {
-                let res = sess.cut_selection();
-                if res.is_some() {
-                    cx.notify();
+            self.session.update(cx, |s, cx| {
+                if key == "v" {
+                    s.paste(false, cx);
+                } else {
+                    s.copy_or_cut(key == "x", cx);
                 }
-                res
             });
-            if let Some(text) = cut {
-                cx.write_to_clipboard(ClipboardItem::new_string(text));
-            }
-            return;
-        }
-        if ctrl && !shift && !alt && key == "v" {
-            cx.stop_propagation();
-            if let Some(text) = cx.read_from_clipboard().and_then(|item| item.text()) {
-                self.session.update(cx, |sess, cx| {
-                    if sess.insert_text_plain(&text, "paste") {
-                        cx.notify();
-                    }
-                });
-            }
             return;
         }
 
@@ -606,7 +879,7 @@ impl EditorView {
         if ctrl && !shift && !alt && key == "k" {
             cx.stop_propagation();
             self.session.update(cx, |sess, cx| {
-                sess.toggle_inline_wrapper("[", "]", "toggle link");
+                sess.insert_link();
                 cx.notify();
             });
             return;
@@ -622,7 +895,13 @@ impl EditorView {
 
         // Continuous Group Stream: seamlessly cross sheet boundaries with Up / Down / Left / Right
         // when at the very start or end of the active sheet (without Shift selection).
-        if self.continuous_mode && !ctrl && !shift && !alt {
+        if !self.hide_chrome
+            && (self.continuous_mode || self.linked_stream)
+            && !ctrl
+            && !shift
+            && !alt
+            && self.session.read(cx).ime_state.is_none()
+        {
             let (active_id, is_collapsed, head_byte, len_bytes) = {
                 let s = self.session.read(cx);
                 (
@@ -649,18 +928,18 @@ impl EditorView {
 
                 if cross_prev
                     && let Some(pid) = prev_id
-                    && let Some(cb) = self.on_activate_sheet.clone()
+                    && self.on_activate_sheet.is_some()
                 {
                     cx.stop_propagation();
-                    cb(pid, true, window, cx);
+                    self.request_navigation(pid, true, window, cx);
                     return;
                 }
                 if cross_next
                     && let Some(nid) = next_id
-                    && let Some(cb) = self.on_activate_sheet.clone()
+                    && self.on_activate_sheet.is_some()
                 {
                     cx.stop_propagation();
-                    cb(nid, false, window, cx);
+                    self.request_navigation(nid, false, window, cx);
                     return;
                 }
             }
@@ -684,6 +963,19 @@ impl EditorView {
                 } else {
                     sess.move_right(shift);
                 }
+                cx.notify();
+            }
+            "home" | "end" if ctrl => {
+                let at = if key == "home" {
+                    ByteOffset::ZERO
+                } else {
+                    ByteOffset(sess.snapshot.len_bytes())
+                };
+                sess.set_selection(if shift {
+                    Selection::range(sess.selection.anchor, at)
+                } else {
+                    Selection::caret(at)
+                });
                 cx.notify();
             }
             "home" => {
@@ -728,22 +1020,28 @@ impl EditorView {
 
         // If Up/Down on the first/last visual line didn't move the caret at all (already at top/bottom),
         // seamlessly cross into the previous/next sheet in Continuous mode.
-        if self.continuous_mode && !ctrl && !shift && !alt && matches!(key, "up" | "down") {
+        if !self.hide_chrome
+            && (self.continuous_mode || self.linked_stream)
+            && !ctrl
+            && !shift
+            && !alt
+            && matches!(key, "up" | "down")
+        {
             let after_head = self.session.read(cx).selection.head;
             if after_head == before_head {
                 let (prev_id, next_id) = self.adjacent_stream_sheets(&active_id_before);
                 if key == "up"
                     && let Some(pid) = prev_id
-                    && let Some(cb) = self.on_activate_sheet.clone()
+                    && self.on_activate_sheet.is_some()
                 {
                     cx.stop_propagation();
-                    cb(pid, true, window, cx);
+                    self.request_navigation(pid, true, window, cx);
                 } else if key == "down"
                     && let Some(nid) = next_id
-                    && let Some(cb) = self.on_activate_sheet.clone()
+                    && self.on_activate_sheet.is_some()
                 {
                     cx.stop_propagation();
-                    cb(nid, false, window, cx);
+                    self.request_navigation(nid, false, window, cx);
                 }
             }
         }
@@ -758,6 +1056,9 @@ impl EditorView {
         let focus = self.session.read(cx).focus_handle.clone();
         window.focus(&focus, cx);
 
+        if self.session.read(cx).child_active() {
+            return;
+        }
         let shift = event.modifiers.shift;
         let ctrl = event.modifiers.control;
         let click_count = event.click_count;
@@ -769,6 +1070,16 @@ impl EditorView {
             if let Some((offset, hit_obj)) = sess.hit_test(gen_id, pos) {
                 // O02: Ctrl+Click on an internal link `[label]` jumps to matching heading in current sheet
                 if ctrl && !shift {
+                    if let Some(writer_core::ObjectKind::Link { url: Some(url), .. }) = hit_obj
+                        .as_ref()
+                        .and_then(|id| sess.snapshot.object_by_id(id))
+                        .map(|o| o.kind.clone())
+                        && let Some(query) = url.strip_prefix('#')
+                        && sess.jump_to_internal_heading(query)
+                    {
+                        cx.notify();
+                        return;
+                    }
                     let parsed = parse_xl(&sess.snapshot);
                     let src = sess.snapshot.text_string();
                     for blk in &parsed.blocks {
@@ -1021,65 +1332,62 @@ pub fn compute_folded_visibility(
     (visible, hidden_counts)
 }
 
-impl Render for EditorView {
-    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        // Clear fold state when switching to a different sheet.
-        let current_sheet_id = self.session.read(cx).snapshot.id.clone();
-        if self.folded_sheet_id.as_ref() != Some(&current_sheet_id) {
-            self.folded_headings.clear();
-            self.folded_keys.clear();
-            self.folded_sheet_id = Some(current_sheet_id);
+impl EditorView {
+    fn tr(&self, en: &'static str, zh: &'static str) -> &'static str {
+        if self.chinese { zh } else { en }
+    }
+
+    fn child_label(&self, session: &EditorSession) -> &'static str {
+        if !self.chinese {
+            return session.child_title();
         }
-
-        let session_ref = self.session.read(cx);
-        let focus_handle = session_ref.focus_handle.clone();
-        let active_sel = session_ref.selection.ordered_usize();
-        let proj = session_ref.projection();
-        let snap_id = session_ref.snapshot.id.clone();
-        let snap_rev = session_ref.snapshot.rev;
-
-        // Reuse parsed AST and word/char statistics across frames when the sheet revision
-        // has not changed (e.g. cursor moves, mouse hovers, selection drags).
-        let needs_reparse = self
-            .cached_analysis
+        match session
+            .active_footnote
             .as_ref()
-            .is_none_or(|c| c.sheet_id != snap_id || c.rev != snap_rev);
-        if needs_reparse {
-            let parsed = parse_xl(&session_ref.snapshot);
-            let stats = writer_core::compute_sheet_statistics(
-                &session_ref.snapshot,
-                writer_core::StandardPageConfig::default(),
-            );
-            // E07: Re-sync folded block indices from stable fold keys whenever lines shift above
-            if !self.folded_keys.is_empty() {
-                let mut synced = HashSet::new();
-                for (b_idx, pb) in proj.blocks.iter().enumerate() {
-                    let key = pb.display_text.trim().to_string();
-                    if self.folded_keys.contains(&key) {
-                        synced.insert(b_idx);
-                    }
-                }
-                self.folded_headings = synced;
-            }
-            self.cached_analysis = Some(CachedRenderAnalysis {
-                sheet_id: snap_id,
-                rev: snap_rev,
-                parsed,
-                stats,
-            });
+            .and_then(|n| session.snapshot.object_by_id(&n.object_id))
+            .map(|o| &o.kind)
+        {
+            Some(writer_core::ObjectKind::Link { .. }) => "链接 · 网址或 #标题",
+            Some(writer_core::ObjectKind::Image { .. }) => "图片说明",
+            Some(writer_core::ObjectKind::Equation { .. }) => "公式 · LaTeX",
+            Some(writer_core::ObjectKind::Video { .. }) => "视频网址",
+            Some(writer_core::ObjectKind::Annotation { .. }) => "批注",
+            _ => "脚注",
         }
-        let cached = self.cached_analysis.as_ref().unwrap();
-        let parsed = &cached.parsed;
-        let stats = &cached.stats;
-        let (visible_blocks, hidden_counts) =
-            compute_folded_visibility(&parsed.blocks, &self.folded_headings);
-        let footnote_popover = session_ref.active_footnote.clone();
-        let table_popover = session_ref.active_table.clone();
-        let slash_menu = session_ref.slash_menu.clone();
-        let slash_anchor = session_ref.slash_menu_anchor_point();
+    }
+
+    /// Common text, typography, object projection and hit geometry. Passive
+    /// sections never install an input handler or claim keyboard focus.
+    fn render_sheet(
+        &self,
+        layout: SheetLayout<'_>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let SheetLayout {
+            parsed,
+            projection: proj,
+            selection,
+        } = layout;
+        let active = selection.is_some();
+        let active_sel = selection.unwrap_or(usize::MAX..usize::MAX);
+        let empty = HashSet::new();
+        let folds = if active {
+            &self.folded_headings
+        } else {
+            &empty
+        };
+        let (visible_blocks, hidden_counts) = compute_folded_visibility(&parsed.blocks, folds);
         let width_px = self.editor_width_px;
         let dark = self.dark_theme;
-        let palette = XlPalette::for_theme(dark);
+        let mut palette = XlPalette::for_theme(dark);
+        if self.high_contrast {
+            palette.marker_muted = if dark { rgb(0xeaeaea) } else { rgb(0x383838) }.into();
+            palette.comment = palette.marker_muted;
+            palette.list_marker = palette.marker_muted;
+            palette.list_guide = palette.marker_muted;
+            palette.link = if dark { rgb(0x93c5fd) } else { rgb(0x123e9b) }.into();
+        }
 
         let code_font: gpui_kit::SharedString = self
             .font_code
@@ -1118,9 +1426,13 @@ impl Render for EditorView {
         let mut inline_code_refinement = gpui_kit::StyleRefinement::default();
         inline_code_refinement.text.font_family = Some(code_font.clone());
         inline_code_refinement.text.font_features = Some(code_ligatures.clone());
+        let body_px = self.font_size_px;
         let base_style = RenderContext::from_app(cx)
             .style()
             .clone()
+            .with_heading(move |level| {
+                gpui_kit::StyleRefinement::default().text_size(heading_size(level, body_px))
+            })
             .with_inline_code_style(inline_code_refinement);
         let mut render_ctx = RenderContext::from_app(cx)
             .with_style(base_style)
@@ -1297,11 +1609,11 @@ impl Render for EditorView {
 
                 // Inline XL spans: dim delimiters, style inner content like Ulysses
                 for span in &pb.spans {
-                    let Some(full_d) = map_source_range_in_block(&proj, idx, &span.full_range)
+                    let Some(full_d) = map_source_range_in_block(proj, idx, &span.full_range)
                     else {
                         continue;
                     };
-                    let inner_d = map_source_range_in_block(&proj, idx, &span.content_range)
+                    let inner_d = map_source_range_in_block(proj, idx, &span.content_range)
                         .unwrap_or_else(|| full_d.clone());
 
                     // Dim opening/closing markup tokens
@@ -1371,6 +1683,15 @@ impl Render for EditorView {
                 }
             }
 
+            // A preedit or badge can have a different byte length than a
+            // syntax token. GPUI requires every mark to end on UTF-8 boundaries.
+            let valid = |r: &Range<usize>| {
+                r.start < r.end
+                    && block.display_text.is_char_boundary(r.start)
+                    && block.display_text.is_char_boundary(r.end)
+            };
+            fg_ranges.retain(|(range, _)| valid(range));
+            marks.retain(|(range, _)| valid(range));
             if !fg_ranges.is_empty() {
                 render_ctx = render_ctx.with_foreground_ranges(block.leaf_key, fg_ranges);
             }
@@ -1406,7 +1727,9 @@ impl Render for EditorView {
         let mut content_col = div()
             .flex()
             .flex_col()
-            .gap(px((self.line_height * 3.5).clamp(3.0, 12.0)))
+            .gap(px(4.0))
+            .text_size(px(self.font_size_px))
+            .line_height(px((self.font_size_px * self.line_height).round()))
             .w_full()
             .max_w(px(width_px))
             .when_some(effective_body_font.clone(), |el, fam| el.font_family(fam));
@@ -1432,7 +1755,7 @@ impl Render for EditorView {
         let preview_fg = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
         let preview_muted = if dark { rgb(0x8b949e) } else { rgb(0x6e7781) };
         let drop_line_color = if dark { rgb(0x60a5fa) } else { rgb(0x2563eb) };
-        let drop_target = self.drag_drop_target_block;
+        let drop_target = self.drag_drop_target_block.filter(|_| active);
 
         let render_drop_indicator = || {
             div()
@@ -1455,7 +1778,8 @@ impl Render for EditorView {
 
             // Preview mode for standalone Math Equation (`$$...$$`) and Image (`![alt](src)`)
             // blocks when the caret/selection is NOT currently editing that block.
-            if self.show_math_image_preview
+            if active
+                && self.show_math_image_preview
                 && let Some(pb) = parsed.blocks.get(idx)
                 && matches!(pb.kind, BlockKind::Paragraph)
             {
@@ -1520,6 +1844,8 @@ impl Render for EditorView {
 
                         let card = div()
                             .id(ElementId::Name(format!("math-preview-{idx}").into()))
+                            .role(Role::Button)
+                            .aria_label(self.tr("Edit equation", "编辑公式"))
                             .w_full()
                             .my(px(2.0))
                             .px(px(16.0))
@@ -1533,18 +1859,15 @@ impl Render for EditorView {
                             .flex_col()
                             .items_center()
                             .gap(px(4.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let focus = this.session.read(cx).focus_handle.clone();
-                                    window.focus(&focus, cx);
-                                    this.session.update(cx, |sess, cx| {
-                                        sess.set_selection(Selection::caret(edit_offset));
-                                        cx.notify();
-                                    });
-                                }),
-                            )
+                            .on_editor_action(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let focus = this.session.read(cx).focus_handle.clone();
+                                window.focus(&focus, cx);
+                                this.session.update(cx, |sess, cx| {
+                                    sess.set_selection(Selection::caret(edit_offset));
+                                    cx.notify();
+                                });
+                            }))
                             .child(formula_row);
 
                         content_col = content_col.child(card);
@@ -1560,6 +1883,8 @@ impl Render for EditorView {
 
                         let mut card = div()
                             .id(ElementId::Name(format!("img-preview-{idx}").into()))
+                            .role(Role::Button)
+                            .aria_label(self.tr("Edit image", "编辑图片"))
                             .w_full()
                             .my(px(2.0))
                             .p(px(10.0))
@@ -1572,18 +1897,15 @@ impl Render for EditorView {
                             .flex_col()
                             .items_center()
                             .gap(px(6.0))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, window, cx| {
-                                    cx.stop_propagation();
-                                    let focus = this.session.read(cx).focus_handle.clone();
-                                    window.focus(&focus, cx);
-                                    this.session.update(cx, |sess, cx| {
-                                        sess.set_selection(Selection::caret(edit_offset));
-                                        cx.notify();
-                                    });
-                                }),
-                            );
+                            .on_editor_action(cx.listener(move |this, _, window, cx| {
+                                cx.stop_propagation();
+                                let focus = this.session.read(cx).focus_handle.clone();
+                                window.focus(&focus, cx);
+                                this.session.update(cx, |sess, cx| {
+                                    sess.set_selection(Selection::caret(edit_offset));
+                                    cx.notify();
+                                });
+                            }));
 
                         if let Some(path) = resolved_path {
                             card = card.child(
@@ -1608,7 +1930,11 @@ impl Render for EditorView {
                                     .py(px(18.0))
                                     .text_xs()
                                     .text_color(preview_muted)
-                                    .child(format!("Image not found: {}", parsed_img.src)),
+                                    .child(format!(
+                                        "{} {}",
+                                        self.tr("Image not found", "找不到图片"),
+                                        parsed_img.src
+                                    )),
                             );
                         }
 
@@ -1792,7 +2118,7 @@ impl Render for EditorView {
                         .unwrap_or_default();
                     let list_fold_key_pill = list_fold_key.clone();
                     let can_fold = has_sublist(&parsed.blocks, idx);
-                    let is_folded = self.folded_headings.contains(&idx);
+                    let is_folded = folds.contains(&idx);
                     let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
                     let group_name: gpui_kit::SharedString = format!("list-row-{idx}").into();
 
@@ -1839,6 +2165,11 @@ impl Render for EditorView {
                                             .id(ElementId::Name(
                                                 format!("list-fold-btn-{idx}").into(),
                                             ))
+                                            .role(Role::Button)
+                                            .aria_label(
+                                                self.tr("Toggle nested items", "展开或折叠子列表"),
+                                            )
+                                            .aria_expanded(!is_folded)
                                             .w(px(20.0))
                                             .h(px(20.0))
                                             .flex()
@@ -1866,17 +2197,14 @@ impl Render for EditorView {
                                                     .border_color(fold_btn_border)
                                             })
                                             .hover(move |s| s.bg(fold_btn_hover_bg))
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(move |this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.toggle_fold_with_key(
-                                                        idx,
-                                                        list_fold_key.clone(),
-                                                    );
-                                                    cx.notify();
-                                                }),
-                                            )
+                                            .on_editor_action(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.toggle_fold_with_key(
+                                                    idx,
+                                                    list_fold_key.clone(),
+                                                );
+                                                cx.notify();
+                                            }))
                                             .child(if is_folded { "▸" } else { "▾" }),
                                     )
                                 }),
@@ -1887,6 +2215,8 @@ impl Render for EditorView {
                         row = row.child(
                             div()
                                 .id(ElementId::Name(format!("list-fold-pill-{idx}").into()))
+                                .role(Role::Button)
+                                .aria_label(self.tr("Show folded list items", "显示折叠列表项"))
                                 .ml(px(8.0))
                                 .px(px(7.0))
                                 .py(px(2.0))
@@ -1897,14 +2227,11 @@ impl Render for EditorView {
                                 .text_xs()
                                 .text_color(fold_btn_color)
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.toggle_fold_with_key(idx, list_fold_key_pill.clone());
-                                        cx.notify();
-                                    }),
-                                )
+                                .on_editor_action(cx.listener(move |this, _, _, cx| {
+                                    cx.stop_propagation();
+                                    this.toggle_fold_with_key(idx, list_fold_key_pill.clone());
+                                    cx.notify();
+                                }))
                                 .child(format!("··· {hidden_n}")),
                         );
                     }
@@ -1939,7 +2266,7 @@ impl Render for EditorView {
                     .map(|b| b.display_text.trim().to_string())
                     .unwrap_or_default();
                 let heading_fold_key_pill = heading_fold_key.clone();
-                let is_folded = self.folded_headings.contains(&idx);
+                let is_folded = folds.contains(&idx);
                 let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
                 let group_name: gpui_kit::SharedString = format!("heading-row-{idx}").into();
                 let row_mt = if idx == 0 {
@@ -1954,7 +2281,33 @@ impl Render for EditorView {
                 };
                 // E01: Outdent `#` heading markers slightly into the left gutter so heading title text
                 // aligns cleanly with body prose left edge (just like Ulysses).
-                let hash_outdent = (level as f32 * 8.5 + 4.0).min(48.0);
+                let hash_count = match &parsed.blocks[idx].kind {
+                    BlockKind::Heading { title_range, .. } => {
+                        title_range.start - parsed.blocks[idx].source_range.start
+                    }
+                    _ => 0,
+                };
+                let prefix = proj.blocks[idx]
+                    .display_text
+                    .get(..hash_count)
+                    .unwrap_or("");
+                let mut style = window.text_style().clone();
+                style.font_weight = gpui_kit::FontWeight::SEMIBOLD;
+                if let Some(family) = effective_body_font.as_ref() {
+                    style.font_family = family.clone();
+                }
+                let hash_outdent = f32::from(
+                    window
+                        .text_system()
+                        .shape_line(
+                            prefix.to_owned().into(),
+                            heading_size(level, self.font_size_px),
+                            &[style.to_run(prefix.len())],
+                            None,
+                        )
+                        .width,
+                )
+                .min(42.0);
 
                 // Pull row left by 28px + hash_outdent so the fold button stays outside the hashes
                 // and inside the group's hover hitbox!
@@ -1962,7 +2315,6 @@ impl Render for EditorView {
                     .group(group_name.clone())
                     .mt(row_mt)
                     .ml(px(-28.0 - hash_outdent))
-                    .w_full()
                     .flex()
                     .items_center()
                     .child(
@@ -1975,6 +2327,9 @@ impl Render for EditorView {
                             .child(
                                 div()
                                     .id(ElementId::Name(format!("fold-btn-{idx}").into()))
+                                    .role(Role::Button)
+                                    .aria_label(self.tr("Toggle section", "展开或折叠章节"))
+                                    .aria_expanded(!is_folded)
                                     .w(px(20.0))
                                     .h(px(20.0))
                                     .flex()
@@ -2000,17 +2355,11 @@ impl Render for EditorView {
                                         s.opacity(1.0).bg(fold_btn_bg).border_color(fold_btn_border)
                                     })
                                     .hover(move |s| s.bg(fold_btn_hover_bg))
-                                    .on_mouse_down(
-                                        MouseButton::Left,
-                                        cx.listener(move |this, _, _, cx| {
-                                            cx.stop_propagation();
-                                            this.toggle_fold_with_key(
-                                                idx,
-                                                heading_fold_key.clone(),
-                                            );
-                                            cx.notify();
-                                        }),
-                                    )
+                                    .on_editor_action(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.toggle_fold_with_key(idx, heading_fold_key.clone());
+                                        cx.notify();
+                                    }))
                                     .child(if is_folded { "▸" } else { "▾" }),
                             ),
                     )
@@ -2020,6 +2369,8 @@ impl Render for EditorView {
                     row = row.child(
                         div()
                             .id(ElementId::Name(format!("fold-pill-{idx}").into()))
+                            .role(Role::Button)
+                            .aria_label(self.tr("Show folded paragraphs", "显示折叠段落"))
                             .ml(px(8.0))
                             .px(px(7.0))
                             .py(px(2.0))
@@ -2030,14 +2381,11 @@ impl Render for EditorView {
                             .text_xs()
                             .text_color(fold_btn_color)
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_fold_with_key(idx, heading_fold_key_pill.clone());
-                                    cx.notify();
-                                }),
-                            )
+                            .on_editor_action(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.toggle_fold_with_key(idx, heading_fold_key_pill.clone());
+                                cx.notify();
+                            }))
                             .child(format!("··· {hidden_n}")),
                     );
                 }
@@ -2048,7 +2396,7 @@ impl Render for EditorView {
                 let is_active_block = proj.blocks.get(idx).is_some_and(|b| {
                     active_sel.start <= b.source_range.end && active_sel.end >= b.source_range.start
                 });
-                if self.focus_mode_dimming && !is_active_block {
+                if active && self.focus_mode_dimming && !is_active_block {
                     content_col = content_col.child(div().opacity(0.35).child(elem));
                 } else {
                     content_col = content_col.child(elem);
@@ -2060,13 +2408,334 @@ impl Render for EditorView {
             content_col = content_col.child(render_drop_indicator());
         }
 
-        let editor_elem = EditorElement::new(
+        content_col
+    }
+
+    fn cell_name(&self, row: usize, col: usize) -> String {
+        if self.chinese {
+            format!("第 {} 行，第 {} 列", row + 1, col + 1)
+        } else {
+            format!("Row {}, column {}", row + 1, col + 1)
+        }
+    }
+
+    fn render_child_text(&self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let session = self.session.read(cx);
+        let read_only = session.read_only;
+        let (text, _) = session.child_display();
+        let label = if let Some(table) = &session.active_table {
+            self.cell_name(table.active_row, table.active_col)
+        } else {
+            self.child_label(session).to_string()
+        };
+        let value = window.is_a11y_active().then(|| text.clone());
+        let mut p = Paragraph::default().with_leaf_key(1);
+        p.push(InlineNode::new(if text.is_empty() {
+            " ".to_owned()
+        } else {
+            text
+        }));
+        let node = BlockNode::Paragraph(p);
+        let inner = node.render_with_id(
+            "object-draft",
+            FlowPosition::at(&[&node], 0, true),
+            &RenderContext::from_app(cx).with_body_font_size(px(14.)),
+            window,
+            cx,
+        );
+        let mut element = EditorElement::new(self.session.clone(), inner, 0.);
+        element.child = true;
+        div()
+            .id("object-text")
+            .role(Role::MultilineTextInput)
+            .aria_label(label)
+            .aria_active_descendant()
+            .when_some(value, |d, value| d.aria_value(value))
+            .when(read_only, |d| {
+                d.a11y_synthetic_children(|tree| tree.parent_node().set_read_only())
+            })
+            .w_full()
+            .cursor_text()
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(|this, event: &MouseDownEvent, window, cx| {
+                    cx.stop_propagation();
+                    window.focus(&this.session.read(cx).focus_handle.clone(), cx);
+                    this.session.update(cx, |s, cx| {
+                        s.child_hit(event.position, event.modifiers.shift);
+                        cx.notify();
+                    });
+                }),
+            )
+            .child(element)
+            .into_any_element()
+    }
+
+    fn render_neighbor(
+        &self,
+        item: &ContinuousSheetItem,
+        above: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> gpui_kit::Div {
+        let Some(neighbor) = self.neighbors.get(&item.id) else {
+            return div();
+        };
+        let body = self.render_sheet(
+            SheetLayout {
+                parsed: &neighbor.parsed,
+                projection: &neighbor.projection,
+                selection: None,
+            },
+            window,
+            cx,
+        );
+        let mut elem = EditorElement::new(
+            self.session.clone(),
+            body.into_any_element(),
+            self.editor_width_px,
+        );
+        elem.passive = true;
+        let leaves = elem.captured_leaves.clone();
+        let theme =
+            crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
+        let id = item.id.clone();
+        let section = div()
+            .id(ElementId::Name(format!("neighbor-{}", id.0).into()))
+            .role(Role::Region)
+            .aria_label(item.title.clone())
+            .w_full()
+            .cursor_text()
+            .child(elem)
+            .capture_any_mouse_down(cx.listener(
+                move |this, event: &MouseDownEvent, window, cx| {
+                    if event.button != MouseButton::Left || this.session.read(cx).child_active() {
+                        return;
+                    }
+                    cx.stop_propagation();
+                    let Some(neighbor) = this.neighbors.get(&id) else {
+                        return;
+                    };
+                    let Some((offset, hit)) = EditorSession::hit_in_projection(
+                        &neighbor.projection,
+                        &leaves.borrow(),
+                        event.position,
+                    ) else {
+                        return;
+                    };
+                    let (i, byte) = neighbor.projection.source_to_display(offset);
+                    let y = leaves
+                        .borrow()
+                        .get(&neighbor.projection.blocks[i].leaf_key)
+                        .map(|g| g.position_for_index(byte.min(g.len())).y);
+                    let Some(callback) = this.on_activate_sheet.clone() else {
+                        return;
+                    };
+                    let target = id.clone();
+                    let session = this.session.clone();
+                    let anchor = this.click_anchor.clone();
+                    let expected = neighbor.version;
+                    let generation = session.read(cx).focus_generation;
+                    let double = event.click_count == 2;
+                    window.defer(cx, move |window, cx| {
+                        if session.read(cx).focus_generation != generation {
+                            return;
+                        }
+                        callback(target.clone(), above, window, cx);
+                        session.update(cx, |s, cx| {
+                            if s.snapshot.id != target || s.snapshot.rev != expected {
+                                return;
+                            }
+                            s.set_selection(Selection::caret(offset));
+                            if double
+                                && let Some(obj) = hit
+                                && !s.open_footnote(&obj)
+                            {
+                                s.open_table(&obj);
+                            }
+                            anchor.replace(y);
+                            cx.notify();
+                        });
+                    });
+                },
+            ));
+        let divider = div()
+            .w_full()
+            .my(px(8.))
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .child(div().flex_1().h(px(1.)).bg(theme.hairline))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .child(if item.is_material {
+                        self.tr("Material", "素材")
+                    } else {
+                        "· · ·"
+                    }),
+            )
+            .child(div().flex_1().h(px(1.)).bg(theme.hairline));
+        let wrap = div().w_full().flex().flex_col();
+        if above {
+            wrap.child(section).child(divider)
+        } else {
+            wrap.child(divider).child(section)
+        }
+    }
+}
+
+impl Render for EditorView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self.focus_subscription.is_none() {
+            let focus = self.session.read(cx).focus_handle.clone();
+            self.focus_subscription = Some(cx.on_blur(&focus, window, |this, _, cx| {
+                this.session.update(cx, |s, cx| {
+                    s.cancel_ime_composition();
+                    s.paste_options = None;
+                    s.dismiss_slash_menu();
+                    s.focus_generation += 1;
+                    cx.notify();
+                });
+            }));
+        }
+        // Clear fold state when switching to a different sheet.
+        let current_sheet_id = self.session.read(cx).snapshot.id.clone();
+        if self.folded_sheet_id.as_ref() != Some(&current_sheet_id) {
+            self.folded_headings.clear();
+            self.folded_keys.clear();
+            self.folded_sheet_id = Some(current_sheet_id);
+        }
+
+        let session_ref = self.session.read(cx);
+        let focus_handle = session_ref.focus_handle.clone();
+        let active_sel = session_ref.selection.ordered_usize();
+        let proj = session_ref.projection();
+        let snap_id = session_ref.snapshot.id.clone();
+        let snap_rev = session_ref.snapshot.rev;
+
+        // Reuse parsed AST and word/char statistics across frames when the sheet revision
+        // has not changed (e.g. cursor moves, mouse hovers, selection drags).
+        let needs_reparse = self
+            .cached_analysis
+            .as_ref()
+            .is_none_or(|c| c.sheet_id != snap_id || c.rev != snap_rev);
+        if needs_reparse {
+            let parsed = parse_xl(&session_ref.snapshot);
+            let stats = writer_core::compute_sheet_statistics(
+                &session_ref.snapshot,
+                writer_core::StandardPageConfig::default(),
+            );
+            let block_ids = session_ref.block_ids.clone();
+            self.folded_headings = block_ids
+                .iter()
+                .enumerate()
+                .filter_map(|(i, id)| self.folded_keys.contains(id).then_some(i))
+                .collect();
+            self.cached_analysis = Some(CachedRenderAnalysis {
+                sheet_id: snap_id,
+                rev: snap_rev,
+                parsed,
+                stats,
+                block_ids,
+            });
+        }
+        // Reveal external jumps (outline, search, history) without disturbing
+        // unrelated folded branches, including nested folds.
+        if !self.folded_headings.is_empty()
+            && self
+                .last_position
+                .as_ref()
+                .is_none_or(|last| last.2 != session_ref.selection)
+        {
+            let target = proj.source_to_display(session_ref.selection.head).0;
+            loop {
+                let cache = self.cached_analysis.as_ref().unwrap();
+                let (_, hidden) =
+                    compute_folded_visibility(&cache.parsed.blocks, &self.folded_headings);
+                let Some((&idx, _)) = hidden
+                    .iter()
+                    .find(|(idx, count)| **idx < target && target <= **idx + **count)
+                else {
+                    break;
+                };
+                self.toggle_heading_fold(idx);
+            }
+        }
+        let cached = self.cached_analysis.as_ref().unwrap();
+        let parsed = &cached.parsed;
+        let stats = &cached.stats;
+        let footnote_popover = session_ref.active_footnote.clone();
+        let table_popover = session_ref.active_table.clone();
+        let slash_menu = session_ref.slash_menu.clone();
+        let slash_anchor = session_ref.slash_menu_anchor_point();
+        let width_px = self.editor_width_px;
+        let dark = self.dark_theme;
+        let announce_body = !session_ref.child_active()
+            && slash_menu.is_none()
+            && session_ref.paste_options.is_none();
+        let read_only = session_ref.read_only;
+        let child_label = self.child_label(session_ref);
+        let content_col = self.render_sheet(
+            SheetLayout {
+                parsed,
+                projection: &proj,
+                selection: Some(active_sel),
+            },
+            window,
+            cx,
+        );
+        let mut editor_elem = EditorElement::new(
             self.session.clone(),
             content_col.into_any_element(),
             width_px,
         );
-
-        let ui_theme = crate::theme::WriterTheme::for_mode(dark);
+        let session = self.session.read(cx);
+        let position = (
+            session.snapshot.id.clone(),
+            session.snapshot.rev,
+            session.selection,
+        );
+        let activated = self
+            .last_position
+            .as_ref()
+            .is_none_or(|last| last.0 != position.0);
+        let moved = self.last_position.as_ref() != Some(&position);
+        // A compositor can resize a freshly restored window after the first
+        // layout. Its caret may now be pages away despite an unchanged offset.
+        let viewport = window.viewport_size();
+        let resized = self.last_viewport.replace(viewport) != Some(viewport);
+        // A provisional large window can clamp the saved offset to its
+        // scroll limit. Retain the original request only while pinned there.
+        // A new selection, edit or scroll away from the edge takes precedence.
+        if moved || self.scroll.max_offset().y + self.scroll.offset().y > px(0.5) {
+            self.clamped_restore = None;
+        }
+        if activated
+            || resized
+            || moved
+            || self.stream_changed
+            || self.restore_scroll.is_some()
+            || session.ime_state.is_some()
+        {
+            let mode = if let Some(offset) = self.restore_scroll.take() {
+                self.clamped_restore = Some(offset);
+                Reveal::Offset(offset)
+            } else if resized && let Some(offset) = self.clamped_restore {
+                Reveal::Offset(offset)
+            } else if let Some(y) = self.click_anchor.borrow_mut().take() {
+                Reveal::Preserve(y)
+            } else if activated {
+                Reveal::Activate
+            } else {
+                Reveal::EnsureVisible
+            };
+            editor_elem.reveal = Some((self.scroll.clone(), mode));
+        }
+        self.last_position = Some(position);
+        self.stream_changed = false;
+        let ui_theme = crate::theme::WriterTheme::for_mode(dark).with_contrast(self.high_contrast);
         let bg_color = ui_theme.bg_editor;
         let text_color = ui_theme.fg_primary;
         let muted_color = ui_theme.fg_muted;
@@ -2082,82 +2751,99 @@ impl Render for EditorView {
             .flex()
             .flex_col()
             .gap(px(14.0))
-            .when_some(effective_body_font.clone(), |el, fam| el.font_family(fam))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(8.0))
-                    .text_xs()
-                    .text_color(muted_color)
-                    .when(self.stream_sheets.len() > 1, |el| {
-                        el.child(
+            .flex_shrink_0()
+            .when(!self.hide_chrome, |page| {
+                page.child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_end()
+                        .gap(px(8.0))
+                        .text_xs()
+                        .text_color(muted_color)
+                        .when(
+                            self.stream_available || self.stream_sheets.len() > 1,
+                            |el| {
+                                el.child(
+                                    div()
+                                        .id("btn-continuous-mode")
+                                        .role(Role::Switch)
+                                        .aria_label(self.tr("Continuous reading", "连续阅读"))
+                                        .aria_toggled(self.continuous_mode.into())
+                                        .px(px(6.0))
+                                        .py(px(1.0))
+                                        .rounded(px(4.0))
+                                        .bg(if self.continuous_mode {
+                                            ui_theme.bg_button
+                                        } else {
+                                            bg_color
+                                        })
+                                        .cursor_pointer()
+                                        .on_editor_action(cx.listener(|this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.continuous_mode = !this.continuous_mode;
+                                            cx.notify();
+                                        }))
+                                        .child(if self.continuous_mode {
+                                            if self.chinese {
+                                                "连续阅读 · 开"
+                                            } else {
+                                                "Continuous: On"
+                                            }
+                                        } else {
+                                            if self.chinese {
+                                                "连续阅读"
+                                            } else {
+                                                "Continuous"
+                                            }
+                                        }),
+                                )
+                            },
+                        )
+                        .child(
                             div()
-                                .id("btn-continuous-mode")
+                                .id("btn-focus-mode")
+                                .role(Role::Switch)
+                                .aria_label(self.tr("Dim inactive paragraphs", "淡化其他段落"))
+                                .aria_toggled(self.focus_mode_dimming.into())
                                 .px(px(6.0))
                                 .py(px(1.0))
                                 .rounded(px(4.0))
-                                .bg(if self.continuous_mode {
+                                .bg(if self.focus_mode_dimming {
                                     ui_theme.bg_button
                                 } else {
                                     bg_color
                                 })
                                 .cursor_pointer()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(|this, _, _, cx| {
-                                        cx.stop_propagation();
-                                        this.continuous_mode = !this.continuous_mode;
-                                        cx.notify();
-                                    }),
-                                )
-                                .child(if self.continuous_mode {
-                                    "Continuous: On"
-                                } else {
-                                    "Continuous"
-                                }),
-                        )
-                    })
-                    .child(
-                        div()
-                            .id("btn-focus-mode")
-                            .px(px(6.0))
-                            .py(px(1.0))
-                            .rounded(px(4.0))
-                            .bg(if self.focus_mode_dimming {
-                                ui_theme.bg_button
-                            } else {
-                                bg_color
-                            })
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
+                                .on_editor_action(cx.listener(|this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.focus_mode_dimming = !this.focus_mode_dimming;
                                     cx.notify();
+                                }))
+                                .child(if self.focus_mode_dimming {
+                                    if self.chinese {
+                                        "专注 · 开"
+                                    } else {
+                                        "Focus: On"
+                                    }
+                                } else {
+                                    if self.chinese { "专注" } else { "Focus" }
                                 }),
-                            )
-                            .child(if self.focus_mode_dimming {
-                                "Focus: On"
-                            } else {
-                                "Focus"
-                            }),
-                    )
-                    .child(format!(
-                        "{} words · {} chars",
-                        stats.words, stats.chars_with_spaces
-                    )),
-            );
-
-        if let Some(fb) = body_fallbacks {
-            page_col.style().text.font_fallbacks = Some(fb);
-        }
+                        )
+                        .child(if self.chinese {
+                            format!("{} 词 · {} 字符", stats.words, stats.chars_with_spaces)
+                        } else {
+                            format!("{} words · {} chars", stats.words, stats.chars_with_spaces)
+                        }),
+                )
+            });
 
         let active_sheet_id = self.session.read(cx).snapshot.id.clone();
-        let active_stream_pos = if self.continuous_mode && self.stream_sheets.len() > 1 {
+        let active_stream_pos = if !self.hide_chrome
+            && (self.continuous_mode || self.linked_stream)
+            && self.stream_sheets.len() > 1
+        {
             self.stream_sheets
                 .iter()
                 .position(|s| s.id == active_sheet_id)
@@ -2165,256 +2851,23 @@ impl Render for EditorView {
             None
         };
 
-        let render_neighbor_section =
-            |item: &ContinuousSheetItem,
-             sec_idx: usize,
-             is_above: bool,
-             on_activate: Option<SheetActivateCallback>,
-             font_px: f32,
-             ui_theme: crate::theme::WriterTheme,
-             palette: &XlPalette,
-             code_font: gpui_kit::SharedString,
-             code_bg: gpui_kit::Rgba,
-             code_border: gpui_kit::Rgba,
-             code_fg: gpui_kit::Rgba| {
-                let target_id = item.id.clone();
-                let mut body_col = div().flex().flex_col().gap(px(5.0)).w_full();
-                let mut in_code_fence = false;
-                let mut code_buf: Vec<String> = Vec::new();
-                let mut code_lang = String::new();
-
-                let flush_code = |body_col: gpui_kit::Div,
-                                  lines: &mut Vec<String>,
-                                  lang: &mut String|
-                 -> gpui_kit::Div {
-                    if lines.is_empty() {
-                        return body_col;
-                    }
-                    let joined = lines.join("\n");
-                    lines.clear();
-                    let label = display_language_name(lang);
-                    lang.clear();
-                    body_col.child(
-                        div()
-                            .w_full()
-                            .my(px(2.0))
-                            .px(px(12.0))
-                            .py(px(8.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(code_border)
-                            .bg(code_bg)
-                            .font_family(code_font.clone())
-                            .text_size(px((font_px - 2.0).max(12.5)))
-                            .text_color(code_fg)
-                            .flex()
-                            .flex_col()
-                            .gap(px(2.0))
-                            .child(div().text_xs().text_color(ui_theme.fg_muted).child(label))
-                            .child(joined),
-                    )
-                };
-
-                if item.source.trim().is_empty() {
-                    body_col = body_col.child(
-                        div()
-                            .text_sm()
-                            .text_color(ui_theme.fg_muted)
-                            .child("Empty sheet — click to write"),
-                    );
-                } else {
-                    for raw_line in item.source.lines() {
-                        let trimmed = raw_line.trim_start();
-                        if trimmed.starts_with("```") {
-                            if in_code_fence {
-                                body_col = flush_code(body_col, &mut code_buf, &mut code_lang);
-                                in_code_fence = false;
-                            } else {
-                                in_code_fence = true;
-                                code_lang = trimmed.trim_start_matches('`').trim().to_string();
-                            }
-                            continue;
-                        }
-                        if in_code_fence {
-                            code_buf.push(raw_line.to_string());
-                            continue;
-                        }
-                        if trimmed.is_empty() {
-                            body_col = body_col.child(div().h(px(6.0)));
-                            continue;
-                        }
-                        if let Some(rest) = trimmed.strip_prefix("# ") {
-                            body_col = body_col.child(
-                                div()
-                                    .text_size(px(font_px * 1.48))
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(palette.heading)
-                                    .child(rest.to_string()),
-                            );
-                        } else if let Some(rest) = trimmed.strip_prefix("## ") {
-                            body_col = body_col.child(
-                                div()
-                                    .text_size(px(font_px * 1.26))
-                                    .font_weight(gpui_kit::FontWeight::BOLD)
-                                    .text_color(palette.heading)
-                                    .child(rest.to_string()),
-                            );
-                        } else if let Some(rest) = trimmed.strip_prefix("### ") {
-                            body_col = body_col.child(
-                                div()
-                                    .text_size(px(font_px * 1.12))
-                                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                    .text_color(palette.heading)
-                                    .child(rest.to_string()),
-                            );
-                        } else if let Some(rest) = trimmed.strip_prefix("> ") {
-                            body_col = body_col.child(
-                                div()
-                                    .pl(px(12.0))
-                                    .border_l_2()
-                                    .border_color(ui_theme.hairline)
-                                    .text_size(px(font_px))
-                                    .text_color(palette.comment)
-                                    .child(rest.to_string()),
-                            );
-                        } else if let Some(rest) = trimmed
-                            .strip_prefix("- ")
-                            .or_else(|| trimmed.strip_prefix("* "))
-                        {
-                            let indent = raw_line.len().saturating_sub(trimmed.len());
-                            let depth = (indent / 2).min(6);
-                            body_col = body_col.child(
-                                div()
-                                    .ml(px(depth as f32 * 16.0))
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(6.0))
-                                    .text_size(px(font_px))
-                                    .child(
-                                        div()
-                                            .text_color(palette.list_marker)
-                                            .child(unordered_bullet_glyph(depth)),
-                                    )
-                                    .child(div().flex_1().child(rest.to_string())),
-                            );
-                        } else {
-                            body_col = body_col.child(
-                                div()
-                                    .text_size(px(font_px))
-                                    .text_color(ui_theme.fg_primary)
-                                    .child(raw_line.to_string()),
-                            );
-                        }
-                    }
-                    if in_code_fence {
-                        body_col = flush_code(body_col, &mut code_buf, &mut code_lang);
-                    }
-                }
-
-                let mut section = div()
-                    .id(ElementId::Name(
-                        format!("stream-sheet-{sec_idx}-{}", target_id.0).into(),
-                    ))
-                    .w_full()
-                    .py(px(10.0))
-                    .px(px(6.0))
-                    .rounded(px(6.0))
-                    .opacity(0.84)
-                    .hover(move |s| s.opacity(1.0).bg(ui_theme.bg_button_hover.opacity(0.25)))
-                    .cursor_text()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-                        cx.stop_propagation();
-                        if let Some(cb) = &on_activate {
-                            cb(target_id.clone(), is_above, window, cx);
-                        }
-                    });
-
-                if item.is_material {
-                    section = section
-                        .pl(px(12.0))
-                        .border_l_2()
-                        .border_color(ui_theme.material_band);
-                }
-
-                section = section.child(body_col);
-
-                let divider = div()
-                    .w_full()
-                    .my(px(8.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(10.0))
-                    .child(div().flex_1().h(px(1.0)).bg(ui_theme.hairline))
-                    .child(div().text_xs().text_color(ui_theme.fg_muted).child("· · ·"))
-                    .child(div().flex_1().h(px(1.0)).bg(ui_theme.hairline));
-
-                if is_above {
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(section)
-                        .child(divider)
-                } else {
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .child(divider)
-                        .child(section)
-                }
-            };
-
-        if let Some(active_pos) = active_stream_pos {
-            // Render up to 12 preceding sheets above the active sheet
-            let start_idx = active_pos.saturating_sub(12);
-            for (offset, item) in self.stream_sheets[start_idx..active_pos].iter().enumerate() {
-                page_col = page_col.child(render_neighbor_section(
-                    item,
-                    start_idx + offset,
-                    true,
-                    self.on_activate_sheet.clone(),
-                    self.font_size_px,
-                    ui_theme,
-                    &palette,
-                    code_font.clone(),
-                    code_bg,
-                    code_border,
-                    code_fg,
-                ));
+        if let Some(pos) = active_stream_pos {
+            for item in &self.stream_sheets[pos.saturating_sub(4)..pos] {
+                page_col = page_col.child(self.render_neighbor(item, true, window, cx));
             }
         }
-
         page_col = page_col.child(editor_elem);
-
-        if let Some(active_pos) = active_stream_pos {
-            // Render up to 24 following sheets below the active sheet
-            let end_idx = (active_pos + 1 + 24).min(self.stream_sheets.len());
-            for (offset, item) in self.stream_sheets[active_pos + 1..end_idx]
-                .iter()
-                .enumerate()
-            {
-                page_col = page_col.child(render_neighbor_section(
-                    item,
-                    active_pos + 1 + offset,
-                    false,
-                    self.on_activate_sheet.clone(),
-                    self.font_size_px,
-                    ui_theme,
-                    &palette,
-                    code_font.clone(),
-                    code_bg,
-                    code_border,
-                    code_fg,
-                ));
+        if let Some(pos) = active_stream_pos {
+            let end = (pos + 6).min(self.stream_sheets.len());
+            for item in &self.stream_sheets[pos + 1..end] {
+                page_col = page_col.child(self.render_neighbor(item, false, window, cx));
             }
         }
 
         let mut root = div()
             .id("writer-editor-root")
+            .role(Role::Region)
+            .aria_label(self.tr("Writing pane", "写作窗格"))
             .key_context(EDITOR_KEY_CONTEXT)
             .relative()
             .track_focus(&focus_handle)
@@ -2461,6 +2914,21 @@ impl Render for EditorView {
             .child(
                 div()
                     .id("writer-editor-scroll")
+                    .role(Role::MultilineTextInput)
+                    .aria_label(self.tr("Sheet text", "稿件正文"))
+                    .when(announce_body, |d| d.aria_active_descendant())
+                    .when(read_only, |d| {
+                        d.a11y_synthetic_children(|tree| tree.parent_node().set_read_only())
+                    })
+                    .when(window.is_a11y_active(), |d| {
+                        d.aria_value(
+                            proj.blocks
+                                .iter()
+                                .map(|b| b.display_text.as_str())
+                                .collect::<Vec<_>>()
+                                .join("\n"),
+                        )
+                    })
                     .flex_1()
                     .min_h_0()
                     .w_full()
@@ -2471,13 +2939,18 @@ impl Render for EditorView {
                     .pt(px(20.0))
                     .pb(px(180.0))
                     .child(page_col)
-                    .overflow_y_scrollbar(),
+                    .overflow_y_scroll()
+                    .track_scroll(&self.scroll)
+                    .vertical_scrollbar(&self.scroll),
             );
 
         // Ulysses-style subtle bottom Markup Bar
-        if self.show_markup_bar {
+        if !self.hide_chrome && self.show_markup_bar {
             root = root.child(
                 div()
+                    .id("markup-tools")
+                    .role(Role::Toolbar)
+                    .aria_label(self.tr("Markup", "标记工具栏"))
                     .h(px(30.0))
                     .px(px(16.0))
                     .border_t_1()
@@ -2490,115 +2963,186 @@ impl Render for EditorView {
                     .child(
                         div()
                             .id("mb-h2")
+                            .role(Role::Button)
+                            .aria_label(self.tr("Toggle heading level 2", "切换二级标题"))
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.session.update(cx, |s, cx| {
-                                        s.toggle_line_prefix("## ", "toggle heading");
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child("## Heading"),
+                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| {
+                                    s.toggle_line_prefix("## ", "toggle heading");
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if self.chinese {
+                                "## 标题"
+                            } else {
+                                "## Heading"
+                            }),
                     )
                     .child(
                         div()
                             .id("mb-bold")
+                            .role(Role::Button)
+                            .aria_label(self.tr("Bold", "加粗"))
+                            .aria_keyshortcuts("Ctrl+B")
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.session.update(cx, |s, cx| {
-                                        s.toggle_inline_wrapper("**", "**", "toggle bold");
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child("**Strong**"),
+                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| {
+                                    s.toggle_inline_wrapper("**", "**", "toggle bold");
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if self.chinese {
+                                "**加粗**"
+                            } else {
+                                "**Strong**"
+                            }),
                     )
                     .child(
                         div()
                             .id("mb-em")
+                            .role(Role::Button)
+                            .aria_label(self.tr("Emphasis", "强调"))
+                            .aria_keyshortcuts("Ctrl+I")
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.session.update(cx, |s, cx| {
-                                        s.toggle_inline_wrapper("_", "_", "toggle emphasis");
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child("_Emphasis_"),
+                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| {
+                                    s.toggle_inline_wrapper("_", "_", "toggle emphasis");
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if self.chinese {
+                                "_强调_"
+                            } else {
+                                "_Emphasis_"
+                            }),
                     )
                     .child(
                         div()
                             .id("mb-link")
+                            .role(Role::Button)
+                            .aria_label(self.tr("Insert link", "插入链接"))
+                            .aria_keyshortcuts("Ctrl+K")
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.session.update(cx, |s, cx| {
-                                        s.toggle_inline_wrapper("[", "]", "toggle link");
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child("[Link]"),
+                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| {
+                                    s.insert_link();
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if self.chinese { "[链接]" } else { "[Link]" }),
                     )
                     .child(
                         div()
                             .id("mb-fn")
+                            .role(Role::Button)
+                            .aria_label(self.tr("Insert footnote", "插入脚注"))
                             .px(px(8.0))
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.session.update(cx, |s, cx| {
-                                        s.insert_footnote();
-                                        cx.notify();
-                                    });
-                                }),
-                            )
-                            .child("(fn) Footnote"),
+                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| {
+                                    s.insert_footnote();
+                                    cx.notify();
+                                });
+                            }))
+                            .child(if self.chinese {
+                                "(fn) 脚注"
+                            } else {
+                                "(fn) Footnote"
+                            }),
+                    ),
+            );
+        }
+
+        if self.session.read(cx).interrupted_draft.is_some() {
+            root = root.child(
+                div()
+                    .id("draft-interrupted")
+                    .role(Role::Alert)
+                    .aria_label(self.tr("Object changed in other pane", "另一窗格更改了此对象"))
+                    .absolute()
+                    .bottom(px(50.))
+                    .right(px(20.))
+                    .bg(ui_theme.bg_popover)
+                    .text_sm()
+                    .rounded(px(8.))
+                    .p(px(12.))
+                    .shadow_md()
+                    .flex()
+                    .gap(px(12.))
+                    .child(self.tr("Object changed in other pane", "另一窗格更改了此对象"))
+                    .child(
+                        div()
+                            .id("copy-draft")
+                            .role(Role::Button)
+                            .aria_label(self.tr("Copy draft", "复制草稿"))
+                            .text_color(ui_theme.accent)
+                            .cursor_pointer()
+                            .child(self.tr("Copy draft", "复制草稿"))
+                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| s.copy_interrupted(cx));
+                            })),
+                    )
+                    .child(
+                        div()
+                            .id("discard-draft")
+                            .role(Role::Button)
+                            .aria_label(self.tr("Dismiss", "关闭提示"))
+                            .cursor_pointer()
+                            .child(self.tr("Dismiss", "关闭提示"))
+                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| {
+                                    s.interrupted_draft = None;
+                                    cx.notify();
+                                });
+                            })),
                     ),
             );
         }
 
         // O01: Floating Footnote popover (no internal UUID exposed; Save/Cancel buttons + shortcuts)
-        if let Some(pop) = footnote_popover {
+        if footnote_popover.is_some() {
             root = root.child(
                 div()
                     .id("floating-footnote-popover")
+                    .role(Role::Dialog)
+                    .aria_label(child_label)
                     .absolute()
-                    .top(px(56.0))
-                    .right(px(28.0))
+                    .top(px(if self.session.read(cx).find_ranges.is_empty() {
+                        56.
+                    } else {
+                        208.
+                    }))
+                    .right(px(14.0))
                     .w(px(340.0))
+                    .max_w(gpui_kit::relative(0.95))
+                    .max_h(gpui_kit::relative(0.6))
+                    .overflow_y_scroll()
                     .p(px(12.0))
                     .bg(ui_theme.bg_popover)
                     .text_color(text_color)
@@ -2619,7 +3163,7 @@ impl Render for EditorView {
                             .justify_between()
                             .text_xs()
                             .text_color(muted_color)
-                            .child("Footnote")
+                            .child(child_label)
                             .child(
                                 div()
                                     .flex()
@@ -2627,43 +3171,43 @@ impl Render for EditorView {
                                     .child(
                                         div()
                                             .id("fn-pop-cancel")
+                                            .role(Role::Button)
+                                            .aria_label(self.tr("Cancel changes", "取消修改"))
+                                            .aria_keyshortcuts("Esc")
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
                                             .bg(chip_bg)
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.session.update(cx, |s, cx| {
-                                                        s.close_footnote(false);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                            .child("Cancel"),
+                                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.session.update(cx, |s, cx| {
+                                                    s.close_footnote(false);
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(self.tr("Cancel", "取消")),
                                     )
                                     .child(
                                         div()
                                             .id("fn-pop-save")
+                                            .role(Role::Button)
+                                            .aria_label(self.tr("Save changes", "保存修改"))
+                                            .aria_keyshortcuts("Ctrl+Enter")
                                             .px(px(8.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
                                             .bg(ui_theme.active_selection_bg)
                                             .text_color(ui_theme.active_selection_fg)
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.session.update(cx, |s, cx| {
-                                                        s.close_footnote(true);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                            .child("Save"),
+                                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.session.update(cx, |s, cx| {
+                                                    s.close_footnote(true);
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(self.tr("Save", "保存")),
                                     ),
                             ),
                     )
@@ -2675,36 +3219,50 @@ impl Render for EditorView {
                             .border_1()
                             .border_color(ui_theme.hairline)
                             .text_sm()
-                            .child(if pop.draft_body.is_empty() {
-                                "Type footnote text…|".to_string()
-                            } else {
-                                format!("{}|", pop.draft_body)
-                            }),
+                            .child(self.render_child_text(window, cx)),
                     )
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_color)
-                            .child("Ctrl+Enter Save · Esc Cancel"),
-                    ),
+                    .child(div().text_xs().text_color(muted_color).child(
+                        self.tr("Ctrl+Enter Save · Esc Cancel", "Ctrl+Enter 保存 · Esc 取消"),
+                    )),
             );
         }
 
         // O04: Floating interactive Table editor popover
         if let Some(tbl) = table_popover {
-            let mut grid = div().flex().flex_col().gap(px(4.0));
+            let mut grid = div()
+                .id("table-grid")
+                .role(Role::Grid)
+                .aria_label(self.tr("Table cells", "表格单元格"))
+                .aria_row_count(tbl.rows.len())
+                .aria_column_count(tbl.rows.first().map_or(0, Vec::len))
+                .flex()
+                .flex_col()
+                .gap(px(4.0));
             for (r_idx, row) in tbl.rows.iter().enumerate() {
-                let mut row_el = div().flex().gap(px(4.0));
+                let mut row_el = div()
+                    .id(("table-row", r_idx))
+                    .role(Role::Row)
+                    .aria_row_index(r_idx)
+                    .flex()
+                    .gap(px(4.0));
                 for (c_idx, cell) in row.iter().enumerate() {
                     let is_active = r_idx == tbl.active_row && c_idx == tbl.active_col;
                     let cell_text = if is_active {
-                        format!("{}|", if cell.is_placeholder { "" } else { &cell.text })
+                        self.render_child_text(window, cx)
                     } else {
-                        cell.text.clone()
+                        div().child(cell.text.clone()).into_any_element()
                     };
                     row_el = row_el.child(
                         div()
                             .id(ElementId::Name(format!("tbl-cell-{r_idx}-{c_idx}").into()))
+                            .role(Role::GridCell)
+                            .aria_label(self.cell_name(r_idx, c_idx))
+                            .aria_row_index(r_idx)
+                            .aria_column_index(c_idx)
+                            .aria_selected(is_active)
+                            .when(!is_active && !cell.is_placeholder, |d| {
+                                d.aria_value(cell.text.clone())
+                            })
                             .flex_1()
                             .min_w(px(72.0))
                             .px(px(6.0))
@@ -2724,19 +3282,13 @@ impl Render for EditorView {
                                 text_color
                             })
                             .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.session.update(cx, |s, cx| {
-                                        if let Some(t) = &mut s.active_table {
-                                            t.active_row = r_idx;
-                                            t.active_col = c_idx;
-                                        }
-                                        cx.notify();
-                                    });
-                                }),
-                            )
+                            .on_editor_action(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.session.update(cx, |s, cx| {
+                                    s.select_table_cell(r_idx, c_idx);
+                                    cx.notify();
+                                });
+                            }))
                             .child(cell_text),
                     );
                 }
@@ -2746,10 +3298,15 @@ impl Render for EditorView {
             root = root.child(
                 div()
                     .id("floating-table-popover")
+                    .role(Role::Dialog)
+                    .aria_label(self.tr("Table editor", "编辑表格"))
                     .absolute()
                     .top(px(56.0))
                     .right(px(28.0))
                     .w(px(400.0))
+                    .max_w(gpui_kit::relative(0.95))
+                    .max_h(gpui_kit::relative(0.8))
+                    .overflow_scroll()
                     .p(px(12.0))
                     .bg(ui_theme.bg_popover)
                     .text_color(text_color)
@@ -2769,7 +3326,11 @@ impl Render for EditorView {
                             .items_center()
                             .justify_between()
                             .text_xs()
-                            .child(div().text_color(muted_color).child("Table Editor"))
+                            .child(
+                                div()
+                                    .text_color(muted_color)
+                                    .child(self.tr("Table Editor", "编辑表格")),
+                            )
                             .child(
                                 div()
                                     .flex()
@@ -2777,74 +3338,128 @@ impl Render for EditorView {
                                     .child(
                                         div()
                                             .id("tbl-add-row")
+                                            .role(Role::Button)
+                                            .aria_label(self.tr("Add row", "添加一行"))
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
                                             .bg(chip_bg)
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.session.update(cx, |s, cx| {
-                                                        s.table_add_row();
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                            .child("+ Row"),
+                                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.session.update(cx, |s, cx| {
+                                                    s.table_add_row();
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(self.tr("+ Row", "+ 行")),
                                     )
                                     .child(
                                         div()
                                             .id("tbl-add-col")
+                                            .role(Role::Button)
+                                            .aria_label(self.tr("Add column", "添加一列"))
                                             .px(px(6.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
                                             .bg(chip_bg)
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.session.update(cx, |s, cx| {
-                                                        s.table_add_col();
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                            .child("+ Col"),
+                                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.session.update(cx, |s, cx| {
+                                                    s.table_add_col();
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(self.tr("+ Col", "+ 列")),
                                     )
                                     .child(
                                         div()
                                             .id("tbl-save")
+                                            .role(Role::Button)
+                                            .aria_label(self.tr("Save table", "保存表格"))
+                                            .aria_keyshortcuts("Ctrl+Enter")
                                             .px(px(8.0))
                                             .py(px(2.0))
                                             .rounded(px(4.0))
                                             .bg(ui_theme.active_selection_bg)
                                             .text_color(ui_theme.active_selection_fg)
                                             .cursor_pointer()
-                                            .on_mouse_down(
-                                                MouseButton::Left,
-                                                cx.listener(|this, _, _, cx| {
-                                                    cx.stop_propagation();
-                                                    this.session.update(cx, |s, cx| {
-                                                        s.close_table(true);
-                                                        cx.notify();
-                                                    });
-                                                }),
-                                            )
-                                            .child("Save"),
+                                            .on_editor_action(cx.listener(|this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.session.update(cx, |s, cx| {
+                                                    s.close_table(true);
+                                                    cx.notify();
+                                                });
+                                            }))
+                                            .child(self.tr("Save", "保存")),
                                     ),
                             ),
                     )
                     .child(grid)
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted_color)
-                            .child("Tab/Arrows move · Ctrl+Enter Save · Esc Cancel"),
-                    ),
+                    .child(div().text_xs().text_color(muted_color).child(self.tr(
+                        "Tab/Arrows move · Ctrl+Enter Save · Esc Cancel",
+                        "Tab 或方向键移动 · Ctrl+Enter 保存 · Esc 取消",
+                    ))),
             );
+        }
+
+        if let Some((_, selected)) = self.session.read(cx).paste_options.as_ref() {
+            let mut list = div()
+                .id("paste-options")
+                .role(Role::ListBox)
+                .aria_label(self.tr("Paste as", "选择粘贴格式"))
+                .absolute()
+                .top(px(56.))
+                .right(px(24.))
+                .p(px(8.))
+                .rounded(px(8.))
+                .bg(ui_theme.bg_popover)
+                .text_color(text_color)
+                .shadow_md()
+                .flex()
+                .flex_col()
+                .text_sm()
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(muted_color)
+                        .child(self.tr("Paste as  ·  ↑↓  ↵  Esc", "粘贴格式  ·  ↑↓  ↵  Esc")),
+                );
+            let modes = if self.chinese {
+                ["原始格式 · 保留对象", "纯文本", "引用", "代码块"]
+            } else {
+                EditorSession::PASTE_MODES
+            };
+            for (i, label) in modes.iter().enumerate() {
+                list = list.child(
+                    div()
+                        .id(("paste-mode", i))
+                        .role(Role::ListBoxOption)
+                        .aria_label(*label)
+                        .aria_selected(i == *selected)
+                        .when(i == *selected, |d| d.aria_active_descendant())
+                        .px(px(10.))
+                        .py(px(6.))
+                        .rounded(px(4.))
+                        .when(i == *selected, |d| {
+                            d.bg(ui_theme.active_selection_bg)
+                                .text_color(ui_theme.active_selection_fg)
+                        })
+                        .cursor_pointer()
+                        .on_editor_action(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.session.update(cx, |s, cx| {
+                                if let Some((_, index)) = &mut s.paste_options {
+                                    *index = i;
+                                    s.paste_option_key("enter", false, cx);
+                                }
+                            });
+                        }))
+                        .child(*label),
+                );
+            }
+            root = root.child(list);
         }
 
         // Floating `/` Slash Command Picker
@@ -2854,8 +3469,17 @@ impl Render for EditorView {
             let picker_active = if dark { rgb(0x2b3d59) } else { rgb(0xdbeafe) };
             let picker_hover = if dark { rgb(0x323946) } else { rgb(0xf1f5f9) };
 
+            let viewport = self.scroll.bounds();
+            let max_h = (f32::from(viewport.size.height) - 20.).clamp(60., 454.);
+            self.picker_scroll.scroll_to_item(menu.selected_index + 1);
             let mut list = div()
                 .id("slash-command-picker")
+                .role(Role::ListBox)
+                .aria_label(self.tr("Insert element", "插入元素"))
+                .occlude()
+                .track_scroll(&self.picker_scroll)
+                .max_h(px(max_h))
+                .overflow_y_scroll()
                 .w(px(236.0))
                 .py(px(5.0))
                 .rounded(px(8.0))
@@ -2874,7 +3498,10 @@ impl Render for EditorView {
                         .px(px(10.0))
                         .py(px(4.0))
                         .text_color(muted_color)
-                        .child("Insert Element (↑↓ · Enter · Esc)"),
+                        .child(self.tr(
+                            "Insert Element (↑↓ · Enter · Esc)",
+                            "插入元素（↑↓ · Enter · Esc）",
+                        )),
                 );
 
             for (i, kind) in SlashCommandKind::ALL.iter().copied().enumerate() {
@@ -2882,6 +3509,11 @@ impl Render for EditorView {
                 list = list.child(
                     div()
                         .id(ElementId::Name(format!("slash-item-{i}").into()))
+                        .role(Role::ListBoxOption)
+                        .aria_label(slash_title(kind, self.chinese))
+                        .aria_selected(is_sel)
+                        .when(is_sel, |d| d.aria_active_descendant())
+                        .flex_shrink_0()
                         .px(px(10.0))
                         .py(px(5.0))
                         .mx(px(4.0))
@@ -2892,36 +3524,35 @@ impl Render for EditorView {
                         .items_center()
                         .justify_between()
                         .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |sess, cx| {
-                                    sess.apply_slash_command(kind);
-                                    cx.notify();
-                                });
-                            }),
+                        .on_editor_action(cx.listener(move |this, _, _, cx| {
+                            cx.stop_propagation();
+                            this.session.update(cx, |sess, cx| {
+                                sess.apply_slash_command(kind);
+                                cx.notify();
+                            });
+                        }))
+                        .child(
+                            div()
+                                .text_color(text_color)
+                                .child(slash_title(kind, self.chinese)),
                         )
-                        .child(div().text_color(text_color).child(kind.label()))
                         .child(div().text_color(muted_color).child(kind.hint())),
                 );
             }
 
-            // Convert window-space caret anchor to editor-local coordinates if possible.
-            let origin_offset = self
-                .session
-                .read(cx)
-                .hit_map
-                .leaves
-                .values()
-                .next()
-                .map(|g| g.bounds().origin);
-            let (left_px, top_px) = match (slash_anchor, origin_offset) {
-                (Some(pt), Some(orig)) => (
-                    (f32::from(pt.x) - f32::from(orig.x) + 42.0).clamp(24.0, 420.0),
-                    (f32::from(pt.y) - f32::from(orig.y) + 48.0).clamp(48.0, 460.0),
-                ),
-                _ => (48.0, 64.0),
+            // A leaf map has no ordering. Anchor relative to the actual
+            // scroll viewport, including after moving to the last paragraph.
+            let (left_px, top_px) = if let Some(point) = slash_anchor {
+                let x = f32::from(point.x - viewport.left());
+                let y = f32::from(point.y - viewport.top());
+                let h = f32::from(viewport.size.height);
+                let top = if y + max_h <= h { y } else { y - max_h - 34. };
+                (
+                    x.clamp(6., (f32::from(viewport.size.width) - 242.).max(6.)),
+                    top.clamp(6., (h - max_h - 6.).max(6.)),
+                )
+            } else {
+                (16., 16.)
             };
 
             root = root.child(
@@ -2934,5 +3565,55 @@ impl Render for EditorView {
         }
 
         root
+    }
+}
+
+#[cfg(test)]
+mod accessibility {
+    use super::*;
+    use gpui_kit::{AppContext, TestAppContext};
+    use writer_core::{GroupId, SheetSnapshot};
+
+    #[gpui_kit::test]
+    fn assistive_tree_tracks_language_and_object_focus(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let session = cx.new(|c| {
+            EditorSession::new(
+                SheetSnapshot::new(SheetId("note".into()), GroupId("g".into()), "sample text"),
+                c,
+            )
+        });
+        let (editor, view) =
+            cx.add_window_view(|_, c| EditorView::new_observing(session.clone(), 480., c));
+        view.update(|w, c| w.focus(&session.read(c).focus_handle.clone(), c));
+        view.simulate_accessibility_activation();
+        view.run_until_parked();
+        view.update(|w, c| {
+            w.draw(c).clear(c);
+            let tree = w.debug_a11y_tree_json().unwrap();
+            assert!(
+                tree.contains("Sheet text")
+                    && tree.contains("sample text")
+                    && tree.contains("Bold"),
+                "{tree}"
+            );
+            editor.update(c, |v, c| {
+                v.chinese = true;
+                c.notify();
+            });
+            session.update(c, |s, c| {
+                assert!(s.insert_footnote());
+                c.notify();
+            });
+        });
+        view.run_until_parked();
+        view.update(|w, c| {
+            w.draw(c).clear(c);
+            let tree = w.debug_a11y_tree_json().unwrap();
+            assert!(
+                tree.contains("脚注") && tree.contains("标记工具栏") && tree.contains("保存修改"),
+                "{tree}"
+            );
+        });
     }
 }

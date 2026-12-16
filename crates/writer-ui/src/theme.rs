@@ -47,6 +47,33 @@ pub struct WriterTheme {
 }
 
 impl WriterTheme {
+    pub fn with_contrast(mut self, high: bool) -> Self {
+        if high {
+            self.fg_muted = if self.dark {
+                rgb(0xeaeaea)
+            } else {
+                rgb(0x383838)
+            }
+            .into();
+            self.fg_marker = self.fg_muted;
+            self.fg_secondary = self.fg_muted;
+            self.hairline = if self.dark {
+                rgb(0x999999)
+            } else {
+                rgb(0x707070)
+            }
+            .into();
+            self.border_popover = self.hairline;
+            self.active_selection_bg = rgb(0x164db6).into();
+            self.caret_color = if self.dark {
+                rgb(0xffffff)
+            } else {
+                rgb(0x000000)
+            }
+            .into();
+        }
+        self
+    }
     pub fn for_mode(dark: bool) -> Self {
         if dark {
             Self {
@@ -124,7 +151,7 @@ pub mod metrics {
     pub const LIBRARY_DEFAULT_WIDTH_PX: f32 = 236.0;
     pub const SHEET_LIST_DEFAULT_WIDTH_PX: f32 = 250.0;
     pub const DASHBOARD_DEFAULT_WIDTH_PX: f32 = 244.0;
-    pub const EDITOR_BODY_WIDTH_PX: f32 = 640.0;
+    pub const EDITOR_BODY_WIDTH_PX: f32 = 680.0;
     pub const BODY_FONT_SIZE_PX: f32 = 16.5;
-    pub const DIVIDER_HIT_WIDTH_PX: f32 = 6.0;
+    pub const DIVIDER_HIT_WIDTH_PX: f32 = 8.0;
 }
