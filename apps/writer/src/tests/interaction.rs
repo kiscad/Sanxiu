@@ -390,6 +390,8 @@ fn compact_writing_mode_roundtrip(cx: &mut TestAppContext) {
     for (w, h) in [(1360., 840.), (1024., 768.), (880., 620.), (640., 480.)] {
         v.simulate_resize(size(px(w), px(h)));
         v.run_until_parked();
+        let badge = v.debug_bounds("sanxiu-brand").expect("app icon");
+        assert_eq!(badge.size.width > px(30.), w >= 1080.);
         for id in ["btn-win-close", "btn-win-max", "btn-more", "btn-new-sheet"] {
             let b = v
                 .debug_bounds(id)

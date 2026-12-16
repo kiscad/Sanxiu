@@ -92,6 +92,15 @@ impl Render for Startup {
             .rounded(px(12.))
             .bg(rgb(0xffffff))
             .shadow_lg()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(9.))
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                    .child(brand::logo(36.))
+                    .child(brand::BILINGUAL_NAME),
+            )
             .child(if self.choices.len() > 1 {
                 "Choose your library · 选择文库"
             } else {

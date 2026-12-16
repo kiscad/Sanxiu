@@ -1,11 +1,12 @@
-//! Ulysses-style Linux Desktop Workspace (GPUI + Rust)
+//! Sanxiu · 散修 — Linux workspace for learning and writing (GPUI + Rust)
 //! Features:
 //! - Full Library sidebar (All, Last 7 Days, Favorites, Projects, Notes, Trash) + New Group / Project
 //! - Sheet List with Sort modes, Multi-select, Glued chains, Favorite/Material/Trash/Put Back actions
-//! - Centered Ulysses Markdown XL Editor with IME, Clipboard, Drag-select, Split View & Markup Bar
+//! - Centered Markdown XL Editor with IME, Clipboard, Drag-select, Split View & Markup Bar
 //! - Real interactive Find & Replace (`Ctrl+F`) and Quick Open (`Ctrl+O`) using GPUI Kit `Input`
 //! - Interactive 6-tab Dashboard (`Ctrl+4`) with Favorite/Material/Keywords/Goals/Outline jump
 //! - Export Preview & Save to Disk (Markdown / HTML / RTF / EPUB 3) + Versions & Online Backups UI
+mod brand;
 mod commands;
 mod delivery;
 mod fonts;
@@ -591,7 +592,7 @@ impl WriterWorkspace {
             .map_or(SortMode::Manual, |g| SortMode::from_db_str(&g.sort_mode));
         ws.resort();
         ws.apply_preferences_to_ui(false, cx);
-        ws.translate_inputs(window, cx);
+        ws.localize_window(window, cx);
         ws.sync_continuous_stream(cx);
         ws.reveal_selection();
         if ws.active_sheet_id.is_some() {
@@ -2896,7 +2897,10 @@ fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32>
     let first = args.first()?.as_str();
     match first {
         "--help" | "-h" => {
-            println!("writer — Offline Linux Writing App (GPUI + Rust)");
+            println!(
+                "{} — Personal learning and writing workspace for Linux",
+                brand::BILINGUAL_NAME
+            );
             println!("Usage:");
             println!("  writer                             Launch desktop GUI");
             println!(
@@ -3005,7 +3009,10 @@ fn main() {
 
     let choice = writer_store::preferences::ambiguous_vaults();
     if choice.is_some() && std::env::args_os().len() > 1 {
-        eprintln!("Two libraries found. Specify WRITER_DATA_DIR or choose a library in Writer.");
+        eprintln!(
+            "Two libraries found. Specify WRITER_DATA_DIR or choose a library in {}.",
+            brand::NAME
+        );
         std::process::exit(2);
     }
     if std::env::args_os().len() > 1 {
@@ -3018,21 +3025,25 @@ fn main() {
     }
     let paths = choice.map_or_else(|| vec![data_dir()], |(a, b)| vec![a, b]);
 
-    tracing::info!("starting writer");
+    tracing::info!("starting {}", brand::NAME);
 
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
+            cx.set_app_identity(brand::APP_ID, brand::NAME);
             gpui_kit::init(cx);
             fonts::init(cx);
             writer_ui::editor_element::init_editor_keybindings(cx);
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let window_opts = WindowOptions {
+                app_id: Some(brand::APP_ID.into()),
+                icon: Some(brand::window_icon()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             };
 
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
+                window.set_window_title(brand::BILINGUAL_NAME);
                 cx.new(|cx| startup::Startup::new(paths, window, cx))
             })
             .detach();

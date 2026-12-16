@@ -44,8 +44,16 @@ class AppearanceCase(Case):
         with self.open():
             defaults = json.loads((self.vault / "preferences.json").read_text())
             english = self.shot("en")
+            self.check(
+                "title_en",
+                self.run("xdotool", "getwindowname", self.window) == "Sanxiu",
+            )
             self.capture("menu", "F10", "Up", "Up", "Up")
             chinese = self.capture("zh", "Return")
+            self.check(
+                "title_zh",
+                self.run("xdotool", "getwindowname", self.window) == "散修 Sanxiu",
+            )
             self.prefs("chinese", {**defaults, "chinese": True})
             for label, rect in (("sidebar", sidebar), ("markup_tools", tools)):
                 n = self.changed(english, chinese, rect)

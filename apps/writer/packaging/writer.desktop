@@ -1,9 +1,0 @@
-[Desktop Entry]
-Type=Application
-Name=Writer
-Comment=Offline-first distraction-free writing app for Linux
-Exec=writer %u
-Terminal=false
-Categories=Office;WordProcessor;TextEditor;
-MimeType=text/markdown;text/plain;x-scheme-handler/writer-local;
-StartupNotify=true

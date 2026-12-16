@@ -294,7 +294,7 @@ impl WriterWorkspace {
             Language => {
                 self.prefs.chinese = Some(!self.ui.chinese);
                 self.apply_preferences_to_ui(true, cx);
-                self.translate_inputs(w, cx);
+                self.localize_window(w, cx);
             }
             Contrast => {
                 self.prefs.high_contrast = !self.ui.contrast;
@@ -541,11 +541,30 @@ impl WriterWorkspace {
     pub(super) fn render_toolbar(&self, width: f32, _: &Window, cx: &mut Context<Self>) -> Root {
         let theme = self.theme();
         let compact = width < 900.;
+        let show_name = width >= 1080.;
         let mut group = div()
             .flex()
             .items_center()
             .flex_shrink_0()
             .gap(px(3.))
+            .when(width >= 530., |group| {
+                group.child(
+                    div()
+                        .debug_selector(|| "sanxiu-brand".into())
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .mr(px(5.))
+                        .child(brand::logo(26.))
+                        .when(show_name, |badge| {
+                            badge
+                                .text_color(theme.fg_primary)
+                                .text_size(px(13.))
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .child(self.ui.text(brand::NAME, brand::NAME_ZH))
+                        }),
+                )
+            })
             .child(self.tool(Library, false, cx));
         if width >= 530. {
             group = group.child(self.tool(List, false, cx));
@@ -582,7 +601,13 @@ impl WriterWorkspace {
             .command_target()
             .and_then(|id| self.sheets.iter().find(|r| r.id == id))
             .map(|r| r.title.as_str())
-            .unwrap_or("Writer");
+            .unwrap_or_else(|| {
+                if show_name {
+                    self.ui.text("No sheet selected", "未选择稿件")
+                } else {
+                    self.ui.text(brand::NAME, brand::NAME_ZH)
+                }
+            });
         let text = if self.save_error.is_some() {
             self.ui.text("Unsaved", "未保存")
         } else if self.saves.pending() {

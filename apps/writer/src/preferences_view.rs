@@ -2,7 +2,8 @@
 use super::*;
 type Root = gpui_kit::Stateful<gpui_kit::Div>;
 impl WriterWorkspace {
-    pub(super) fn translate_inputs(&self, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn localize_window(&self, w: &mut Window, cx: &mut Context<Self>) {
+        w.set_window_title(self.ui.text(brand::NAME, brand::BILINGUAL_NAME));
         for (input, en, zh) in [
             (
                 &self.quick_open_input,

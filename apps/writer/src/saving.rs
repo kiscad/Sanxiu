@@ -274,7 +274,7 @@ impl WriterWorkspace {
         let root = std::env::var_os("HOME")
             .map(PathBuf::from)
             .unwrap_or_else(std::env::temp_dir)
-            .join(format!("Writer-Recovery-{}", uuid::Uuid::new_v4()));
+            .join(format!("{}-Recovery-{}", brand::NAME, uuid::Uuid::new_v4()));
         let assets = self.store.assets().clone();
         let generation = self.generation;
         let job = cx.background_spawn(async move {

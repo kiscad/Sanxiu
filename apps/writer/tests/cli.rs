@@ -120,6 +120,15 @@ fn seed(path: &Path, prefix: &str, n: usize) {
 }
 
 #[test]
+fn help_identifies_sanxiu_and_preserves_writer_commands() {
+    let profile = Profile::new();
+    let help = String::from_utf8(success(profile.run(None, &["--help"], b""))).unwrap();
+    assert!(help.starts_with("散修 Sanxiu"));
+    assert!(help.contains("writer export <SHEET_ID>"));
+    assert!(help.contains("writer-local://"));
+}
+
+#[test]
 fn legacy_only_finds_all_twelve_sheets_without_seeding_a_new_vault() {
     let profile = Profile::new();
     seed(&profile.legacy, "旧稿", 12);

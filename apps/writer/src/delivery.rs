@@ -233,7 +233,7 @@ fn render_job(
         .plain_text
         .lines()
         .find(|s| !s.trim().is_empty())
-        .unwrap_or("Writer Export")
+        .unwrap_or("Sanxiu Export")
         .chars()
         .take(80)
         .collect::<String>();
@@ -265,7 +265,7 @@ fn render_job(
         return Err("This export is empty. Check the selected sheets and visibility mode.".into());
     }
     let filename = format!(
-        "writer-export-{}-{}.{}",
+        "sanxiu-export-{}-{}.{}",
         now_secs(),
         &uuid::Uuid::new_v4().simple().to_string()[..6],
         format.ext()

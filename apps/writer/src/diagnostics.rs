@@ -98,7 +98,8 @@ impl WriterWorkspace {
             .collect::<Vec<_>>()
             .join("\n");
         format!(
-            "Writer {} · schema {}\nV{} · {:?} · {} · {} selected\nPending {} · acknowledgements {} · last revision {:?}\nVisible {} · stream {} · read only {}\nList {} queries / {} results · documents {} batches / {} items / {} bytes\nQuick open {} queries / {} results · filter {} queries / {} results\n\nTime · vault · pane · sheet · revision · transaction · event\n{}",
+            "{} {} · schema {}\nV{} · {:?} · {} · {} selected\nPending {} · acknowledgements {} · last revision {:?}\nVisible {} · stream {} · read only {}\nList {} queries / {} results · documents {} batches / {} items / {} bytes\nQuick open {} queries / {} results · filter {} queries / {} results\n\nTime · vault · pane · sheet · revision · transaction · event\n{}",
+            self.ui.text(brand::NAME, brand::BILINGUAL_NAME),
             env!("CARGO_PKG_VERSION"),
             writer_store::schema::CURRENT_SCHEMA_VERSION,
             self.generation,

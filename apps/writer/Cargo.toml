@@ -1,11 +1,13 @@
 [package]
 name = "writer"
+description = "Sanxiu — a local-first workspace for learning and writing"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 gpui-kit.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true

@@ -91,6 +91,8 @@ launch_writer() {
     done
     grep -q '"shell": "xdg_shell"' tree.json
     sleep 1
+    grep -Fq 'set_app_id("io.github.kiscad.Sanxiu")' "$1.log"
+    grep -Fq 'set_title("Sanxiu")' "$1.log"
 }
 key() { outer_input key "$@"; }
 type_text() { outer_input type --delay 90 "$1"; }
