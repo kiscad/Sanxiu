@@ -1,0 +1,555 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>散修 · 电路设计 / 交互样稿</title>
+<style>
+@font-face{font-family:Song;src:local("Noto Serif CJK SC")}
+@font-face{font-family:Song;src:local("Noto Serif CJK SC Bold");font-weight:700}
+@font-face{font-family:Hei;src:local("Noto Sans CJK SC")}
+@font-face{font-family:Hei;src:local("Noto Sans CJK SC Bold");font-weight:700}
+:root{--paper:#fdfcf9;--panel:#f4f5f1;--ink:#192d31;--quiet:#596860;--sea:#145e55;--faint:#e3eeea;--line:#e1e5df;--sun:#9e4c28;--serif:Song,"Source Han Serif SC","Songti SC",serif;--sans:Inter,Arial,Hei,"Microsoft YaHei",sans-serif}
+*{box-sizing:border-box}
+body{background:var(--paper);margin:0;color:var(--ink);font:15px/1.65 var(--sans)}
+[hidden]{display:none!important}
+button,input,textarea,select{font:inherit;color:inherit}
+button,a{color:var(--sea);cursor:pointer}
+button{border:0;border-radius:8px;padding:8px 12px;background:none;display:inline-flex;align-items:center;justify-content:center;gap:9px;line-height:1.5}
+button:hover{background:var(--faint)}
+:focus-visible{outline:3px solid #bb6d30;outline-offset:3px}
+main:focus{outline:none}
+svg.icon{display:block;flex:none;width:18px;height:18px;stroke:currentColor;stroke-width:1.75;fill:none;stroke-linecap:round;stroke-linejoin:round}
+.primary{background:var(--sea);color:#fff;padding:11px 21px;font-weight:600;letter-spacing:.03em}
+.primary:hover{background:#0c493f}
+.outline{background:#fff;border:1px solid #cdd7d0;padding:9px 15px}
+.quiet,small,.caption{color:var(--quiet)}
+small,.caption{font-size:13px}
+.bold,h1,h2,h3,b,strong{font-weight:700}
+h1,h2,h3,p,figure{margin:0}
+h1,h2,h3{line-height:1.42}
+h1,.brand span,.song{font-family:var(--serif)}
+h1{font-size:32px;letter-spacing:.015em}
+h2{font-size:20px}h3{font-size:16px}
+.flex,.meta,.spread{display:flex;align-items:center;gap:12px}
+.spread{justify-content:space-between}
+.meta{gap:9px;color:var(--quiet);font-size:14px}
+.meta svg.icon,small svg.icon{width:16px;height:16px}
+.grow{flex:1}
+#home{display:grid;grid-template-columns:224px 1fr;min-height:100vh}
+nav{display:flex;flex-direction:column;padding:31px 17px 22px;background:var(--panel);border-right:1px solid var(--line)}
+.brand{padding:0 12px 39px;gap:10px}
+.brand img{width:35px;height:35px}
+.brand span{font-weight:bold;letter-spacing:.08em;font-size:22px}
+.brand small{font:11px Arial;letter-spacing:.12em;margin:5px 0 0 -4px}
+nav button{padding:11px 15px;justify-content:start;gap:14px;color:#334443;margin:2px 0}
+nav button .icon{height:19px;width:19px}
+nav button[aria-current=true]{color:#144d45;background:#dfeae4;font-weight:bold}
+nav button em{margin-left:auto;font-size:13px;font-style:normal;color:var(--quiet)}
+nav h3{padding:27px 15px 8px;margin-top:24px;border-top:1px solid #dee1da;font-size:12px;font-weight:400;color:var(--quiet);letter-spacing:.08em}
+nav .sidenote{margin-top:auto;padding:24px 13px 0;font-size:13px;color:var(--quiet)}
+.sidenote button{font-size:13px;padding:7px 0;gap:6px}
+.sidenote .icon{width:15px}
+[data-topic="电路设计"] svg{color:var(--sea)}
+[data-topic="设计判断"] svg{color:var(--sun)}
+[data-topic="系统架构"] svg{color:#5a5f99}
+.desk{padding:0 clamp(32px,6.5vw,126px) 32px;width:100%;max-width:1280px;margin:0 auto}
+.day{min-height:106px}
+.day h2{font:700 26px var(--serif);margin-right:8px}
+.day .meta{padding-top:4px}
+#budget{display:flex;gap:0;padding:3px;border:1px solid #dce2dc;background:#f3f4ef;border-radius:9px}
+#budget button{font-size:13px;padding:5px 13px;color:var(--quiet);border-radius:6px}
+#budget button[aria-pressed=true]{background:#fff;color:var(--sea);box-shadow:0 1px 4px #102f2920;font-weight:bold}
+.hero{background:#f8ecd5 url('figures/ridge.png') center/cover no-repeat;min-height:300px;display:flex;flex-direction:column;align-items:start;justify-content:center;padding:38px 4.2%;border-radius:16px;overflow:hidden;box-shadow:inset 0 0 0 1px #655e4114}
+.hero .meta{color:#40574c;font-size:14px}
+.hero h1{margin:15px 0 8px;font-size:clamp(25px,2.38vw,36px);line-height:1.4;letter-spacing:.03em}
+.hero p{font-size:15px;line-height:1.85;color:#42534d}
+.hero .primary{margin-top:31px}
+.hero .primary .icon{margin-left:12px}
+.plans{margin-top:40px}
+.plans>.spread:first-child{padding-bottom:15px;border-bottom:1px solid var(--line)}
+.plans h2{font-size:19px}
+.task{width:100%;border-bottom:1px solid var(--line);padding:20px 6px;gap:17px;text-align:left;color:inherit;border-radius:0}
+.task b{font-size:16px;font-weight:600;display:block;margin-bottom:5px}
+.task .time{font-size:14px;color:var(--quiet)}
+.stamp{display:grid;flex:none;place-items:center;width:45px;height:45px;border-radius:12px;color:var(--sea);background:#e5eee8}
+.stamp .icon{width:21px;height:21px}
+.warm{color:var(--sun);background:#f6ebde}
+.lilac{color:#505884;background:#ececf7}
+.endnote{margin-top:22px;line-height:1.7}
+.bar{min-height:62px;border-bottom:1px solid var(--line);padding:8px 24px;color:var(--quiet);font-size:14px;display:flex;align-items:center;gap:18px}
+.bar button{font-size:14px}
+.bar .trail{padding-left:22px;border-left:1px solid var(--line);display:flex;align-items:center;gap:10px}
+.bar .trail svg{width:14px}
+.bar .primary{padding:9px 17px}
+.bar .right{margin-left:auto}
+.reader{display:grid;grid-template-columns:minmax(0,1fr) clamp(310px,26vw,410px);min-height:calc(100vh - 62px)}
+.reader.solo{grid-template-columns:1fr}
+article{width:100%;max-width:776px;padding:52px 44px 50px;margin:0 auto}
+.kicker{color:var(--sea);font-size:13px;font-weight:600;letter-spacing:.09em;display:flex;align-items:center;gap:9px}
+article h1{font-size:35px;margin:12px 0 14px}
+article .byline{font-size:13px;color:var(--quiet);margin-bottom:31px}
+article p,.lead{font:18px/1.95 var(--serif);text-align:justify;letter-spacing:.018em}
+article p+p{margin-top:14px}
+mark{color:inherit;background:linear-gradient(transparent 11%,#f5e6bd 11%,#f5e6bd 95%,transparent 95%)}
+figure{margin:26px 0 22px;border:1px solid var(--line);background:#fff;border-radius:10px;padding:13px 20px 14px}
+figure svg{display:block;width:100%;height:auto}
+figcaption{font-size:13px;line-height:1.7;color:var(--quiet);text-align:center}
+#excerpt:target{outline:2px solid var(--sun)}
+aside{border-left:1px solid var(--line);background:#f7f8f4;padding:38px 28px}
+aside h2{font-size:18px}
+aside .cite{margin:33px 0 26px;background:none;line-height:1.8}
+.cite{font:16px/1.85 var(--serif);padding:0 0 0 16px;margin:19px 0;border-left:3px solid #bc803d}
+.cite small{font-family:var(--sans);display:block;margin-top:9px}
+aside label,.card label,.answerlabel{display:block;font-size:14px;font-weight:bold}
+textarea{resize:vertical;border:1px solid #cfd9d2;border-radius:10px;display:block;width:100%;padding:14px 16px;background:#fff;line-height:1.8}
+textarea:focus{outline:2px solid var(--sea);outline-offset:1px}
+#note{height:138px;margin:10px 0}
+.rule{border-top:1px solid var(--line);margin:28px 0 19px}
+aside .mentor{display:flex;align-items:start;gap:11px;padding:0;color:var(--sea);font-weight:bold;text-align:left;min-height:35px}
+.help{border:1px solid #cbded5;background:#edf4ee;padding:17px 20px;margin:15px 0;border-radius:10px;font-size:15px;line-height:1.85}
+.help strong{display:block;color:var(--sea);font-size:13px;margin-bottom:5px}
+aside .help{font-size:14px;padding:14px 15px;margin:9px 0}
+.card{max-width:826px;padding:64px 38px 50px;margin:0 auto}
+.card h1{font-size:32px;margin:17px 0}
+.lead{margin:0 0 29px;font-size:18px}
+.card form textarea{margin:11px 0 14px;min-height:177px;font-size:17px}
+.card form .primary{min-width:140px}
+form .spread{flex-wrap:wrap}
+.status{margin-top:32px;color:var(--quiet);display:flex;gap:9px;align-items:baseline;font-size:13px}
+.status .icon{height:15px;position:relative;top:2px}
+#feedback .card{padding-top:36px;max-width:897px}
+#feedback h1{margin:9px 0 22px;font-size:30px}
+#first{font-size:17px;white-space:pre-wrap;overflow-wrap:anywhere;margin-top:8px;line-height:1.8}
+.response{padding:19px 23px;margin:0 0 21px;border:1px solid var(--line);background:white;border-radius:11px}
+.reviewgrid{display:grid;grid-template-columns:1fr 1fr;gap:34px;align-items:start}
+.reviewgrid>div+div{border-left:1px solid var(--line);padding-left:29px}
+.reviewgrid .cite{margin-bottom:6px;margin-top:12px}
+.reviewgrid h3{margin-bottom:12px}
+#refine{height:114px;margin:11px 0 0}
+#criteria{line-height:1.9;font-size:15px}
+#revisit{padding:5px 0}
+.schedule{margin-top:25px;border-top:1px solid var(--line);padding-top:22px;flex-wrap:wrap}
+select{border-radius:7px;background:#fff;border:1px solid #ced8d2;padding:8px 9px}
+#feedback .help{margin:0 0 24px}
+#finish .card{padding-top:12vh;max-width:720px}
+#finish .stamp{width:55px;height:55px;margin-bottom:25px;border-radius:50%}
+#finish .spread{margin:25px 0}
+#finish .response{margin-top:30px}
+#finish p{line-height:1.9}
+#finish :is(h1,p){overflow-wrap:anywhere}
+dialog{color:var(--ink);border:none;background:var(--paper);border-radius:14px;padding:28px;width:min(520px,92%);box-shadow:0 20px 90px #17242322}
+dialog::backdrop{background:#1d33354d}
+dialog p{line-height:1.9;margin:18px 0;white-space:pre-wrap;overflow-wrap:anywhere}
+dialog h3{margin-top:18px}
+dialog .task{padding:16px 6px}
+@media(max-width:1080px){
+ #home{grid-template-columns:190px 1fr}.desk{padding:0 34px 24px}.hero{min-height:264px;background-position:35% center}.day{min-height:88px}.hero p{max-width:55%}.brand small{display:none}nav{padding:26px 13px}.task{gap:12px}
+ .reader article{padding:36px 30px}aside{padding:33px 21px}
+}
+@media(max-width:940px){
+ .reader{display:block}.reader:has(aside:not([hidden])) article{display:none}.reader aside{border:none;max-width:620px;margin:auto;min-height:calc(100vh - 65px)}
+ .bar{padding:9px 16px;gap:10px}.bar .trail{padding-left:13px}.bar .trail .extra{display:none}
+ #home{display:block}nav{padding:10px 20px;flex-direction:row;align-items:center;border-right:none;border-bottom:1px solid var(--line);gap:3px}
+ nav button{gap:6px;padding:7px 11px;font-size:14px}.brand{padding:0 9px 0 0;margin-right:auto}.brand span{font-size:19px}.brand img{width:28px;height:28px}
+ nav h3,nav [data-topic],nav .sidenote{display:none}.desk{padding:0 24px 20px}.day{min-height:78px}.plans{margin-top:31px}.hero{min-height:242px;padding:28px 4%}
+}
+@media(max-width:720px){
+ .day .meta,.task .time,nav em,.bar .trail,.bar .sample{display:none}.bar{flex-wrap:wrap;gap:5px;padding:7px 10px}
+ .reviewgrid{grid-template-columns:1fr;gap:17px}.reviewgrid>div+div{padding-left:0;border:0}.reviewgrid textarea{min-height:105px}
+ .card{padding:31px 23px}.card h1,article h1{font-size:26px}.card form textarea{min-height:125px}
+ .hero{background-image:linear-gradient(90deg,#ffefd8d9,#fff2de88 54%,transparent 85%),url('figures/ridge.png')}.hero h1{font-size:23px}.hero p{font-size:14px;max-width:62%}
+ .plans .spread small{display:none}.task b{font-size:15px}.task{padding:16px 0}.day h2{font-size:22px}.day{min-height:69px}
+ nav{padding:10px}.brand{gap:7px}nav button{padding:7px}.task .icon{width:17px}.schedule .flex,.wrap{flex-wrap:wrap}.lead,article p{font-size:17px}
+}
+@media(max-width:520px){
+ nav button .icon,.brand span{display:none}.desk{padding:0 15px 18px}#budget button{padding:5px 9px}.hero{padding:19px 18px}.hero h1{max-width:70%;font-size:23px}.hero p{display:none}
+ .bar button,.bar .primary{padding:8px 9px;font-size:13px}.bar button svg.icon{display:none}
+ .reader article{padding:29px 19px}figure{padding:9px 5px}.card form .primary{min-width:100px}
+}
+</style>
+</head>
+<body>
+<!-- 样稿的回答、批注及排期仅在当前标签页内存中存在。没有外部脚本或模型请求。 -->
+<main id="home" tabindex="-1">
+<nav aria-label="学习空间">
+  <div class="flex brand"><img alt="" src="../../apps/writer/assets/sanxiu.svg"><span>散修</span><small>SANXIU</small></div>
+  <button aria-current="true" data-do="today"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><circle cx="12" cy="12" r="10" /> <path d="m16.24 7.76-1.804 5.411a2 2 0 0 1-1.265 1.265L7.76 16.24l1.804-5.411a2 2 0 0 1 1.265-1.265z" /> </svg> 今天</button>
+  <button data-do="library"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m16 6 4 14" /> <path d="M12 6v14" /> <path d="M8 8v12" /> <path d="M4 4v16" /> </svg> 资料</button>
+  <button data-do="notes"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M13.4 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2v-7.4" /> <path d="M2 6h4" /> <path d="M2 10h4" /> <path d="M2 14h4" /> <path d="M2 18h4" /> <path d="M21.378 5.626a1 1 0 1 0-3.004-3.004l-5.01 5.012a2 2 0 0 0-.506.854l-.837 2.87a.5.5 0 0 0 .62.62l2.87-.837a2 2 0 0 0 .854-.506z" /> </svg> 笔记</button>
+  <button data-do="practice"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M12.83 2.18a2 2 0 0 0-1.66 0L2.6 6.08a1 1 0 0 0 0 1.83l8.58 3.91a2 2 0 0 0 1.66 0l8.58-3.9a1 1 0 0 0 0-1.83z" /> <path d="M2 12a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 12" /> <path d="M2 17a1 1 0 0 0 .58.91l8.6 3.91a2 2 0 0 0 1.65 0l8.58-3.9A1 1 0 0 0 22 17" /> </svg> 练习<em>1</em></button>
+  <h3>我的课题</h3>
+  <button data-topic="电路设计"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" /> <path d="M11 9h4a2 2 0 0 0 2-2V3" /> <circle cx="9" cy="9" r="2" /> <path d="M7 21v-4a2 2 0 0 1 2-2h4" /> <circle cx="15" cy="15" r="2" /> </svg> 电路设计</button>
+  <button data-topic="设计判断"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12.99 6.74 1.93 3.44" /> <path d="M19.136 12a10 10 0 0 1-14.271 0" /> <path d="m21 21-2.16-3.84" /> <path d="m3 21 8.02-14.26" /> <circle cx="12" cy="5" r="2" /> </svg> 设计判断</button>
+  <button data-topic="系统架构"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m10.586 5.414-5.172 5.172" /> <path d="m18.586 13.414-5.172 5.172" /> <path d="M6 12h12" /> <circle cx="12" cy="20" r="2" /> <circle cx="12" cy="4" r="2" /> <circle cx="20" cy="12" r="2" /> <circle cx="4" cy="12" r="2" /> </svg> 系统架构</button>
+  <div class="sidenote">本地交互样稿<br>刷新后重置<br><button data-do="reset"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M3 12a9 9 0 1 0 9-9 9.75 9.75 0 0 0-6.74 2.74L3 8" /> <path d="M3 3v5h5" /> </svg> 重新开始</button></div>
+</nav>
+<div class="desk">
+  <header class="spread day">
+    <div class="flex"><h2>今天</h2><span class="meta">12 月 16 日　星期三</span></div>
+    <div class="flex"><span class="meta">我有</span><div id="budget" role="group" aria-label="今天还有多少时间">
+      <button aria-pressed="false" data-min="5">5 分钟</button>
+      <button aria-pressed="true" data-min="20">20 分钟</button>
+      <button aria-pressed="false" data-min="40">40 分钟</button>
+    </div></div>
+  </header>
+  <div class="hero">
+    <div class="meta"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M12 5v16" /> <path d="M20.001 19A2 2 0 0022 17V5a2 2 0 00-1.999-2L16 3.002A5 5 0 0012 5a5 5 0 00-4-2H4a2 2 0 00-2 2v12a2 2 0 001.999 2H8a5 5 0 014 2 5 5 0 014-2z" /> </svg> <span id="kind">电路设计　/　接着上次读</span></div>
+    <h1 id="headline">电容充电，快慢由什么决定？</h1>
+    <p id="subhead">读一段充电曲线，试着解释电阻的作用。</p>
+    <button class="primary" id="continue" data-do="read">继续阅读 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M5 12h14" /> <path d="m12 5 7 7-7 7" /> </svg></button>
+  </div>
+  <section class="plans" aria-labelledby="upnext">
+    <div class="spread"><h2 id="upnext">接下来</h2><small id="planlabel">另有两件小事，挑一件就好</small></div>
+    <button class="task" id="row1" data-do="attempt">
+      <span class="stamp"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M12 3H5a2 2 0 0 0-2 2v14a2 2 0 0 0 2 2h14a2 2 0 0 0 2-2v-7" /> <path d="M18.375 2.625a1 1 0 0 1 3 3l-9.013 9.014a2 2 0 0 1-.853.505l-2.873.84a.5.5 0 0 1-.62-.62l.84-2.873a2 2 0 0 1 .506-.852z" /> </svg></span>
+      <span class="grow"><b>合上书，解释刚才的曲线</b><small>电路设计　·　独立作答与核对</small></span>
+      <span class="time">5 分钟</span><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m9 18 6-6-6-6" /> </svg>
+    </button>
+    <button class="task" id="row2" data-do="design">
+      <span class="stamp warm"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12.99 6.74 1.93 3.44" /> <path d="M19.136 12a10 10 0 0 1-14.271 0" /> <path d="m21 21-2.16-3.84" /> <path d="m3 21 8.02-14.26" /> <circle cx="12" cy="5" r="2" /> </svg></span>
+      <span class="grow"><b>窄屏上的「删除」应该放在哪？</b><small>设计判断　·　换个场景再试</small></span>
+      <span class="time">8 分钟</span><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m9 18 6-6-6-6" /> </svg>
+    </button>
+    <button class="task" id="row3" data-do="system" hidden>
+      <span class="stamp lilac"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m10.586 5.414-5.172 5.172" /> <path d="m18.586 13.414-5.172 5.172" /> <path d="M6 12h12" /> <circle cx="12" cy="20" r="2" /> <circle cx="12" cy="4" r="2" /> <circle cx="20" cy="12" r="2" /> <circle cx="4" cy="12" r="2" /> </svg></span>
+      <span class="grow"><b>为离线编辑画一张同步时序图</b><small>系统架构　·　项目草稿</small></span>
+      <span class="time">15 分钟</span><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m9 18 6-6-6-6" /> </svg>
+    </button>
+    <div class="spread endnote"><small id="footnote">时间到了可以随时收笔，明天从这里继续。</small><button class="quiet" data-do="later">今天先到这里 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /> </svg></button></div>
+  </section>
+</div>
+</main>
+<main id="read" tabindex="-1" hidden>
+<header class="bar">
+  <button id="readback" data-do="back"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /> </svg> 今天</button>
+  <div class="trail">电路设计 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m9 18 6-6-6-6" /> </svg> 阅读<span class="extra">　·　大学物理 II</span></div>
+  <button class="right" data-do="panel" aria-controls="panel" aria-expanded="true"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><rect width="18" height="18" x="3" y="3" rx="2" /> <path d="M15 3v18" /> </svg> <span id="paneltext">收起笔记</span></button>
+  <button class="primary" data-do="attempt" id="readnext">合上书，试一题 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M5 12h14" /> <path d="m12 5 7 7-7 7" /> </svg></button>
+</header>
+<div class="reader">
+<article>
+  <div class="kicker">10.5　 /　RC 电路</div>
+  <h1>读懂电容的充电曲线</h1>
+  <p class="byline" style="font:14px var(--sans)">据 OpenStax《大学物理》第二卷自编　 ·　阅读样本　 ·　约 2 分钟</p>
+  <p>想象一只还没有充电的电容。把它和电阻串联，接到理想恒压电源上。刚接通时，电容两端的电压从零开始上升，随后升得越来越慢。</p>
+  <p id="excerpt" tabindex="-1"><mark>时间常数 τ 等于电阻 R 与电容 C 的乘积。经过一个 τ，电容电压升到电源电压的约 63.2%。</mark> 这给了我们一把比较充电快慢的尺子。</p>
+  <figure>
+    <svg viewBox="0 0 646 198" role="img" aria-label="电容电压除以电源电压，从零起单调上升。经过一倍时间常数为 63.2%，四倍为 98.2%，极限是 100%。">
+      <defs><linearGradient id="fade" x2="0" y2="1"><stop stop-color="#469b84" stop-opacity=".19"/><stop offset="1" stop-color="#469b84" stop-opacity=".015"/></linearGradient></defs>
+      <path d="M45 11V158H624" stroke="#9ba9a6" stroke-width="1" fill="none"/>
+      <path d="M45 25H605" stroke="#a9b7b3" stroke-dasharray="4 5" fill="none"/>
+      <path d="M45.0 158.00 L48.5 154.72 L52.0 151.51 L55.5 148.39 L59.0 145.34 L62.5 142.37 L66.0 139.47 L69.5 136.65 L73.0 133.89 L76.5 131.20 L80.0 128.58 L83.5 126.02 L87.0 123.53 L90.5 121.10 L94.0 118.72 L97.5 116.41 L101.0 114.15 L104.5 111.95 L108.0 109.80 L111.5 107.71 L115.0 105.67 L118.5 103.68 L122.0 101.73 L125.5 99.84 L129.0 97.99 L132.5 96.19 L136.0 94.43 L139.5 92.72 L143.0 91.05 L146.5 89.42 L150.0 87.82 L153.5 86.27 L157.0 84.76 L160.5 83.29 L164.0 81.85 L167.5 80.44 L171.0 79.07 L174.5 77.74 L178.0 76.44 L181.5 75.17 L185.0 73.93 L188.5 72.72 L192.0 71.54 L195.5 70.39 L199.0 69.27 L202.5 68.18 L206.0 67.11 L209.5 66.07 L213.0 65.06 L216.5 64.07 L220.0 63.11 L223.5 62.16 L227.0 61.25 L230.5 60.35 L234.0 59.48 L237.5 58.63 L241.0 57.80 L244.5 56.99 L248.0 56.20 L251.5 55.43 L255.0 54.68 L258.5 53.94 L262.0 53.23 L265.5 52.53 L269.0 51.85 L272.5 51.19 L276.0 50.54 L279.5 49.91 L283.0 49.30 L286.5 48.70 L290.0 48.11 L293.5 47.54 L297.0 46.98 L300.5 46.44 L304.0 45.91 L307.5 45.40 L311.0 44.89 L314.5 44.40 L318.0 43.92 L321.5 43.46 L325.0 43.00 L328.5 42.56 L332.0 42.12 L335.5 41.70 L339.0 41.29 L342.5 40.88 L346.0 40.49 L349.5 40.11 L353.0 39.74 L356.5 39.37 L360.0 39.02 L363.5 38.67 L367.0 38.33 L370.5 38.01 L374.0 37.68 L377.5 37.37 L381.0 37.07 L384.5 36.77 L388.0 36.48 L391.5 36.19 L395.0 35.92 L398.5 35.65 L402.0 35.38 L405.5 35.13 L409.0 34.88 L412.5 34.63 L416.0 34.40 L419.5 34.16 L423.0 33.94 L426.5 33.72 L430.0 33.50 L433.5 33.29 L437.0 33.09 L440.5 32.89 L444.0 32.69 L447.5 32.50 L451.0 32.32 L454.5 32.14 L458.0 31.96 L461.5 31.79 L465.0 31.62 L468.5 31.46 L472.0 31.30 L475.5 31.14 L479.0 30.99 L482.5 30.84 L486.0 30.70 L489.5 30.56 L493.0 30.42 L496.5 30.29 L500.0 30.16 L503.5 30.03 L507.0 29.91 L510.5 29.78 L514.0 29.67 L517.5 29.55 L521.0 29.44 L524.5 29.33 L528.0 29.22 L531.5 29.12 L535.0 29.02 L538.5 28.92 L542.0 28.82 L545.5 28.73 L549.0 28.63 L552.5 28.54 L556.0 28.46 L559.5 28.37 L563.0 28.29 L566.5 28.21 L570.0 28.13 L573.5 28.05 L577.0 27.98 L580.5 27.90 L584.0 27.83 L587.5 27.76 L591.0 27.69 L594.5 27.63 L598.0 27.56 L601.5 27.50 L605.0 27.44 L605 158H45Z" fill="url(#fade)"/>
+      <path d="M45.0 158.00 L48.5 154.72 L52.0 151.51 L55.5 148.39 L59.0 145.34 L62.5 142.37 L66.0 139.47 L69.5 136.65 L73.0 133.89 L76.5 131.20 L80.0 128.58 L83.5 126.02 L87.0 123.53 L90.5 121.10 L94.0 118.72 L97.5 116.41 L101.0 114.15 L104.5 111.95 L108.0 109.80 L111.5 107.71 L115.0 105.67 L118.5 103.68 L122.0 101.73 L125.5 99.84 L129.0 97.99 L132.5 96.19 L136.0 94.43 L139.5 92.72 L143.0 91.05 L146.5 89.42 L150.0 87.82 L153.5 86.27 L157.0 84.76 L160.5 83.29 L164.0 81.85 L167.5 80.44 L171.0 79.07 L174.5 77.74 L178.0 76.44 L181.5 75.17 L185.0 73.93 L188.5 72.72 L192.0 71.54 L195.5 70.39 L199.0 69.27 L202.5 68.18 L206.0 67.11 L209.5 66.07 L213.0 65.06 L216.5 64.07 L220.0 63.11 L223.5 62.16 L227.0 61.25 L230.5 60.35 L234.0 59.48 L237.5 58.63 L241.0 57.80 L244.5 56.99 L248.0 56.20 L251.5 55.43 L255.0 54.68 L258.5 53.94 L262.0 53.23 L265.5 52.53 L269.0 51.85 L272.5 51.19 L276.0 50.54 L279.5 49.91 L283.0 49.30 L286.5 48.70 L290.0 48.11 L293.5 47.54 L297.0 46.98 L300.5 46.44 L304.0 45.91 L307.5 45.40 L311.0 44.89 L314.5 44.40 L318.0 43.92 L321.5 43.46 L325.0 43.00 L328.5 42.56 L332.0 42.12 L335.5 41.70 L339.0 41.29 L342.5 40.88 L346.0 40.49 L349.5 40.11 L353.0 39.74 L356.5 39.37 L360.0 39.02 L363.5 38.67 L367.0 38.33 L370.5 38.01 L374.0 37.68 L377.5 37.37 L381.0 37.07 L384.5 36.77 L388.0 36.48 L391.5 36.19 L395.0 35.92 L398.5 35.65 L402.0 35.38 L405.5 35.13 L409.0 34.88 L412.5 34.63 L416.0 34.40 L419.5 34.16 L423.0 33.94 L426.5 33.72 L430.0 33.50 L433.5 33.29 L437.0 33.09 L440.5 32.89 L444.0 32.69 L447.5 32.50 L451.0 32.32 L454.5 32.14 L458.0 31.96 L461.5 31.79 L465.0 31.62 L468.5 31.46 L472.0 31.30 L475.5 31.14 L479.0 30.99 L482.5 30.84 L486.0 30.70 L489.5 30.56 L493.0 30.42 L496.5 30.29 L500.0 30.16 L503.5 30.03 L507.0 29.91 L510.5 29.78 L514.0 29.67 L517.5 29.55 L521.0 29.44 L524.5 29.33 L528.0 29.22 L531.5 29.12 L535.0 29.02 L538.5 28.92 L542.0 28.82 L545.5 28.73 L549.0 28.63 L552.5 28.54 L556.0 28.46 L559.5 28.37 L563.0 28.29 L566.5 28.21 L570.0 28.13 L573.5 28.05 L577.0 27.98 L580.5 27.90 L584.0 27.83 L587.5 27.76 L591.0 27.69 L594.5 27.63 L598.0 27.56 L601.5 27.50 L605.0 27.44" stroke="#14695d" fill="none" stroke-width="2.8"/>
+      <path d="M45 73.92H185V158" stroke="#b86635" stroke-width="1.5" stroke-dasharray="4 4" fill="none"/>
+      <circle cx="185" cy="73.92" r="5.6" fill="#b45328" stroke="white" stroke-width="2"/>
+      <g fill="#485d59" font-family="Arial,Hei,sans-serif" font-size="14">
+        <text x="37" y="30" text-anchor="end">100%</text><text x="32" y="162">0</text>
+        <text x="185" y="179" text-anchor="middle" fill="#9d4523">τ</text>
+        <text x="325" y="179" text-anchor="middle">2τ</text><text x="465" y="179" text-anchor="middle">3τ</text>
+        <text x="605" y="179" text-anchor="middle">4τ</text><text x="628" y="161">t</text>
+        <text x="204" y="87" fill="#9d4523" font-weight="600">63.2%</text>
+        <text x="432" y="82" font-size="18" fill="#265850">V<tspan font-size="13" dy="3">C</tspan><tspan dy="-3"> / V = 1 − e</tspan><tspan dy="-7" font-size="13">−t / RC</tspan></text>
+      </g>
+    </svg><figcaption>图 1　初始电压为零时，时间常数相同的两条曲线会重合。</figcaption>
+  </figure>
+  <p>如果继续等，电容电压会越来越接近电源电压。改变电阻会让曲线拉长或压短，但在这个理想模型中，最终趋近的电压保持不变。</p>
+</article>
+<aside id="panel">
+  <div class="spread"><h2>随读笔记</h2><small>仅本次样稿</small></div>
+  <div class="cite">经过一个 τ，电容电压升到电源电压的约 63.2%。<small>§ 10.5　·　第 2 段</small></div>
+  <label for="note">我的理解</label>
+  <textarea id="note">比较两条曲线，可以看它们各自要花多久才到同一个比例。</textarea>
+  <button data-do="locate"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M3 7V5a2 2 0 0 1 2-2h2" /> <path d="M17 3h2a2 2 0 0 1 2 2v2" /> <path d="M21 17v2a2 2 0 0 1-2 2h-2" /> <path d="M7 21H5a2 2 0 0 1-2-2v-2" /> <path d="M7 12h10" /> </svg> 定位原句</button>
+  <div class="rule"></div>
+  <button class="mentor" data-do="mentor" aria-expanded="true" aria-controls="thought"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M11.017 2.814a1 1 0 0 1 1.966 0l1.051 5.558a2 2 0 0 0 1.594 1.594l5.558 1.051a1 1 0 0 1 0 1.966l-5.558 1.051a2 2 0 0 0-1.594 1.594l-1.051 5.558a1 1 0 0 1-1.966 0l-1.051-5.558a2 2 0 0 0-1.594-1.594l-5.558-1.051a1 1 0 0 1 0-1.966l5.558-1.051a2 2 0 0 0 1.594-1.594z" /> <path d="M20 2v4" /> <path d="M22 4h-4" /> <circle cx="4" cy="20" r="2" /> </svg> 导师追问 <span class="grow"></span><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m6 9 6 6 6-6" /> </svg></button>
+  <div class="help" id="thought">如果只看曲线的终点，能判断哪一只电容充得更快吗？</div>
+  <small>取材于当前段落与图 1 · 预设示例</small>
+</aside>
+</div>
+</main>
+<main id="attempt" tabindex="-1" hidden>
+<header class="bar"><button data-do="leave"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /> </svg> 暂停作答</button><div class="trail">练习</div><span class="right meta"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M10.733 5.076a10.744 10.744 0 0 1 11.205 6.575 1 1 0 0 1 0 .696 10.747 10.747 0 0 1-1.444 2.49" /> <path d="M14.084 14.158a3 3 0 0 1-4.242-4.242" /> <path d="M17.479 17.499a10.75 10.75 0 0 1-15.417-5.151 1 1 0 0 1 0-.696 10.75 10.75 0 0 1 4.446-5.143" /> <path d="m2 2 20 20" /> </svg> <span id="mode">原文和笔记已收起</span></span></header>
+<div class="card">
+  <div class="kicker" id="category">合书练习　 /　01</div>
+  <h1 id="question">把电阻换成原来的两倍，会怎样？</h1>
+  <p class="lead" id="detail">电容起初没有电荷。仍用同一只电容和同一个理想恒压电源。与原来相比，电容电压升到电源电压的 63.2% 大约需要多长时间？最终趋近的电压会变吗？请解释理由。</p>
+  <form id="answerform">
+    <label for="answer" class="spread">我的回答</label>
+    <textarea id="answer" required placeholder="先写下判断，再说说你为什么这么想。" maxlength="4000"></textarea>
+    <div class="help" id="hint" role="status" hidden></div>
+    <div class="spread">
+      <button type="button" class="outline" data-do="help" id="helpbtn"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5" /> <path d="M9 18h6" /> <path d="M10 22h4" /> </svg> 给我一点提示</button>
+      <button type="submit" class="primary">提交并核对 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M5 12h14" /> <path d="m12 5 7 7-7 7" /> </svg></button>
+    </div>
+    <div class="status"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M10.1 2.182a10 10 0 0 1 3.8 0" /> <path d="M13.9 21.818a10 10 0 0 1-3.8 0" /> <path d="M17.609 3.721a10 10 0 0 1 2.69 2.7" /> <path d="M2.182 13.9a10 10 0 0 1 0-3.8" /> <path d="M20.279 17.609a10 10 0 0 1-2.7 2.69" /> <path d="M21.818 10.1a10 10 0 0 1 0 3.8" /> <path d="M3.721 6.391a10 10 0 0 1 2.7-2.69" /> <path d="M6.391 20.279a10 10 0 0 1-2.69-2.7" /> </svg> <span id="independent">提交前查看提示会记作辅助作答。首答保留，核对后可以再改。</span></div>
+  </form>
+</div>
+</main>
+<main id="feedback" tabindex="-1" hidden>
+  <header class="bar"><button data-do="today"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /> </svg> 今天</button><div class="trail">电路设计 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m9 18 6-6-6-6" /> </svg> 核对与修订</div><span class="right">交互样稿 · 手动核对</span></header>
+  <div class="card">
+    <div class="kicker" id="fbtitle">合书练习　 /　核对</div>
+    <h1 id="fbheading">分开看充电时间与最终电压</h1>
+    <div class="response"><div class="spread"><b>我的首答</b><small id="saved"></small></div><p id="first"></p></div>
+    <div class="reviewgrid">
+      <div>
+        <h3 class="flex"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M12 5v16" /> <path d="M20.001 19A2 2 0 0022 17V5a2 2 0 00-1.999-2L16 3.002A5 5 0 0012 5a5 5 0 00-4-2H4a2 2 0 00-2 2v12a2 2 0 001.999 2H8a5 5 0 014 2 5 5 0 014-2z" /> </svg> 回到证据</h3>
+        <div class="cite" id="quote">时间常数 τ 等于电阻 R 与电容 C 的乘积。经过一个 τ，电容电压升到电源电压的约 63.2%。</div>
+        <button id="revisit" data-do="evidence">§ 10.5　·　第 2 段与图 1 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M7 7h10v10" /> <path d="M7 17 17 7" /> </svg></button>
+      </div>
+      <div>
+        <h3 class="flex"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M13 5h8" /> <path d="M13 12h8" /> <path d="M13 19h8" /> <path d="m3 17 2 2 4-4" /> <path d="m3 7 2 2 4-4" /> </svg> 核对要点</h3>
+        <p id="criteria"></p>
+      </div>
+    </div>
+    <div class="rule"></div>
+    <label for="refine">用自己的话修订 <span class="quiet" style="font-weight:400">　可选</span></label>
+    <textarea id="refine" placeholder="补上一个漏掉的条件，或写一个实际用途。"></textarea>
+    <div class="spread schedule">
+      <div class="flex wrap"><label for="rating">首答自评</label>
+        <select id="rating"><option>待核对</option><option>还需练习</option><option>符合要点</option></select>
+        <label for="when" id="whenlabel">下次练习</label>
+        <select id="when"><option>7 天后</option><option>明天</option><option>自行安排</option></select>
+      </div>
+      <button class="primary" data-do="finish">收笔 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M20 6 9 17l-5-5" /> </svg></button>
+    </div>
+  </div>
+</main>
+<main id="finish" tabindex="-1" hidden>
+  <header class="bar"><button data-do="today"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /> </svg> 今天</button><span class="right">交互样稿 · 刷新后重置</span></header>
+  <div class="card">
+    <span class="stamp"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M14.086 18.412A2 2 0 0112.67 19H5v-7.672a2 2 0 01.586-1.414L11.75 3.75a6 6 0 118.49 8.49z" /> <path d="M16 8 2 22" /> <path d="M17.488 15H9" /> </svg></span>
+    <h1 id="endtitle">今天就到这里。</h1>
+    <p id="wrapup"></p>
+    <div class="response"><div class="kicker">留给下次的自己</div><p id="carry" style="margin-top:9px"></p></div>
+    <div class="spread wrap"><button data-do="today">回到今天</button><button class="primary" data-do="transfer" id="transferbtn">模拟 7 天后，换个场景 <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M18 8L22 12L18 16" /> <path d="M2 12H22" /> </svg></button></div>
+    <small>这里的演示题已公开，只用于走查交互。模拟日期不计入任何学习统计。</small>
+  </div>
+</main>
+<dialog id="dialog" aria-labelledby="dtitle">
+  <header class="spread"><h2 id="dtitle">资料</h2><button data-do="close" aria-label="关闭"><svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M18 6 6 18" /> <path d="m6 6 12 12" /> </svg></button></header>
+  <div id="contents"></div>
+</dialog>
+<script>
+'use strict'
+const find = selector => document.querySelector(selector)
+const el = id => document.getElementById(id)
+const show = id => {
+  if (el('dialog').open) el('dialog').close()
+  document.querySelectorAll('main').forEach(x=>x.hidden=x.id!==id)
+  el(id).focus({preventScroll:true})
+  window.scrollTo(0,0)
+}
+const narrow = matchMedia('(max-width: 940px)')
+function panel(yes){
+  el('panel').hidden = !yes
+  find('.reader').classList.toggle('solo', !yes)
+  find('[data-do=panel]').setAttribute('aria-expanded',String(yes))
+  el('paneltext').textContent = yes ? (narrow.matches ? '回正文' : '收起笔记') : '随读笔记'
+}
+narrow.addEventListener('change',()=>panel(!narrow.matches))
+const config = [
+  {
+    title:el('question').textContent, prompt:el('detail').textContent,
+    hints:['有哪些量保持不变？先把“等多久”和“等到什么电压”分开想。',
+           '时间常数 τ = RC。试着只替换 R，再比较两个乘积。',
+           'R 翻倍、C 不变，时间常数翻倍。达到相同比例的时间翻倍，极限仍是电源电压。'],
+    heading:el('fbheading').textContent,
+    criteria:'到达同一比例所需的时间约从 RC 变成 2RC。C 和电源电压不变，电阻只改变这个过程的快慢，电容电压最终仍趋近同一个电源电压。'
+  },
+  {
+    title:'两个延时开关会同时触发吗？',
+    prompt:'A 用电阻 R 和电容 C，B 用电阻 2R 和电容 C/2。两只电容都从零电压开始，由相同的理想恒压源同时经各自电阻充电。电压达到电源电压的 60% 时开关触发。谁先触发？如果只知道触发时刻相同，能推断元件也相同吗？',
+    hints:['比较触发的条件，以及两条曲线的横轴刻度。',
+           '固定电压比例时，比较 R 和 C 的乘积。60% 不必正好等于 63.2%。',
+           '两条曲线时间常数相同，触发同时。相同乘积可以有不同因子。'],
+    heading:'相同的延时可以有不同的组合',
+    criteria:'2R × C/2 = RC。两路初始条件和电源相同，充电曲线相同，因而同时达到 60%。在这些假设下，单凭触发时刻只能约束乘积，不能唯一确定两个元件。'
+  }
+]
+const work=config.map(()=>({hints:0,begun:false,seen:false,draft:'',first:'',revision:'',rating:0,when:0,done:false}))
+let stage=0, checking=false, minutes=20
+function active(){return work[stage]}
+function expose(){
+  work.forEach(w=>{if(w.begun&&!w.first) w.seen=true})
+}
+function read(back=false){
+  expose()
+  checking=back
+  panel(!narrow.matches)
+  el('readback').innerHTML=back?'<svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /> </svg> 返回核对':'<svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="m12 19-7-7 7-7" /> <path d="M19 12H5" /> </svg> 今天'
+  el('readnext').hidden=back || Boolean(active().first)
+  show('read')
+  if(back) locate()
+}
+function locate(){
+  if(narrow.matches)panel(false)
+  el('excerpt').focus({preventScroll:true})
+  el('excerpt').scrollIntoView({block:'center'})
+}
+function refreshHints(){
+  let count=active().hints
+  el('hint').hidden=!count
+  el('hint').textContent=count?['','提示 1　','提示 2　','示范　'][count]+config[stage].hints[count-1]:''
+  el('helpbtn').hidden=count===3
+  el('helpbtn').innerHTML='<svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M15 14c.2-1 .7-1.7 1.5-2.5 1-.9 1.5-2.2 1.5-3.5A6 6 0 0 0 6 8c0 1 .2 2.2 1.5 3.5.7.7 1.3 1.5 1.5 2.5" /> <path d="M9 18h6" /> <path d="M10 22h4" /> </svg> '+['给我一点提示','再提示一步','直接看示范',''][count]
+  el('mode').textContent=count?'辅助作答 · 已求助':active().seen?'辅助作答 · 已回看':'原文和笔记已收起'
+  el('independent').textContent=count?'这次已用提示，仍可继续答题和核对。':active().seen?'首答前看过相关资料，仍可继续答题和核对。':'提交前查看提示会记作辅助作答。首答保留，核对后可以再改。'
+}
+function attempt(index=stage){
+  stage=index
+  active().begun=true
+  if(active().first)return feedback()
+  el('category').textContent=stage?'第 7 天　 /　换个场景 · 模拟':'合书练习　 /　01'
+  el('question').textContent=config[stage].title
+  el('detail').textContent=config[stage].prompt
+  el('answer').value=active().draft
+  el('answer').setCustomValidity('')
+  refreshHints()
+  show('attempt')
+}
+const quote=el("quote").textContent
+function feedback(){
+  expose()
+  const w=active()
+  el('fbtitle').textContent=stage?'第 7 天　 /　换个场景 · 核对':'合书练习　 /　核对'
+  el('fbheading').textContent=config[stage].heading
+  el('first').textContent=w.first
+  el('quote').textContent=stage?'时间常数 τ 等于电阻 R 与电容 C 的乘积。……初始电压为零时，时间常数相同的两条曲线会重合。':quote
+  el('saved').textContent=(w.hints?'辅助 · 第 '+w.hints+' 级提示':w.seen?'辅助 · 回看资料':'独立作答')+'　/　已锁定'
+  el('criteria').textContent=config[stage].criteria
+  el('refine').value=w.revision
+  el('when').selectedIndex=w.when
+  el('rating').selectedIndex=w.rating
+  show('feedback')
+}
+function finish(){
+  const w=active()
+  w.done=true
+  el('endtitle').textContent=stage?'这次，你比较了两种设计。':'今天就到这里。'
+  el('wrapup').textContent=(w.hints||w.seen?'辅助作答':'独立作答')+'　·　'+el('rating').value+'　·　'+(w.when===2?'下次时间自行安排':el('when').value+'再练')
+  el('carry').textContent=w.revision || w.first
+  el('transferbtn').hidden=Boolean(stage)
+  show('finish')
+}
+function home(){
+  const started=work.some(x=>x.first||x.draft||x.hints)
+  el('row1').querySelector('b').textContent=started?'回到上次的练习':'合上书，解释刚才的曲线'
+  el('row1').hidden=minutes===5
+  el('row2').hidden=minutes===5
+  el('row3').hidden=minutes!==40
+  el('upnext').textContent=minutes===5?'今天只做一件事':'接下来'
+  el('planlabel').textContent=minutes===5?'其余的留给下次':minutes===20?'另有两件小事，挑一件就好':'还有三件事，自己选顺序'
+  el('headline').textContent=minutes===5?'用五分钟，讲清一个原理':'电容充电，快慢由什么决定？'
+  el('subhead').textContent=minutes===5?'写下判断，再打开原文核对。':'读一段充电曲线，试着解释电阻的作用。'
+  el('kind').textContent=minutes===5?'电路设计　/　短练习':'电路设计　/　接着上次读'
+  el('continue').innerHTML=(minutes===5?'回到练习':'继续阅读')+' <svg viewBox="0 0 24 24" class="icon" aria-hidden="true"><path d="M5 12h14" /> <path d="m12 5 7 7-7 7" /> </svg>'
+  el('continue').dataset.do=minutes===5?'attempt':'read'
+  show('home')
+}
+function modal(title,paragraph,actions=[]){
+  const body=el('contents')
+  const text=document.createElement('p')
+  el('dtitle').textContent=title
+  text.textContent=paragraph
+  body.replaceChildren(text)
+  for(const [cmd,label] of actions){
+    const b=document.createElement('button')
+    b.className='task';b.dataset.do=cmd;b.textContent=label+'　→';body.append(b)
+  }
+  if(!el('dialog').open)el('dialog').showModal()
+}
+const actions={
+  close:()=>el('dialog').close(),reset:()=>location.reload(),today:home,
+  read:()=>read(),back:()=>checking?feedback():home(),panel:()=>panel(el('panel').hidden),locate,
+  mentor:()=>{el('thought').hidden=!el('thought').hidden;find('[data-do=mentor]').setAttribute('aria-expanded',String(!el('thought').hidden))},
+  attempt:()=>attempt(),help:()=>{active().hints=Math.min(active().hints+1,3);refreshHints();el('answer').focus()},
+  leave:()=>modal('要先休息一下吗？','仅暂停会保留草稿。若提交前打开原文、笔记或相关答案，这次将记为辅助练习。',[['pause','暂停并回到今天'],['close','继续作答']]),
+  pause:home,
+  evidence:()=>read(true),finish,transfer:()=>attempt(1),
+  library:()=>modal('资料','电路设计 · 自编阅读样本，当前段落可以离线阅读。',[['read','读懂电容的充电曲线']]),
+  notes:()=>{expose();modal('随读笔记',el('note').value||'可以在阅读时添一笔。',[['annotate','回到原文与笔记']])},
+  annotate:()=>{read();panel(true);el('note').focus()},
+  practice:()=>modal('本次练习','演示路径可随时回看。首答保留在本次会话，不上传，也不用于真实测评。',work[0].done?[['first','初学 · 核对与修订'],['transfer','模拟 7 天后 · 换个场景']]:[['first','电路设计 · 合书练习']]),
+  first:()=>attempt(0),
+  circuit:()=>modal('电路设计','我的问题是，如何从充电曲线读出延时？',[['read','继续阅读'],['practice','练习记录']]),
+  design:()=>modal('设计判断','一个窄窗里同时有保存和删除。请画出两者的位置，解释怎样减少误触。如果可以撤销，设计会改变吗？\n\n这是另一个课题的预览。当前样稿可完整体验电路设计。',[['circuit','转到电路设计']]),
+  system:()=>modal('系统架构','两个设备离线编辑同一段文字。试着画出上线顺序不同的两条时间线。\n\n这是项目示例。当前样稿可完整体验电路设计。',[['circuit','转到电路设计']]),
+  later:()=>modal('今天先到这里','合上资料也可以。下次再从停下的那一步继续。样稿刷新后重置。',[['close','知道了']])
+}
+document.addEventListener('click',event=>{
+  const b=event.target.closest('button')
+  if(!b)return
+  if(b.dataset.min){
+    minutes=Number(b.dataset.min)
+    document.querySelectorAll('[data-min]').forEach(x=>x.setAttribute('aria-pressed',String(b===x)))
+    home();b.focus()
+  }else if(b.dataset.topic){
+    actions[{'电路设计':'circuit','设计判断':'design','系统架构':'system'}[b.dataset.topic]]()
+  }else if(b.dataset.do){
+    if(b.closest('dialog') && b.dataset.do!=='close') el('dialog').close()
+    actions[b.dataset.do]()
+  }
+})
+el('answer').addEventListener('input',e=>{active().draft=e.target.value;e.target.setCustomValidity('')})
+el('answerform').addEventListener('submit',e=>{
+  e.preventDefault()
+  const field=el('answer')
+  if(!field.value.trim()){field.setCustomValidity('请先写一句自己的判断。');field.reportValidity();return}
+  if(!active().first) active().first=field.value.trim()
+  feedback()
+})
+el('refine').addEventListener('input',e=>active().revision=e.target.value)
+el('rating').addEventListener('change',e=>active().rating=e.target.selectedIndex)
+el('when').addEventListener('change',e=>active().when=e.target.selectedIndex)
+panel(!narrow.matches)
+</script>
+<!-- Lucide icons from gpui-kit-assets 0.13.0
+ISC License
+
+Copyright (c) 2026 Lucide Icons and Contributors
+
+Permission to use, copy, modify, and/or distribute this software for any
+purpose with or without fee is hereby granted, provided that the above
+copyright notice and this permission notice appear in all copies.
+
+THE SOFTWARE IS PROVIDED "AS IS" AND THE AUTHOR DISCLAIMS ALL WARRANTIES
+WITH REGARD TO THIS SOFTWARE INCLUDING ALL IMPLIED WARRANTIES OF
+MERCHANTABILITY AND FITNESS. IN NO EVENT SHALL THE AUTHOR BE LIABLE FOR
+ANY SPECIAL, DIRECT, INDIRECT, OR CONSEQUENTIAL DAMAGES OR ANY DAMAGES
+WHATSOEVER RESULTING FROM LOSS OF USE, DATA OR PROFITS, WHETHER IN AN
+ACTION OF CONTRACT, NEGLIGENCE OR OTHER TORTIOUS ACTION, ARISING OUT OF
+OR IN CONNECTION WITH THE USE OR PERFORMANCE OF THIS SOFTWARE.
+
+——
+
+The following Lucide icons are derived from the Feather project:
+
+airplay, alert-circle, alert-octagon, alert-triangle, aperture, arrow-down-circle, arrow-down-left, arrow-down-right, arrow-down, arrow-left-circle, arrow-left, arrow-right-circle, arrow-right, arrow-up-circle, arrow-up-left, arrow-up-right, arrow-up, at-sign, calendar, cast, check, chevron-down, chevron-left, chevron-right, chevron-up, chevrons-down, chevrons-left, chevrons-right, chevrons-up, circle, clipboard, clock, code, columns, command, compass, corner-down-left, corner-down-right, corner-left-down, corner-left-up, corner-right-down, corner-right-up, corner-up-left, corner-up-right, crosshair, database, divide-circle, divide-square, dollar-sign, download, external-link, feather, frown, hash, headphones, help-circle, info, italic, key, layout, life-buoy, link-2, link, loader, lock, log-in, log-out, maximize, meh, minimize, minimize-2, minus-circle, minus-square, minus, monitor, moon, more-horizontal, more-vertical, move, music, navigation-2, navigation, octagon, pause-circle, percent, plus-circle, plus-square, plus, power, radio, rss, search, server, share, shopping-bag, sidebar, smartphone, smile, square, table-2, tablet, target, terminal, trash-2, trash, triangle, tv, type, upload, x-circle, x-octagon, x-square, x, zoom-in, zoom-out
+
+The MIT License (MIT) (for the icons listed above)
+
+Copyright (c) 2013-present Cole Bemis
+
+Permission is hereby granted, free of charge, to any person obtaining a copy
+of this software and associated documentation files (the "Software"), to deal
+in the Software without restriction, including without limitation the rights
+to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
+copies of the Software, and to permit persons to whom the Software is
+furnished to do so, subject to the following conditions:
+
+The above copyright notice and this permission notice shall be included in all
+copies or substantial portions of the Software.
+
+THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
+IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
+FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
+AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
+LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
+OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
+SOFTWARE.
+-->
+</body>
+</html>
