@@ -75,6 +75,8 @@ pub struct ParsedBlock {
     /// Half-open byte range of this line/paragraph (excluding trailing `\n`).
     pub source_range: Range<usize>,
     pub kind: BlockKind,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub list: Option<ListLine>,
     pub spans: Vec<SemanticSpan>,
 }
 
@@ -133,39 +135,17 @@ pub fn parse_xl_str(source: &str, objects: &[InlineObject]) -> ParsedDocument {
     }
     line_ranges.push(start..source.len());
 
-    let mut active_fence: Option<(char, usize, String)> = None;
+    let mut scanner = BlockScanner::default();
 
     for (block_index, range) in line_ranges.into_iter().enumerate() {
         let line = &source[range.clone()];
-        let kind = if let Some((fence_ch, fence_len, ref lang)) = active_fence {
-            let trimmed = line.trim();
-            let is_closing =
-                trimmed.len() >= fence_len && trimmed.bytes().all(|b| b == fence_ch as u8);
-            if is_closing {
-                let closing_lang = lang.clone();
-                active_fence = None;
-                BlockKind::CodeBlock {
-                    fence_lang: closing_lang,
-                    role: CodeLineRole::FenceClose,
-                }
-            } else {
-                BlockKind::CodeBlock {
-                    fence_lang: lang.clone(),
-                    role: CodeLineRole::Body,
-                }
-            }
-        } else if let Some((fence_ch, fence_len, lang)) = parse_fence_open(line) {
-            active_fence = Some((fence_ch, fence_len, lang.clone()));
-            BlockKind::CodeBlock {
-                fence_lang: lang,
-                role: CodeLineRole::FenceOpen,
-            }
-        } else {
-            classify_block(line, range.start)
-        };
+        let (kind, list) = scanner.scan(line, range.start, objects);
 
         let spans = match &kind {
-            BlockKind::CodeBlock { .. } | BlockKind::LineComment | BlockKind::Divider => Vec::new(),
+            BlockKind::CodeBlock { .. }
+            | BlockKind::RawSourceBlock
+            | BlockKind::LineComment
+            | BlockKind::Divider => Vec::new(),
             _ => parse_inline_spans(line, range.start, objects),
         };
 
@@ -181,11 +161,222 @@ pub fn parse_xl_str(source: &str, objects: &[InlineObject]) -> ParsedDocument {
             block_index,
             source_range: range,
             kind,
+            list,
             spans,
         });
     }
 
     ParsedDocument { blocks, headings }
+}
+
+/// The physical line's place in a list, independent of its content type. A
+/// fenced listing can start a new item or continue a preceding one. All of
+/// its lines share one owner, even if code looks like XL syntax.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ListLine {
+    pub start: usize,
+    pub end: usize,
+    /// Logical indentation of the item, in columns.
+    pub indent: usize,
+    /// Structural indentation in source bytes, excluding code indentation.
+    pub leading: usize,
+    /// Absolute offset of the visible text (after any marker and task).
+    pub body: usize,
+    pub depth: usize,
+    pub number: Option<u32>,
+    pub task: Option<Task>,
+    pub owner: usize,
+    pub continued: bool,
+    pub code: Option<CodeLineRole>,
+}
+
+impl ListLine {
+    pub fn marker_end(self) -> usize {
+        self.body
+            - if self.task.is_some() {
+                Task::PREFIX_LEN
+            } else {
+                0
+            }
+    }
+
+    /// Width of the continuation prefix in columns. Task syntax belongs to
+    /// the content, unlike the list marker itself.
+    pub fn content_column(self) -> usize {
+        self.indent + self.marker_end() - self.start - self.leading
+    }
+
+    fn continuation(self, start: usize, len: usize, leading: usize) -> Self {
+        Self {
+            start,
+            end: start + len,
+            leading,
+            body: start + leading,
+            task: None,
+            number: None,
+            continued: true,
+            code: None,
+            ..self
+        }
+    }
+}
+
+struct Fence {
+    ch: char,
+    len: usize,
+    lang: String,
+    /// Number of structural columns before the first code character.
+    prefix: usize,
+    first_body: bool,
+}
+
+/// Stateful classifier shared by the parser and the editor. The projection
+/// only needs the list metadata, not a second pass over inline spans.
+#[derive(Default)]
+pub struct BlockScanner {
+    active_fence: Option<Fence>,
+    stack: Vec<ListLine>,
+    index: usize,
+}
+
+impl BlockScanner {
+    pub fn classify(&mut self, line: &str, base: usize) -> BlockKind {
+        self.scan(line, base, &[]).0
+    }
+
+    pub fn scan(
+        &mut self,
+        line: &str,
+        base: usize,
+        objects: &[InlineObject],
+    ) -> (BlockKind, Option<ListLine>) {
+        let index = self.index;
+        self.index += 1;
+        if let Some(fence) = &mut self.active_fence {
+            let trimmed = line.trim();
+            let closing =
+                trimmed.len() >= fence.len && trimmed.bytes().all(|b| b == fence.ch as u8);
+            let role = if closing {
+                CodeLineRole::FenceClose
+            } else {
+                CodeLineRole::Body
+            };
+            // Pasted Logseq snippets can be flush left. Determine their
+            // base indentation once, so leading spaces on later lines keep
+            // their meaning (e.g. a Python function body).
+            if fence.first_body && !trimmed.is_empty() {
+                fence.first_body = false;
+                let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
+                fence.prefix = fence.prefix.min(indent_columns(&line[..leading]));
+            }
+            let list = self.stack.last().map(|parent| {
+                let mut row =
+                    parent.continuation(base, line.len(), indent_bytes(line, fence.prefix));
+                row.code = Some(role);
+                row
+            });
+            let fence_lang = fence.lang.clone();
+            if closing {
+                self.active_fence = None;
+            }
+            return (BlockKind::CodeBlock { fence_lang, role }, list);
+        }
+
+        let kind = classify_block(line, base);
+        let mut list = match kind {
+            BlockKind::UnorderedList { indent } | BlockKind::OrderedList { indent, .. } => {
+                while self.stack.last().is_some_and(|p| p.indent >= indent) {
+                    self.stack.pop();
+                }
+                let prefix = list_prefix(line, base, objects);
+                let row = ListLine {
+                    start: base,
+                    end: base + line.len(),
+                    leading: prefix.leading,
+                    indent,
+                    task: prefix.task,
+                    body: base + prefix.len_bytes,
+                    depth: self.stack.len(),
+                    number: match kind {
+                        BlockKind::OrderedList { number, .. } => Some(number),
+                        _ => None,
+                    },
+                    owner: index,
+                    continued: false,
+                    code: None,
+                };
+                self.stack.push(row);
+                Some(row)
+            }
+            BlockKind::Paragraph if !self.stack.is_empty() && line.starts_with([' ', '\t']) => {
+                let leading = line.len() - line.trim_start_matches([' ', '\t']).len();
+                let cols = indent_columns(&line[..leading]);
+                self.stack
+                    .last()
+                    .filter(|row| cols >= row.indent + 2)
+                    .map(|parent| parent.continuation(base, line.len(), leading))
+            }
+            _ => None,
+        };
+        if list.is_none() {
+            self.stack.clear();
+        }
+        let body = list.map_or(line, |r| &line[r.body - base..]);
+        if let Some((ch, len, lang)) = parse_fence_open(body) {
+            let prefix = list.as_mut().map_or(0, |row| {
+                row.code = Some(CodeLineRole::FenceOpen);
+                if row.continued {
+                    indent_columns(&line[..row.leading])
+                } else {
+                    row.content_column()
+                }
+            });
+            self.active_fence = Some(Fence {
+                ch,
+                len,
+                lang: lang.clone(),
+                prefix,
+                first_body: true,
+            });
+            (
+                BlockKind::CodeBlock {
+                    fence_lang: lang,
+                    role: CodeLineRole::FenceOpen,
+                },
+                list,
+            )
+        } else {
+            (kind, list)
+        }
+    }
+}
+
+fn indent_columns(whitespace: &str) -> usize {
+    whitespace
+        .bytes()
+        .map(|b| if b == b'\t' { 2 } else { 1 })
+        .sum()
+}
+
+/// Hide only list padding. Leave the code's own indentation visible and
+/// never trim a partially indented line from a pasted, flush-left snippet.
+fn indent_bytes(line: &str, columns: usize) -> usize {
+    let mut remaining = columns;
+    for (i, byte) in line.bytes().enumerate() {
+        if remaining == 0 {
+            return i;
+        }
+        let width = match byte {
+            b' ' => 1,
+            b'\t' => 2,
+            _ => return 0,
+        };
+        if width > remaining {
+            return 0;
+        }
+        remaining -= width;
+    }
+    line.len()
 }
 
 /// Detect a multi-line code fence opener: 3+ backticks (```` ```lang ````) or 3+ single quotes (`'''lang`).
@@ -233,9 +424,9 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
         return BlockKind::LineComment;
     }
 
-    // X07: Divider ----
+    // X07: XL horizontal rules and the common three-hyphen Markdown form.
     let trimmed = line.trim();
-    if trimmed.len() >= 4 && trimmed.bytes().all(|b| b == b'-') {
+    if trimmed.len() >= 3 && trimmed.bytes().all(|b| b == b'-') {
         return BlockKind::Divider;
     }
 
@@ -263,10 +454,7 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
         .bytes()
         .take_while(|&b| b == b' ' || b == b'\t')
         .count();
-    let indent_cols: usize = line[..indent]
-        .bytes()
-        .map(|b| if b == b'\t' { 2 } else { 1 })
-        .sum();
+    let indent_cols = indent_columns(&line[..indent]);
     let rest = &line[indent..];
     if rest.starts_with("- ") || rest.starts_with("* ") {
         return BlockKind::UnorderedList {
@@ -285,6 +473,98 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
     }
 
     BlockKind::Paragraph
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Task {
+    Todo,
+    Doing,
+    Done,
+}
+
+impl Task {
+    pub const PREFIX_LEN: usize = 4;
+}
+
+/// Byte lengths relative to the start of a classified XL list item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ListPrefix {
+    /// Indentation only. A tab occupies a single source byte.
+    pub leading: usize,
+    /// Indentation, bullet or ordinal, and optional task state.
+    pub len_bytes: usize,
+    pub task: Option<Task>,
+}
+
+/// For lines classified as `UnorderedList` or `OrderedList` by `BlockScanner`.
+/// `start` is the absolute byte offset of the line, before indentation.
+pub fn list_prefix(line: &str, start: usize, objects: &[InlineObject]) -> ListPrefix {
+    let trimmed = line.trim_start_matches([' ', '\t']);
+    let leading = line.len() - trimmed.len();
+    let marker_end = leading + trimmed.find(' ').map_or(0, |i| i + 1);
+    let task = list_task(&line[marker_end..], start + marker_end, objects);
+    ListPrefix {
+        leading,
+        len_bytes: marker_end + task.map_or(0, |_| Task::PREFIX_LEN),
+        task,
+    }
+}
+
+/// Read the first four bytes after the list marker. A real link such as
+/// `[x]` and other anchored objects take precedence over task syntax.
+/// `body_start` and the object ranges are absolute source byte offsets.
+pub fn list_task(body: &str, body_start: usize, objects: &[InlineObject]) -> Option<Task> {
+    let task = match body.as_bytes().get(..Task::PREFIX_LEN)? {
+        b"[ ] " => Task::Todo,
+        b"[-] " => Task::Doing,
+        b"[x] " | b"[X] " => Task::Done,
+        _ => return None,
+    };
+    let end = body_start.checked_add(Task::PREFIX_LEN)?;
+    if objects
+        .iter()
+        .any(|obj| obj.start.0 < end && obj.end.0 > body_start)
+    {
+        return None;
+    }
+    Some(task)
+}
+
+/// X19. Single-dollar math uses tight delimiters. In particular, the second
+/// dollar in "$5 to $10" cannot be a closing delimiter. A doubled delimiter
+/// may enclose spaces. Neither form can consume a code span or another opener.
+fn equation_range(src: &str, width: usize) -> Option<Range<usize>> {
+    if width > 2 {
+        return None;
+    }
+    let inner = &src[width..];
+    if width == 1 && inner.starts_with(char::is_whitespace) {
+        return None;
+    }
+    let mut chars = inner.char_indices();
+    while let Some((i, ch)) = chars.next() {
+        match ch {
+            '\\' => {
+                chars.next();
+            }
+            '`' | '\n' | '\r' => return None,
+            '$' => {
+                let count = inner[i..].bytes().take_while(|&c| c == b'$').count();
+                if count != width || inner[..i].trim().is_empty() {
+                    return None;
+                }
+                if width == 1
+                    && (inner[..i].ends_with(char::is_whitespace)
+                        || inner.as_bytes().get(i + 1).is_some_and(u8::is_ascii_digit))
+                {
+                    return None;
+                }
+                return Some(width..width + i);
+            }
+            _ => {}
+        }
+    }
+    None
 }
 
 pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<SemanticSpan> {
@@ -347,20 +627,20 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
             continue;
         }
 
-        // X19: $$latex$$ equation
-        if line[i..].starts_with("$$")
-            && let Some(close_rel) = find_unescaped(&line[i + 2..], "$$")
-            && close_rel > 0
-        {
-            let content_start = base + i + 2;
-            let content_end = base + i + 2 + close_rel;
-            let full_end = content_end + 2;
-            spans.push(SemanticSpan {
-                full_range: (base + i)..full_end,
-                content_range: content_start..content_end,
-                kind: InlineSpanKind::EquationInline,
-            });
-            i += 2 + close_rel + 2;
+        if bytes[i] == b'$' {
+            let width = line[i..].bytes().take_while(|&c| c == b'$').count();
+            if let Some(inner) = equation_range(&line[i..], width) {
+                let start = base + i;
+                spans.push(SemanticSpan {
+                    full_range: start..start + inner.end + width,
+                    content_range: start + inner.start..start + inner.end,
+                    kind: InlineSpanKind::EquationInline,
+                });
+                i += inner.end + width;
+            } else {
+                // Never reinterpret the second half of an unmatched $$ as $.
+                i += width;
+            }
             continue;
         }
 
@@ -471,9 +751,54 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
     spans
 }
 
+/// Collect the disjoint math spans used by the editor, including equations
+/// inside styled text. Keep the ordinary span tree flat for lossless editing
+/// and statistics. `line` and `base` match the inputs to `parse_inline_spans`.
+pub fn equation_spans(line: &str, base: usize, spans: &[SemanticSpan]) -> Vec<SemanticSpan> {
+    fn collect(
+        line: &str,
+        base: usize,
+        spans: &[SemanticSpan],
+        out: &mut Vec<SemanticSpan>,
+        depth: usize,
+    ) {
+        if depth > 48 || !line.contains('$') {
+            return;
+        }
+        for span in spans {
+            match span.kind {
+                InlineSpanKind::EquationInline => out.push(span.clone()),
+                InlineSpanKind::Bold
+                | InlineSpanKind::Emphasis
+                | InlineSpanKind::Highlight
+                | InlineSpanKind::Annotation
+                | InlineSpanKind::Link { .. } => {
+                    let start = span.content_range.start;
+                    if start >= base
+                        && span.content_range.end >= start
+                        && let Some(inner) = line.get(start - base..span.content_range.end - base)
+                        && inner.contains('$')
+                    {
+                        let nested = parse_inline_spans(inner, start, &[]);
+                        collect(inner, start, &nested, out, depth + 1);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let mut out = vec![];
+    collect(line, base, spans, &mut out, 0);
+    out
+}
+
 fn find_unescaped(haystack: &str, needle: &str) -> Option<usize> {
     let mut i = 0usize;
     let bytes = haystack.as_bytes();
+    // Never let an unclosed formula change the boundaries of hidden
+    // comments, deletions or literal source in final exports.
+    let can_contain_math = !matches!(needle, "++" | "||" | "~");
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             let next_len = haystack[i + 1..].chars().next().map_or(1, char::len_utf8);
@@ -482,6 +807,11 @@ fn find_unescaped(haystack: &str, needle: &str) -> Option<usize> {
         }
         if haystack[i..].starts_with(needle) {
             return Some(i);
+        }
+        if can_contain_math && bytes[i] == b'$' {
+            let width = haystack[i..].bytes().take_while(|&c| c == b'$').count();
+            i += equation_range(&haystack[i..], width).map_or(width, |r| r.end + width);
+            continue;
         }
         let ch_len = haystack[i..].chars().next().map_or(1, char::len_utf8);
         i += ch_len;
@@ -506,6 +836,186 @@ mod tests {
     use super::*;
     use crate::coords::ByteOffset;
     use crate::model::{GroupId, SheetId, SubDocument};
+
+    #[test]
+    fn math_spans_isolate_xl_tokens_and_keep_absolute_utf8_ranges() {
+        let src = "前言\n  2. 令$x_1^{2}+x_2$，或 $$ \\sigma^\\theta $$；$a\\$b$ _强调_";
+        let parsed = parse_xl_str(src, &[]);
+        let spans = &parsed.blocks[1].spans;
+        assert_eq!(spans.len(), 4);
+        for (span, expected, width) in [
+            (&spans[0], "x_1^{2}+x_2", 1),
+            (&spans[1], r" \sigma^\theta ", 2),
+            (&spans[2], r"a\$b", 1),
+        ] {
+            assert_eq!(span.kind, InlineSpanKind::EquationInline);
+            assert_eq!(&src[span.content_range.clone()], expected);
+            let marker = "$".repeat(width);
+            assert_eq!(
+                &src[span.full_range.clone()],
+                format!("{marker}{expected}{marker}")
+            );
+        }
+        assert_eq!(spans[3].kind, InlineSpanKind::Emphasis);
+    }
+
+    #[test]
+    fn nested_equations_protect_outer_styles_without_duplicating_top_level_spans() {
+        let src =
+            "中文\n_斜体 $x_1$ 和 **$y^2$**_ $z$ [公式 $\\sqrt[3]{a}$] ++$hidden$++ ~ $raw$ ~";
+        let doc = parse_xl_str(src, &[]);
+        let block = &doc.blocks[1];
+        assert_eq!(
+            &src[block.spans[0].full_range.clone()],
+            "_斜体 $x_1$ 和 **$y^2$**_"
+        );
+        let math = equation_spans(
+            &src[block.source_range.clone()],
+            block.source_range.start,
+            &block.spans,
+        );
+        let bodies = math
+            .iter()
+            .map(|eq| &src[eq.content_range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(bodies, ["x_1", "y^2", "z", r"\sqrt[3]{a}"]);
+        let spans = parse_inline_spans("snake_case 与 $x_1$", 0, &[]);
+        assert_eq!(spans.len(), 1);
+        assert_eq!(spans[0].kind, InlineSpanKind::EquationInline);
+    }
+
+    #[test]
+    fn equations_do_not_steal_money_code_escapes_or_incomplete_delimiters() {
+        for src in [
+            r"\$x\$ 费用 $5 to $10，$12.99",
+            r"`$x$` 和 `$$y$$`",
+            r"~~$x$",
+            "$x$2",
+            "$ x$",
+            "$x $",
+            "$$$$",
+            "$$   $$",
+            "$$x$",
+            "$x$$",
+            "$$x\n+ y$$",
+            "```txt\n$x$ $$z$$\n```",
+        ] {
+            assert!(
+                !parse_xl_str(src, &[])
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.spans)
+                    .any(|s| s.kind == InlineSpanKind::EquationInline),
+                "{src:?}"
+            );
+        }
+        let line = "$5 and $10 + $x$ and `$code$`";
+        let spans = parse_inline_spans(line, 0, &[]);
+        assert_eq!(spans.len(), 2);
+        assert_eq!(&line[spans[0].content_range.clone()], "x");
+        assert_eq!(spans[1].kind, InlineSpanKind::InlineCode);
+    }
+
+    #[test]
+    fn list_code_suppresses_fake_headings_math_and_tasks_and_restores_the_outline() {
+        let src = concat!(
+            "- Root\n",
+            "\t3. [-] ````md\n",
+            "\t   # Literal\n",
+            "\t   - [x] $$a^2$$\n",
+            "\t   ```\n",
+            "\n",
+            "\t   ````\n",
+            "\t  - Child\n",
+            "\t4. Next\n",
+            "# Title",
+        );
+        let parsed = parse_xl_str(src, &[]);
+        assert_eq!(parsed.headings.len(), 1);
+        assert_eq!(parsed.headings[0].title, "Title");
+        let root = parsed.blocks[1].list.unwrap();
+        assert!(!root.continued);
+        assert_eq!(root.number, Some(3));
+        assert_eq!(root.task, Some(Task::Doing));
+        assert_eq!(root.depth, 1);
+        assert_eq!(root.code, Some(CodeLineRole::FenceOpen));
+        for block in &parsed.blocks[2..=6] {
+            let row = block.list.unwrap();
+            assert_eq!(row.owner, 1);
+            assert!(row.continued);
+            assert_eq!(row.task, None);
+            assert!(block.spans.is_empty());
+            assert_eq!(
+                row.code,
+                Some(if block.block_index == 6 {
+                    CodeLineRole::FenceClose
+                } else {
+                    CodeLineRole::Body
+                })
+            );
+        }
+        let row = parsed.blocks[3].list.unwrap();
+        assert_eq!(&src[row.body..row.end], "- [x] $$a^2$$");
+        assert_eq!(parsed.blocks[7].list.unwrap().depth, 2);
+        assert_eq!(parsed.blocks[8].list.unwrap().depth, 1);
+        assert!(parsed.blocks[9].list.is_none());
+    }
+
+    #[test]
+    fn pasted_flush_left_code_keeps_its_own_leading_spaces_and_empty_lines() {
+        let src = "- Root\n  - '''python\nif n:\n    print(n)\n\n'''\n  - Next";
+        let parsed = parse_xl_str(src, &[]);
+        for (block, expected) in
+            parsed.blocks[2..=5]
+                .iter()
+                .zip(["if n:", "    print(n)", "", "'''"])
+        {
+            let row = block.list.unwrap();
+            assert_eq!(&src[row.body..row.end], expected);
+            assert_eq!(row.owner, 1);
+        }
+        assert_eq!(parsed.blocks[6].list.unwrap().owner, 6);
+    }
+
+    #[test]
+    fn list_prefix_tracks_source_bytes_for_indented_tasks_and_ordinals() {
+        for (line, leading, prefix, task) in [
+            ("- 写作", 0, "- ", None),
+            ("\t  * [ ] 校对", 3, "\t  * [ ] ", Some(Task::Todo)),
+            ("   123. [-] 草稿", 3, "   123. [-] ", Some(Task::Doing)),
+            ("\t1. [X] ", 1, "\t1. [X] ", Some(Task::Done)),
+            ("- [x](https://example.org)", 0, "- ", None),
+        ] {
+            let parsed = list_prefix(line, 9, &[]);
+            assert_eq!(&line[..parsed.len_bytes], prefix);
+            assert_eq!(parsed.leading, leading);
+            assert_eq!(parsed.task, task);
+        }
+    }
+
+    #[test]
+    fn task_prefixes_respect_the_absolute_boundaries_of_anchored_objects() {
+        assert_eq!(list_task("[ ] 计划", 9, &[]), Some(Task::Todo));
+        assert_eq!(list_task("[-] 起草", 9, &[]), Some(Task::Doing));
+        assert_eq!(list_task("[x] 完成", 9, &[]), Some(Task::Done));
+        assert_eq!(list_task("[X] ", 9, &[]), Some(Task::Done));
+        assert_eq!(list_task("[x](https://example.org)", 9, &[]), None);
+        let object = |start, end| InlineObject {
+            id: ObjectId("note".into()),
+            start: ByteOffset(start),
+            end: ByteOffset(end),
+            kind: ObjectKind::Annotation {
+                note: SubDocument::new("注"),
+            },
+        };
+        for (start, end) in [(6, 10), (9, 12), (12, 15), (6, 15)] {
+            assert_eq!(list_task("[x] 完成", 9, &[object(start, end)]), None);
+        }
+        assert_eq!(
+            list_task("[x] 完成", 9, &[object(4, 9), object(13, 16)]),
+            Some(Task::Done)
+        );
+    }
 
     #[test]
     fn parses_headings_inline_styles_and_code_isolation() {

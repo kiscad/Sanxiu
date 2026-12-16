@@ -59,10 +59,12 @@ pub fn extract_countable_text(snapshot: &SheetSnapshot) -> String {
             continue;
         }
         let mut out = String::new();
-        let mut cursor = block.source_range.start;
-        if let BlockKind::Heading { title_range, .. } = &block.kind {
-            cursor = title_range.start;
-        }
+        let start = block.source_range.start;
+        let mut cursor = match &block.kind {
+            BlockKind::Heading { title_range, .. } => title_range.start,
+            BlockKind::BlockQuote => start + line_raw.len().min(2),
+            _ => block.list.map_or(start, |row| row.body),
+        };
         for span in &block.spans {
             if span.full_range.start < cursor {
                 continue;
@@ -329,6 +331,37 @@ impl ProofreadSuggestion {
 mod tests {
     use super::*;
     use crate::model::GroupId;
+
+    #[test]
+    fn outline_markers_task_states_and_quotes_do_not_advance_writing_goals() {
+        let src = "- [x] 写作\n\t13. [-] **draft**++note++\n    * [ ] 策划\n> 一段\n> 二段\n>\n- ";
+        let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
+        let prose = "写作\ndraft\n策划\n一段\n二段\n\n";
+        assert_eq!(extract_countable_text(&sheet), prose);
+        let page = StandardPageConfig::default();
+        assert_eq!(
+            compute_sheet_statistics(&sheet, page),
+            compute_text_statistics(prose, page)
+        );
+        assert_eq!(sheet.text_string(), src);
+    }
+
+    #[test]
+    fn outline_syntax_in_code_and_non_list_paragraphs_counts_as_written() {
+        let src = "```text\n- [x] literal\n> literal\n```\n  paragraph\n2.0\n>no quote";
+        let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
+        assert_eq!(extract_countable_text(&sheet), src);
+    }
+
+    #[test]
+    fn list_indentation_is_separate_from_indentation_inside_code() {
+        let src = "- [x] ```rust\n  fn main() {\n    test();\n  }\n  ```";
+        let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
+        assert_eq!(
+            extract_countable_text(&sheet),
+            "```rust\nfn main() {\n  test();\n}\n```"
+        );
+    }
 
     #[test]
     fn t13_goals_sessions_csv_and_stale_suggestion_guard() {
