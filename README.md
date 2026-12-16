@@ -8,15 +8,21 @@
 
 ## 今天可以做什么
 
-散修目前是一款 Linux 本地写作和笔记应用。你可以按课题整理文库，分屏对照两篇笔记，给段落加脚注，在写作模式下写下自己的理解。文稿自动保存，支持全文检索、版本对比、备份和导出。
+散修目前是一款 Linux 本地学习笔记应用。新建课题后，把原文放进「资料」，在「笔记」里用自己的话讲一遍，隔天到「练习」里换个例子试试。三个组都可以自由编辑，支持分屏对照、标注、标签和全文检索。
 
-按 `Ctrl+N` 新建笔记，`Ctrl+O` 搜索文库，`Ctrl+.` 进入写作模式，`Ctrl+6` 打开导出预览。按 `F10` 可切换中文和英文。
+按 `Ctrl+N` 新建笔记，`Ctrl+O` 搜索文库，`Ctrl+4` 查看大纲，`Ctrl+.` 进入沉浸模式。笔记自动保存。文库备份、导出和偏好设置都在「更多操作」里，按 `F10` 即可打开。`Ctrl+6` 可直接导出 Markdown、纯文本、HTML、RTF 或 EPUB 3。
 
-![散修中文界面，左侧为文库和笔记列表，右侧连续显示三篇学习笔记](docs/sanxiu-workspace.png)
+![散修浅色工作区，产品设计课题下的笔记与右侧大纲、标签](docs/learning/figures/workspace-light.png)
+
+[深色界面](docs/learning/figures/workspace-dark.png) · [沉浸模式](docs/learning/figures/workspace-dark-immersive.png) · [编辑和恢复](docs/EDITOR.zh-CN.md) · [功能盘点和数据升级](docs/LEARNING_ADJUSTMENTS.zh-CN.md)
+
+首次打开旧文库时，散修会先在文库内创建并验证迁移备份，再为每篇有效笔记生成 Markdown 阅读副本。编辑器继续使用完整原稿。外部工具可通过 `writer read-note <ID>` 或 `writer read-note <ID> --json` 只读获取一篇已保存笔记，详见[接口与权限边界](docs/LEARNING_ADJUSTMENTS.zh-CN.md#agent)。
 
 ## AI 学习中心的方向
 
 以下是计划中的学习流程，当前版本尚未接入 AI、社交平台采集或电子书阅读器。
+
+查看[多阶段功能需求与开发路线图](docs/LEARNING_ROADMAP.zh-CN.md)，或在浏览器中打开[本地交互样稿](docs/learning/prototype.html)，体验一次从阅读到换题应用的练习。
 
 1. **带着问题收集。** 把 X / Twitter、Substack、微博等来源的资料整理为统一的阅读版式，保留作者、原文链接和引用位置。
 2. **边读边想。** 在 PDF 和 EPUB 上标注、记笔记。读前用 AI 梳理本章需要的背景，读后合上书，试着回答几个问题。
