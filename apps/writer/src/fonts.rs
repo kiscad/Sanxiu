@@ -147,7 +147,13 @@ pub(super) fn sample(
 ) -> String {
     use gpui_kit::{FontFallbacks, px};
     let cjk = resolve_installed_font_family(&p.font_cjk);
-    let latin = resolve_installed_font_family(&p.font_latin);
+    let latin = resolve_installed_font_family(&p.font_latin).or_else(|| {
+        if cjk.is_some() {
+            None
+        } else {
+            writer_ui::code_highlight::default_body_font()
+        }
+    });
     let mut style = window.text_style().clone();
     if let Some(body) = cjk.as_ref().or(latin.as_ref()) {
         style.font_family = body.clone().into();

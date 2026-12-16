@@ -504,15 +504,30 @@ After code.";
     // Verify programming font resolves to a non-empty family
     assert!(!writer_ui::code_highlight::resolve_code_font_family().is_empty());
 
-    // Render EditorView containing multi-language fenced code blocks & verify every line has LeafGeometry
+    // Preview keeps every body leaf but omits both sets of fences.
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 520.0));
     vcx.run_until_parked();
     vcx.update(|w, c| w.draw(c).clear(c));
     vcx.run_until_parked();
 
-    let leaves_count = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
-    assert_eq!(leaves_count, parsed.blocks.len());
+    vcx.update(|_, cx| {
+        let leaves = &session.read(cx).hit_map.leaves;
+        for block in &parsed.blocks {
+            let fence = matches!(
+                block.kind,
+                writer_core::BlockKind::CodeBlock {
+                    role: writer_core::CodeLineRole::FenceOpen
+                        | writer_core::CodeLineRole::FenceClose,
+                    ..
+                }
+            );
+            assert_eq!(
+                leaves.contains_key(&(1000 + block.block_index as u64)),
+                !fence
+            );
+        }
+    });
 }
 
 /// Regression test for IDE-style editing inside fenced CodeBlocks:
@@ -568,24 +583,13 @@ fn code_block_ide_auto_indent_and_bracket_pairing(cx: &mut TestAppContext) {
     });
 }
 
-/// Regression test for tiered unordered bullet shapes and Tab/Shift+Tab list level rules:
-/// 1. Unordered bullets render as distinct shapes by depth (●, ○, ▪, ▸).
-/// 2. First list item cannot be indented with Tab (no parent above it).
-/// 3. Second list item can Tab once (level 0 -> level 1), but a second Tab is rejected
-///    because a list item can only indent at most +1 level deeper than the item immediately above.
-/// 4. Shift+Tab outdents level 1 -> level 0 cleanly.
+/// Real key dispatch, hierarchy constraints and visual marker projection.
 #[gpui_kit::test]
-fn list_bullet_shapes_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
+fn list_body_projection_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         writer_ui::editor_element::init_editor_keybindings(cx);
     });
-    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(0), "●");
-    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(1), "○");
-    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(2), "▪");
-    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(3), "▸");
-    assert_eq!(writer_ui::editor_element::unordered_bullet_glyph(4), "●");
-
     let snap = SheetSnapshot::new(
         SheetId("list-tab".into()),
         GroupId("g1".into()),
@@ -611,6 +615,21 @@ fn list_bullet_shapes_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
         vcx.update(|_, cx| session.read(cx).snapshot.text_string()),
         "- First\n  - Second\n- Third"
     );
+    vcx.update(|w, c| {
+        w.draw(c).clear(c);
+        let editor = session.read(c);
+        let projection = editor.projection();
+        assert_eq!(projection.blocks[0].display_text, "First");
+        assert_eq!(projection.blocks[1].display_text, "Second");
+        assert_eq!(projection.blocks[2].display_text, "Third");
+        let left = |i: usize| {
+            editor.hit_map.leaves[&projection.blocks[i].leaf_key]
+                .bounds()
+                .left()
+        };
+        assert_eq!(left(0), left(2));
+        assert_eq!(left(1) - left(0), gpui_kit::px(18.));
+    });
     vcx.simulate_keystrokes("shift-tab");
     vcx.run_until_parked();
     assert_eq!(
@@ -671,8 +690,8 @@ fn list_bullet_shapes_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
 /// Regression test for preview-mode rendering of Math Equations (`$$...$$`) and Images (`![alt](src)`):
 /// 1. LaTeX parser converts fractions, square roots, Greek symbols, superscripts/subscripts cleanly.
 /// 2. Image parser extracts alt text and path from `![alt](src)`.
-/// 3. When caret is outside the math/image blocks, EditorView renders them in Preview mode (not raw text leaves);
-///    when caret moves into the math block, it switches back to raw editable text leaf.
+/// 3. The formula keeps its navigation geometry in preview and expands to source for editing.
+///    Images retain their separate preview cards.
 #[gpui_kit::test]
 fn math_and_image_preview_mode_toggles_with_edit_state(cx: &mut TestAppContext) {
     cx.update(|cx| {
@@ -701,12 +720,16 @@ fn math_and_image_preview_mode_toggles_with_edit_state(cx: &mut TestAppContext) 
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 460.0));
     vcx.run_until_parked();
 
-    // Caret at byte 0 ("Intro"): both math (block 1) and image (block 2) render as preview cards,
-    // so only 2 editable text leaves ("Intro" and "Outro") are in hit_map.
+    // Keep math as a three-byte GPUI atom to support arrow navigation;
+    // the image still has a separate card without a text leaf.
     vcx.update(|w, c| w.draw(c).clear(c));
     vcx.run_until_parked();
-    let preview_leaves = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
-    assert_eq!(preview_leaves, 2);
+    vcx.update(|_, cx| {
+        let s = session.read(cx);
+        assert_eq!(s.hit_map.leaves.len(), 3);
+        assert_eq!(s.hit_map.leaves[&1001].len(), '\u{fffc}'.len_utf8());
+        assert!(!s.hit_map.leaves.contains_key(&1002));
+    });
 
     // Move caret into `$$E = mc^2$$`: block 1 switches to raw editable text -> 3 text leaves.
     let math_pos = src.find("E = mc^2").unwrap();
@@ -718,8 +741,11 @@ fn math_and_image_preview_mode_toggles_with_edit_state(cx: &mut TestAppContext) 
         w.draw(cx).clear(cx);
     });
     vcx.run_until_parked();
-    let editing_math_leaves = vcx.update(|_, cx| session.read(cx).hit_map.leaves.len());
-    assert_eq!(editing_math_leaves, 3);
+    vcx.update(|_, cx| {
+        let s = session.read(cx);
+        assert_eq!(s.hit_map.leaves.len(), 3);
+        assert_eq!(s.hit_map.leaves[&1001].len(), "$$E = mc^2$$".len());
+    });
 }
 
 /// Regression test for drag-and-drop image insertion at a specific line:

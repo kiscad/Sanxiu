@@ -3,10 +3,7 @@ use crate::code_highlight::{
     highlight_code_lines_styled, resolve_code_font_family, resolve_installed_font_family,
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
-use crate::preview::{
-    MathNode, parse_display_equation_line, parse_latex_preview, parse_markdown_image_line,
-    resolve_image_path,
-};
+use crate::preview::{parse_markdown_image_line, resolve_image_path};
 use crate::projection::{DocumentProjection, ProjectedSegment};
 use gpui_kit::{
     AccessibleAction, AnyElement, App, Bounds, Context, DragMoveEvent, Element, ElementId,
@@ -14,7 +11,7 @@ use gpui_kit::{
     KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
     ObjectFit, Pixels, Render, Role, Window, actions,
     base::text::editor_host::{
-        BlockNode, FlowPosition, InlineNode, LeafGeometry, Paragraph, RenderContext, TextMark,
+        BlockNode, FlowPosition, InlineNode, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
     },
     component::scroll::ScrollableElement,
@@ -30,6 +27,13 @@ use writer_core::{
     BlockKind, ByteOffset, CodeLineRole, InlineSpanKind, ParsedDocument, Revision, Selection,
     SheetId, TextStatistics, parse_xl,
 };
+
+mod decoration;
+mod equations;
+mod outline;
+mod table;
+pub(crate) mod tracking;
+use tracking::{TextGeometry, Tracking};
 
 actions!(writer_editor, [EditorTab, EditorOutdent]);
 
@@ -75,6 +79,7 @@ fn slash_title(kind: SlashCommandKind, chinese: bool) -> &'static str {
         SlashCommandKind::Heading2 => "二级标题",
         SlashCommandKind::CodeBlock => "代码块",
         SlashCommandKind::MathEquation => "数学公式",
+        SlashCommandKind::InlineEquation => "行内公式",
         SlashCommandKind::Image => "图片",
         SlashCommandKind::Table => "表格",
         SlashCommandKind::Footnote => "脚注",
@@ -91,9 +96,12 @@ fn slash_title(kind: SlashCommandKind, chinese: bool) -> &'static str {
 /// Custom GPUI Element wrapping `editor_host` blocks, collecting `LeafGeometry`,
 /// painting multi-line selection highlight + caret, and registering `ElementInputHandler`.
 pub struct EditorElement {
+    colors: crate::theme::WriterTheme,
     session: Entity<EditorSession>,
     inner: Option<AnyElement>,
-    captured_leaves: Rc<RefCell<HashMap<u64, LeafGeometry>>>,
+    math_layout: Option<crate::editor_session::MathLayout>,
+    captured_leaves: Rc<RefCell<HashMap<u64, TextGeometry>>>,
+    tracking: HashMap<u64, Tracking>,
     width_px: f32,
     passive: bool,
     child: bool,
@@ -101,11 +109,21 @@ pub struct EditorElement {
 }
 
 impl EditorElement {
+    fn projection(&self, session: &EditorSession) -> Rc<DocumentProjection> {
+        self.math_layout
+            .as_ref()
+            .map(|layout| layout.projection.clone())
+            .unwrap_or_else(|| Rc::new(session.source_projection()))
+    }
+
     pub fn new(session: Entity<EditorSession>, inner: AnyElement, width_px: f32) -> Self {
         Self {
             session,
             inner: Some(inner),
+            colors: crate::theme::WriterTheme::for_mode(false),
+            math_layout: None,
             captured_leaves: Rc::new(RefCell::new(HashMap::new())),
+            tracking: HashMap::new(),
             width_px,
             passive: false,
             child: false,
@@ -153,21 +171,26 @@ impl Element for EditorElement {
             if !selection.is_collapsed() {
                 decorations.insert(
                     1,
-                    vec![(selection.ordered_usize(), rgba(0x2563eb3a).into())],
+                    vec![(selection.ordered_usize(), self.colors.editor_selection_focused)],
                 );
             }
         }
         if !self.child && !self.passive && !self.session.read(cx).find_ranges.is_empty() {
             let session = self.session.read(cx);
-            let projection = session.projection();
+            let projection = self.projection(session);
             for range in &session.find_ranges {
                 let (i, start) = projection.source_to_display(ByteOffset(range.start));
                 let (j, end) = projection.source_to_display(ByteOffset(range.end));
                 if i == j && start < end {
+                    let key = projection.blocks[i].leaf_key;
+                    let mut range = start..end;
+                    if let Some(tracking) = self.tracking.get(&key) {
+                        tracking.adjust(&mut range);
+                    }
                     decorations
-                        .entry(projection.blocks[i].leaf_key)
+                        .entry(key)
                         .or_default()
-                        .push((start..end, rgba(0xffb40066).into()));
+                        .push((range, rgba(0xffb40066).into()));
                 }
             }
         }
@@ -177,13 +200,20 @@ impl Element for EditorElement {
                 .update(cx, |s, _| s.child_geometry = leaves.get(&1).cloned());
             return;
         }
+        let leaves: HashMap<_, _> = leaves
+            .into_iter()
+            .map(|(key, leaf)| {
+                let tracking = self.tracking.get(&key).cloned();
+                (key, TextGeometry::new(leaf, tracking))
+            })
+            .collect();
         self.captured_leaves.replace(leaves.clone());
         if self.passive {
             return;
         }
         if let Some((scroll, reveal)) = &self.reveal {
             let session = self.session.read(cx);
-            let projection = session.projection();
+            let projection = self.projection(session);
             let (i, byte) = session.display_caret(&projection);
             if let Some(geometry) = leaves.get(&projection.blocks[i].leaf_key) {
                 let caret = geometry.position_for_index(byte.min(geometry.len()));
@@ -210,6 +240,8 @@ impl Element for EditorElement {
         }
         let width_px = self.width_px;
         self.session.update(cx, |sess, _| {
+            // Publish the projection together with the geometry it describes.
+            sess.math_layout = self.math_layout.clone();
             sess.update_hit_map(width_px, leaves);
         });
     }
@@ -238,7 +270,7 @@ impl Element for EditorElement {
                 let point = geometry.position_for_index(selection.head.0.min(geometry.len()));
                 window.paint_quad(fill(
                     Bounds::new(point, size(px(2.), geometry.caret_height())),
-                    rgb(0x2563eb),
+                    self.colors.caret_color,
                 ));
             }
             return;
@@ -252,7 +284,11 @@ impl Element for EditorElement {
 
         let (proj, sel, has_ime) = {
             let sess = self.session.read(cx);
-            (sess.projection(), sess.selection, sess.ime_state.is_some())
+            (
+                self.projection(sess),
+                sess.selection,
+                sess.ime_state.is_some(),
+            )
         };
         let leaves = self.captured_leaves.borrow();
 
@@ -292,9 +328,9 @@ impl Element for EditorElement {
             }
         }
         let sel_bg = if is_focused {
-            rgba(0x2563eb3a)
+            self.colors.editor_selection_focused
         } else {
-            rgba(0x9a9a9a30)
+            self.colors.editor_selection_unfocused
         };
 
         // Paint selection highlight per block (supporting wrapped multi-line blocks; muted when unfocused — E03/W03).
@@ -306,6 +342,18 @@ impl Element for EditorElement {
                 if let Some(block) = proj.blocks.get(blk_idx)
                     && let Some(geom) = leaves.get(&block.leaf_key)
                 {
+                    if let Some(row) = proj.outline.row(blk_idx)
+                        && (row.code.is_none()
+                            || proj
+                                .outline
+                                .row(row.owner)
+                                .is_some_and(|owner| ordered.start.0 <= owner.start))
+                        && ordered.start.0 <= row.start
+                        && ordered.end.0 >= row.end
+                    {
+                        // Whole items use one continuous full-width selection background.
+                        continue;
+                    }
                     let from = if blk_idx == s_blk { s_idx } else { 0 }.min(geom.len());
                     let to = if blk_idx == e_blk {
                         e_idx
@@ -360,9 +408,9 @@ impl Element for EditorElement {
                 let pt = geom.position_for_index(head_idx.min(geom.len()));
                 let caret_h = geom.caret_height();
                 let caret_color = if has_ime {
-                    rgb(0xd97706)
+                    self.colors.warning
                 } else {
-                    rgb(0x2563eb)
+                    self.colors.caret_color
                 };
                 let caret_rect = Bounds::new(pt, size(px(2.0), caret_h));
                 window.paint_quad(fill(caret_rect, caret_color));
@@ -398,13 +446,17 @@ enum Reveal {
 struct Neighbor {
     projection: DocumentProjection,
     parsed: ParsedDocument,
+    formulas: Vec<equations::Formula>,
+    tables: Vec<writer_core::InlineObject>,
     version: Revision,
 }
 
 struct SheetLayout<'a> {
     parsed: &'a ParsedDocument,
+    formulas: &'a [equations::Formula],
     projection: &'a DocumentProjection,
     selection: Option<Range<usize>>,
+    neighbor: Option<(&'a SheetId, &'a Neighbor, bool)>,
 }
 
 fn heading_size(level: u8, body: f32) -> Pixels {
@@ -422,6 +474,7 @@ struct CachedRenderAnalysis {
     sheet_id: SheetId,
     rev: Revision,
     parsed: ParsedDocument,
+    formulas: Vec<equations::Formula>,
     stats: TextStatistics,
     block_ids: Vec<u64>,
 }
@@ -459,6 +512,7 @@ pub struct EditorView {
     neighbors: HashMap<SheetId, Neighbor>,
     scroll: gpui_kit::ScrollHandle,
     picker_scroll: gpui_kit::ScrollHandle,
+    table_grid: table::GridScroll,
     focus_subscription: Option<gpui_kit::Subscription>,
     last_position: Option<(SheetId, Revision, Selection)>,
     last_viewport: Option<gpui_kit::Size<Pixels>>,
@@ -471,11 +525,15 @@ pub struct EditorView {
     pub folded_headings: HashSet<usize>,
     /// Session-local IDs, independent of heading text or ordinal.
     folded_keys: HashSet<u64>,
+    /// Folds introduced by clicking an ancestor rail, keyed by child and parent line IDs.
+    rail_folds: HashMap<u64, u64>,
     folded_sheet_id: Option<SheetId>,
     dragging_selection: bool,
+    outline_drag: Option<outline::OutlineDrag>,
     /// Block index (`0..=blocks.len()`) where an externally dragged image will be inserted.
     drag_drop_target_block: Option<usize>,
     cached_analysis: Option<CachedRenderAnalysis>,
+    math_cache: RefCell<equations::Cache>,
 }
 
 impl EditorView {
@@ -503,6 +561,7 @@ impl EditorView {
             neighbors: HashMap::new(),
             scroll: gpui_kit::ScrollHandle::new(),
             picker_scroll: gpui_kit::ScrollHandle::new(),
+            table_grid: Default::default(),
             focus_subscription: None,
             last_position: None,
             last_viewport: None,
@@ -513,10 +572,13 @@ impl EditorView {
             on_activate_sheet: None,
             folded_headings: HashSet::new(),
             folded_keys: HashSet::new(),
+            rail_folds: HashMap::new(),
             folded_sheet_id: None,
             dragging_selection: false,
+            outline_drag: None,
             drag_drop_target_block: None,
             cached_analysis: None,
+            math_cache: RefCell::default(),
         }
     }
 
@@ -542,7 +604,7 @@ impl EditorView {
         let mut previous = std::mem::take(&mut self.neighbors);
         let mut old = std::mem::take(&mut self.stream_sheets).into_iter();
         let mut changed = false;
-        for sheet in sheets {
+        for mut sheet in sheets {
             let source = sheet.text_string();
             let before = old.next();
             let same = before
@@ -553,9 +615,15 @@ impl EditorView {
                 .filter(|n| same && n.version == sheet.rev)
                 .unwrap_or_else(|| {
                     changed = true;
+                    let parsed = parse_xl(&sheet);
                     Neighbor {
+                        formulas: equations::collect(&sheet, &parsed),
                         projection: DocumentProjection::build(&sheet, None),
-                        parsed: parse_xl(&sheet),
+                        parsed,
+                        tables: std::mem::take(&mut sheet.objects)
+                            .into_iter()
+                            .filter(|o| matches!(o.kind, writer_core::ObjectKind::Table { .. }))
+                            .collect(),
                         version: sheet.rev,
                     }
                 });
@@ -625,6 +693,7 @@ impl EditorView {
         if self.folded_headings.remove(&block_index) {
             if let Some(id) = id {
                 self.folded_keys.remove(id);
+                self.rail_folds.remove(id);
             }
         } else {
             self.folded_headings.insert(block_index);
@@ -769,6 +838,10 @@ impl EditorView {
                 .update(cx, |s, cx| s.paste_option_key(key, shift, cx));
             return;
         }
+        if key == "f2" && !ctrl && !alt && !shift && self.open_table_at_caret(cx) {
+            cx.stop_propagation();
+            return;
+        }
         if ctrl && shift && !alt && key == "v" {
             cx.stop_propagation();
             self.session.update(cx, |s, cx| s.show_paste_options(cx));
@@ -822,6 +895,11 @@ impl EditorView {
                     });
                 }
             }
+        }
+
+        if self.outline_key(event, cx) {
+            cx.stop_propagation();
+            return;
         }
 
         if ctrl && !alt && !shift && matches!(key, "c" | "x" | "v") {
@@ -913,12 +991,14 @@ impl EditorView {
             };
             if is_collapsed {
                 let (prev_id, next_id) = self.adjacent_stream_sheets(&active_id);
-                let cross_prev = (key == "left" && head_byte == 0)
-                    || (key == "up" && {
-                        let proj = self.session.read(cx).projection();
-                        let (blk, _) = proj.source_to_display(ByteOffset(head_byte));
-                        blk == 0 && head_byte == 0
-                    });
+                let cross_prev = matches!(key, "left" | "up")
+                    && (head_byte == 0
+                        || self
+                            .session
+                            .read(cx)
+                            .projection()
+                            .source_to_display(ByteOffset(head_byte))
+                            == (0, 0));
                 let cross_next = (key == "right" && head_byte >= len_bytes)
                     || (key == "down" && {
                         let proj = self.session.read(cx).projection();
@@ -1000,6 +1080,9 @@ impl EditorView {
                 cx.notify();
             }
             "enter" => {
+                // This handler inserts the complete structural line break.
+                // Do not also deliver the key's text to EntityInputHandler.
+                cx.stop_propagation();
                 sess.insert_newline();
                 cx.notify();
             }
@@ -1098,7 +1181,12 @@ impl EditorView {
                         }
                     }
                 }
-                if click_count == 2 {
+                if click_count == 2
+                    || (click_count == 1
+                        && !shift
+                        && !ctrl
+                        && hit_obj.as_ref().is_some_and(|id| sess.is_equation(id)))
+                {
                     if let Some(obj_id) = hit_obj {
                         if !sess.open_footnote(&obj_id) {
                             let _ = sess.open_table(&obj_id);
@@ -1133,7 +1221,7 @@ impl EditorView {
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.dragging_selection {
+        if self.track_outline_drag(event, cx) || !self.dragging_selection {
             return;
         }
         if event.pressed_button != Some(MouseButton::Left) {
@@ -1157,16 +1245,19 @@ impl EditorView {
         &mut self,
         _event: &MouseUpEvent,
         _window: &mut Window,
-        _cx: &mut Context<Self>,
+        cx: &mut Context<Self>,
     ) {
+        self.finish_outline_drag(cx);
         self.dragging_selection = false;
     }
 }
 
-/// Color palette for Ulysses-style Markdown XL syntax highlighting inside the editor.
+/// Ink tones for headings and distinct semantic marks in the reading pane.
 struct XlPalette {
     marker_muted: Hsla,
-    heading: Hsla,
+    headings: [Hsla; 6],
+    strong: Hsla,
+    emphasis: Hsla,
     list_marker: Hsla,
     list_guide: Hsla,
     comment: Hsla,
@@ -1182,31 +1273,35 @@ impl XlPalette {
     fn for_theme(dark: bool) -> Self {
         if dark {
             Self {
-                marker_muted: rgb(0x6e6e76).into(),
-                // V01: Headings use same high-contrast neutral ink as body (not saturated blue)
-                heading: rgb(0xf2f2f2).into(),
-                list_marker: rgb(0x888890).into(),
-                list_guide: rgb(0x333336).into(),
-                comment: rgb(0x787880).into(),
-                link: rgb(0x60a5fa).into(),
+                marker_muted: rgb(0x96ada2).into(),
+                headings: [0xd4efe2, 0x95dabe, 0x9ccdc7, 0xb1c7da, 0xe1bead, 0xe2cc98]
+                    .map(|c| rgb(c).into()),
+                strong: rgb(0xf1b293).into(),
+                emphasis: rgb(0xcbbce6).into(),
+                list_marker: rgb(0xa3b6ab).into(),
+                list_guide: rgb(0x394e46).into(),
+                comment: rgb(0xadc0b6).into(),
+                link: rgb(0x8bd9c1).into(),
                 code: rgb(0xe5c07b).into(),
-                highlight_bg: rgba(0xfbbf2438).into(),
-                object_badge: rgb(0xa78bfa).into(),
+                highlight_bg: rgb(0x594713).into(),
+                object_badge: rgb(0xc4b4ec).into(),
                 equation: rgb(0x34d399).into(),
                 preedit: rgb(0xf59e0b).into(),
             }
         } else {
             Self {
-                marker_muted: rgb(0x9a9a9a).into(),
-                // V01: Crisp neutral #1A1A1A headings matching Mac Ulysses M1/M4
-                heading: rgb(0x1a1a1a).into(),
-                list_marker: rgb(0x696969).into(),
-                list_guide: rgb(0xe6e6e6).into(),
-                comment: rgb(0x8c959f).into(),
-                link: rgb(0x2563eb).into(),
-                code: rgb(0x9a3412).into(),
-                highlight_bg: rgba(0xfef08acc).into(),
-                object_badge: rgb(0x7c3aed).into(),
+                marker_muted: rgb(0x60726a).into(),
+                headings: [0x163f39, 0x176355, 0x32605d, 0x425871, 0x685149, 0x705728]
+                    .map(|c| rgb(c).into()),
+                strong: rgb(0x8b3f23).into(),
+                emphasis: rgb(0x61517e).into(),
+                list_marker: rgb(0x53675e).into(),
+                list_guide: rgb(0xdbe1da).into(),
+                comment: rgb(0x55665f).into(),
+                link: rgb(0x145e55).into(),
+                code: rgb(0x834024).into(),
+                highlight_bg: rgba(0xf3dfacdf).into(),
+                object_badge: rgb(0x6c51a5).into(),
                 equation: rgb(0x047857).into(),
                 preedit: rgb(0xd97706).into(),
             }
@@ -1229,17 +1324,6 @@ fn map_source_range_in_block(
     }
 }
 
-/// Return the visual bullet glyph for an unordered list item at nesting `depth`
-/// (0 = filled circle, 1 = hollow circle, 2 = filled square, 3 = filled triangle, cycling).
-pub fn unordered_bullet_glyph(depth: usize) -> &'static str {
-    match depth % 4 {
-        0 => "●",
-        1 => "○",
-        2 => "▪",
-        _ => "▸",
-    }
-}
-
 /// Extract the normalized indentation level of a list item block (if any).
 pub fn list_item_indent(kind: &BlockKind) -> Option<usize> {
     match kind {
@@ -1252,13 +1336,18 @@ pub fn list_item_indent(kind: &BlockKind) -> Option<usize> {
 
 /// Return true if block `idx` is a list item that has at least one nested sub-list item immediately under it.
 pub fn has_sublist(blocks: &[writer_core::ParsedBlock], idx: usize) -> bool {
-    let Some(my_indent) = blocks.get(idx).and_then(|b| list_item_indent(&b.kind)) else {
+    let Some(root) = blocks
+        .get(idx)
+        .and_then(|b| b.list)
+        .filter(|r| !r.continued)
+    else {
         return false;
     };
-    blocks
-        .get(idx + 1)
-        .and_then(|b| list_item_indent(&b.kind))
-        .is_some_and(|next_indent| next_indent > my_indent)
+    blocks[idx + 1..]
+        .iter()
+        .find(|b| !b.list.is_some_and(|row| row.owner == idx && row.continued))
+        .and_then(|b| b.list)
+        .is_some_and(|next| next.indent > root.indent)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1273,6 +1362,14 @@ pub fn compute_folded_visibility(
     blocks: &[writer_core::ParsedBlock],
     folded_blocks: &HashSet<usize>,
 ) -> (Vec<bool>, HashMap<usize, usize>) {
+    visibility(blocks, folded_blocks, None)
+}
+
+fn visibility(
+    blocks: &[writer_core::ParsedBlock],
+    folded_blocks: &HashSet<usize>,
+    outline: Option<&crate::outline::Outline>,
+) -> (Vec<bool>, HashMap<usize, usize>) {
     let mut visible = vec![true; blocks.len()];
     let mut hidden_counts: HashMap<usize, usize> = HashMap::new();
     let mut active_fold: Option<ActiveFold> = None;
@@ -1282,7 +1379,8 @@ pub fn compute_folded_visibility(
             BlockKind::Heading { level, .. } => Some(level),
             _ => None,
         };
-        let list_indent = list_item_indent(&pb.kind);
+        let row = outline.and_then(|tree| tree.row(idx)).or(pb.list);
+        let list_indent = row.map(|r| r.indent).or_else(|| list_item_indent(&pb.kind));
 
         if let Some(fold) = active_fold {
             match fold {
@@ -1298,6 +1396,10 @@ pub fn compute_folded_visibility(
                     }
                 }
                 ActiveFold::List { fold_idx, indent } => {
+                    // Shift+Enter belongs to the parent and remains visible above its children.
+                    if row.is_some_and(|r| r.owner == fold_idx && r.continued) {
+                        continue;
+                    }
                     if let Some(item_indent) = list_indent
                         && item_indent > indent
                     {
@@ -1320,7 +1422,7 @@ pub fn compute_folded_visibility(
             });
         } else if let Some(indent) = list_indent
             && folded_blocks.contains(&idx)
-            && has_sublist(blocks, idx)
+            && outline.map_or_else(|| has_sublist(blocks, idx), |o| o.has_children(idx))
         {
             active_fold = Some(ActiveFold::List {
                 fold_idx: idx,
@@ -1363,30 +1465,48 @@ impl EditorView {
         layout: SheetLayout<'_>,
         window: &mut Window,
         cx: &mut Context<Self>,
-    ) -> gpui_kit::Div {
+    ) -> (gpui_kit::Div, HashMap<u64, Tracking>) {
+        let cue = decoration::EditingCue::new(self, &layout, window, cx);
         let SheetLayout {
             parsed,
+            formulas,
             projection: proj,
             selection,
+            neighbor,
         } = layout;
         let active = selection.is_some();
         let active_sel = selection.unwrap_or(usize::MAX..usize::MAX);
+        let selected = |range: Range<usize>| {
+            !active_sel.is_empty() && active_sel.start < range.end && active_sel.end > range.start
+        };
         let empty = HashSet::new();
         let folds = if active {
             &self.folded_headings
         } else {
             &empty
         };
-        let (visible_blocks, hidden_counts) = compute_folded_visibility(&parsed.blocks, folds);
+        let (visible_blocks, hidden_counts) =
+            visibility(&parsed.blocks, folds, Some(&proj.outline));
         let width_px = self.editor_width_px;
         let dark = self.dark_theme;
         let mut palette = XlPalette::for_theme(dark);
         if self.high_contrast {
             palette.marker_muted = if dark { rgb(0xeaeaea) } else { rgb(0x383838) }.into();
             palette.comment = palette.marker_muted;
+            for tint in palette
+                .headings
+                .iter_mut()
+                .chain([&mut palette.strong, &mut palette.emphasis])
+            {
+                tint.l = if dark {
+                    tint.l.max(0.83)
+                } else {
+                    tint.l.min(0.28)
+                };
+            }
             palette.list_marker = palette.marker_muted;
             palette.list_guide = palette.marker_muted;
-            palette.link = if dark { rgb(0x93c5fd) } else { rgb(0x123e9b) }.into();
+            palette.link = if dark { rgb(0xb8f5dd) } else { rgb(0x073b33) }.into();
         }
 
         let code_font: gpui_kit::SharedString = self
@@ -1416,8 +1536,18 @@ impl EditorView {
             ),
             (Some(cjk), None) => (Some(cjk.into()), None),
             (None, Some(latin)) => (Some(latin.into()), None),
-            (None, None) => (None, None),
+            (None, None) => (
+                crate::code_highlight::default_body_font().map(Into::into),
+                None,
+            ),
         };
+        let spaced_fallbacks = tracking::fallbacks(
+            window,
+            cx,
+            effective_body_font.as_ref(),
+            body_fallbacks.as_ref(),
+        );
+        let mut tracking = HashMap::new();
         let code_ligatures = if self.code_ligatures {
             code_ligature_features()
         } else {
@@ -1427,14 +1557,20 @@ impl EditorView {
         inline_code_refinement.text.font_family = Some(code_font.clone());
         inline_code_refinement.text.font_features = Some(code_ligatures.clone());
         let body_px = self.font_size_px;
+        let surface = crate::theme::WriterTheme::for_mode(dark).with_contrast(self.high_contrast);
+        let inline_bg = if dark { rgb(0x30403c) } else { rgb(0xedefe8) };
         let base_style = RenderContext::from_app(cx)
             .style()
             .clone()
             .with_heading(move |level| {
                 gpui_kit::StyleRefinement::default().text_size(heading_size(level, body_px))
             })
-            .with_inline_code_style(inline_code_refinement);
+            .with_dark(dark)
+            .with_muted_foreground(palette.comment)
+            .with_border(if dark { rgb(0x789989) } else { rgb(0xa5bdb0) }.into())
+            .with_inline_code_style(inline_code_refinement.bg(inline_bg).rounded(px(3.)));
         let mut render_ctx = RenderContext::from_app(cx)
+            .with_markdown_extensions(equations::extensions())
             .with_style(base_style)
             .with_body_font_size(px(self.font_size_px));
         let mut block_nodes: Vec<BlockNode> = Vec::with_capacity(proj.blocks.len());
@@ -1487,6 +1623,16 @@ impl EditorView {
             }
         }
 
+        // Use the editor pane width for both the outline and its inline
+        // equations. The window also includes sidebars and other panes.
+        let pane = f32::from(self.scroll.bounds().size.width);
+        let available = if pane > 0. {
+            pane
+        } else {
+            f32::from(window.viewport_size().width)
+        };
+        let max_width = width_px.min(available - 84.);
+        let indent_room = (max_width - 130.).max(30.);
         for (idx, block) in proj.blocks.iter().enumerate() {
             let parsed_block = parsed.blocks.get(idx);
             let mut marks: Vec<(Range<usize>, TextMark)> = Vec::new();
@@ -1496,16 +1642,30 @@ impl EditorView {
             if let Some(pb) = parsed_block {
                 // Block-level styling (headings, comments, code, blockquote)
                 match &pb.kind {
-                    BlockKind::Heading { title_range, .. } => {
+                    BlockKind::Heading { level, title_range } => {
                         let hash_end = title_range
                             .start
                             .saturating_sub(pb.source_range.start)
                             .min(d_len);
                         if hash_end > 0 {
-                            fg_ranges.push((0..hash_end, palette.marker_muted));
+                            // GPUI lays the hashes out in the hanging margin. Hide
+                            // the inactive prefix without changing any source offsets.
+                            let marker = if cue.is_current(idx)
+                                || selected(pb.source_range.start..title_range.start)
+                            {
+                                palette.marker_muted
+                            } else {
+                                // Transparent runs are composited over the parent text
+                                // color by GPUI. Match the opaque writing surface.
+                                surface.bg_editor
+                            };
+                            fg_ranges.push((0..hash_end, marker));
                         }
                         if hash_end < d_len {
-                            fg_ranges.push((hash_end..d_len, palette.heading));
+                            fg_ranges.push((
+                                hash_end..d_len,
+                                palette.headings[usize::from((*level).clamp(1, 6) - 1)],
+                            ));
                             marks.push((hash_end..d_len, TextMark::default().bold()));
                         }
                     }
@@ -1527,7 +1687,16 @@ impl EditorView {
                                             let r = tok.range.start.min(d_len)
                                                 ..tok.range.end.min(d_len);
                                             if r.start < r.end {
-                                                if let Some(color) = tok.color {
+                                                if let Some(mut color) = tok.color {
+                                                    // Both code surfaces use the same quiet
+                                                    // palette, including when a block is moved.
+                                                    color.s = color.s.min(0.50);
+                                                    color.l = match (dark, self.high_contrast) {
+                                                        (true, true) => color.l.max(0.83),
+                                                        (false, true) => color.l.min(0.28),
+                                                        (true, false) => color.l.max(0.68),
+                                                        (false, false) => color.l.min(0.37),
+                                                    };
                                                     fg_ranges.push((r.clone(), color));
                                                 }
                                                 if tok.bold {
@@ -1546,10 +1715,6 @@ impl EditorView {
                                 CodeLineRole::SingleLine => {
                                     let prefix_len = 2.min(d_len);
                                     fg_ranges.push((0..prefix_len, palette.marker_muted));
-                                    if d_len > prefix_len {
-                                        fg_ranges.push((prefix_len..d_len, palette.code));
-                                    }
-                                    marks.push((0..d_len, TextMark::default().code()));
                                 }
                             }
                         }
@@ -1562,43 +1727,22 @@ impl EditorView {
                     }
                     BlockKind::BlockQuote => {
                         if d_len > 0 {
-                            fg_ranges.push((0..d_len, palette.comment));
+                            fg_ranges.push((0..d_len, surface.fg_secondary));
                             marks.push((0..d_len, TextMark::default().italic()));
                         }
                     }
-                    BlockKind::UnorderedList { .. } => {
-                        let start = block
-                            .display_text
-                            .bytes()
-                            .take_while(|&b| b == b' ' || b == b'\t')
-                            .count()
-                            .min(d_len);
-                        let marker_end = (start + 2).min(d_len);
-                        if marker_end > 0 {
-                            fg_ranges.push((0..marker_end, palette.marker_muted));
-                        }
-                    }
-                    BlockKind::OrderedList { .. } => {
-                        let start = block
-                            .display_text
-                            .bytes()
-                            .take_while(|&b| b == b' ' || b == b'\t')
-                            .count()
-                            .min(d_len);
-                        let rest = block.display_text.get(start..).unwrap_or("");
-                        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-                        let marker_len = if digits > 0 && rest[digits..].starts_with(". ") {
-                            digits + 2
-                        } else {
-                            digits
-                        };
-                        let marker_end = (start + marker_len).min(d_len);
-                        if start > 0 {
-                            fg_ranges.push((0..start, palette.marker_muted));
-                        }
-                        if marker_end > start {
-                            fg_ranges.push((start..marker_end, palette.list_marker));
-                            marks.push((start..marker_end, TextMark::default().bold()));
+                    BlockKind::UnorderedList { .. }
+                    | BlockKind::OrderedList { .. }
+                    | BlockKind::Paragraph => {
+                        if d_len > 0
+                            && proj
+                                .outline
+                                .row(idx)
+                                .and_then(|r| proj.outline.row(r.owner))
+                                .is_some_and(|r| r.task == Some(crate::outline::Task::Done))
+                        {
+                            fg_ranges.push((0..d_len, palette.comment));
+                            marks.push((0..d_len, TextMark::default().strikethrough()));
                         }
                     }
                     BlockKind::Divider if d_len > 0 => {
@@ -1626,9 +1770,11 @@ impl EditorView {
 
                     match &span.kind {
                         InlineSpanKind::Bold => {
+                            fg_ranges.push((inner_d.clone(), palette.strong));
                             marks.push((inner_d, TextMark::default().bold()));
                         }
                         InlineSpanKind::Emphasis => {
+                            fg_ranges.push((inner_d.clone(), palette.emphasis));
                             marks.push((inner_d, TextMark::default().italic()));
                         }
                         InlineSpanKind::Highlight => {
@@ -1663,7 +1809,9 @@ impl EditorView {
                             fg_ranges.push((inner_d.clone(), palette.equation));
                             marks.push((inner_d, TextMark::default().code()));
                         }
-                        InlineSpanKind::FootnoteRef { .. } | InlineSpanKind::TableRef => {}
+                        InlineSpanKind::FootnoteRef { .. } | InlineSpanKind::TableRef => {
+                            fg_ranges.push((inner_d, palette.object_badge));
+                        }
                     }
                 }
             }
@@ -1679,7 +1827,7 @@ impl EditorView {
                         fg_ranges.push((display_range.clone(), palette.preedit));
                         marks.push((display_range.clone(), TextMark::default().underline()));
                     }
-                    ProjectedSegment::Text { .. } => {}
+                    ProjectedSegment::Text { .. } | ProjectedSegment::Equation { .. } => {}
                 }
             }
 
@@ -1692,30 +1840,43 @@ impl EditorView {
             };
             fg_ranges.retain(|(range, _)| valid(range));
             marks.retain(|(range, _)| valid(range));
+            let spacing = match (spaced_fallbacks.is_some(), parsed_block) {
+                (true, Some(parsed)) => Tracking::for_block(block, parsed, formulas),
+                _ => Tracking::default(),
+            };
+            if !spacing.is_empty() {
+                for (range, _) in &mut fg_ranges {
+                    spacing.adjust(range);
+                }
+                for (range, _) in &mut marks {
+                    spacing.adjust(range);
+                }
+            }
             if !fg_ranges.is_empty() {
                 render_ctx = render_ctx.with_foreground_ranges(block.leaf_key, fg_ranges);
             }
 
-            let mut p = Paragraph::default().with_leaf_key(block.leaf_key);
-            if block.display_text.is_empty() {
-                p.push(InlineNode::new(" "));
+            let indent = proj.outline.row(idx).map_or(0., |r| {
+                let task = proj
+                    .outline
+                    .row(r.owner)
+                    .is_some_and(|row| row.task.is_some());
+                (r.depth as f32 * outline::INDENT).min(indent_room) + if task { 46. } else { 24. }
+            });
+            let side = if block.equation_number.is_some() {
+                90.
             } else {
-                let inline = if marks.is_empty() {
-                    InlineNode::new(block.display_text.clone())
-                } else {
-                    InlineNode::new(block.display_text.clone()).marks(marks)
-                };
-                p.push(inline);
+                8.
+            };
+            let p =
+                self.math_paragraph(block, &spacing, marks, (max_width - indent - side).max(42.));
+            if !spacing.is_empty() {
+                tracking.insert(block.leaf_key, spacing);
             }
-
             let node = match parsed_block.map(|b| &b.kind) {
                 Some(BlockKind::Heading { level, .. }) => BlockNode::Heading {
                     level: *level,
                     children: p,
-                    span: None,
-                },
-                Some(BlockKind::BlockQuote) => BlockNode::Blockquote {
-                    children: vec![BlockNode::Paragraph(p)],
                     span: None,
                 },
                 _ => BlockNode::Paragraph(p),
@@ -1733,28 +1894,32 @@ impl EditorView {
             .w_full()
             .max_w(px(width_px))
             .when_some(effective_body_font.clone(), |el, fam| el.font_family(fam));
-        if let Some(fb) = body_fallbacks.clone() {
+        if let Some(fb) = spaced_fallbacks
+            .filter(|_| !tracking.is_empty())
+            .or(body_fallbacks)
+        {
             content_col.style().text.font_fallbacks = Some(fb);
         }
 
-        let fold_btn_color = if dark { rgb(0x9ca3af) } else { rgb(0x64748b) };
-        let fold_btn_bg = if dark { rgb(0x2b313c) } else { rgb(0xeeece4) };
-        let fold_btn_hover_bg = if dark { rgb(0x374151) } else { rgb(0xe2dfd5) };
-        let fold_btn_border = if dark { rgb(0x3f4754) } else { rgb(0xd8d5ca) };
-        let fold_pill_bg = if dark { rgb(0x2d333b) } else { rgb(0xeeece4) };
+        let fold_btn_color = surface.fg_muted;
+        let fold_btn_bg = surface.bg_button;
+        let fold_btn_hover_bg = surface.bg_button_hover;
+        let fold_btn_border = surface.border_popover;
+        let fold_pill_bg = surface.bg_button;
 
-        let code_bg = if dark { rgb(0x161b22) } else { rgb(0xf3f2ec) };
-        let code_border = if dark { rgb(0x30363d) } else { rgb(0xe2dfd5) };
-        let code_gutter_fg = if dark { rgb(0x6e7681) } else { rgb(0x9ca3af) };
-        let code_badge_bg = if dark { rgb(0x21262d) } else { rgb(0xe7e5dc) };
-        let code_badge_fg = if dark { rgb(0x9ca3af) } else { rgb(0x57606a) };
-        let code_fg = if dark { rgb(0xe6edf3) } else { rgb(0x24292f) };
-        let code_font_size = px((self.font_size_px - 2.0).max(12.5));
-        let preview_bg = if dark { rgb(0x1b2028) } else { rgb(0xf6f5f0) };
-        let preview_border = if dark { rgb(0x30363d) } else { rgb(0xe2dfd5) };
-        let preview_fg = if dark { rgb(0xe6edf3) } else { rgb(0x1f2328) };
-        let preview_muted = if dark { rgb(0x8b949e) } else { rgb(0x6e7781) };
-        let drop_line_color = if dark { rgb(0x60a5fa) } else { rgb(0x2563eb) };
+        let code_bg = surface.bg_code;
+        let code_gutter_fg = surface.fg_muted;
+        let code_badge_bg = surface.bg_button;
+        let code_fg = surface.fg_primary;
+        let code_font_px = (self.font_size_px - 2.).max(12.5);
+        // All row children inherit the same line box, including the gutter
+        // and language chip. Prose spacing should not stretch code listings.
+        let code_line_height = px((code_font_px * 1.35).round());
+        let code_aux_px = (code_font_px * 0.82).round().max(11.);
+        let preview_bg = surface.bg_toolbar;
+        let preview_border = surface.border_popover;
+        let preview_muted = surface.fg_muted;
+        let drop_line_color = surface.accent;
         let drop_target = self.drag_drop_target_block.filter(|_| active);
 
         let render_drop_indicator = || {
@@ -1766,6 +1931,160 @@ impl EditorView {
                 .my(px(2.0))
         };
 
+        // Keep code as real editor leaves. In a list the entire card occupies
+        // one outline row, including its guides, drag handle and descendants.
+        let code_card = |start: usize, window: &mut Window, cx: &mut Context<Self>| {
+            let first = parsed.blocks.get(start)?;
+            let BlockKind::CodeBlock { fence_lang, role } = &first.kind else {
+                return None;
+            };
+            let fenced = match role {
+                CodeLineRole::FenceOpen => true,
+                CodeLineRole::SingleLine => false,
+                _ => return None,
+            };
+            // XL single-line code has a source prefix on each physical
+            // line. Consecutive lines share the card but have no fence tag.
+            let body = start + usize::from(fenced);
+            let body_role = if fenced {
+                CodeLineRole::Body
+            } else {
+                CodeLineRole::SingleLine
+            };
+            let mut end = body;
+            while matches!(
+                parsed.blocks.get(end).map(|b| &b.kind),
+                Some(BlockKind::CodeBlock { role, .. }) if *role == body_role
+            ) {
+                end += 1;
+            }
+            let closed = fenced
+                && matches!(
+                    parsed.blocks.get(end).map(|b| &b.kind),
+                    Some(BlockKind::CodeBlock {
+                        role: CodeLineRole::FenceClose,
+                        ..
+                    })
+                );
+            let next = end + usize::from(closed);
+            let last = parsed.blocks[next - 1].source_range.end;
+            let editing = active_sel.start <= last && active_sel.end >= first.source_range.start;
+            let selected = first
+                .list
+                .and_then(|row| proj.outline.row(row.owner))
+                .is_some_and(|owner| active_sel.start <= owner.start && active_sel.end >= last);
+            let editable = active && !self.session.read(cx).read_only;
+            let compact = closed && end > body && (!editable || !editing || selected);
+            let line = |idx: usize, window: &mut Window, cx: &mut Context<Self>| {
+                block_nodes[idx].render_with_id(
+                    ElementId::Name(format!("para-{idx}").into()),
+                    FlowPosition::at(&refs, idx, true).first(true),
+                    &render_ctx,
+                    window,
+                    cx,
+                )
+            };
+            let mut label = fenced.then(|| {
+                let lang_label = if fence_lang.is_empty() {
+                    self.tr("Plain Text", "纯文本").to_owned()
+                } else {
+                    display_language_name(fence_lang)
+                };
+                let mut chip = div()
+                    .id(("code-language", start))
+                    .debug_selector(|| format!("code-language-{start}"))
+                    .flex_shrink_0()
+                    .max_w(px((code_aux_px * 7.2).ceil()))
+                    .truncate()
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .text_size(px(code_aux_px))
+                    .text_color(code_gutter_fg)
+                    .child(lang_label);
+                if editable {
+                    let at = ByteOffset(first.source_range.end);
+                    chip = chip
+                        .role(Role::Button)
+                        .aria_label(self.tr("Edit code fence", "编辑代码围栏"))
+                        .cursor_pointer()
+                        .hover(move |d| d.bg(code_badge_bg))
+                        .on_editor_action(cx.listener(move |this, _, w, cx| {
+                            cx.stop_propagation();
+                            if this.session.read(cx).ime_state.is_some()
+                                || this.session.read(cx).child_active()
+                            {
+                                return;
+                            }
+                            w.focus(&this.session.read(cx).focus_handle.clone(), cx);
+                            this.session.update(cx, |s, cx| {
+                                s.set_selection(Selection::caret(at));
+                                cx.notify();
+                            });
+                        }));
+                }
+                chip
+            });
+            let mut card = div()
+                .debug_selector(|| format!("code-card-{start}"))
+                .w_full()
+                .min_w_0()
+                .font_family(code_font.clone())
+                .font_features(code_ligatures.clone())
+                .text_size(px(code_font_px))
+                .line_height(code_line_height)
+                .text_color(code_fg)
+                .flex()
+                .flex_col()
+                .rounded(px(5.))
+                // The editor paints text selections behind the children.
+                .when(!selected, |d| {
+                    d.bg(if editing && !active_sel.is_empty() {
+                        code_bg.opacity(0.35)
+                    } else {
+                        code_bg
+                    })
+                })
+                .py(px(3.))
+                .px(px(6.));
+            if fenced && !compact {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .child(div().flex_1().min_w_0().child(line(start, window, cx)))
+                        .children(label.take().map(|l| l.bg(code_badge_bg))),
+                );
+            }
+            // Reserve the widest number on every row, so line 100 cannot
+            // move the first code column relative to the preceding lines.
+            let digits = (end - body).max(1).ilog10() + 1;
+            let gutter = px((digits.max(2) as f32 * code_aux_px * 0.65 + 2.).ceil());
+            for idx in body..end {
+                card = card.child(
+                    div()
+                        .flex()
+                        .items_start()
+                        .gap(px(7.))
+                        .child(
+                            div()
+                                .w(gutter)
+                                .flex_shrink_0()
+                                .text_right()
+                                .text_size(px(code_aux_px))
+                                .text_color(code_gutter_fg)
+                                .child((idx - body + 1).to_string()),
+                        )
+                        .child(div().flex_1().min_w_0().child(line(idx, window, cx)))
+                        .children(label.take()),
+                );
+            }
+            if closed && !compact {
+                card = card.child(line(end, window, cx));
+            }
+            Some((card, next))
+        };
+
+        let mut tables = self.table_previews(proj, &visible_blocks, neighbor, cx);
         let mut idx = 0usize;
         while idx < block_nodes.len() {
             if !visible_blocks.get(idx).copied().unwrap_or(true) {
@@ -1776,7 +2095,53 @@ impl EditorView {
                 content_col = content_col.child(render_drop_indicator());
             }
 
-            // Preview mode for standalone Math Equation (`$$...$$`) and Image (`![alt](src)`)
+            // Keep a leaf per source paragraph for IME and hit testing, but
+            // give the entire quote a single rail and a single focus region.
+            if matches!(
+                parsed.blocks.get(idx).map(|b| &b.kind),
+                Some(BlockKind::BlockQuote)
+            ) {
+                let first = idx;
+                idx += 1;
+                while idx < block_nodes.len()
+                    && visible_blocks.get(idx).copied().unwrap_or(true)
+                    && !tables.contains_key(&(idx - 1))
+                    && matches!(
+                        parsed.blocks.get(idx).map(|b| &b.kind),
+                        Some(BlockKind::BlockQuote)
+                    )
+                    && drop_target != Some(idx)
+                {
+                    idx += 1;
+                }
+                let quote = BlockNode::Blockquote {
+                    children: block_nodes[first..idx].to_vec(),
+                    span: None,
+                };
+                let elem = quote.render_with_id(
+                    ElementId::Name(format!("para-{first}").into()),
+                    FlowPosition::at(&refs, first, true),
+                    &render_ctx,
+                    window,
+                    cx,
+                );
+                let elem = cue.group(first..idx, elem);
+                let in_quote = active_sel.start <= proj.blocks[idx - 1].source_range.end
+                    && active_sel.end >= proj.blocks[first].source_range.start;
+                if active && self.focus_mode_dimming && !in_quote {
+                    content_col = content_col.child(div().opacity(0.35).child(elem));
+                } else {
+                    content_col = content_col.child(elem);
+                }
+                // A grid belongs directly after its anchor, even when the
+                // next paragraph is part of the same multi-paragraph quote.
+                if let Some(grids) = tables.remove(&(idx - 1)) {
+                    content_col = content_col.child(div().w_full().pl(px(14.)).children(grids));
+                }
+                continue;
+            }
+
+            // Preview mode for standalone images (`![alt](src)`)
             // blocks when the caret/selection is NOT currently editing that block.
             if active
                 && self.show_math_image_preview
@@ -1788,286 +2153,82 @@ impl EditorView {
                     active_sel.start <= blk_range.end && active_sel.end >= blk_range.start;
 
                 if !is_editing_block
-                    && let Some(disp) = proj.blocks.get(idx).map(|b| b.display_text.as_str())
+                    && let Some(parsed_img) =
+                        parse_markdown_image_line(&proj.blocks[idx].display_text)
                 {
-                    if let Some(latex) = parse_display_equation_line(disp) {
-                        let nodes = parse_latex_preview(&latex);
-                        let edit_offset = ByteOffset(blk_range.start + 2.min(blk_range.len()));
-                        let math_size = px((self.font_size_px + 3.0).min(24.0));
-                        let frac_size = px((self.font_size_px - 1.5).max(12.0));
+                    let edit_offset = ByteOffset(blk_range.start);
+                    let resolved_path = resolve_image_path(&parsed_img.src);
+                    let is_remote = parsed_img.src.starts_with("http://")
+                        || parsed_img.src.starts_with("https://");
 
-                        let mut formula_row = div()
-                            .flex()
-                            .flex_wrap()
-                            .items_center()
-                            .justify_center()
-                            .gap(px(4.0))
-                            .text_size(math_size)
-                            .text_color(preview_fg);
+                    let mut card = div()
+                        .id(ElementId::Name(format!("img-preview-{idx}").into()))
+                        .role(Role::Button)
+                        .aria_label(self.tr("Edit image", "编辑图片"))
+                        .w_full()
+                        .my(px(2.0))
+                        .p(px(10.0))
+                        .rounded(px(8.0))
+                        .border_1()
+                        .border_color(preview_border)
+                        .bg(preview_bg)
+                        .cursor_pointer()
+                        .flex()
+                        .flex_col()
+                        .items_center()
+                        .gap(px(6.0))
+                        .on_editor_action(cx.listener(move |this, _, window, cx| {
+                            cx.stop_propagation();
+                            let focus = this.session.read(cx).focus_handle.clone();
+                            window.focus(&focus, cx);
+                            this.session.update(cx, |sess, cx| {
+                                sess.set_selection(Selection::caret(edit_offset));
+                                cx.notify();
+                            });
+                        }));
 
-                        for node in nodes {
-                            match node {
-                                MathNode::Text(t) => {
-                                    formula_row = formula_row.child(div().child(t));
-                                }
-                                MathNode::Frac { num, den } => {
-                                    formula_row = formula_row.child(
-                                        div()
-                                            .mx(px(3.0))
-                                            .flex()
-                                            .flex_col()
-                                            .items_center()
-                                            .text_size(frac_size)
-                                            .child(div().px(px(4.0)).pb(px(1.0)).child(num))
-                                            .child(div().w_full().h(px(1.0)).bg(preview_fg))
-                                            .child(div().px(px(4.0)).pt(px(1.0)).child(den)),
-                                    );
-                                }
-                                MathNode::Sqrt(body) => {
-                                    formula_row = formula_row.child(
-                                        div()
-                                            .mx(px(2.0))
-                                            .flex()
-                                            .items_center()
-                                            .child(div().child("√"))
-                                            .child(
-                                                div()
-                                                    .border_t_1()
-                                                    .border_color(preview_fg)
-                                                    .px(px(3.0))
-                                                    .child(body),
-                                            ),
-                                    );
-                                }
-                            }
-                        }
-
-                        let card = div()
-                            .id(ElementId::Name(format!("math-preview-{idx}").into()))
-                            .role(Role::Button)
-                            .aria_label(self.tr("Edit equation", "编辑公式"))
-                            .w_full()
-                            .my(px(2.0))
-                            .px(px(16.0))
-                            .py(px(12.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(preview_border)
-                            .bg(preview_bg)
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(4.0))
-                            .on_editor_action(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                let focus = this.session.read(cx).focus_handle.clone();
-                                window.focus(&focus, cx);
-                                this.session.update(cx, |sess, cx| {
-                                    sess.set_selection(Selection::caret(edit_offset));
-                                    cx.notify();
-                                });
-                            }))
-                            .child(formula_row);
-
-                        content_col = content_col.child(card);
-                        idx += 1;
-                        continue;
+                    if let Some(path) = resolved_path {
+                        card = card.child(
+                            img(path)
+                                .max_w_full()
+                                .max_h(px(360.0))
+                                .object_fit(ObjectFit::Contain)
+                                .rounded(px(4.0)),
+                        );
+                    } else if is_remote {
+                        card = card.child(
+                            img(parsed_img.src.clone())
+                                .max_w_full()
+                                .max_h(px(360.0))
+                                .object_fit(ObjectFit::Contain)
+                                .rounded(px(4.0)),
+                        );
+                    } else {
+                        card = card.child(
+                            div()
+                                .px(px(12.0))
+                                .py(px(18.0))
+                                .text_xs()
+                                .text_color(preview_muted)
+                                .child(format!(
+                                    "{} {}",
+                                    self.tr("Image not found", "找不到图片"),
+                                    parsed_img.src
+                                )),
+                        );
                     }
 
-                    if let Some(parsed_img) = parse_markdown_image_line(disp) {
-                        let edit_offset = ByteOffset(blk_range.start);
-                        let resolved_path = resolve_image_path(&parsed_img.src);
-                        let is_remote = parsed_img.src.starts_with("http://")
-                            || parsed_img.src.starts_with("https://");
-
-                        let mut card = div()
-                            .id(ElementId::Name(format!("img-preview-{idx}").into()))
-                            .role(Role::Button)
-                            .aria_label(self.tr("Edit image", "编辑图片"))
-                            .w_full()
-                            .my(px(2.0))
-                            .p(px(10.0))
-                            .rounded(px(8.0))
-                            .border_1()
-                            .border_color(preview_border)
-                            .bg(preview_bg)
-                            .cursor_pointer()
-                            .flex()
-                            .flex_col()
-                            .items_center()
-                            .gap(px(6.0))
-                            .on_editor_action(cx.listener(move |this, _, window, cx| {
-                                cx.stop_propagation();
-                                let focus = this.session.read(cx).focus_handle.clone();
-                                window.focus(&focus, cx);
-                                this.session.update(cx, |sess, cx| {
-                                    sess.set_selection(Selection::caret(edit_offset));
-                                    cx.notify();
-                                });
-                            }));
-
-                        if let Some(path) = resolved_path {
-                            card = card.child(
-                                img(path)
-                                    .max_w_full()
-                                    .max_h(px(360.0))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded(px(4.0)),
-                            );
-                        } else if is_remote {
-                            card = card.child(
-                                img(parsed_img.src.clone())
-                                    .max_w_full()
-                                    .max_h(px(360.0))
-                                    .object_fit(ObjectFit::Contain)
-                                    .rounded(px(4.0)),
-                            );
-                        } else {
-                            card = card.child(
-                                div()
-                                    .px(px(12.0))
-                                    .py(px(18.0))
-                                    .text_xs()
-                                    .text_color(preview_muted)
-                                    .child(format!(
-                                        "{} {}",
-                                        self.tr("Image not found", "找不到图片"),
-                                        parsed_img.src
-                                    )),
-                            );
-                        }
-
-                        content_col = content_col.child(card);
-                        idx += 1;
-                        continue;
-                    }
+                    content_col = content_col.child(card);
+                    idx += 1;
+                    continue;
                 }
             }
 
-            // Fenced code block card: group FenceOpen + Body* + FenceClose into a single
-            // styled programming-font container while keeping every line's LeafGeometry intact.
-            if let Some(BlockKind::CodeBlock {
-                fence_lang,
-                role: CodeLineRole::FenceOpen,
-            }) = parsed.blocks.get(idx).map(|b| &b.kind)
+            if proj.outline.row(idx).is_none()
+                && let Some((card, next)) = code_card(idx, window, cx)
             {
-                let lang_label = display_language_name(fence_lang);
-                let mut code_card = div()
-                    .w_full()
-                    .my(px(2.0))
-                    .rounded(px(8.0))
-                    .border_1()
-                    .border_color(code_border)
-                    .bg(code_bg)
-                    .font_family(code_font.clone())
-                    .font_features(code_ligatures.clone())
-                    .text_size(code_font_size)
-                    .text_color(code_fg)
-                    .py(px(8.0))
-                    .px(px(12.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0));
-
-                // Render FenceOpen line with language badge on the right
-                let open_elem = block_nodes[idx].render_with_id(
-                    ElementId::Name(format!("para-{idx}").into()),
-                    FlowPosition::at(&refs, idx, true).first(true),
-                    &render_ctx,
-                    window,
-                    cx,
-                );
-                code_card = code_card.child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .pb(px(4.0))
-                        .mb(px(2.0))
-                        .border_b_1()
-                        .border_color(code_border)
-                        .child(div().flex_1().min_w_0().child(open_elem))
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(code_badge_bg)
-                                .text_xs()
-                                .text_color(code_badge_fg)
-                                .child(lang_label),
-                        ),
-                );
-                idx += 1;
-
-                let mut line_num = 1usize;
-                while idx < block_nodes.len() {
-                    if !visible_blocks.get(idx).copied().unwrap_or(true) {
-                        idx += 1;
-                        continue;
-                    }
-                    let Some(BlockKind::CodeBlock { role, .. }) =
-                        parsed.blocks.get(idx).map(|b| &b.kind)
-                    else {
-                        break;
-                    };
-                    match role {
-                        CodeLineRole::Body => {
-                            let body_elem = block_nodes[idx].render_with_id(
-                                ElementId::Name(format!("para-{idx}").into()),
-                                FlowPosition::at(&refs, idx, true).first(true),
-                                &render_ctx,
-                                window,
-                                cx,
-                            );
-                            code_card = code_card.child(
-                                div()
-                                    .w_full()
-                                    .flex()
-                                    .items_start()
-                                    .gap(px(10.0))
-                                    .child(
-                                        div()
-                                            .w(px(26.0))
-                                            .flex_shrink_0()
-                                            .text_right()
-                                            .text_xs()
-                                            .text_color(code_gutter_fg)
-                                            .pt(px(2.0))
-                                            .child(format!("{line_num}")),
-                                    )
-                                    .child(div().flex_1().min_w_0().child(body_elem)),
-                            );
-                            line_num += 1;
-                            idx += 1;
-                        }
-                        CodeLineRole::FenceClose => {
-                            let close_elem = block_nodes[idx].render_with_id(
-                                ElementId::Name(format!("para-{idx}").into()),
-                                FlowPosition::at(&refs, idx, true).first(true),
-                                &render_ctx,
-                                window,
-                                cx,
-                            );
-                            code_card = code_card.child(
-                                div()
-                                    .w_full()
-                                    .pt(px(4.0))
-                                    .mt(px(2.0))
-                                    .border_t_1()
-                                    .border_color(code_border)
-                                    .child(close_elem),
-                            );
-                            idx += 1;
-                            break;
-                        }
-                        _ => break,
-                    }
-                }
-
-                content_col = content_col.child(code_card);
+                content_col = content_col.child(card);
+                idx = next;
                 continue;
             }
 
@@ -2076,177 +2237,90 @@ impl EditorView {
                 Some(BlockKind::Heading { level, .. }) => Some(*level),
                 _ => None,
             };
-            let is_list_item = parsed
-                .blocks
-                .get(idx)
-                .and_then(|b| list_item_indent(&b.kind))
-                .is_some();
-
-            // Group consecutive visible list items into a compact list container (gap 4px)
-            // so list items sit tightly together instead of inheriting paragraph-sized spacing.
-            if is_list_item {
-                let mut list_col = div().w_full().flex().flex_col().gap(px(4.0));
-                while idx < block_nodes.len() {
-                    if !visible_blocks.get(idx).copied().unwrap_or(true) {
+            if proj.outline.row(idx).is_some() {
+                let mut list_col = outline::ListColumn::default();
+                let mut end = idx;
+                let mut max_depth = 0;
+                while let Some(row) = proj.outline.row(end) {
+                    end += 1;
+                    max_depth = max_depth.max(row.depth);
+                }
+                // Preserve the actual hierarchy even on a narrow split pane.
+                // Compress the rail spacing only when the deepest branch needs it.
+                let columns = max_depth.min((indent_room / 5.) as usize);
+                let step = (indent_room / columns.max(1) as f32).min(outline::INDENT);
+                while idx < end {
+                    if !visible_blocks[idx] {
                         idx += 1;
                         continue;
                     }
-                    let Some(raw_indent) = parsed
-                        .blocks
-                        .get(idx)
-                        .and_then(|b| list_item_indent(&b.kind))
-                    else {
-                        break;
+                    let item = proj.outline.row(idx).unwrap();
+                    let (item_elem, next_idx) =
+                        if let Some((card, next)) = code_card(idx, window, cx) {
+                            (card.into_any_element(), next)
+                        } else {
+                            (
+                                block_nodes[idx].render_with_id(
+                                    ElementId::Name(format!("para-{idx}").into()),
+                                    FlowPosition::at(&refs, idx, true).first(true),
+                                    &render_ctx,
+                                    window,
+                                    cx,
+                                ),
+                                idx + 1,
+                            )
+                        };
+                    let item_elem = self.number_equation(&proj.blocks[idx], item_elem);
+                    let style = outline::OutlineStyle {
+                        active,
+                        tint: cue.list_tint(item.owner),
+                        last_line: proj
+                            .outline
+                            .row(next_idx)
+                            .is_none_or(|r| r.owner != item.owner),
+                        selected: active_sel.start <= item.start
+                            && parsed.blocks[next_idx - 1].source_range.end <= active_sel.end,
+                        task_continuation: item.continued
+                            && proj
+                                .outline
+                                .row(item.owner)
+                                .is_some_and(|r| r.task.is_some()),
+                        folded: folds.contains(&idx),
+                        can_fold: proj.outline.has_children(idx),
+                        bullet: if item.number.is_some() || self.high_contrast {
+                            palette.list_marker
+                        } else if dark {
+                            rgb(0x969ca4).into()
+                        } else {
+                            rgb(0xbcc1c7).into()
+                        },
+                        step,
+                        columns,
                     };
-
-                    let item_elem = block_nodes[idx].render_with_id(
-                        ElementId::Name(format!("para-{idx}").into()),
-                        FlowPosition::at(&refs, idx, true).first(true),
-                        &render_ctx,
-                        window,
-                        cx,
-                    );
-                    let depth = (raw_indent / 2).min(8);
-                    let is_unordered = matches!(
-                        parsed.blocks.get(idx).map(|b| &b.kind),
-                        Some(BlockKind::UnorderedList { .. })
-                    );
-                    let list_fold_key = proj
-                        .blocks
-                        .get(idx)
-                        .map(|b| b.display_text.trim().to_string())
-                        .unwrap_or_default();
-                    let list_fold_key_pill = list_fold_key.clone();
-                    let can_fold = has_sublist(&parsed.blocks, idx);
-                    let is_folded = folds.contains(&idx);
-                    let hidden_n = hidden_counts.get(&idx).copied().unwrap_or(0);
-                    let group_name: gpui_kit::SharedString = format!("list-row-{idx}").into();
-
-                    let mut item_wrap = div().flex_1().min_w_0().flex().items_start().gap(px(6.0));
-                    if depth > 0 {
-                        item_wrap = item_wrap
-                            .ml(px(depth as f32 * 16.0))
-                            .pl(px(10.0))
-                            .border_l_1()
-                            .border_color(palette.list_guide);
-                    }
-                    if is_unordered {
-                        item_wrap = item_wrap.child(
-                            div()
-                                .w(px(14.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .pt(px(2.0))
-                                .text_sm()
-                                .text_color(palette.list_marker)
-                                .child(unordered_bullet_glyph(depth)),
-                        );
-                    }
-                    item_wrap = item_wrap.child(div().flex_1().min_w_0().child(item_elem));
-
-                    let mut row = div()
-                        .group(group_name.clone())
-                        .ml(px(-28.0))
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .child(
-                            div()
-                                .w(px(28.0))
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .when(can_fold, |slot| {
-                                    slot.child(
-                                        div()
-                                            .id(ElementId::Name(
-                                                format!("list-fold-btn-{idx}").into(),
-                                            ))
-                                            .role(Role::Button)
-                                            .aria_label(
-                                                self.tr("Toggle nested items", "展开或折叠子列表"),
-                                            )
-                                            .aria_expanded(!is_folded)
-                                            .w(px(20.0))
-                                            .h(px(20.0))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .rounded(px(5.0))
-                                            .border_1()
-                                            .border_color(if is_folded {
-                                                fold_btn_border
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .bg(if is_folded {
-                                                fold_btn_bg
-                                            } else {
-                                                rgba(0x00000000)
-                                            })
-                                            .text_xs()
-                                            .text_color(fold_btn_color)
-                                            .cursor_pointer()
-                                            .opacity(if is_folded { 1.0 } else { 0.0 })
-                                            .group_hover(group_name, move |s| {
-                                                s.opacity(1.0)
-                                                    .bg(fold_btn_bg)
-                                                    .border_color(fold_btn_border)
-                                            })
-                                            .hover(move |s| s.bg(fold_btn_hover_bg))
-                                            .on_editor_action(cx.listener(move |this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.toggle_fold_with_key(
-                                                    idx,
-                                                    list_fold_key.clone(),
-                                                );
-                                                cx.notify();
-                                            }))
-                                            .child(if is_folded { "▸" } else { "▾" }),
-                                    )
-                                }),
-                        )
-                        .child(item_wrap);
-
-                    if can_fold && is_folded && hidden_n > 0 {
-                        row = row.child(
-                            div()
-                                .id(ElementId::Name(format!("list-fold-pill-{idx}").into()))
-                                .role(Role::Button)
-                                .aria_label(self.tr("Show folded list items", "显示折叠列表项"))
-                                .ml(px(8.0))
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(10.0))
-                                .border_1()
-                                .border_color(fold_btn_border)
-                                .bg(fold_pill_bg)
-                                .text_xs()
-                                .text_color(fold_btn_color)
-                                .cursor_pointer()
-                                .on_editor_action(cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    this.toggle_fold_with_key(idx, list_fold_key_pill.clone());
-                                    cx.notify();
-                                }))
-                                .child(format!("··· {hidden_n}")),
-                        );
-                    }
-
-                    list_col = list_col.child(row);
-                    idx += 1;
+                    // Keep the grid inside the item's text column so nested
+                    // guides and checkboxes stay aligned across the table.
+                    let item_elem = if let Some(grids) = tables.remove(&idx) {
+                        div()
+                            .w_full()
+                            .child(item_elem)
+                            .children(grids)
+                            .into_any_element()
+                    } else {
+                        item_elem
+                    };
+                    let row = self.render_outline_row(item, item_elem, &style, cx);
+                    list_col.push(item, row, &style);
+                    idx = next_idx;
                 }
-                content_col = content_col.child(list_col);
+                content_col =
+                    content_col.child(list_col.finish(self, active, step, palette.list_guide, cx));
                 continue;
             }
 
             // Pass `.first(true)` on headings so `editor_host` does NOT inject asymmetric top spacing
             // inside the heading element; we apply heading top margin on the outer `row` instead,
             // guaranteeing the fold button always centers on the exact visual midline of H1..H6.
-            let flow = if heading_level.is_some() {
+            let flow = if heading_level.is_some() || proj.blocks[idx].equation_number.is_some() {
                 FlowPosition::at(&refs, idx, true).first(true)
             } else {
                 FlowPosition::at(&refs, idx, true)
@@ -2258,6 +2332,22 @@ impl EditorView {
                 window,
                 cx,
             );
+
+            let elem = self.number_equation(&proj.blocks[idx], elem);
+            let pb = &parsed.blocks[idx];
+            let editing = cue.is_current(idx) || selected(pb.source_range.clone());
+            let elem = match pb.kind {
+                BlockKind::Divider => self.divider(idx, elem, editing),
+                BlockKind::Paragraph
+                    if !editing && proj.blocks[idx].display_text.trim() == "(toc)" =>
+                {
+                    self.contents_placeholder(idx, parsed.headings.len(), elem)
+                }
+                BlockKind::Paragraph | BlockKind::RawSourceBlock | BlockKind::LineComment => {
+                    cue.paragraph(idx, elem)
+                }
+                _ => elem,
+            };
 
             if let Some(level) = heading_level {
                 let heading_fold_key = proj
@@ -2307,7 +2397,7 @@ impl EditorView {
                         )
                         .width,
                 )
-                .min(42.0);
+                .min(68.0);
 
                 // Pull row left by 28px + hash_outdent so the fold button stays outside the hashes
                 // and inside the group's hover hitbox!
@@ -2340,12 +2430,12 @@ impl EditorView {
                                     .border_color(if is_folded {
                                         fold_btn_border
                                     } else {
-                                        rgba(0x00000000)
+                                        rgba(0x00000000).into()
                                     })
                                     .bg(if is_folded {
                                         fold_btn_bg
                                     } else {
-                                        rgba(0x00000000)
+                                        rgba(0x00000000).into()
                                     })
                                     .text_xs()
                                     .text_color(fold_btn_color)
@@ -2402,13 +2492,16 @@ impl EditorView {
                     content_col = content_col.child(elem);
                 }
             }
+            if let Some(grids) = tables.remove(&idx) {
+                content_col = content_col.children(grids);
+            }
             idx += 1;
         }
         if drop_target.is_some_and(|t| t >= block_nodes.len()) {
             content_col = content_col.child(render_drop_indicator());
         }
 
-        content_col
+        (content_col, tracking)
     }
 
     fn cell_name(&self, row: usize, col: usize) -> String {
@@ -2444,6 +2537,7 @@ impl EditorView {
             cx,
         );
         let mut element = EditorElement::new(self.session.clone(), inner, 0.);
+        element.colors = crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
         element.child = true;
         div()
             .id("object-text")
@@ -2481,11 +2575,20 @@ impl EditorView {
         let Some(neighbor) = self.neighbors.get(&item.id) else {
             return div();
         };
-        let body = self.render_sheet(
+        let projected = if self.show_math_image_preview && !neighbor.formulas.is_empty() {
+            let mut p = neighbor.projection.clone();
+            self.project_math(&mut p, &neighbor.formulas, None);
+            Some(p)
+        } else {
+            None
+        };
+        let (body, tracking) = self.render_sheet(
             SheetLayout {
                 parsed: &neighbor.parsed,
-                projection: &neighbor.projection,
+                formulas: &neighbor.formulas,
+                projection: projected.as_ref().unwrap_or(&neighbor.projection),
                 selection: None,
+                neighbor: Some((&item.id, neighbor, above)),
             },
             window,
             cx,
@@ -2496,6 +2599,7 @@ impl EditorView {
             self.editor_width_px,
         );
         elem.passive = true;
+        elem.tracking = tracking;
         let leaves = elem.captured_leaves.clone();
         let theme =
             crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
@@ -2516,17 +2620,16 @@ impl EditorView {
                     let Some(neighbor) = this.neighbors.get(&id) else {
                         return;
                     };
-                    let Some((offset, hit)) = EditorSession::hit_in_projection(
-                        &neighbor.projection,
-                        &leaves.borrow(),
-                        event.position,
-                    ) else {
+                    let proj = projected.as_ref().unwrap_or(&neighbor.projection);
+                    let Some((offset, hit)) =
+                        EditorSession::hit_in_projection(proj, &leaves.borrow(), event.position)
+                    else {
                         return;
                     };
-                    let (i, byte) = neighbor.projection.source_to_display(offset);
+                    let (i, byte) = proj.source_to_display(offset);
                     let y = leaves
                         .borrow()
-                        .get(&neighbor.projection.blocks[i].leaf_key)
+                        .get(&proj.blocks[i].leaf_key)
                         .map(|g| g.position_for_index(byte.min(g.len())).y);
                     let Some(callback) = this.on_activate_sheet.clone() else {
                         return;
@@ -2547,8 +2650,8 @@ impl EditorView {
                                 return;
                             }
                             s.set_selection(Selection::caret(offset));
-                            if double
-                                && let Some(obj) = hit
+                            if let Some(obj) = hit
+                                && (double || s.is_equation(&obj))
                                 && !s.open_footnote(&obj)
                             {
                                 s.open_table(&obj);
@@ -2588,8 +2691,16 @@ impl EditorView {
 
 impl Render for EditorView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.math_cache.get_mut().begin();
         if self.focus_subscription.is_none() {
+            cx.on_release(|this, cx| {
+                let cache = this.math_cache.get_mut();
+                cache.begin();
+                cache.finish(cx);
+            })
+            .detach();
             let focus = self.session.read(cx).focus_handle.clone();
+            cx.on_focus(&focus, window, |_, _, cx| cx.notify()).detach();
             self.focus_subscription = Some(cx.on_blur(&focus, window, |this, _, cx| {
                 this.session.update(cx, |s, cx| {
                     s.cancel_ime_composition();
@@ -2603,15 +2714,17 @@ impl Render for EditorView {
         // Clear fold state when switching to a different sheet.
         let current_sheet_id = self.session.read(cx).snapshot.id.clone();
         if self.folded_sheet_id.as_ref() != Some(&current_sheet_id) {
+            self.outline_drag = None;
             self.folded_headings.clear();
             self.folded_keys.clear();
+            self.rail_folds.clear();
             self.folded_sheet_id = Some(current_sheet_id);
         }
 
         let session_ref = self.session.read(cx);
         let focus_handle = session_ref.focus_handle.clone();
         let active_sel = session_ref.selection.ordered_usize();
-        let proj = session_ref.projection();
+        let mut proj = session_ref.source_projection();
         let snap_id = session_ref.snapshot.id.clone();
         let snap_rev = session_ref.snapshot.rev;
 
@@ -2634,6 +2747,7 @@ impl Render for EditorView {
                 .filter_map(|(i, id)| self.folded_keys.contains(id).then_some(i))
                 .collect();
             self.cached_analysis = Some(CachedRenderAnalysis {
+                formulas: equations::collect(&session_ref.snapshot, &parsed),
                 sheet_id: snap_id,
                 rev: snap_rev,
                 parsed,
@@ -2649,25 +2763,35 @@ impl Render for EditorView {
                 .as_ref()
                 .is_none_or(|last| last.2 != session_ref.selection)
         {
-            let target = proj.source_to_display(session_ref.selection.head).0;
+            let first = proj.source_to_display(ByteOffset(active_sel.start)).0;
+            let last = proj.source_to_display(ByteOffset(active_sel.end)).0;
             loop {
                 let cache = self.cached_analysis.as_ref().unwrap();
-                let (_, hidden) =
-                    compute_folded_visibility(&cache.parsed.blocks, &self.folded_headings);
-                let Some((&idx, _)) = hidden
-                    .iter()
-                    .find(|(idx, count)| **idx < target && target <= **idx + **count)
-                else {
+                let (visible, hidden) = visibility(
+                    &cache.parsed.blocks,
+                    &self.folded_headings,
+                    Some(&proj.outline),
+                );
+                // Reveal all selected lines, including a drag across an entire folded
+                // subtree. A second pass may expose a nested fold.
+                let mut changed = false;
+                for (idx, count) in hidden {
+                    let start = proj.outline.after_text(idx);
+                    if start <= last && first < start + count && visible.get(start) == Some(&false)
+                    {
+                        self.toggle_heading_fold(idx);
+                        changed = true;
+                    }
+                }
+                if !changed {
                     break;
-                };
-                self.toggle_heading_fold(idx);
+                }
             }
         }
         let cached = self.cached_analysis.as_ref().unwrap();
         let parsed = &cached.parsed;
         let stats = &cached.stats;
         let footnote_popover = session_ref.active_footnote.clone();
-        let table_popover = session_ref.active_table.clone();
         let slash_menu = session_ref.slash_menu.clone();
         let slash_anchor = session_ref.slash_menu_anchor_point();
         let width_px = self.editor_width_px;
@@ -2677,11 +2801,28 @@ impl Render for EditorView {
             && session_ref.paste_options.is_none();
         let read_only = session_ref.read_only;
         let child_label = self.child_label(session_ref);
-        let content_col = self.render_sheet(
+        let preview = self.show_math_image_preview && !cached.formulas.is_empty();
+        if preview {
+            self.project_math(
+                &mut proj,
+                &cached.formulas,
+                (!read_only).then(|| active_sel.clone()),
+            );
+        }
+        let proj = Rc::new(proj);
+        let math_layout = preview.then(|| crate::editor_session::MathLayout {
+            revision: session_ref.snapshot.rev,
+            selection: session_ref.selection,
+            preedit: session_ref.preedit().cloned(),
+            projection: proj.clone(),
+        });
+        let (content_col, tracking) = self.render_sheet(
             SheetLayout {
                 parsed,
+                formulas: &cached.formulas,
                 projection: &proj,
                 selection: Some(active_sel),
+                neighbor: None,
             },
             window,
             cx,
@@ -2691,6 +2832,10 @@ impl Render for EditorView {
             content_col.into_any_element(),
             width_px,
         );
+        let ui_theme = crate::theme::WriterTheme::for_mode(dark).with_contrast(self.high_contrast);
+        editor_elem.colors = ui_theme;
+        editor_elem.math_layout = math_layout;
+        editor_elem.tracking = tracking;
         let session = self.session.read(cx);
         let position = (
             session.snapshot.id.clone(),
@@ -2735,11 +2880,10 @@ impl Render for EditorView {
         }
         self.last_position = Some(position);
         self.stream_changed = false;
-        let ui_theme = crate::theme::WriterTheme::for_mode(dark).with_contrast(self.high_contrast);
         let bg_color = ui_theme.bg_editor;
         let text_color = ui_theme.fg_primary;
         let muted_color = ui_theme.fg_muted;
-        let chip_bg = ui_theme.bg_button;
+        let chip_bg = ui_theme.bg_toolbar;
 
         // Seamless Continuous Group Stream: render neighboring sheets above and below the active sheet
         // as styled read-only sections separated by subtle hairlines, so scrolling through short daily
@@ -2864,6 +3008,7 @@ impl Render for EditorView {
             }
         }
 
+        self.math_cache.get_mut().finish(cx);
         let mut root = div()
             .id("writer-editor-root")
             .role(Role::Region)
@@ -2881,6 +3026,15 @@ impl Render for EditorView {
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_mouse_up))
+            .on_mouse_up_out(
+                MouseButton::Left,
+                cx.listener(|this, _, _, cx| {
+                    this.dragging_selection = false;
+                    if this.outline_drag.take().is_some() {
+                        cx.notify();
+                    }
+                }),
+            )
             .on_drag_move(
                 cx.listener(|this, event: &DragMoveEvent<ExternalPaths>, _, cx| {
                     let pos = event.event.position;
@@ -2922,7 +3076,10 @@ impl Render for EditorView {
                     })
                     .when(window.is_a11y_active(), |d| {
                         d.aria_value(
-                            proj.blocks
+                            self.session
+                                .read(cx)
+                                .source_projection()
+                                .blocks
                                 .iter()
                                 .map(|b| b.display_text.as_str())
                                 .collect::<Vec<_>>()
@@ -2944,7 +3101,7 @@ impl Render for EditorView {
                     .vertical_scrollbar(&self.scroll),
             );
 
-        // Ulysses-style subtle bottom Markup Bar
+        // Keep formatting tools quiet until the pointer reaches them.
         if !self.hide_chrome && self.show_markup_bar {
             root = root.child(
                 div()
@@ -2954,7 +3111,9 @@ impl Render for EditorView {
                     .h(px(30.0))
                     .px(px(16.0))
                     .border_t_1()
-                    .border_color(if dark { rgb(0x30363d) } else { rgb(0xe5e3db) })
+                    .border_color(ui_theme.hairline)
+                    .bg(ui_theme.bg_toolbar)
+                    .text_color(ui_theme.fg_secondary)
                     .flex()
                     .items_center()
                     .justify_center()
@@ -2969,6 +3128,7 @@ impl Render for EditorView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
+                            .hover(|s| s.bg(ui_theme.bg_button_hover))
                             .cursor_pointer()
                             .on_editor_action(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -2993,6 +3153,7 @@ impl Render for EditorView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
+                            .hover(|s| s.bg(ui_theme.bg_button_hover))
                             .cursor_pointer()
                             .on_editor_action(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -3017,6 +3178,7 @@ impl Render for EditorView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
+                            .hover(|s| s.bg(ui_theme.bg_button_hover))
                             .cursor_pointer()
                             .on_editor_action(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -3041,6 +3203,7 @@ impl Render for EditorView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
+                            .hover(|s| s.bg(ui_theme.bg_button_hover))
                             .cursor_pointer()
                             .on_editor_action(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -3060,6 +3223,7 @@ impl Render for EditorView {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(chip_bg)
+                            .hover(|s| s.bg(ui_theme.bg_button_hover))
                             .cursor_pointer()
                             .on_editor_action(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
@@ -3227,181 +3391,10 @@ impl Render for EditorView {
             );
         }
 
-        // O04: Floating interactive Table editor popover
-        if let Some(tbl) = table_popover {
-            let mut grid = div()
-                .id("table-grid")
-                .role(Role::Grid)
-                .aria_label(self.tr("Table cells", "表格单元格"))
-                .aria_row_count(tbl.rows.len())
-                .aria_column_count(tbl.rows.first().map_or(0, Vec::len))
-                .flex()
-                .flex_col()
-                .gap(px(4.0));
-            for (r_idx, row) in tbl.rows.iter().enumerate() {
-                let mut row_el = div()
-                    .id(("table-row", r_idx))
-                    .role(Role::Row)
-                    .aria_row_index(r_idx)
-                    .flex()
-                    .gap(px(4.0));
-                for (c_idx, cell) in row.iter().enumerate() {
-                    let is_active = r_idx == tbl.active_row && c_idx == tbl.active_col;
-                    let cell_text = if is_active {
-                        self.render_child_text(window, cx)
-                    } else {
-                        div().child(cell.text.clone()).into_any_element()
-                    };
-                    row_el = row_el.child(
-                        div()
-                            .id(ElementId::Name(format!("tbl-cell-{r_idx}-{c_idx}").into()))
-                            .role(Role::GridCell)
-                            .aria_label(self.cell_name(r_idx, c_idx))
-                            .aria_row_index(r_idx)
-                            .aria_column_index(c_idx)
-                            .aria_selected(is_active)
-                            .when(!is_active && !cell.is_placeholder, |d| {
-                                d.aria_value(cell.text.clone())
-                            })
-                            .flex_1()
-                            .min_w(px(72.0))
-                            .px(px(6.0))
-                            .py(px(4.0))
-                            .rounded(px(4.0))
-                            .border_1()
-                            .border_color(if is_active {
-                                ui_theme.accent
-                            } else {
-                                ui_theme.hairline
-                            })
-                            .bg(bg_color)
-                            .text_xs()
-                            .text_color(if cell.is_placeholder && !is_active {
-                                muted_color
-                            } else {
-                                text_color
-                            })
-                            .cursor_pointer()
-                            .on_editor_action(cx.listener(move |this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |s, cx| {
-                                    s.select_table_cell(r_idx, c_idx);
-                                    cx.notify();
-                                });
-                            }))
-                            .child(cell_text),
-                    );
-                }
-                grid = grid.child(row_el);
-            }
-
-            root = root.child(
-                div()
-                    .id("floating-table-popover")
-                    .role(Role::Dialog)
-                    .aria_label(self.tr("Table editor", "编辑表格"))
-                    .absolute()
-                    .top(px(56.0))
-                    .right(px(28.0))
-                    .w(px(400.0))
-                    .max_w(gpui_kit::relative(0.95))
-                    .max_h(gpui_kit::relative(0.8))
-                    .overflow_scroll()
-                    .p(px(12.0))
-                    .bg(ui_theme.bg_popover)
-                    .text_color(text_color)
-                    .border_1()
-                    .border_color(ui_theme.border_popover)
-                    .rounded(px(8.0))
-                    .shadow_md()
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.0))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        cx.stop_propagation();
-                    })
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .child(
-                                div()
-                                    .text_color(muted_color)
-                                    .child(self.tr("Table Editor", "编辑表格")),
-                            )
-                            .child(
-                                div()
-                                    .flex()
-                                    .gap(px(4.0))
-                                    .child(
-                                        div()
-                                            .id("tbl-add-row")
-                                            .role(Role::Button)
-                                            .aria_label(self.tr("Add row", "添加一行"))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(chip_bg)
-                                            .cursor_pointer()
-                                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.session.update(cx, |s, cx| {
-                                                    s.table_add_row();
-                                                    cx.notify();
-                                                });
-                                            }))
-                                            .child(self.tr("+ Row", "+ 行")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("tbl-add-col")
-                                            .role(Role::Button)
-                                            .aria_label(self.tr("Add column", "添加一列"))
-                                            .px(px(6.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(chip_bg)
-                                            .cursor_pointer()
-                                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.session.update(cx, |s, cx| {
-                                                    s.table_add_col();
-                                                    cx.notify();
-                                                });
-                                            }))
-                                            .child(self.tr("+ Col", "+ 列")),
-                                    )
-                                    .child(
-                                        div()
-                                            .id("tbl-save")
-                                            .role(Role::Button)
-                                            .aria_label(self.tr("Save table", "保存表格"))
-                                            .aria_keyshortcuts("Ctrl+Enter")
-                                            .px(px(8.0))
-                                            .py(px(2.0))
-                                            .rounded(px(4.0))
-                                            .bg(ui_theme.active_selection_bg)
-                                            .text_color(ui_theme.active_selection_fg)
-                                            .cursor_pointer()
-                                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                                cx.stop_propagation();
-                                                this.session.update(cx, |s, cx| {
-                                                    s.close_table(true);
-                                                    cx.notify();
-                                                });
-                                            }))
-                                            .child(self.tr("Save", "保存")),
-                                    ),
-                            ),
-                    )
-                    .child(grid)
-                    .child(div().text_xs().text_color(muted_color).child(self.tr(
-                        "Tab/Arrows move · Ctrl+Enter Save · Esc Cancel",
-                        "Tab 或方向键移动 · Ctrl+Enter 保存 · Esc 取消",
-                    ))),
-            );
+        if self.session.read(cx).active_table.is_some() {
+            root = root.child(self.table_popover(window, cx));
+        } else {
+            self.table_grid.reset();
         }
 
         if let Some((_, selected)) = self.session.read(cx).paste_options.as_ref() {
@@ -3464,10 +3457,10 @@ impl Render for EditorView {
 
         // Floating `/` Slash Command Picker
         if let Some(menu) = slash_menu {
-            let picker_bg = if dark { rgb(0x282d37) } else { rgb(0xffffff) };
-            let picker_border = if dark { rgb(0x404857) } else { rgb(0xd0d7de) };
-            let picker_active = if dark { rgb(0x2b3d59) } else { rgb(0xdbeafe) };
-            let picker_hover = if dark { rgb(0x323946) } else { rgb(0xf1f5f9) };
+            let picker_bg = ui_theme.bg_popover;
+            let picker_border = ui_theme.border_popover;
+            let picker_active = ui_theme.inactive_sheet_bg;
+            let picker_hover = ui_theme.bg_button_hover;
 
             let viewport = self.scroll.bounds();
             let max_h = (f32::from(viewport.size.height) - 20.).clamp(60., 454.);

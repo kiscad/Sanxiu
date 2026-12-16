@@ -14,6 +14,22 @@ pub struct DisplayBlock {
     pub display_text: String,
     /// Segments mapping source bytes <-> display bytes inside this paragraph.
     pub segments: Vec<ProjectedSegment>,
+    /// One-based ordinal in source order, including folded equations.
+    pub(crate) equation_number: Option<usize>,
+}
+
+impl DisplayBlock {
+    pub(crate) fn equation_at(&self, byte: usize) -> Option<(ByteOffset, Option<ObjectId>)> {
+        self.segments.iter().find_map(|s| match s {
+            ProjectedSegment::Equation {
+                display_range,
+                edit,
+                object_id,
+                ..
+            } if display_range.contains(&byte) => Some((*edit, object_id.clone())),
+            _ => None,
+        })
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -28,6 +44,15 @@ pub enum ProjectedSegment {
         object_id: ObjectId,
         source_range: Range<usize>,
         display_range: Range<usize>,
+    },
+    /// A typeset formula occupies one GPUI atom, but its XL spelling stays
+    /// intact in the UTF-16 input context and on the clipboard.
+    Equation {
+        source_range: Range<usize>,
+        display_range: Range<usize>,
+        edit: ByteOffset,
+        object_id: Option<ObjectId>,
+        latex: String,
     },
     /// Temporary IME preedit composition overlay (exists only in display, not in `SheetSnapshot`).
     Composition {
@@ -51,6 +76,7 @@ pub struct PreeditOverlay {
 #[derive(Debug, Clone)]
 pub struct DocumentProjection {
     pub blocks: Vec<DisplayBlock>,
+    pub(crate) outline: crate::outline::Outline,
     /// Concatenated IME projection text (paragraphs joined by `\n`, objects as single U+FFFC, preedit inline).
     pub ime_text: String,
     /// Byte-to-source mapping for `ime_text` is derived via segments.
@@ -61,6 +87,7 @@ impl DocumentProjection {
     pub fn build(snapshot: &SheetSnapshot, preedit: Option<&PreeditOverlay>) -> Self {
         let source = snapshot.text_string();
         let total_source_bytes = source.len();
+        let outline = crate::outline::Outline::new(&source, &snapshot.objects);
 
         // Split source into logical paragraphs separated by '\n'.
         let mut para_ranges: Vec<Range<usize>> = Vec::new();
@@ -83,7 +110,19 @@ impl DocumentProjection {
             let mut display_text = String::new();
             let mut segments = Vec::new();
 
+            // Markers live in the gutter, not in the shaped text. Keep their
+            // bytes in the IME document and all edit/clipboard coordinates.
             let mut cursor = para_range.start;
+            if let Some(row) = outline.row(block_index)
+                && !preedit.is_some_and(|p| {
+                    p.replace_source_range.start < row.body
+                        && p.replace_source_range.end >= row.start
+                })
+                && !objects.peek().is_some_and(|o| o.start.0 < row.body)
+            {
+                cursor = row.body;
+                ime_text.push_str(&source[row.start..cursor]);
+            }
 
             // Helper to emit plain text while splicing preedit if it falls inside `[from, to)`.
             let emit_plain = |from: usize,
@@ -202,11 +241,13 @@ impl DocumentProjection {
                 source_range: para_range.clone(),
                 display_text,
                 segments,
+                equation_number: None,
             });
         }
 
         Self {
             blocks,
+            outline,
             ime_text,
             total_source_bytes,
         }
@@ -231,48 +272,57 @@ impl DocumentProjection {
     /// Map a source byte offset to `(block_index, display_byte_offset)`.
     pub fn source_to_display(&self, source_offset: ByteOffset) -> (usize, usize) {
         let pos = source_offset.0.min(self.total_source_bytes);
-        for block in &self.blocks {
-            if pos >= block.source_range.start && pos <= block.source_range.end {
-                for seg in &block.segments {
-                    match seg {
-                        ProjectedSegment::Text {
-                            source_range,
-                            display_range,
-                        } => {
-                            if pos >= source_range.start && pos <= source_range.end {
-                                return (
-                                    block.block_index,
-                                    display_range.start + (pos - source_range.start),
-                                );
-                            }
+        let i = self.blocks.partition_point(|b| b.source_range.end < pos);
+        if let Some(block) = self.blocks.get(i) {
+            if let Some(row) = self.outline.row(block.block_index)
+                && pos < row.body
+            {
+                return (block.block_index, 0);
+            }
+            for seg in &block.segments {
+                match seg {
+                    ProjectedSegment::Text {
+                        source_range,
+                        display_range,
+                    } => {
+                        if pos >= source_range.start && pos <= source_range.end {
+                            return (
+                                block.block_index,
+                                display_range.start + (pos - source_range.start),
+                            );
                         }
-                        ProjectedSegment::Object {
-                            source_range,
-                            display_range,
-                            ..
-                        } => {
-                            if pos <= source_range.start {
-                                return (block.block_index, display_range.start);
-                            }
-                            if pos < source_range.end {
-                                return (block.block_index, display_range.start);
-                            }
-                            if pos == source_range.end {
-                                return (block.block_index, display_range.end);
-                            }
+                    }
+                    ProjectedSegment::Equation {
+                        source_range,
+                        display_range,
+                        ..
+                    }
+                    | ProjectedSegment::Object {
+                        source_range,
+                        display_range,
+                        ..
+                    } => {
+                        if pos <= source_range.start {
+                            return (block.block_index, display_range.start);
                         }
-                        ProjectedSegment::Composition {
-                            source_anchor,
-                            display_range,
-                        } => {
-                            if pos == *source_anchor {
-                                return (block.block_index, display_range.end);
-                            }
+                        if pos < source_range.end {
+                            return (block.block_index, display_range.start);
+                        }
+                        if pos == source_range.end {
+                            return (block.block_index, display_range.end);
+                        }
+                    }
+                    ProjectedSegment::Composition {
+                        source_anchor,
+                        display_range,
+                    } => {
+                        if pos == *source_anchor {
+                            return (block.block_index, display_range.end);
                         }
                     }
                 }
-                return (block.block_index, block.display_text.len());
             }
+            return (block.block_index, block.display_text.len());
         }
         let last = self.blocks.len().saturating_sub(1);
         (last, self.blocks[last].display_text.len())
@@ -295,7 +345,12 @@ impl DocumentProjection {
                         return ByteOffset(source_range.start + (clamped - display_range.start));
                     }
                 }
-                ProjectedSegment::Object {
+                ProjectedSegment::Equation {
+                    source_range,
+                    display_range,
+                    ..
+                }
+                | ProjectedSegment::Object {
                     source_range,
                     display_range,
                     ..

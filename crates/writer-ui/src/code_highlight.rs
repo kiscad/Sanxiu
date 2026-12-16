@@ -285,6 +285,24 @@ pub fn resolve_installed_font_family(requested: &str) -> Option<String> {
         .then(|| req.to_owned())
 }
 
+/// GPUI's generic Linux UI font can resolve all weights to one face.
+/// Use a family with real bold and italic faces for the default editor only.
+/// Leave explicit selections and the platform's CJK fallbacks intact.
+pub fn default_body_font() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        static FAMILY: LazyLock<Option<String>> = LazyLock::new(|| {
+            ["Noto Sans", "DejaVu Sans", "Liberation Sans"]
+                .into_iter()
+                .find(|name| installed_font_families().iter().any(|f| f == name))
+                .map(str::to_owned)
+        });
+        FAMILY.clone()
+    }
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
 /// Detect the best installed programming monospace font family on the current system.
 pub fn resolve_code_font_family() -> &'static str {
     static FONT: LazyLock<String> = LazyLock::new(|| {

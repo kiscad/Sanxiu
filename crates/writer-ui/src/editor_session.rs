@@ -1,3 +1,6 @@
+pub(crate) mod outline;
+pub use crate::editor_element::tracking::TextGeometry;
+use crate::outline::Outline;
 use crate::projection::{DocumentProjection, PreeditOverlay};
 use gpui_kit::{
     Bounds, Context, EntityInputHandler, FocusHandle, Focusable, Pixels, Point, UTF16Selection,
@@ -19,6 +22,48 @@ struct LocalFragment {
 }
 
 impl gpui_kit::Global for LocalFragment {}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PasteMode {
+    Original,
+    Plain,
+    Quote,
+}
+
+/// Prefix pasted paragraphs once. Track offsets in the source fragment so a
+/// footnote on a later line still references its own marker after quoting.
+fn quote_fragment(text: &str, inside: bool, objects: &mut [writer_core::InlineObject]) -> String {
+    let mut quoted = String::new();
+    let mut line_offsets = Vec::new();
+    let mut start = 0;
+    for (index, raw) in text.split('\n').enumerate() {
+        let line = raw.strip_suffix('\r').unwrap_or(raw);
+        if index > 0 {
+            quoted.push('\n');
+        }
+        if index > 0 || !inside {
+            quoted.push_str("> ");
+        }
+        let body = if line == ">" {
+            ""
+        } else {
+            line.strip_prefix("> ").unwrap_or(line)
+        };
+        if !objects.is_empty() {
+            line_offsets.push((start + line.len() - body.len(), quoted.len()));
+        }
+        quoted.push_str(body);
+        start += raw.len() + 1;
+    }
+    for object in objects {
+        let i = line_offsets.partition_point(|&(pos, _)| pos <= object.start.0);
+        if let Some(&(old, new)) = line_offsets[..i].last() {
+            object.start.0 = object.start.0 - old + new;
+            object.end.0 = object.end.0 - old + new;
+        }
+    }
+    quoted
+}
 
 fn has_asset_references(objects: &[writer_core::InlineObject]) -> bool {
     objects.iter().any(|obj| match &obj.kind {
@@ -118,7 +163,7 @@ pub struct ImeSessionState {
 pub struct HitMap {
     pub generation: u64,
     pub width_px: f32,
-    pub leaves: HashMap<u64, LeafGeometry>,
+    pub leaves: HashMap<u64, TextGeometry>,
 }
 
 /// Footnote popover editing state (child focus, commits into the same sheet's undo stack).
@@ -136,6 +181,7 @@ pub enum SlashCommandKind {
     Heading2,
     CodeBlock,
     MathEquation,
+    InlineEquation,
     Image,
     Table,
     Footnote,
@@ -149,7 +195,7 @@ pub enum SlashCommandKind {
 }
 
 impl SlashCommandKind {
-    pub const ALL: [Self; 14] = [
+    pub const ALL: [Self; 15] = [
         Self::Heading1,
         Self::Heading2,
         Self::CodeBlock,
@@ -164,6 +210,7 @@ impl SlashCommandKind {
         Self::OrderedList,
         Self::Annotation,
         Self::Link,
+        Self::InlineEquation,
     ];
 
     pub fn label(self) -> &'static str {
@@ -172,6 +219,7 @@ impl SlashCommandKind {
             Self::Heading2 => "Heading 2",
             Self::CodeBlock => "Code Block",
             Self::MathEquation => "Math Equation",
+            Self::InlineEquation => "Inline Math",
             Self::Image => "Image",
             Self::Table => "Table",
             Self::Footnote => "Footnote",
@@ -191,6 +239,7 @@ impl SlashCommandKind {
             Self::Heading2 => "## Section",
             Self::CodeBlock => "```lang",
             Self::MathEquation => "$$ LaTeX $$",
+            Self::InlineEquation => "$LaTeX$",
             Self::Image => "![alt](path)",
             Self::Table => "(tbl) 3×4",
             Self::Footnote => "(fn)",
@@ -233,6 +282,14 @@ struct ChildState {
     selection: Selection,
 }
 
+#[derive(Clone)]
+pub(crate) struct MathLayout {
+    pub revision: Revision,
+    pub selection: Selection,
+    pub preedit: Option<PreeditOverlay>,
+    pub projection: std::rc::Rc<DocumentProjection>,
+}
+
 /// Core interactive GPUI entity for the writing editor.
 pub struct EditorSession {
     pub snapshot: SheetSnapshot,
@@ -246,6 +303,9 @@ pub struct EditorSession {
     pub(crate) block_ids: Vec<u64>,
     next_block_id: u64,
     pub hit_map: HitMap,
+    // Only formula-bearing frames need a special projection. Keep it paired
+    // with its geometry until a new frame replaces both.
+    pub(crate) math_layout: Option<MathLayout>,
     pub desired_x_px: Option<f32>,
     pub ime_state: Option<ImeSessionState>,
     pub active_footnote: Option<ActiveFootnotePopover>,
@@ -268,6 +328,9 @@ pub struct EditorSession {
     child_redo: Vec<ChildState>,
     child_objects: Vec<writer_core::InlineObject>,
     pending_transactions: Vec<(SheetId, EditTransaction)>,
+    /// A second Enter here exits a quote even after splitting a paragraph
+    /// with text to the right. A new selection or edit cancels this shortcut.
+    quote_split: Option<ByteOffset>,
     tab_width: usize,
     smart_list_continuation: bool,
     auto_pair_brackets: bool,
@@ -278,17 +341,20 @@ pub struct EditorSession {
 
 impl EditorSession {
     pub fn new(snapshot: SheetSnapshot, cx: &mut Context<Self>) -> Self {
-        let n_lines = snapshot.text_string().split('\n').count() as u64;
+        let source = snapshot.text_string();
+        let first = Self::outline_caret(&source, 0, &snapshot.objects);
+        let n_lines = source.split('\n').count() as u64;
         Self {
             block_ids: (0..n_lines).collect(),
             next_block_id: n_lines,
             snapshot,
             history: HistoryStack::new(),
-            selection: Selection::caret(ByteOffset::ZERO),
+            selection: Selection::caret(first),
             focus_handle: cx.focus_handle(),
             focus_generation: 1,
             layout_generation: 0,
             hit_map: HitMap::default(),
+            math_layout: None,
             desired_x_px: None,
             ime_state: None,
             active_footnote: None,
@@ -306,6 +372,7 @@ impl EditorSession {
             child_redo: Vec::new(),
             child_objects: Vec::new(),
             pending_transactions: Vec::new(),
+            quote_split: None,
             tab_width: 2,
             smart_list_continuation: true,
             auto_pair_brackets: true,
@@ -331,6 +398,12 @@ impl EditorSession {
 
     fn relocate_blocks(&mut self, tx: &EditTransaction) {
         if tx.edits.is_empty() {
+            return;
+        }
+        if tx.label.ends_with(outline::MOVE_BRANCH)
+            && let Some(movement) = outline::BranchMove::from_tx(&self.snapshot.text_string(), tx)
+        {
+            movement.rotate(&mut self.block_ids);
             return;
         }
         // Source coordinates always describe the pre-edit snapshot.
@@ -370,12 +443,25 @@ impl EditorSession {
     }
 
     pub fn projection(&self) -> DocumentProjection {
-        let overlay = self
-            .ime_state
+        if let Some(layout) = &self.math_layout
+            && layout.revision == self.snapshot.rev
+            && layout.selection == self.selection
+            && layout.preedit.as_ref() == self.preedit()
+        {
+            return (*layout.projection).clone();
+        }
+        self.source_projection()
+    }
+
+    pub(crate) fn source_projection(&self) -> DocumentProjection {
+        DocumentProjection::build(&self.snapshot, self.preedit())
+    }
+
+    pub(crate) fn preedit(&self) -> Option<&PreeditOverlay> {
+        self.ime_state
             .as_ref()
             .filter(|_| !self.child_active())
-            .map(|s| &s.overlay);
-        DocumentProjection::build(&self.snapshot, overlay)
+            .map(|s| &s.overlay)
     }
 
     pub(crate) fn display_caret(&self, proj: &DocumentProjection) -> (usize, usize) {
@@ -395,7 +481,16 @@ impl EditorSession {
     }
 
     pub fn set_selection(&mut self, sel: Selection) {
-        self.selection = snap_selection(&self.snapshot.text_string(), &self.snapshot.objects, sel);
+        self.quote_split = None;
+        let src = self.snapshot.text_string();
+        self.selection = snap_selection(&src, &self.snapshot.objects, sel);
+        if self.selection.is_collapsed() {
+            self.selection = Selection::caret(Self::outline_caret(
+                &src,
+                self.selection.head.0,
+                &self.snapshot.objects,
+            ));
+        }
         self.desired_x_px = None;
         self.slash_menu = None;
         self.paste_options = None;
@@ -430,6 +525,31 @@ impl EditorSession {
             SlashCommandKind::Footnote | SlashCommandKind::Annotation | SlashCommandKind::Link => {
                 self.insert_labeled_object(s.0..e.0, kind, "")
             }
+            SlashCommandKind::CodeBlock => self.insert_code_block(s.0..e.0, None),
+            SlashCommandKind::Divider | SlashCommandKind::Toc => {
+                // Keep a marker on a line of its own even if "/" was typed
+                // after paragraph text. Inserting it is a single undo step.
+                let marker = if kind == SlashCommandKind::Divider {
+                    "----"
+                } else {
+                    "(toc)"
+                };
+                let prefix = if slash_start == 0 || src[..slash_start].ends_with('\n') {
+                    ""
+                } else {
+                    "\n"
+                };
+                let replacement = format!("{prefix}{marker}\n");
+                let caret = ByteOffset(slash_start + replacement.len());
+                self.commit_transaction(EditTransaction::simple_text(
+                    self.snapshot.rev,
+                    TextEdit::replace(s, e, replacement),
+                    self.selection,
+                    Selection::caret(caret),
+                    false,
+                    format!("slash {}", kind.label()),
+                ))
+            }
             SlashCommandKind::Table => {
                 let obj_id = ObjectId::generate();
                 let tbl_end = ByteOffset(slash_start + 5);
@@ -455,15 +575,16 @@ impl EditorSession {
                 let (replacement, caret_rel) = match kind {
                     SlashCommandKind::Heading1 => ("# ", 2),
                     SlashCommandKind::Heading2 => ("## ", 3),
-                    SlashCommandKind::CodeBlock => ("```rust\n\n```", 7),
                     SlashCommandKind::MathEquation => ("$$$$", 2),
+                    SlashCommandKind::InlineEquation => ("$$", 1),
                     SlashCommandKind::Image => ("![](path/to/image.png)", 4),
                     SlashCommandKind::BlockQuote => ("> ", 2),
-                    SlashCommandKind::Divider => ("----\n", 5),
-                    SlashCommandKind::Toc => ("(toc)\n", 6),
                     SlashCommandKind::BulletList => ("- ", 2),
                     SlashCommandKind::OrderedList => ("1. ", 3),
                     SlashCommandKind::Footnote
+                    | SlashCommandKind::Divider
+                    | SlashCommandKind::Toc
+                    | SlashCommandKind::CodeBlock
                     | SlashCommandKind::Table
                     | SlashCommandKind::Link
                     | SlashCommandKind::Annotation => unreachable!(),
@@ -493,7 +614,7 @@ impl EditorSession {
         Some(Point::new(pt.x, pt.y + geom.line_height() + px(4.0)))
     }
 
-    pub fn update_hit_map(&mut self, width_px: f32, leaves: HashMap<u64, LeafGeometry>) {
+    pub fn update_hit_map(&mut self, width_px: f32, leaves: HashMap<u64, TextGeometry>) {
         self.layout_generation += 1;
         self.hit_map = HitMap {
             generation: self.layout_generation,
@@ -517,13 +638,18 @@ impl EditorSession {
 
     pub(crate) fn hit_in_projection(
         proj: &DocumentProjection,
-        leaves: &HashMap<u64, LeafGeometry>,
+        leaves: &HashMap<u64, TextGeometry>,
         point: Point<Pixels>,
     ) -> Option<(ByteOffset, Option<ObjectId>)> {
         for block in &proj.blocks {
             if let Some(geom) = leaves.get(&block.leaf_key) {
                 let bounds = geom.bounds();
                 if point.y >= bounds.origin.y && point.y <= bounds.origin.y + bounds.size.height {
+                    if let Some(atom) = geom.atom_at(point)
+                        && let Some(hit) = block.equation_at(atom.start)
+                    {
+                        return Some(hit);
+                    }
                     let display_idx = geom.index_for_position(point);
                     let src = proj.display_to_source(block.block_index, display_idx);
                     let obj = proj.object_at_display(block.block_index, display_idx);
@@ -533,7 +659,7 @@ impl EditorSession {
         }
         // Fallback for drag points above, below, or in gaps between paragraphs:
         // pick the vertically nearest rendered paragraph so drag-selection stays smooth.
-        let mut nearest: Option<(f32, usize, &LeafGeometry)> = None;
+        let mut nearest: Option<(f32, usize, &TextGeometry)> = None;
         for block in &proj.blocks {
             if let Some(geom) = leaves.get(&block.leaf_key) {
                 let bounds = geom.bounds();
@@ -571,21 +697,19 @@ impl EditorSession {
     }
 
     fn step(&self, right: bool) -> usize {
-        step_boundary(
-            &self.snapshot.text_string(),
-            &self.snapshot.objects,
-            self.selection.head.0,
-            right,
-        )
+        let src = self.snapshot.text_string();
+        let pos = step_boundary(&src, &self.snapshot.objects, self.selection.head.0, right);
+        Outline::new(&src, &self.snapshot.objects).visible_offset(&src, pos, right)
     }
 
     /// Move caret left by one grapheme or jump across an inline object atomically.
     /// When a selection is active and `extend_selection` is false, collapses caret to selection start.
     pub fn move_left(&mut self, extend_selection: bool) {
+        self.quote_split = None;
         self.desired_x_px = None;
         if !extend_selection && !self.selection.is_collapsed() {
             let start = self.selection.ordered_range().start;
-            self.selection = Selection::caret(start);
+            self.set_selection(Selection::caret(start));
             return;
         }
         let target = self.step(false);
@@ -599,10 +723,11 @@ impl EditorSession {
     /// Move caret right by one grapheme or jump across an inline object atomically.
     /// When a selection is active and `extend_selection` is false, collapses caret to selection end.
     pub fn move_right(&mut self, extend_selection: bool) {
+        self.quote_split = None;
         self.desired_x_px = None;
         if !extend_selection && !self.selection.is_collapsed() {
             let end = self.selection.ordered_range().end;
-            self.selection = Selection::caret(end);
+            self.set_selection(Selection::caret(end));
             return;
         }
         let target = self.step(true);
@@ -617,6 +742,15 @@ impl EditorSession {
     pub fn backspace(&mut self) -> bool {
         if self.ime_state.is_some() {
             return false;
+        }
+        if let Some(changed) = self.delete_selected_branches() {
+            return changed;
+        }
+        if self.at_code_boundary(false) {
+            return false;
+        }
+        if let Some(changed) = self.outline_backspace() {
+            return changed;
         }
         let (start, end) = if !self.selection.is_collapsed() {
             let r = self.selection.ordered_range();
@@ -642,6 +776,12 @@ impl EditorSession {
     /// Delete one grapheme or inline object forward of the caret (`Delete` key).
     pub fn delete_forward(&mut self) -> bool {
         if self.ime_state.is_some() {
+            return false;
+        }
+        if let Some(changed) = self.delete_selected_branches() {
+            return changed;
+        }
+        if self.at_code_boundary(true) {
             return false;
         }
         let len = self.snapshot.len_bytes();
@@ -820,7 +960,7 @@ impl EditorSession {
         if text.is_empty() {
             return false;
         }
-        let objects = objects
+        let objects: Vec<_> = objects
             .iter()
             .filter(|o| o.start >= range.start && o.end <= range.end)
             .map(|o| {
@@ -830,6 +970,12 @@ impl EditorSession {
                 obj
             })
             .collect();
+        let text = if !child && objects.is_empty() && text.contains('\n') {
+            self.copy_code_lines(range.start.0..range.end.0)
+                .unwrap_or(text)
+        } else {
+            text
+        };
         if cut {
             let removed = if child {
                 self.edit_child(range.start.0..range.end.0, "")
@@ -896,26 +1042,13 @@ impl EditorSession {
             "enter" if cx.read_from_clipboard().as_ref() == Some(&item) => {
                 if let Some(text) = item.text() {
                     match index {
-                        0 | 1 => {
-                            self.paste_item(&item, index == 1, cx);
-                        }
-                        2 => {
-                            let quote = text
-                                .lines()
-                                .map(|line| format!("> {line}"))
-                                .collect::<Vec<_>>()
-                                .join("\n");
-                            self.insert_text_plain(&quote, "paste quote");
+                        0..=2 => {
+                            let mode =
+                                [PasteMode::Original, PasteMode::Plain, PasteMode::Quote][index];
+                            self.paste_item(&item, mode, cx);
                         }
                         _ => {
-                            let mut fence = "```".to_owned();
-                            while text.contains(&fence) {
-                                fence.push('`');
-                            }
-                            self.insert_text_plain(
-                                &format!("{fence}\n{text}\n{fence}"),
-                                "paste code",
-                            );
+                            self.insert_code_block(self.selection.ordered_usize(), Some(&text));
                         }
                     }
                 }
@@ -932,13 +1065,21 @@ impl EditorSession {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
-        self.paste_item(&item, plain, cx)
+        self.paste_item(
+            &item,
+            if plain {
+                PasteMode::Plain
+            } else {
+                PasteMode::Original
+            },
+            cx,
+        )
     }
 
     fn paste_item(
         &mut self,
         item: &gpui_kit::ClipboardItem,
-        plain: bool,
+        mode: PasteMode,
         cx: &mut Context<Self>,
     ) -> bool {
         let Some(text) = item.text() else {
@@ -952,19 +1093,57 @@ impl EditorSession {
             self.selection
         }
         .ordered_range();
-        if !plain
+        if mode != PasteMode::Plain
             && let Some(fragment) = cx.try_global::<LocalFragment>()
             && item.metadata() == Some(&fragment.token)
             && text == fragment.text
             && (self.clipboard_scope == fragment.scope || !has_asset_references(&fragment.objects))
         {
-            for mut obj in fragment.objects.clone() {
+            objects = fragment.objects.clone();
+        }
+        if !self.child_active()
+            && mode != PasteMode::Quote
+            && (text.contains('\n') || !objects.is_empty())
+            && let Some(changed) = self.paste_code_lines(&text)
+        {
+            if changed {
+                cx.notify();
+            }
+            return changed;
+        }
+        let in_quote = !self.child_active()
+            && mode != PasteMode::Plain
+            && (mode == PasteMode::Quote || text.contains('\n') || text.starts_with("> "))
+            && writer_core::parse_xl(&self.snapshot)
+                .blocks
+                .iter()
+                .any(|b| {
+                    matches!(b.kind, writer_core::BlockKind::BlockQuote)
+                        && b.source_range.start + 2 <= sel.start.0
+                        && sel.start.0 <= b.source_range.end
+                });
+        let text = if in_quote || mode == PasteMode::Quote {
+            quote_fragment(&text, in_quote, &mut objects)
+        } else if mode == PasteMode::Original
+            && !self.child_active()
+            && let Some(changed) = self.paste_outline(&text, &objects)
+        {
+            if changed {
+                cx.notify();
+            }
+            return changed;
+        } else {
+            text
+        };
+        let objects = objects
+            .into_iter()
+            .map(|mut obj| {
                 regenerate_object_ids(&mut obj);
                 obj.start.0 += sel.start.0;
                 obj.end.0 += sel.start.0;
-                objects.push(ObjectOp::Insert(obj));
-            }
-        }
+                ObjectOp::Insert(obj)
+            })
+            .collect::<Vec<_>>();
         let changed = if self.child_active() {
             // Only notes and annotations carry nested object references.
             let nested = self
@@ -1008,6 +1187,9 @@ impl EditorSession {
             return None;
         }
         let text = self.selected_text();
+        if let Some(changed) = self.delete_selected_branches() {
+            return changed.then_some(text);
+        }
         let r = self.selection.ordered_range();
         let tx = EditTransaction::simple_text(
             self.snapshot.rev,
@@ -1026,6 +1208,7 @@ impl EditorSession {
 
     /// Move caret to start or end of current paragraph (`Home` / `End`).
     pub fn move_line_boundary(&mut self, to_end: bool, extend_selection: bool) {
+        self.quote_split = None;
         let src = self.snapshot.text_string();
         let pos = self.selection.head.0;
         let target = if to_end {
@@ -1033,6 +1216,7 @@ impl EditorSession {
         } else {
             src[..pos].rfind('\n').map_or(0, |idx| idx + 1)
         };
+        let target = Outline::new(&src, &self.snapshot.objects).visible_offset(&src, target, true);
         if extend_selection {
             self.selection.head = ByteOffset(target);
         } else {
@@ -1042,6 +1226,7 @@ impl EditorSession {
 
     /// Move caret by word (`Ctrl+Left` / `Ctrl+Right`).
     pub fn move_word(&mut self, forward: bool, extend_selection: bool) {
+        self.quote_split = None;
         let src = self.snapshot.text_string();
         let mut pos = self.selection.head.0;
         let is_word = |c: char| c.is_alphanumeric() || c == '_';
@@ -1083,6 +1268,7 @@ impl EditorSession {
         {
             pos = if forward { obj.end.0 } else { obj.start.0 };
         }
+        let pos = Outline::new(&src, &self.snapshot.objects).visible_offset(&src, pos, forward);
         if extend_selection {
             self.selection.head = ByteOffset(pos);
         } else {
@@ -1135,6 +1321,7 @@ impl EditorSession {
     /// - Inside a fenced `CodeBlock` body: IDE-style syntax-aware 2-space auto-indent (increases
     ///   indent after `{`, `(`, `[`, `:` (Python/YAML), `=>`, `->`; splits `{|}` into two lines
     ///   with closing delimiter aligned on the line below).
+    /// - Enter continues a quote. A second Enter or one on an empty paragraph exits it.
     /// - Outside code blocks: continues unordered (`- `, `* `) and ordered (`1. `) lists
     ///   automatically, or clears an empty list item; otherwise inserts a plain `\n`.
     pub fn insert_newline(&mut self) -> bool {
@@ -1191,56 +1378,41 @@ impl EditorSession {
             return self.commit_transaction(tx);
         }
 
-        let indent_len = line_prefix
-            .bytes()
-            .take_while(|&b| b == b' ' || b == b'\t')
-            .count();
-        let indent = &line_prefix[..indent_len];
-        let rest = &line_prefix[indent_len..];
-
-        let continuation = if !self.smart_list_continuation {
-            "\n".to_string()
-        } else if rest == "- " || rest == "* " {
-            // Empty list item -> exit list
-            let tx = EditTransaction::simple_text(
-                self.snapshot.rev,
-                TextEdit::delete(ByteOffset(line_start), r.end),
-                self.selection,
-                Selection::caret(ByteOffset(line_start)),
-                false,
-                "exit list",
-            );
-            return self.commit_transaction(tx);
-        } else if let Some(marker) = rest
-            .strip_prefix("- ")
-            .map(|_| "- ")
-            .or_else(|| rest.strip_prefix("* ").map(|_| "* "))
-        {
-            format!("\n{indent}{marker}")
-        } else {
-            let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-            if digits > 0 && rest[digits..].starts_with(". ") {
-                if rest.len() == digits + 2 {
-                    let tx = EditTransaction::simple_text(
-                        self.snapshot.rev,
-                        TextEdit::delete(ByteOffset(line_start), r.end),
-                        self.selection,
-                        Selection::caret(ByteOffset(line_start)),
-                        false,
-                        "exit ordered list",
-                    );
-                    return self.commit_transaction(tx);
-                }
-                if let Ok(num) = rest[..digits].parse::<u32>() {
-                    format!("\n{indent}{}. ", num.saturating_add(1))
+        // Quote continuation is independent of the list preference. The code
+        // fence branch above has already handled literal lines starting in >.
+        if line_prefix.starts_with("> ") || (line_prefix == ">" && line_suffix.is_empty()) {
+            let exit = self.selection.is_collapsed()
+                && line_prefix[1..].trim().is_empty()
+                && (line_suffix.trim().is_empty() || self.quote_split == Some(r.start));
+            let (start, end, replacement, label) = if exit {
+                // Keep the preceding newline as the start of a normal paragraph.
+                let end = if line_suffix.trim().is_empty() {
+                    ByteOffset(line_end)
                 } else {
-                    "\n".to_string()
-                }
+                    r.start
+                };
+                (ByteOffset(line_start), end, "", "exit quote")
             } else {
-                "\n".to_string()
+                (r.start, r.end, "\n> ", "continue quote")
+            };
+            let changed = self.commit_transaction(EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::replace(start, end, replacement),
+                self.selection,
+                Selection::caret(ByteOffset(start.0 + replacement.len())),
+                false,
+                label,
+            ));
+            if changed && !exit && !line_suffix.is_empty() {
+                self.quote_split = Some(self.selection.head);
             }
-        };
+            return changed;
+        }
 
+        if let Some(changed) = self.outline_enter(false, false) {
+            return changed;
+        }
+        let continuation = "\n";
         let after = ByteOffset(r.start.0 + continuation.len());
         let tx = EditTransaction::simple_text(
             self.snapshot.rev,
@@ -1254,14 +1426,16 @@ impl EditorSession {
     }
 
     /// Indent or outdent the current line (`Tab` / `Shift+Tab`).
-    /// For list items, enforces the hierarchy invariant that a list item may be indented
-    /// at most one level (2 columns) deeper than the list item immediately above it
-    /// (and a first list item cannot be indented below level 0).
+    /// A list branch can only indent beneath an existing previous sibling.
+    /// Tab width controls new levels. Existing levels keep their indentation.
     pub fn indent_current_line(&mut self, outdent: bool) -> bool {
         if self.ime_state.is_some() {
             return false;
         }
         let src = self.snapshot.text_string();
+        if let Some(changed) = self.outline_indent(&src, outdent) {
+            return changed;
+        }
         let tab = " ".repeat(self.tab_width);
         let outdent_count = |line: &str| {
             if line.starts_with('\t') {
@@ -1327,9 +1501,6 @@ impl EditorSession {
 
         let pos = self.selection.head.0.min(src.len());
         let line_start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
-        let line_end = src[pos..].find('\n').map_or(src.len(), |r| pos + r);
-        let cur_line = &src[line_start..line_end];
-
         if outdent {
             let remove_len = outdent_count(&src[line_start..]);
             if remove_len == 0 {
@@ -1346,24 +1517,6 @@ impl EditorSession {
             );
             self.commit_transaction(tx)
         } else {
-            // Enforce max +1 level relative to previous list item when indenting a list item
-            if let Some(cur_indent_cols) = list_line_indent_cols(cur_line) {
-                let prev_indent_cols = if line_start == 0 {
-                    None
-                } else {
-                    let prev_end = line_start - 1;
-                    let prev_start = src[..prev_end].rfind('\n').map_or(0, |i| i + 1);
-                    list_line_indent_cols(&src[prev_start..prev_end])
-                };
-                let max_allowed_cols = match prev_indent_cols {
-                    Some(prev) => prev + self.tab_width,
-                    None => 0,
-                };
-                if cur_indent_cols + self.tab_width > max_allowed_cols {
-                    return false;
-                }
-            }
-
             let tx = EditTransaction::simple_text(
                 self.snapshot.rev,
                 TextEdit::insert(ByteOffset(line_start), &tab),
@@ -1394,7 +1547,7 @@ impl EditorSession {
             if !doc.blocks.iter().any(|b| {
                 b.source_range.start <= r.start.0
                     && r.end.0 <= b.source_range.end
-                    && body_start(b, &src).is_some()
+                    && body_start(b, &src, &self.snapshot.objects).is_some()
             }) {
                 return false;
             }
@@ -1413,7 +1566,7 @@ impl EditorSession {
 
         let mut parts = Vec::new();
         for block in &doc.blocks {
-            let Some(body_start) = body_start(block, &src) else {
+            let Some(body_start) = body_start(block, &src, &self.snapshot.objects) else {
                 continue;
             };
             let mut a = body_start.max(r.start.0);
@@ -1469,7 +1622,7 @@ impl EditorSession {
             if sel.start > end || start > sel.end || (start == sel.end && !sel.is_empty()) {
                 continue;
             }
-            let Some(body) = body_start(b, &src) else {
+            let Some(body) = body_start(b, &src, &self.snapshot.objects) else {
                 continue;
             };
             if !sel.is_empty() && src[start..end].trim().is_empty() {
@@ -1611,6 +1764,7 @@ impl EditorSession {
     /// preserving horizontal `desired_x_px` across consecutive vertical moves.
     /// Falls back to paragraph-level navigation if layout geometry is unavailable (e.g. headless tests).
     pub fn move_vertical(&mut self, delta: isize, extend_selection: bool) {
+        self.quote_split = None;
         if delta == 0 {
             return;
         }
@@ -1680,9 +1834,9 @@ impl EditorSession {
             } else {
                 // At very top/bottom of document: clamp to start (up) or end (down)
                 let edge = if delta < 0 {
-                    ByteOffset::ZERO
+                    proj.display_to_source(cur_block, 0)
                 } else {
-                    ByteOffset(self.snapshot.len_bytes())
+                    ByteOffset(proj.blocks[cur_block].source_range.end)
                 };
                 if extend_selection {
                     self.selection.head = edge;
@@ -1892,6 +2046,15 @@ impl EditorSession {
             return;
         }
         if let Some(table) = &self.active_table {
+            if ctrl && shift {
+                match key {
+                    "down" => return self.table_add_row(),
+                    "up" => return self.table_remove_row(),
+                    "right" => return self.table_add_col(),
+                    "left" => return self.table_remove_col(),
+                    _ => {}
+                }
+            }
             match key {
                 "tab" => {
                     let cols = table.rows.first().map_or(0, Vec::len);
@@ -1996,6 +2159,12 @@ impl EditorSession {
             self.cancel_ime_composition();
             self.select_child_range(anchor..byte);
         }
+    }
+
+    pub(crate) fn is_equation(&self, id: &ObjectId) -> bool {
+        self.snapshot
+            .object_by_id(id)
+            .is_some_and(|o| matches!(o.kind, ObjectKind::Equation { .. }))
     }
 
     /// Non-table objects share the draft editor. Only the editable field
@@ -2116,7 +2285,10 @@ impl EditorSession {
             ObjectKind::Table { .. } => "(tbl)".to_owned(),
             ObjectKind::Annotation { .. } => "{Note}".to_owned(),
             ObjectKind::Link { fallback_label, .. } => format!("[{fallback_label}]"),
-            ObjectKind::Equation { latex, .. } => format!("$${latex}$$"),
+            ObjectKind::Equation { latex, is_block } => {
+                let delim = if *is_block { "$$" } else { "$" };
+                format!("{delim}{latex}{delim}")
+            }
             ObjectKind::Image { caption, .. } => format!("![{caption}]"),
             ObjectKind::Video { url, .. } => url.clone(),
         };
@@ -2144,7 +2316,7 @@ impl EditorSession {
         if self.child_dirty() {
             return false;
         }
-        let Some((id, start, end, caption, rows)) =
+        let Some((id, start, end, caption, mut rows)) =
             self.snapshot.object_by_id(object_id).and_then(|obj| {
                 if let ObjectKind::Table { caption, rows } = &obj.kind {
                     Some((
@@ -2165,6 +2337,15 @@ impl EditorSession {
         self.reset_child();
         self.active_footnote = None;
         self.slash_menu = None;
+        // Imported tables may be empty or ragged. Keep the editable draft
+        // rectangular so navigation and structural edits always have a cell.
+        let columns = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        if rows.is_empty() {
+            rows.push(Vec::new());
+        }
+        for row in &mut rows {
+            row.resize_with(columns, || writer_core::TableCell::placeholder(""));
+        }
         self.active_table = Some(ActiveTableEditor {
             object_id: id,
             caption,
@@ -2193,6 +2374,7 @@ impl EditorSession {
             rows: tbl.rows,
         };
         if commit
+            && self.child_dirty()
             && self
                 .snapshot
                 .object_by_id(&tbl.object_id)
@@ -2248,37 +2430,59 @@ impl EditorSession {
         true
     }
 
-    pub fn table_add_row(&mut self) {
-        if self.read_only || self.active_table.is_none() {
+    // All four operations share the same draft history as cell text. Never
+    // consume a history entry when the last row or column cannot be removed.
+    fn edit_table_shape(&mut self, edit: impl FnOnce(&mut ActiveTableEditor)) {
+        if self.read_only || self.ime_state.is_some() || self.active_table.is_none() {
             return;
         }
         self.checkpoint_child();
         if let Some(tbl) = &mut self.active_table {
-            let cols = tbl.rows.first().map_or(3, Vec::len);
-            let r_idx = tbl.rows.len() + 1;
-            tbl.rows.push(
-                (0..cols)
-                    .map(|c| writer_core::TableCell::placeholder(format!("Cell {r_idx}-{}", c + 1)))
-                    .collect(),
-            );
-            tbl.active_row = tbl.rows.len() - 1;
+            edit(tbl);
             self.enter_child();
         }
     }
 
+    pub fn table_add_row(&mut self) {
+        self.edit_table_shape(|table| {
+            table.active_row = table.rows.len();
+            table.rows.push(vec![
+                writer_core::TableCell::placeholder("");
+                table.rows[0].len()
+            ]);
+        });
+    }
+
     pub fn table_add_col(&mut self) {
-        if self.read_only || self.active_table.is_none() {
-            return;
-        }
-        self.checkpoint_child();
-        if let Some(tbl) = &mut self.active_table {
-            for (r, row) in tbl.rows.iter_mut().enumerate() {
-                let c = row.len() + 1;
-                row.push(writer_core::TableCell::placeholder(format!(
-                    "Cell {}-{c}",
-                    r + 1
-                )));
+        self.edit_table_shape(|table| {
+            table.active_col = table.rows[0].len();
+            for row in &mut table.rows {
+                row.push(writer_core::TableCell::placeholder(""));
             }
+        });
+    }
+
+    pub fn table_remove_row(&mut self) {
+        if self.active_table.as_ref().is_some_and(|t| t.rows.len() > 1) {
+            self.edit_table_shape(|table| {
+                table.rows.remove(table.active_row);
+                table.active_row = table.active_row.min(table.rows.len() - 1);
+            });
+        }
+    }
+
+    pub fn table_remove_col(&mut self) {
+        if self
+            .active_table
+            .as_ref()
+            .is_some_and(|t| t.rows[0].len() > 1)
+        {
+            self.edit_table_shape(|table| {
+                for row in &mut table.rows {
+                    row.remove(table.active_col);
+                }
+                table.active_col = table.active_col.min(table.rows[0].len() - 1);
+            });
         }
     }
 
@@ -2319,9 +2523,10 @@ impl EditorSession {
         self.snapshot = next;
         self.find_ranges.clear();
         self.history = HistoryStack::new();
-        self.selection = Selection::caret(ByteOffset::ZERO);
+        self.set_selection(Selection::caret(ByteOffset::ZERO));
         self.focus_generation += 1;
         self.layout_generation += 1;
+        self.math_layout = None;
         self.hit_map = HitMap::default();
     }
 
@@ -2331,19 +2536,28 @@ impl EditorSession {
         }
     }
 
-    /// If byte offset `pos` lies inside a fenced `CodeBlock` body line, return its fence language.
+    /// The per-keystroke path needs the language of one fence. Do not
+    /// construct an AST or parse every inline equation on every character.
     pub fn code_block_language_at(&self, pos: usize) -> Option<String> {
-        let parsed = writer_core::parse_xl(&self.snapshot);
-        for block in &parsed.blocks {
-            if pos >= block.source_range.start && pos <= block.source_range.end {
-                return match &block.kind {
+        let src = self.snapshot.text_string();
+        let before = src.get(..pos)?;
+        if !before.contains("```") && !before.contains("'''") {
+            return None;
+        }
+        let mut scanner = writer_core::xl::BlockScanner::default();
+        let mut offset = 0;
+        for line in src.split('\n') {
+            let (kind, _) = scanner.scan(line, offset, &self.snapshot.objects);
+            if pos <= offset + line.len() {
+                return match kind {
                     writer_core::BlockKind::CodeBlock {
                         fence_lang,
                         role: writer_core::CodeLineRole::Body,
-                    } => Some(fence_lang.clone()),
+                    } => Some(fence_lang),
                     _ => None,
                 };
             }
+            offset += line.len() + 1;
         }
         None
     }
@@ -2373,23 +2587,6 @@ impl EditorSession {
         self.cancel_ime_composition();
         let mut sel = self.selection;
         let base_rev = self.snapshot.rev;
-        for tx in peer_txs.iter().filter(|tx| tx.base_rev >= base_rev) {
-            // Each transaction is expressed in *pre-edit* coordinates.
-            // Relocate right to left within a transaction, oldest tx first.
-            let mut edits: Vec<_> = tx.edits.iter().collect();
-            edits.sort_by_key(|e| (e.start, e.end));
-            for e in edits.into_iter().rev() {
-                for position in [&mut sel.head, &mut sel.anchor] {
-                    *position = writer_core::coords::relocate_offset(
-                        *position,
-                        writer_core::AnchorBias::Right,
-                        e.start,
-                        e.end,
-                        e.replacement.len(),
-                    );
-                }
-            }
-        }
         let unchanged = |snapshot: &SheetSnapshot, id: &ObjectId| {
             let new = next_snapshot.object_by_id(id)?;
             (snapshot.object_by_id(id)?.kind == new.kind)
@@ -2423,7 +2620,30 @@ impl EditorSession {
             .filter(|tx| tx.base_rev >= base_rev)
             .collect();
         for (i, tx) in edits.iter().enumerate() {
-            self.relocate_blocks(tx);
+            if tx.label.ends_with(outline::MOVE_BRANCH)
+                && let Some(movement) =
+                    outline::BranchMove::from_tx(&self.snapshot.text_string(), tx)
+            {
+                sel = movement.selection(sel);
+                movement.rotate(&mut self.block_ids);
+            } else {
+                // Each transaction is expressed in *pre-edit* coordinates.
+                // Relocate right to left within a transaction, oldest tx first.
+                let mut edits: Vec<_> = tx.edits.iter().collect();
+                edits.sort_by_key(|e| (e.start, e.end));
+                for e in edits.into_iter().rev() {
+                    for position in [&mut sel.head, &mut sel.anchor] {
+                        *position = writer_core::coords::relocate_offset(
+                            *position,
+                            writer_core::AnchorBias::Right,
+                            e.start,
+                            e.end,
+                            e.replacement.len(),
+                        );
+                    }
+                }
+                self.relocate_blocks(tx);
+            }
             if i + 1 < edits.len()
                 && let Ok((next, _)) = apply_transaction(&self.snapshot, tx)
             {
@@ -2439,6 +2659,7 @@ impl EditorSession {
         self.find_ranges.clear();
         self.history = peer_history;
         self.set_selection(sel);
+        self.math_layout = None;
         self.hit_map = HitMap::default();
     }
 
@@ -2547,7 +2768,11 @@ impl EditorSession {
 }
 
 /// Byte after structural XL markers. Parsing decides which lines are editable.
-fn body_start(block: &writer_core::ParsedBlock, text: &str) -> Option<usize> {
+fn body_start(
+    block: &writer_core::ParsedBlock,
+    text: &str,
+    objects: &[writer_core::InlineObject],
+) -> Option<usize> {
     use writer_core::BlockKind;
     let line = &text[block.source_range.clone()];
     let at = block.source_range.start;
@@ -2556,8 +2781,7 @@ fn body_start(block: &writer_core::ParsedBlock, text: &str) -> Option<usize> {
         BlockKind::Heading { title_range, .. } => Some(title_range.start),
         BlockKind::BlockQuote => Some(at + line.len().min(2)),
         BlockKind::UnorderedList { .. } | BlockKind::OrderedList { .. } => {
-            let marker = line.trim_start_matches([' ', '\t']);
-            Some(at + line.len() - marker.len() + marker.find(' ')? + 1)
+            Some(at + writer_core::xl::list_prefix(line, at, objects).len_bytes)
         }
         _ => None,
     }
@@ -2728,7 +2952,10 @@ impl EntityInputHandler for EditorSession {
             // Auto-dedent closing bracket when typed at the start of an indented line
             if in_code_body && matches!(ch, '}' | ')' | ']') {
                 let line_start = src[..start.0].rfind('\n').map_or(0, |i| i + 1);
-                let before_caret = &src[line_start..start.0];
+                let code_start = Outline::new(&src, &self.snapshot.objects)
+                    .at(&src, start.0)
+                    .map_or(line_start, |row| row.body.min(start.0));
+                let before_caret = &src[code_start..start.0];
                 if before_caret.len() >= self.tab_width && before_caret.bytes().all(|b| b == b' ') {
                     let dedent_start = ByteOffset(start.0 - self.tab_width);
                     let after = ByteOffset(dedent_start.0 + 1);
@@ -2940,27 +3167,4 @@ fn code_line_opens_indent(trimmed_before: &str, lang: &str) -> bool {
         return true;
     }
     false
-}
-
-/// If `line` is an unordered (`- `, `* `) or ordered (`1. `) list item, return its normalized
-/// leading indentation in columns (`' '` = 1, `'\t'` = 2); otherwise `None`.
-fn list_line_indent_cols(line: &str) -> Option<usize> {
-    let indent_bytes = line
-        .bytes()
-        .take_while(|&b| b == b' ' || b == b'\t')
-        .count();
-    let rest = &line[indent_bytes..];
-    let is_unordered = rest.starts_with("- ") || rest.starts_with("* ");
-    let is_ordered = {
-        let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
-        digits > 0 && rest[digits..].starts_with(". ")
-    };
-    if !is_unordered && !is_ordered {
-        return None;
-    }
-    let cols: usize = line[..indent_bytes]
-        .bytes()
-        .map(|b| if b == b'\t' { 2 } else { 1 })
-        .sum();
-    Some(cols)
 }
