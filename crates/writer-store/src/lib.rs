@@ -3,6 +3,7 @@
 
 pub mod assets;
 pub mod backup;
+pub mod documents;
 pub mod library;
 pub mod m04_ops;
 pub mod preferences;

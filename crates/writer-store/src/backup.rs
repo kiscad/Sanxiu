@@ -1,3 +1,4 @@
+use crate::assets::AssetStore;
 use crate::schema::StoreError;
 use crate::writer_queue::{WriterStore, load_sheet_from_conn, remap_objects, sha256_str};
 use rusqlite::{Connection, backup::Backup};
@@ -54,15 +55,42 @@ impl BackupManager {
             return Err(StoreError::ReadOnly);
         }
         store.flush()?;
-        let src = Connection::open_with_flags(
-            store.db_path(),
-            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-        )?;
+        let manifest = self.snapshot(store.db_path(), store.assets(), now_secs, manual_locked)?;
+        self.rotate_backups()?;
+        Ok(manifest)
+    }
+
+    /// The upgrader holds BEGIN IMMEDIATE and has made no changes yet.
+    /// An independent reader can back up exactly the last committed state.
+    /// Never rotate other backups during migration.
+    pub(crate) fn before_upgrade(db: &Path) -> Result<(), StoreError> {
+        let root = db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let manager = Self::new(root.join("backups"))?;
+        let assets = AssetStore::for_vault(root.join("assets"), true)?;
+        let now_secs = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs() as i64;
+        manager.snapshot(db, &assets, now_secs, true)?;
+        sync_dir(root)
+    }
+
+    fn snapshot(
+        &self,
+        db: &Path,
+        assets: &AssetStore,
+        now_secs: i64,
+        manual_locked: bool,
+    ) -> Result<BackupManifest, StoreError> {
+        let src = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         if crate::schema::has_newer_schema(&src)? {
             return Err(StoreError::ReadOnly);
         }
         let backup_id = format!("bk-{}-{}", now_secs, &uuid::Uuid::new_v4().to_string()[..8]);
-        let _lease = store.assets().acquire_lease(&backup_id);
+        let _lease = assets.acquire_lease(&backup_id);
 
         let tmp_dir = self.backup_root.join(format!(".tmp-{backup_id}"));
         let final_dir = self.backup_root.join(&backup_id);
@@ -81,7 +109,7 @@ impl BackupManager {
         for sha in &asset_hashes {
             let dst = assets_dir.join(&sha[..2]);
             fs::create_dir_all(&dst)?;
-            copy_blob(&store.assets().path_for(sha), &dst.join(sha), sha)?;
+            copy_blob(&assets.path_for(sha), &dst.join(sha), sha)?;
             sync_dir(&dst)?;
         }
         sync_dir(&assets_dir)?;
@@ -105,8 +133,6 @@ impl BackupManager {
         staging.publish(&final_dir)?;
         sync_dir(&self.backup_root)?;
 
-        // Rotate older automatic snapshots after successful publish.
-        self.rotate_backups()?;
         Ok(manifest)
     }
 

@@ -1,7 +1,7 @@
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior};
 use thiserror::Error;
 
-pub const CURRENT_SCHEMA_VERSION: i64 = 1;
+pub const CURRENT_SCHEMA_VERSION: i64 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {
@@ -25,15 +25,21 @@ pub enum StoreError {
     IntegrityFailed(String),
     #[error("entity not found: {0}")]
     NotFound(String),
+    #[error("a group can have at most three pinned sheets")]
+    SheetPinLimit,
 }
 
 pub(crate) fn has_newer_schema(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(schema_version(conn)?.is_some_and(|v| v > CURRENT_SCHEMA_VERSION))
+}
+
+pub(crate) fn schema_version(conn: &Connection) -> Result<Option<i64>, StoreError> {
     if !conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_meta')",
         [],
         |r| r.get::<_, bool>(0),
     )? {
-        return Ok(false);
+        return Ok(None);
     }
     let version: Option<String> = conn
         .query_row(
@@ -42,13 +48,12 @@ pub(crate) fn has_newer_schema(conn: &Connection) -> Result<bool, StoreError> {
             |r| r.get(0),
         )
         .optional()?;
-    match version {
-        None => Ok(false),
-        Some(version) => Ok(version
-            .parse::<i64>()
-            .map_err(|_| StoreError::IntegrityFailed("malformed schema version".into()))?
-            > CURRENT_SCHEMA_VERSION),
-    }
+    version
+        .map(|v| {
+            v.parse()
+                .map_err(|_| StoreError::IntegrityFailed("malformed schema version".into()))
+        })
+        .transpose()
 }
 
 /// Check schema compatibility after acquiring the writer lock, including writers
@@ -76,12 +81,15 @@ pub fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
 }
 
 pub fn init_schema(conn: &Connection) -> Result<bool, StoreError> {
-    Ok(init_schema_with_status(conn)?.0)
+    Ok(init_schema_with_status(conn, conn.path().map(std::path::Path::new))?.0)
 }
 
 /// Return (read_only, newly_initialized). Check this under the same write
 /// lock as the DDL so two simultaneous opens cannot both seed the library.
-pub(crate) fn init_schema_with_status(conn: &Connection) -> Result<(bool, bool), StoreError> {
+pub(crate) fn init_schema_with_status(
+    conn: &Connection,
+    db: Option<&std::path::Path>,
+) -> Result<(bool, bool), StoreError> {
     configure_connection(conn)?;
     if has_newer_schema(conn)? {
         return Ok((true, false));
@@ -92,6 +100,21 @@ pub(crate) fn init_schema_with_status(conn: &Connection) -> Result<(bool, bool),
         [],
         |r| r.get(0),
     )?;
+    match schema_version(&transaction)? {
+        None if fresh => {}
+        Some(1) => {
+            let path = db.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
+                StoreError::IntegrityFailed("a file-backed vault is required for upgrade".into())
+            })?;
+            crate::backup::BackupManager::before_upgrade(path)?;
+        }
+        Some(CURRENT_SCHEMA_VERSION) => {}
+        _ => {
+            return Err(StoreError::IntegrityFailed(
+                "unsupported vault schema".into(),
+            ));
+        }
+    }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_meta (
             key TEXT PRIMARY KEY,
@@ -142,6 +165,23 @@ pub(crate) fn init_schema_with_status(conn: &Connection) -> Result<(bool, bool),
             checksum TEXT NOT NULL,
             PRIMARY KEY (sheet_id, rev)
         );
+
+        -- A single current reading copy, independent of the editor's lossless
+        -- checkpoints. Keywords remain normalized in sheet_keywords.
+        CREATE TABLE IF NOT EXISTS note_documents (
+            sheet_id TEXT PRIMARY KEY NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+            rev INTEGER NOT NULL,
+            format_version INTEGER NOT NULL,
+            markdown TEXT NOT NULL,
+            metadata_json TEXT NOT NULL,
+            source_checksum TEXT NOT NULL,
+            checksum TEXT NOT NULL
+        );
+        CREATE TRIGGER IF NOT EXISTS remove_trashed_note_document
+        AFTER UPDATE OF deleted ON sheets WHEN NEW.deleted <> 0
+        BEGIN
+            DELETE FROM note_documents WHERE sheet_id = NEW.id;
+        END;
 
         CREATE TABLE IF NOT EXISTS changes (
             sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
@@ -274,6 +314,7 @@ pub(crate) fn init_schema_with_status(conn: &Connection) -> Result<(bool, bool),
     )?;
 
     crate::library::backfill(&transaction)?;
+    crate::documents::backfill(&transaction)?;
     transaction.commit()?;
     Ok((false, fresh))
 }

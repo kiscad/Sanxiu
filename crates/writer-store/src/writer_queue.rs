@@ -105,7 +105,7 @@ impl WriterStore {
         std::fs::create_dir_all(root)?;
         let db_path = root.join("library.sqlite");
         let conn = Connection::open(&db_path)?;
-        let (read_only, new_library) = init_schema_with_status(&conn)?;
+        let (read_only, new_library) = init_schema_with_status(&conn, Some(&db_path))?;
         let assets = AssetStore::for_vault(root.join("assets"), read_only)?;
         let faults = Arc::new(Mutex::new(FaultInjector::default()));
         let (tx, rx) = mpsc::channel::<StoreCommand>();
@@ -587,6 +587,14 @@ pub(crate) fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Resu
             objects_json,
             checksum
         ],
+    )?;
+    crate::documents::persist(
+        conn,
+        &sheet.id,
+        sheet.rev.0,
+        &source,
+        &sheet.objects,
+        &checksum,
     )?;
     crate::library::index_sheet(conn, sheet)?;
     conn.execute("DELETE FROM objects WHERE sheet_id = ?1", [&sheet.id.0])?;
