@@ -136,65 +136,6 @@ enum FontPickerSlot {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProjectTemplateKind {
-    Blank,
-    Novel,
-    NonFiction,
-    AcademicPaper,
-}
-
-impl ProjectTemplateKind {
-    const ALL: [Self; 4] = [
-        Self::Blank,
-        Self::Novel,
-        Self::NonFiction,
-        Self::AcademicPaper,
-    ];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Blank => "Blank Project",
-            Self::Novel => "Novel (Chapters + Characters)",
-            Self::NonFiction => "Non-Fiction (Outline + Research)",
-            Self::AcademicPaper => "Paper (Abstract + Sections)",
-        }
-    }
-
-    fn seed_sheets(self) -> &'static [(&'static str, &'static str)] {
-        match self {
-            Self::Blank => &[("main", "")],
-            Self::Novel => &[
-                ("main", "# Chapter 1\n\nBegin your story here.\n"),
-                (
-                    "pending",
-                    "# Scene Ideas\n\n- Opening hook\n- Inciting incident\n",
-                ),
-                (
-                    "templates",
-                    "# Character Sheet\n\n## Name\n\n## Motivation\n\n## Arc\n",
-                ),
-            ],
-            Self::NonFiction => &[
-                ("main", "# Introduction\n\nState the core thesis.\n"),
-                ("pending", "# Research Notes\n\n- Key sources\n- Quotes\n"),
-                (
-                    "templates",
-                    "# Chapter Template\n\n## Key Takeaway\n\n## Evidence\n",
-                ),
-            ],
-            Self::AcademicPaper => &[
-                (
-                    "main",
-                    "# Title\n\n## Abstract\n\n## 1. Introduction\n\n## 2. Method\n\n## 3. Results\n",
-                ),
-                ("pending", "# References & Citations\n\n"),
-                ("templates", "# Literature Note\n\n- Author:\n- Finding:\n"),
-            ],
-        }
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ExportFormatKind {
     Markdown,
     PlainText,
@@ -310,7 +251,6 @@ struct WriterWorkspace {
     // Project management UI state
     expanded_projects: std::collections::HashSet<GroupId>,
     project_name_input: Entity<InputState>,
-    project_template: ProjectTemplateKind,
     // External Folder sync UI state (I07)
     external_folder_input: Entity<InputState>,
     external_mount: Option<ExternalFolderMount>,
@@ -419,7 +359,7 @@ impl WriterWorkspace {
         let sheet_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter sheets in group..."));
         let project_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Project name (e.g. My Novel)..."));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Topic name, e.g. Circuit design"));
         let external_folder_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Absolute folder path (e.g. /home/user/notes)...")
@@ -534,7 +474,6 @@ impl WriterWorkspace {
             custom_style_override: None,
             expanded_projects: std::collections::HashSet::new(),
             project_name_input,
-            project_template: ProjectTemplateKind::Novel,
             external_folder_input,
             external_mount: None,
             external_mount_path: None,
@@ -2913,7 +2852,7 @@ fn now_secs() -> i64 {
 
 fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot {
     let demo_id = SheetId("demo-m03".into());
-    let text = "# 雨天手记\n## 清晨靠岸\n中A🙂尾：雨(fn)停之后，**清晨的船**靠了岸，海风里带着 _微凉的盐味_ 与 ::柔和的光::。\n> 引用一段航行日志，以及 `inline_code`、[内部链接] 与 ++内部评论++。\n- 试试按 Enter 自动延续列表项\n- 试试双击脚注徽标直接打字编辑\n第二段用于测试鼠标按住拖拽选择文字、Ctrl+C/V 剪贴板、Ctrl+F 查找替换与 Ctrl+O 快速打开。";
+    let text = "# 合上书，我还记得什么？\n## 先试着讲一遍\n主动回忆(fn)时，我才发现，有些概念读着很熟，自己却讲不清楚。\n\n## 给自己出一道题\n> 如果要教朋友一个刚学会的概念，我会举什么例子？\n\n- 合上资料，用自己的话解释一次。\n- 对照原文，补上刚才漏掉的条件。\n- 明天换个例子，再试一次。";
     let fn_start = text.find("(fn)").expect("demo marker");
     let mut snap = SheetSnapshot::new(demo_id, group_id.clone(), text);
     snap.objects.push(InlineObject {
@@ -2921,7 +2860,7 @@ fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot 
         start: ByteOffset(fn_start),
         end: ByteOffset(fn_start + 4),
         kind: ObjectKind::Footnote {
-            body: SubDocument::new("清晨港口记录"),
+            body: SubDocument::new("合上书，先从记忆中找答案，再翻回去核对。"),
         },
     });
     let _ = store.create_sheet(snap.clone(), now_secs());

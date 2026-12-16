@@ -114,12 +114,12 @@ impl WriterWorkspace {
         self.project_ui.error.clear();
         let name = format!(
             "{} {}",
-            self.ui.text("Project", "项目"),
+            self.ui.text("Study topic", "学习课题"),
             self.projects.len() + 1
         );
         let hint = self.ui.text(
-            "Project name (e.g. My Novel)...",
-            "项目名称，例如「我的小说」",
+            "Topic name, e.g. Circuit design",
+            "课题名称，例如「电路设计」",
         );
         self.project_name_input.update(cx, |i, cx| {
             i.set_placeholder(hint, w, cx);
@@ -160,32 +160,26 @@ impl WriterWorkspace {
         }
         let name = self.project_name_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.project_ui.error = self
-                .ui
-                .text("Enter a project name", "请输入项目名称")
-                .into();
+            self.project_ui.error = self.ui.text("Enter a topic name", "请输入课题名称").into();
             cx.notify();
             return;
         }
         let pid = GroupId(format!("proj-{}", uuid::Uuid::new_v4()));
-        match self.store.create_seeded_project(
-            pid,
-            &name,
-            self.project_template.seed_sheets(),
-            now_secs(),
-        ) {
+        match self.store.create_study_project(pid, &name, now_secs()) {
             Ok(layout) => {
                 self.expanded_projects.insert(layout.project_id);
                 self.overlay = OverlayMode::None;
                 self.prior_focus = None;
                 self.select_library_view(LibraryFilterView::Group(layout.main_group_id), cx);
-                self.status_banner =
-                    format!("{} · {name}", self.ui.text("Created project", "已创建项目"));
+                self.status_banner = format!(
+                    "{} · {name}",
+                    self.ui.text("Created study topic", "已创建学习课题")
+                );
             }
             Err(e) => {
                 self.project_ui.error = format!(
                     "{} · {e}",
-                    self.ui.text("Project creation failed", "项目创建失败")
+                    self.ui.text("Could not create topic", "课题创建失败")
                 );
                 self.status_banner = self.project_ui.error.clone();
             }
@@ -198,8 +192,8 @@ impl WriterWorkspace {
             self.status_banner = self
                 .ui
                 .text(
-                    "Finish the current edit or project copy first",
-                    "请先完成当前编辑或项目复制",
+                    "Finish the current edit or topic copy first",
+                    "请先完成当前编辑或课题复制",
                 )
                 .into();
             cx.notify();
@@ -264,8 +258,8 @@ impl WriterWorkspace {
                         }
                         s.status_banner = format!(
                             "{} · {name} · {count} {}",
-                            s.ui.text("Project duplicated", "已复制项目"),
-                            s.ui.text("sheets", "篇")
+                            s.ui.text("Topic duplicated", "已复制课题"),
+                            s.ui.text("notes", "篇")
                         );
                     }
                     Err(e) => {
@@ -627,17 +621,6 @@ impl WriterWorkspace {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.overlay == OverlayMode::NewProjectDialog && matches!(key, "up" | "down") {
-            let all = ProjectTemplateKind::ALL;
-            let i = all
-                .iter()
-                .position(|t| *t == self.project_template)
-                .unwrap_or(0);
-            self.project_template =
-                all[(i + if key == "up" { all.len() - 1 } else { 1 }) % all.len()];
-            cx.notify();
-            return true;
-        }
         if self.overlay != OverlayMode::ExternalFolderDialog {
             return false;
         }
@@ -702,6 +685,15 @@ impl WriterWorkspace {
             .as_ref()
             .and_then(|id| self.project_layouts.get(id))
         {
+            if layout.main_group_id == group.id && group.name == "笔记" {
+                return self.ui.text("Notes", "笔记");
+            }
+            if layout.pending_group_id == group.id && group.name == "资料" {
+                return self.ui.text("Sources", "资料");
+            }
+            if layout.templates_group_id == group.id && group.name == "练习" {
+                return self.ui.text("Practice", "练习");
+            }
             if layout.main_group_id == group.id && group.name == "正文" {
                 return self.ui.text("Main", "正文");
             }
@@ -757,12 +749,12 @@ impl WriterWorkspace {
                 .justify_between()
                 .text_xs()
                 .text_color(theme.fg_muted)
-                .child(self.ui.text("PROJECTS", "项目"))
+                .child(self.ui.text("TOPICS", "课题"))
                 .child(
                     div()
                         .id("btn-add-project")
                         .role(Role::Button)
-                        .aria_label(self.ui.text("New project", "新建项目"))
+                        .aria_label(self.ui.text("New study topic", "新建学习课题"))
                         .px(px(5.))
                         .rounded(px(4.))
                         .cursor_pointer()
@@ -831,7 +823,7 @@ impl WriterWorkspace {
                         .aria_expanded(visible)
                         .aria_label(format!(
                             "{} · {}",
-                            self.ui.text("Expand or collapse project", "展开或收起项目"),
+                            self.ui.text("Expand or collapse topic", "展开或收起课题"),
                             p.name
                         ))
                         .w(px(14.))
@@ -860,7 +852,7 @@ impl WriterWorkspace {
                         .role(Role::Button)
                         .aria_label(format!(
                             "{} {}",
-                            self.ui.text("Duplicate project", "复制项目"),
+                            self.ui.text("Duplicate topic", "复制课题"),
                             p.name
                         ))
                         .px(px(4.))
@@ -892,7 +884,7 @@ impl WriterWorkspace {
                         .pl(px(16.))
                         .text_xs()
                         .text_color(theme.warning)
-                        .child(self.ui.text("Incomplete project layout", "项目结构不完整")),
+                        .child(self.ui.text("Incomplete topic layout", "课题结构不完整")),
                 );
             }
             for (g, level, nested) in rows {
@@ -1073,7 +1065,7 @@ impl WriterWorkspace {
         let width = f32::from(window.viewport_size().width);
         let height = f32::from(window.viewport_size().height);
         let panel_w = (width - 32.).max(200.).min(if new { 460. } else { 600. });
-        let top = ((height - if new { 352. } else { 440. }) * 0.5).max(16.);
+        let top = ((height - if new { 210. } else { 440. }) * 0.5).max(16.);
         let max_h = (height - top - 16.).max(150.);
         let compact = height <= 520. || width <= 700.;
         let chip = |id: &'static str, title: &'static str, active: bool| {
@@ -1115,7 +1107,7 @@ impl WriterWorkspace {
                 .flex_shrink_0()
         };
         let title = if new {
-            tr("New project", "新建项目")
+            tr("New study topic", "新建学习课题")
         } else {
             tr("Import Markdown copies", "导入 Markdown 副本")
         };
@@ -1170,68 +1162,13 @@ impl WriterWorkspace {
         if new {
             panel = panel
                 .child(
-                    Input::new(&self.project_name_input).aria_label(tr("Project name", "项目名称")),
+                    Input::new(&self.project_name_input).aria_label(tr("Topic name", "课题名称")),
                 )
-                .child(
-                    div()
-                        .text_color(t.fg_secondary)
-                        .child(tr("Template   ↑ ↓", "模板   ↑ ↓")),
-                );
-            let mut templates = div()
-                .id("project-templates")
-                .role(Role::Group)
-                .aria_label(tr("Project templates", "项目模板"))
-                .aria_description(tr(
-                    "Use Up and Down to choose a template",
-                    "按上下方向键选择项目模板",
-                ))
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .flex_shrink_0();
-            for tpl in ProjectTemplateKind::ALL {
-                let title = if self.ui.chinese {
-                    match tpl {
-                        ProjectTemplateKind::Blank => "空白项目",
-                        ProjectTemplateKind::Novel => "小说（章节与人物）",
-                        ProjectTemplateKind::NonFiction => "非虚构（大纲与调研）",
-                        ProjectTemplateKind::AcademicPaper => "论文（摘要与章节）",
-                    }
-                } else {
-                    tpl.label()
-                };
-                let active = self.project_template == tpl;
-                templates = templates.child(
-                    div()
-                        .id(ElementId::Name(format!("proj-tpl-{tpl:?}").into()))
-                        .role(Role::Button)
-                        .aria_label(title)
-                        .aria_selected(active)
-                        .px(px(11.))
-                        .py(px(7.))
-                        .rounded(px(6.))
-                        .cursor_pointer()
-                        .bg(if active {
-                            t.active_selection_bg
-                        } else {
-                            t.bg_button
-                        })
-                        .text_color(if active {
-                            t.active_selection_fg
-                        } else {
-                            t.fg_primary
-                        })
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, _, cx| {
-                                s.project_template = tpl;
-                                cx.notify();
-                            }),
-                        )
-                        .child(title),
-                );
-            }
-            panel = panel.child(templates);
+                .child(div().text_color(t.fg_secondary).child(tr(
+                    "Creates three groups · Sources, Notes and Practice",
+                    "将创建「资料」「笔记」「练习」三个组",
+                )));
+
             if !self.project_ui.error.is_empty() {
                 panel = panel.child(
                     div()
@@ -1260,7 +1197,7 @@ impl WriterWorkspace {
                     .child(
                         chip(
                             "btn-proj-create",
-                            tr("Create project  ↵", "创建项目  ↵"),
+                            tr("Create topic  ↵", "创建课题  ↵"),
                             true,
                         )
                         .on_mouse_down(
@@ -1516,8 +1453,8 @@ mod tests {
         with_workspace(cx, |s, w, cx| {
             let root = s.data_root.join("incoming");
             fs::create_dir(&root).unwrap();
-            let path = root.join("稿件.md");
-            let rel = PathBuf::from("稿件.md");
+            let path = root.join("笔记.md");
+            let rel = PathBuf::from("笔记.md");
             fs::write(&path, "快照").unwrap();
             s.open_external_folder_dialog(w, cx);
             s.external_folder_input
@@ -1655,14 +1592,26 @@ mod tests {
         let (workspace, v, _root) = setup(cx);
         v.update(|w, c| workspace.update(c, |s, c| s.open_new_project_dialog(w, c)));
         v.run_until_parked();
-        v.simulate_keystrokes("down enter");
+        v.simulate_keystrokes("enter");
         v.run_until_parked();
         v.update(|w, c| {
             let s = workspace.read(c);
             assert_eq!(s.overlay, OverlayMode::None);
             assert!(s.editor_session.read(c).focus_handle.is_focused(w));
             assert_eq!(s.projects.len(), 1);
-            assert_eq!(s.project_template, ProjectTemplateKind::NonFiction);
+            let topic = &s.projects[0].id;
+            let groups: Vec<_> = s
+                .groups
+                .iter()
+                .filter(|g| g.parent_id.as_ref() == Some(topic))
+                .collect();
+            assert_eq!(
+                groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),
+                ["资料", "笔记", "练习"]
+            );
+            assert_eq!(s.active_group_id, groups[1].id);
+            assert_eq!(groups[1].sheet_count, 1);
+            assert_eq!(s.editor_session.read(c).snapshot.text_string(), "");
         });
     }
     #[gpui_kit::test]

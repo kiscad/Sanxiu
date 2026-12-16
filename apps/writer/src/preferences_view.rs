@@ -24,8 +24,8 @@ impl WriterWorkspace {
             ),
             (
                 &self.project_name_input,
-                "Project name (e.g. My Novel)...",
-                "项目名称…",
+                "Topic name, e.g. Circuit design",
+                "课题名称…",
             ),
             (
                 &self.external_folder_input,
