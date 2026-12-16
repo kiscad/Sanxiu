@@ -1,5 +1,7 @@
 //! Workspace automation tasks: fixture generation, parity manifest validation, and env checks.
 
+mod evidence;
+
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
@@ -116,8 +118,9 @@ fn run_parity(fail_on_missing: bool) -> Result<(), String> {
         return Err("parity manifest is empty".into());
     }
 
+    evidence::all_cases()?;
     println!(
-        "parity manifest OK: {} entries ({} linux passed)",
+        "parity metadata OK: {} historical entries ({} declared linux passed, not replayed)",
         total, passed
     );
     Ok(())
@@ -262,7 +265,15 @@ fn main() -> ExitCode {
     let res = match args.first().map(String::as_str) {
         Some("parity") => {
             let fail = args.iter().any(|a| a == "--fail-on-missing");
-            run_parity(fail)
+            run_parity(fail).and_then(|()|match args.iter().position(|v|v=="--evidence"){
+                None=>Ok(()),
+                Some(i)=>args.get(i+1).ok_or_else(||"missing evidence directory".to_string()).and_then(|dir|evidence::verify(Path::new(dir),fail)),
+            })
+        }
+        Some("replay")=>match &args[1..]{
+            []=>evidence::replay(None),
+            [flag,name] if flag=="--case"=>evidence::replay(Some(name)),
+            _=>Err("usage: xtask replay [--case <id or test>]".into()),
         }
         Some("fixtures") => {
             let seed = args
@@ -274,7 +285,7 @@ fn main() -> ExitCode {
         }
         Some("check-env") => run_check_env(),
         _ => Err(
-            "usage: xtask <fixtures [--seed N] | parity [--fail-on-missing] | check-env>".into(),
+            "usage: xtask <fixtures [--seed N] | parity [--fail-on-missing] [--evidence DIR] | replay [--case ID] | check-env>".into(),
         ),
     };
 
