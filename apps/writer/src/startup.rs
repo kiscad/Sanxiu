@@ -78,7 +78,7 @@ impl Startup {
     }
 }
 impl Render for Startup {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(ws) = &self.workspace {
             return ws.clone().into_any_element();
         }
@@ -99,7 +99,7 @@ impl Render for Startup {
                     .items_center()
                     .gap(px(9.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                    .child(brand::logo(36.))
+                    .child(brand::logo(36., window, cx))
                     .child(brand::BILINGUAL_NAME),
             )
             .child(if self.choices.len() > 1 {

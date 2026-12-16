@@ -1,0 +1,85 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="256" height="256" viewBox="0 0 256 256" role="img" aria-labelledby="title desc">
+  <title id="title">散修 · 小绿瓶</title>
+  <desc id="desc">一只略向左倾的青玉小瓶。两片金绿色的叶子在瓶腹展开，托起一滴凝露。</desc>
+  <defs>
+    <linearGradient id="rim" x1=".16" y1="0" x2=".82" y2="1">
+      <stop stop-color="#07946d"/>
+      <stop offset=".53" stop-color="#005445"/>
+      <stop offset="1" stop-color="#002f32"/>
+    </linearGradient>
+    <radialGradient id="jade" gradientUnits="userSpaceOnUse" cx="117" cy="146" r="102" fx="103" fy="137">
+      <stop stop-color="#8cda59"/>
+      <stop offset=".41" stop-color="#2eba65"/>
+      <stop offset=".72" stop-color="#00966c"/>
+      <stop offset=".93" stop-color="#006555"/>
+      <stop offset="1" stop-color="#00483f"/>
+    </radialGradient>
+    <linearGradient id="neck" x1="0" y1="0" x2="1" y2="0">
+      <stop stop-color="#1fd28c"/>
+      <stop offset=".2" stop-color="#96f8a3"/>
+      <stop offset=".5" stop-color="#2ac57b"/>
+      <stop offset=".78" stop-color="#039463"/>
+      <stop offset="1" stop-color="#006453"/>
+    </linearGradient>
+    <linearGradient id="lid" x1=".28" y1=".05" x2=".61" y2="1">
+      <stop stop-color="#b1faaa"/>
+      <stop offset=".28" stop-color="#47e299"/>
+      <stop offset=".68" stop-color="#099f72"/>
+      <stop offset="1" stop-color="#016455"/>
+    </linearGradient>
+    <linearGradient id="gold" x1="0" y1="0" x2="1" y2=".15">
+      <stop stop-color="#cb8d32"/>
+      <stop offset=".23" stop-color="#ffe891"/>
+      <stop offset=".43" stop-color="#fffcc6"/>
+      <stop offset=".75" stop-color="#f9d370"/>
+      <stop offset="1" stop-color="#be792b"/>
+    </linearGradient>
+    <linearGradient id="leaf" x1=".43" y1=".05" x2=".53" y2=".98">
+      <stop stop-color="#ffffdd"/>
+      <stop offset=".51" stop-color="#fbffae"/>
+      <stop offset="1" stop-color="#e2d560"/>
+    </linearGradient>
+    <linearGradient id="reflection" x1=".42" y1="0" x2=".45" y2="1">
+      <stop stop-color="#faffc8"/>
+      <stop offset="1" stop-color="#81ffbe" stop-opacity="0"/>
+    </linearGradient>
+    <linearGradient id="shoulder" x1="0" y1="0" x2="0" y2="1">
+      <stop stop-color="white"/>
+      <stop offset="1" stop-color="white" stop-opacity="0"/>
+    </linearGradient>
+    <mask id="fade">
+      <path fill="url(#shoulder)" d="M54 41h148v83H54z"/>
+    </mask>
+    <path id="bottle" d="M91 46 Q91 54 98 58 C99 89 63 108 49 139 C33 175 50 208 80 220 L76 231 Q74 238 82 240 Q128 248 174 240 Q182 238 180 231 L176 220 C206 208 223 175 207 139 C193 108 157 89 158 58 Q165 54 165 46Z"/>
+  </defs>
+  <g transform="rotate(-13 128 135) translate(1 -1)" stroke-linejoin="round">
+    <!-- The cap, shoulder and foot share a single outer contour. -->
+    <g stroke="#9df4bb" stroke-width="8" stroke-opacity=".78">
+      <use href="#bottle" fill="#006553"/>
+      <path fill="#028767" d="M90 43C81 20 105 10 128 10S175 20 166 43Z"/>
+    </g>
+    <use href="#bottle" fill="url(#jade)" stroke="url(#rim)" stroke-width="6"/>
+    <use href="#bottle" fill="url(#neck)" mask="url(#fade)" stroke="url(#rim)" stroke-width="6"/>
+    <path fill="#00483e" opacity=".6" d="M51 173 C70 224 198 220 208 158 Q215 203 175 220 Q128 235 81 219 Q55 206 51 173Z"/>
+    <path fill="url(#reflection)" d="M105 62 Q112 68 108 80 C102 101 69 131 64 160 Q58 181 68 195 C30 139 107 110 105 62Z"/>
+    <path fill="#87fff0" opacity=".47" d="M156 86 C174 111 204 124 208 162 Q201 140 193 133 C180 118 160 102 156 86Z"/>
+    <path fill="url(#lid)" stroke="url(#rim)" stroke-width="5" d="M88 39 C87 20 105 10 128 10 S169 20 168 39 L164 45 H92Z"/>
+    <path fill="#ebffcf" d="M98 32 Q103 17 128 16 C130 19 120 25 112 26 Q101 34 98 32Z"/>
+    <path fill="url(#gold)" stroke="#055948" stroke-width="3.5" d="M90 38 Q128 31 166 38 Q173 44 165 50 Q128 44 91 50 Q83 44 90 38Z"/>
+    <path fill="#025d4b" d="M100 54 Q128 49 156 54 L154 61 Q128 56 102 61Z" opacity=".47"/>
+    <path fill="url(#neck)" stroke="#004a41" stroke-width="4" d="M81 220 Q128 234 175 220 L179 233 Q181 239 173 240 Q128 248 83 240 Q75 239 77 233Z"/>
+    <path fill="url(#gold)" d="M82 219 Q128 231 174 219 L175 224 Q128 238 81 224Z"/>
+    <!-- A single dewdrop and two leaves form an open book. -->
+    <path fill="#006447" d="M128 83 C123 94 107 108 107 120 C107 135 118 144 128 144 C138 144 149 135 149 120 C149 108 133 94 128 83Z"/>
+    <path fill="url(#leaf)" d="M128 79 C122 91 109 103 109 117 C109 128 117 137 128 137 C139 137 147 128 147 117 C147 103 134 91 128 79Z"/>
+    <path fill="#9cce52" d="M130 103 C129 110 122 115 122 121 A7 7 0 0 0 136 121 C136 115 132 110 130 103Z"/>
+    <g id="pages">
+      <path id="page" fill="#006d4d" d="M65 132 C96 136 122 144 125 174 L128 207 C121 191 90 196 78 180 Q68 167 65 132Z"/>
+      <use href="#page" transform="translate(256) scale(-1 1)"/>
+      <path id="blade" fill="url(#leaf)" d="M65 125 C89 131 124 137 124 173 C114 160 95 150 84 147 Q111 163 127 195 C112 183 93 189 80 172 C70 159 74 141 65 125Z"/>
+      <use href="#blade" transform="translate(256) scale(-1 1)"/>
+    </g>
+    <path fill="url(#leaf)" d="M128 207 Q127 191 104 165 Q122 176 128 188 Q134 176 152 165 Q129 191 128 207Z"/>
+    <path fill="#bcffb5" d="M63 187 Q81 205 106 206 Q84 211 63 187Z"/>
+  </g>
+</svg>

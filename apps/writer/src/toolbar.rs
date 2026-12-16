@@ -539,7 +539,12 @@ impl WriterWorkspace {
         WriterTheme::for_mode(self.dark_theme).with_contrast(self.ui.contrast)
     }
 
-    pub(super) fn render_toolbar(&self, width: f32, _: &Window, cx: &mut Context<Self>) -> Root {
+    pub(super) fn render_toolbar(
+        &self,
+        width: f32,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> Root {
         let theme = self.theme();
         let compact = width < 900.;
         let show_name = width >= 1080.;
@@ -556,7 +561,7 @@ impl WriterWorkspace {
                         .items_center()
                         .gap(px(5.))
                         .mr(px(5.))
-                        .child(brand::logo(26.))
+                        .child(brand::logo(26., window, cx))
                         .when(show_name, |badge| {
                             badge
                                 .text_color(theme.fg_primary)

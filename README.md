@@ -1,10 +1,10 @@
-<img src="apps/writer/assets/sanxiu-128.png" width="88" alt="散修的书页飞鸟图标">
+<img src="apps/writer/assets/sanxiu.svg" width="88" alt="散修的小绿瓶图标">
 
 # 散修 Sanxiu
 
 **个人学习中心 · 自选课题，读懂之后用出来。**
 
-「散修」的名字源自《凡人修仙传》，取独立求学、博采众长的意思。图标里，翻开的书页也是飞鸟的双翼。
+「散修」的名字源自《凡人修仙传》，取独立求学、博采众长的意思。图标取意于韩立的小绿瓶，瓶身上一对展开的书页化作叶片，托起一滴凝露。
 
 ## 今天可以做什么
 
@@ -50,9 +50,10 @@ install -Dm755 target/release/writer "$HOME/.local/bin/writer"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 id=io.github.kiscad.Sanxiu
 install -Dm644 "apps/writer/packaging/$id.desktop" "$data/applications/$id.desktop"
+install -Dm644 apps/writer/assets/sanxiu.svg "$data/icons/hicolor/scalable/apps/$id.svg"
 for size in 128 512; do
   install -Dm644 "apps/writer/assets/sanxiu-$size.png" "$data/icons/hicolor/${size}x${size}/apps/$id.png"
 done
 ```
 
-[图标原图](apps/writer/assets/sanxiu.png) · [回归测试](tests/parity/README.md) · [更名前的 R3 交付记录](docs/R3_IMPLEMENTATION.zh-CN.md)
+[矢量图标](apps/writer/assets/sanxiu.svg) · [回归测试](tests/parity/README.md) · [更名前的 R3 交付记录](docs/R3_IMPLEMENTATION.zh-CN.md)
