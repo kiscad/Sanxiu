@@ -24,11 +24,7 @@ cargo run --locked -p xtask -- parity --fail-on-missing --evidence "$evidence"
 * `artifacts/<短提交号>/parity-<时间戳>/run.json` 记录提交、源码和清单摘要、编译器、系统架构、命令、耗时、对应断言与结果。工作树可以有未提交改动，源码摘要包含未忽略的新增代码。改动源码、测试或工具后重新执行。
 * `trace.json` 只存 Rust 测试名称及结果。验证会重新计算摘要与每个用例的状态。缺项、失败、重名歧义和已忽略的必测项均不通过。验证部分重放时去掉 `--fail-on-missing`。使用未命中的筛选条件会失败。
 * `T02_manual_desktop` 保留 `not_run`。用例映射不宣称覆盖受控显示器、真实输入法或手动验收。原始控制台输出不存入证据。哈希用于复查本机产物的一致性，并无第三方签名。
-* 需要真实转换器的交付验收另跑下方命令，缺少 Typst、Pandoc 或 Poppler 工具时保留待验。
-
-```bash
-cargo test --locked -p writer-io --test r3_delivery -- --ignored
-```
+* 当前交付范围为 Markdown、纯文本、HTML、RTF 和 EPUB 3。清单中历史目标、版本和旧项目的断言验证数据兼容。新界面以[学习工作区调整记录](../../docs/LEARNING_ADJUSTMENTS.zh-CN.md)为准。
 
 ## 读取成本
 

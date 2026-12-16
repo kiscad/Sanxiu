@@ -317,7 +317,7 @@ def measure(x, proc, start, db_path, args):
         x,
         (622, 128, 198, 38),
         lambda im: (
-            im.convert("L").histogram()[255] > 3000
+            sum(im.convert("L").histogram()[245:]) > 3000
             and sum(im.convert("L").histogram()[:90]) > 80
         ),
         proc,

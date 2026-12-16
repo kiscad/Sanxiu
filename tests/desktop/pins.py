@@ -90,7 +90,7 @@ class Pins(Case):
             self.inspect("shortcut", [a, c, b, d, e], 2)
             self.click(350, 338, button=3)
             self.shot("menu")
-            self.click(390, 475)
+            self.click(390, 445)
             full = self.inspect("three", [a, c, d, b, e], 3)
             self.click(464, self.y(4))
             limit = self.inspect("limit", [a, c, d, b, e], 3)

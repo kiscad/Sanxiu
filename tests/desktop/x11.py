@@ -10,7 +10,7 @@ import shutil
 import sqlite3
 import subprocess
 import tempfile
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import UTC, datetime
 from pathlib import Path
 from time import monotonic, sleep
@@ -274,7 +274,7 @@ class Case:
             self.click(360, 178, modifier="ctrl")
             self.click(360, 178, button=3)
             self.shot("menu")
-            self.click(407, 352)
+            self.click(407, 322)
             self.expect("merged", ["aa\n\nbb", "cc"], ["bb"])
             self.key("Home", "x")
             sleep(0.4)
@@ -290,6 +290,12 @@ class Case:
     def filter(self):
         sheets = ["redapple", "secret", "redwood"]
         self.seed(*sheets)
+        with closing(sqlite3.connect(self.db)) as db, db:
+            # A legacy Material flag must no longer exclude the matching note.
+            db.execute("""
+                UPDATE sheets SET material=1 WHERE id IN
+                (SELECT sheet_id FROM checkpoints WHERE source='redwood')
+            """)
         with self.open():
             self.key("ctrl+l")
             sleep(0.2)
@@ -330,34 +336,23 @@ class Case:
     def history(self):
         self.seed("draft")
         with self.open():
-            self.key("ctrl+s")
-            sleep(0.45)
-            self.key("Home", "x")
-            self.expect("edited", ["xdraft"])
-            self.click(1074, 23)
-            self.key("Down")
-            sleep(0.5)
-            self.shot("preview")
-            self.key("Return")
-            self.expect("restored", ["draft"])
-            sleep(0.3)
-            self.shot("restored")
-            connection = sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)
-            try:
-                saved = connection.execute(
-                    "SELECT rev,source FROM versions ORDER BY rowid"
-                ).fetchall()
-            finally:
-                connection.close()
-            require(
-                saved == [(0, "draft"), (1, "xdraft")],
-                "Missing previous revision after restore",
-            )
-            self.record["checks"].append(
-                {"step": "versions", "count": len(saved), "ok": True}
-            )
-            self.click(1074, 23)
-            self.key("Right", "n")
+            # Ctrl+S drains the edit queue. No manual note versions are created.
+            self.key("Home", "x", "ctrl+s")
+            self.expect("saved", ["xdraft"])
+            with closing(
+                sqlite3.connect(self.db.as_uri() + "?mode=ro", uri=True)
+            ) as db:
+                count = db.execute("SELECT count(*) FROM versions").fetchone()[0]
+            require(count == 0, "Ctrl+S created a version")
+            self.record["checks"].append({"step": "no_versions", "ok": True})
+
+            def backups_panel():
+                self.key("F10", *(["Down"] * 8), "Return")
+                sleep(0.3)
+
+            backups_panel()
+            self.shot("backups")
+            self.key("n")
             deadline = monotonic() + 8
             while True:
                 backups = list((self.vault / "backups").glob("bk-*/manifest.json"))
@@ -373,17 +368,20 @@ class Case:
             )
             self.record["checks"].append({"step": "backup", "ok": True})
             sleep(0.3)
+            self.key("Escape", "Home", "y")
+            self.expect("edited", ["yxdraft"])
+            backups_panel()
             self.key("Down")
             sleep(0.55)
             self.shot("copy-preview")
             self.key("Return")
-            self.expect("restored-copy", ["draft", "draft"])
+            self.expect("restored-copy", ["yxdraft", "xdraft"])
             sleep(0.4)
             self.key("Home", "q")
-            self.expect("edited-copy", ["draft", "qdraft"])
+            self.expect("edited-copy", ["yxdraft", "qxdraft"])
             self.shot("copy")
         with self.open():
-            self.expect("reopened", ["draft", "qdraft"])
+            self.expect("reopened", ["yxdraft", "qxdraft"])
             self.shot("reopened")
 
     def windows(self):

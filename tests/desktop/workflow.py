@@ -217,7 +217,7 @@ class WorkflowCase(Case):
             self.click(360, 108)
             self.click(360, 178, button=3)
             self.shot("menu")
-            self.click(410, 292)
+            self.click(410, 262)
             self.shot("split")
             self.key("Home", "x")
             self.expect("right", ["alpha", "xbravo"])
