@@ -240,9 +240,7 @@ impl WriterWorkspace {
                     Ok((id, copied, count, name)) => {
                         s.expanded_projects.insert(id.clone());
                         s.refresh_lists();
-                        if let Ok(goals) = s.repo.load_goals() {
-                            s.goals = goals;
-                        }
+
                         if s.overlay == OverlayMode::None
                             && s.library_view == original_view
                             && s.command_target() == original_target

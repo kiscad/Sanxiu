@@ -428,6 +428,7 @@ impl WriterWorkspace {
             .keywords
             .as_ref()
             .map_or(&[][..], |(_, words)| words.as_slice());
+        let theme = self.theme();
         render_dashboard_panel(
             DashboardProps {
                 state: &mut self.dashboard.sections,
@@ -435,7 +436,7 @@ impl WriterWorkspace {
                 snapshot,
                 selection: editor.selection,
                 keywords,
-                theme: self.theme(),
+                theme,
                 chinese: self.ui.chinese,
                 scope,
                 aggregate_action,
