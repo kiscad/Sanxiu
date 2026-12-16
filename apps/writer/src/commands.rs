@@ -38,7 +38,7 @@ impl WriterWorkspace {
         if mode == OverlayMode::ExportDialog {
             self.trace_command(diagnostics::Action::Export, cx);
         }
-        if mode == OverlayMode::VersionsBackups {
+        if mode == OverlayMode::LibraryBackups {
             self.trace_command(diagnostics::Action::Backup, cx);
         }
         self.overlay = mode;
@@ -54,6 +54,10 @@ impl WriterWorkspace {
         }
         if self.overlay == OverlayMode::FindReplace {
             self.clear_search_highlights(cx);
+        }
+        if self.overlay == OverlayMode::LibraryBackups {
+            self.backup_panel = Default::default();
+            self.status_banner.clear();
         }
         self.open_font_picker = None;
         if self.overlay == OverlayMode::ExportDialog {
@@ -335,8 +339,11 @@ impl WriterWorkspace {
                     .min(self.nav_history.len().saturating_sub(1));
                 self.refresh_lists();
                 self.open_sheet(mid, cx);
-                self.status_banner =
-                    format!("Merged {} sheets · Previous version saved", ids.len());
+                self.status_banner = if self.ui.chinese {
+                    format!("已合并 {} 篇笔记", ids.len())
+                } else {
+                    format!("Merged {} notes", ids.len())
+                };
             }
             Err(e) => self.status_banner = format!("Merge failed · {e}"),
         }

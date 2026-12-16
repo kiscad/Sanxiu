@@ -1,7 +1,8 @@
-//! Version and backup dialogs. The target is captured once at presentation.
-//! Restore a version only against the revision the user compared it with.
+//! A library backup can be inspected without changing the open note.
+//! Restoration imports a separate note into Inbox.
 use super::*;
 use gpui_kit::Role;
+use writer_store::backup::BackupManifest;
 
 fn timestamp(seconds: i64) -> String {
     // Decompose days since Unix epoch into a Gregorian 400-year cycle.
@@ -74,20 +75,29 @@ fn compare(current: &SheetSnapshot, saved: &SheetSnapshot, chinese: bool) -> Str
     };
     if chinese {
         return format!(
-            "{summary}    ·    首处变更在第 {line} 行\n当前稿    {}\n已保存    {}",
+            "{summary}    ·    首处变更在第 {line} 行\n当前    {}\n备份    {}",
             excerpt(&a),
             excerpt(&b)
         );
     }
     format!(
-        "{summary}    ·    First change on line {line}\nCurrent    {}\nSaved       {}",
+        "{summary}    ·    First change on line {line}\nCurrent    {}\nBackup    {}",
         excerpt(&a),
         excerpt(&b)
     )
 }
 
+#[derive(Default)]
+pub(super) struct BackupPanel {
+    target: Option<SheetId>,
+    backups: Vec<BackupManifest>,
+    selected: Option<usize>,
+    preview: Option<gpui_kit::SharedString>,
+    scroll: gpui_kit::ScrollHandle,
+}
+
 impl WriterWorkspace {
-    pub(super) fn open_versions_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn open_backups(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.has_child(cx) {
             self.status_banner = self
                 .ui
@@ -99,34 +109,21 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        self.history_target = self.command_target();
-        self.version_preview = None;
+        self.backup_panel = BackupPanel {
+            target: self.command_target(),
+            ..Default::default()
+        };
         self.status_banner.clear();
-        self.reload_history();
-        if self.history_target.is_none() {
-            self.history_tab = HistorySubTab::Backups;
-        }
-        self.enter_overlay(OverlayMode::VersionsBackups, window, cx);
+        self.reload_backups();
+        self.enter_overlay(OverlayMode::LibraryBackups, window, cx);
     }
 
-    fn reload_history(&mut self) {
-        self.cached_versions.clear();
-        self.cached_backups.clear();
-        if let Some(id) = self.history_target.as_ref() {
-            match self.repo.list_versions(id) {
-                Ok(versions) => self.cached_versions = versions,
-                Err(e) => {
-                    self.status_banner = format!(
-                        "{} · {e}",
-                        self.ui.text("Cannot load versions", "读取版本失败")
-                    )
-                }
-            }
-        }
+    fn reload_backups(&mut self) {
         match self.backups.list_backups() {
             Ok(mut backups) => {
                 backups.reverse();
-                self.cached_backups = backups;
+                self.backup_panel.backups = backups;
+                self.backup_panel.scroll.scroll_to_item(0);
             }
             Err(e) => {
                 self.status_banner = format!(
@@ -137,45 +134,13 @@ impl WriterWorkspace {
         }
     }
 
-    pub(super) fn save_version(&mut self, cx: &mut Context<Self>) {
-        let target = if self.overlay == OverlayMode::VersionsBackups {
-            self.history_target.clone()
-        } else {
-            self.command_target()
-        };
-        if let Some(id) = target
-            && self.command_target().as_ref() == Some(&id)
-            && !self.has_child(cx)
-        {
-            self.status_banner = match self.store.create_version(&id, "Manual", now_secs()) {
-                Ok(_) => self.ui.text("Version saved", "已保存版本").into(),
-                Err(e) => format!(
-                    "{} · {e}",
-                    self.ui.text("Save version failed", "保存版本失败")
-                ),
-            };
-            if self.overlay == OverlayMode::VersionsBackups {
-                self.version_preview = None;
-                self.reload_history();
-            }
-        } else {
-            self.status_banner = self
-                .ui
-                .text(
-                    "Select a sheet and finish editing before saving a version",
-                    "请先选择稿件并完成编辑，再保存版本",
-                )
-                .into();
-        }
-        cx.notify();
-    }
-
     fn start_backup(&mut self, cx: &mut Context<Self>) {
-        if self.backup_busy || !self.saved(cx) {
+        if self.backup_busy || self.store.is_read_only() || !self.saved(cx) {
             return;
         }
         self.backup_busy = true;
-        self.version_preview = None;
+        self.backup_panel.preview = None;
+        self.backup_panel.selected = None;
         self.status_banner = self
             .ui
             .text("Creating and verifying backup…", "正在创建并验证备份…")
@@ -198,9 +163,8 @@ impl WriterWorkspace {
                     ),
                     Err(e) => format!("{} · {e}", s.ui.text("Backup failed", "创建备份失败")),
                 };
-                if s.overlay == OverlayMode::VersionsBackups {
-                    s.history_tab = HistorySubTab::Backups;
-                    s.reload_history();
+                if s.overlay == OverlayMode::LibraryBackups {
+                    s.reload_backups();
                 }
                 cx.notify();
             });
@@ -209,110 +173,100 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn preview_history(&mut self, id: String, cx: &mut Context<Self>) {
+    fn preview_backup(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.backup_busy {
             return;
         }
-        let Some(sheet) = self.history_target.clone() else {
-            self.status_banner = self
-                .ui
-                .text(
-                    "Choose a sheet to compare against this backup",
-                    "请先选择要和备份比较的稿件",
-                )
-                .into();
-            cx.notify();
+        let Some(target) = self.backup_panel.target.clone() else {
             return;
         };
-        if self.command_target().as_ref() != Some(&sheet) {
+        if self.command_target().as_ref() != Some(&target) {
             return;
         }
-        let tab = self.history_tab;
-        self.status_banner = self.ui.text("Checking snapshot…", "正在读取快照…").into();
-        self.version_preview = None;
+        let Some(backup) = self.backup_panel.backups.get(index) else {
+            return;
+        };
+        let id = backup.id.clone();
+        self.backup_panel.selected = Some(index);
+        self.backup_panel.scroll.scroll_to_item(index);
+        self.backup_panel.preview = None;
+        self.status_banner = self.ui.text("Verifying backup…", "正在验证备份…").into();
         self.backup_busy = true;
-        let (repo, mgr, store, generation) = (
-            self.repo.clone(),
-            self.backups.clone(),
-            self.store.clone(),
-            self.generation,
-        );
-        let target = sheet.clone();
-        let selected = id.clone();
+        let (mgr, store, generation) = (self.backups.clone(), self.store.clone(), self.generation);
+        let sheet = target.clone();
         let chinese = self.ui.chinese;
         let job = cx.background_spawn(async move {
             let current = store.load_sheet(&sheet)?;
-            let saved = match tab {
-                HistorySubTab::Versions => repo.read_version(&sheet, &selected)?,
-                HistorySubTab::Backups => {
-                    mgr.restore_sheet_as_copy(&selected, &sheet, GroupId("inbox".into()))?
-                }
+            let saved = mgr.restore_sheet_as_copy(&id, &sheet, GroupId("inbox".into()))?;
+            let diff = compare(&current, &saved, chinese);
+            let body = saved.text_string();
+            let preview = if chinese {
+                "备份正文"
+            } else {
+                "Backup text"
             };
-            Ok::<_, writer_store::schema::StoreError>((
-                current.rev.0,
-                compare(&current, &saved, chinese),
-            ))
+            Ok::<_, writer_store::schema::StoreError>(format!("{diff}\n\n{preview}\n{body}"))
         });
-        cx.spawn(async move|this,cx|{
-            let result=job.await;
-            let _=this.update(cx,|s,cx|{
-                if s.generation!=generation{return;}
-                s.backup_busy=false;
-                if s.overlay==OverlayMode::VersionsBackups && s.history_tab==tab && s.history_target.as_ref()==Some(&target){
-                    match result{
-                        Ok((rev,summary))=>{
-                            s.version_preview=Some((format!("{rev}:{id}"),summary));
-                            s.status_banner=match tab{
-                                HistorySubTab::Versions=>s.ui.text("Restore creates a new revision and preserves the current version.","按回车将恢复为新修订，当前版本会保留。").into(),
-                                HistorySubTab::Backups=>s.ui.text("Restore creates an independent copy in Inbox.","按回车将在收件箱中恢复一份独立副本。").into(),
-                            };
+        cx.spawn(async move |this, cx| {
+            let result = job.await;
+            let _ = this.update(cx, |s, cx| {
+                if s.generation != generation {
+                    return;
+                }
+                s.backup_busy = false;
+                if s.overlay == OverlayMode::LibraryBackups
+                    && s.backup_panel.target.as_ref() == Some(&target)
+                    && s.backup_panel.selected == Some(index)
+                {
+                    match result {
+                        Ok(preview) => {
+                            s.backup_panel.preview = Some(preview.into());
+                            s.status_banner.clear();
                         }
-                        Err(e)=>s.status_banner=format!("{} · {e}",s.ui.text("Cannot preview this sheet","无法预览此稿件")),
+                        Err(e) => {
+                            s.status_banner = format!(
+                                "{} · {e}",
+                                s.ui.text("Could not preview this note", "无法预览这篇笔记")
+                            );
+                        }
                     }
                 }
                 cx.notify();
             });
-        }).detach();
+        })
+        .detach();
         cx.notify();
     }
 
-    fn history_selection(&self) -> Option<(u64, &str)> {
-        let (key, _) = self.version_preview.as_ref()?;
-        let (rev, id) = key.split_once(':')?;
-        Some((rev.parse().ok()?, id))
-    }
-
-    fn restore_history(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.backup_busy || self.has_child(cx) || !self.saved(cx) {
+    fn restore_backup_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.backup_busy
+            || self.store.is_read_only()
+            || self.backup_panel.preview.is_none()
+            || self.has_child(cx)
+            || !self.saved(cx)
+        {
             return;
         }
-        let Some((rev, key)) = self.history_selection() else {
-            return;
-        };
-        let key = key.to_owned();
-        let Some(sheet) = self.history_target.clone() else {
+        let Some(sheet) = self.backup_panel.target.clone() else {
             return;
         };
         if self.command_target().as_ref() != Some(&sheet) {
             return;
         }
+        let Some(backup) = self
+            .backup_panel
+            .selected
+            .and_then(|i| self.backup_panel.backups.get(i))
+        else {
+            return;
+        };
+        let key = backup.id.clone();
         let (mgr, store, generation) = (self.backups.clone(), self.store.clone(), self.generation);
-        let tab = self.history_tab;
         let task = cx.background_spawn(async move {
-            match tab {
-                HistorySubTab::Versions => {
-                    store.restore_if_current(&sheet, &key, writer_core::Revision(rev), now_secs())
-                }
-                HistorySubTab::Backups => {
-                    mgr.import_sheet_copy(&store, &key, &sheet, GroupId("inbox".into()), now_secs())
-                }
-            }
+            mgr.import_sheet_copy(&store, &key, &sheet, GroupId("inbox".into()), now_secs())
         });
-        self.status_banner = self.ui.text("Restoring…", "正在恢复…").into();
+        self.status_banner = self.ui.text("Restoring a copy…", "正在恢复副本…").into();
         self.backup_busy = true;
-        // Version replacement must keep keyboard editing paused until both
-        // editing panes have observed the newly committed revision.
-
         cx.spawn_in(window, async move |this, cx| {
             let result = task.await;
             let _ = cx.update(|window, cx| {
@@ -321,41 +275,22 @@ impl WriterWorkspace {
                         return;
                     }
                     s.backup_busy = false;
-
-                    s.version_preview = None;
                     match result {
                         Ok(snap) => {
-                            let in_history = s.overlay == OverlayMode::VersionsBackups;
-                            if in_history {
+                            if s.overlay == OverlayMode::LibraryBackups {
                                 s.leave_overlay(window, cx);
-                            }
-                            if tab == HistorySubTab::Versions {
-                                s.replace_snapshot(snap, cx);
-                                s.refresh_lists();
-                                s.sync_continuous_stream(cx);
-                                s.status_banner =
-                                    s.ui.text(
-                                        "Restored as a new revision · Previous version kept",
-                                        "已恢复为新修订，原版本已保留",
-                                    )
-                                    .into();
+                                s.select_library_view(LibraryFilterView::Group(snap.group_id), cx);
+                                s.open_sheet(snap.id, cx);
+                                s.focus_editor(window, cx);
                             } else {
                                 s.refresh_lists();
-                                if in_history {
-                                    s.select_library_view(
-                                        LibraryFilterView::Group(snap.group_id),
-                                        cx,
-                                    );
-                                    s.open_sheet(snap.id, cx);
-                                    s.focus_editor(window, cx);
-                                }
-                                s.status_banner =
-                                    s.ui.text(
-                                        "Restored an independent copy in Inbox",
-                                        "独立副本已恢复到收件箱",
-                                    )
-                                    .into();
                             }
+                            s.status_banner =
+                                s.ui.text(
+                                    "Restored an independent copy in Inbox",
+                                    "独立副本已恢复到收件箱",
+                                )
+                                .into();
                         }
                         Err(e) => {
                             s.status_banner =
@@ -370,89 +305,45 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn show_history_tab(&mut self, tab: HistorySubTab, cx: &mut Context<Self>) {
-        if self.backup_busy || self.history_tab == tab {
-            return;
-        }
-        self.history_tab = tab;
-        self.status_banner.clear();
-        self.version_preview = None;
-        cx.notify();
-    }
-
-    pub(super) fn history_key(
+    pub(super) fn backup_key(
         &mut self,
         key: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        if self.backup_busy && self.version_preview.is_some() {
-            return true;
+        if self.backup_busy {
+            return self.backup_panel.preview.is_some() || key != "escape";
         }
         match key {
-            "left" => self.show_history_tab(HistorySubTab::Versions, cx),
-            "right" => self.show_history_tab(HistorySubTab::Backups, cx),
-            "n" if !self.backup_busy && !self.store.is_read_only() => {
-                if self.history_tab == HistorySubTab::Versions {
-                    self.save_version(cx);
-                } else {
-                    self.start_backup(cx);
-                }
-            }
+            "n" => self.start_backup(cx),
+            "enter" if self.backup_panel.preview.is_some() => self.restore_backup_copy(window, cx),
             "up" | "down" | "enter" => {
-                let ids = match self.history_tab {
-                    HistorySubTab::Versions => self
-                        .cached_versions
-                        .iter()
-                        .map(|v| v.0.clone())
-                        .collect::<Vec<_>>(),
-                    HistorySubTab::Backups => {
-                        self.cached_backups.iter().map(|b| b.id.clone()).collect()
-                    }
+                let last = self.backup_panel.backups.len().saturating_sub(1);
+                let index = match self.backup_panel.selected {
+                    None => 0,
+                    Some(i) if key == "up" => i.saturating_sub(1),
+                    Some(i) if key == "down" => (i + 1).min(last),
+                    Some(i) => i,
                 };
-                if !ids.is_empty() {
-                    let pos = self
-                        .history_selection()
-                        .and_then(|(_, key)| ids.iter().position(|id| id == key));
-                    if pos.is_some() && key == "enter" {
-                        self.restore_history(window, cx);
-                    } else {
-                        let index = match pos {
-                            Some(i) if key == "up" => i.saturating_sub(1),
-                            Some(i) => (i + 1).min(ids.len() - 1),
-                            None => 0,
-                        };
-                        self.preview_history(ids[index].clone(), cx);
-                    }
-                }
+                self.preview_backup(index, cx);
             }
             _ => return false,
         }
         true
     }
 
-    pub(super) fn render_history_dialog(
+    pub(super) fn render_backup_dialog(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui_kit::AnyElement {
         let theme = self.theme();
         let text = |en, zh| self.ui.text(en, zh);
-        let new_label = if self.history_tab == HistorySubTab::Versions {
-            text("+ Save Version", "＋保存版本")
-        } else {
-            text("+ Create Backup", "＋创建备份")
-        };
-        let restore_label = if self.history_tab == HistorySubTab::Versions {
-            text("Restore Version", "恢复版本")
-        } else {
-            text("Restore Copy to Inbox", "将副本恢复到收件箱")
-        };
+        let new_label = text("Create backup", "创建备份");
+        let restore_label = text("Restore copy to Inbox", "将副本恢复到收件箱");
         let width = (f32::from(window.viewport_size().width) - 40.).clamp(280., 640.);
         let height = (f32::from(window.viewport_size().height) - 64.).clamp(230., 480.);
         let compact = width <= 620. || height < 440.;
-        let versions = self.history_tab == HistorySubTab::Versions;
-        let selected = self.history_selection().map(|(_, key)| key);
         let button = |active: bool| {
             div()
                 .px(px(10.))
@@ -471,168 +362,97 @@ impl WriterWorkspace {
                     theme.bg_button
                 })
         };
+
         let title = self
-            .history_target
+            .backup_panel
+            .target
             .as_ref()
             .and_then(|id| {
                 self.sheets
                     .iter()
                     .find(|s| s.id == *id)
-                    .map(|s| s.title.clone())
+                    .map(|s| self.ui.note_title(&s.title).to_owned())
             })
             .unwrap_or_else(|| {
-                if self.history_target.is_some() {
-                    text("Current sheet", "当前稿件").into()
+                if self.backup_panel.target.is_some() {
+                    text("Current note", "当前笔记").into()
                 } else {
-                    text("Library", "文库").into()
+                    text("All notes", "全部笔记").into()
                 }
             });
-        let version_tab = button(versions)
-            .id("history-versions")
-            .role(Role::Button)
-            .aria_label(text("Versions", "版本"))
-            .aria_keyshortcuts("ArrowLeft")
-            .aria_selected(versions)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| s.show_history_tab(HistorySubTab::Versions, cx)),
-            )
-            .child(format!(
-                "{}  {}",
-                text("Versions", "版本"),
-                self.cached_versions.len()
-            ));
-        let backup_tab = button(!versions)
-            .id("history-backups")
-            .role(Role::Button)
-            .aria_label(text("Backups", "备份"))
-            .aria_keyshortcuts("ArrowRight")
-            .aria_selected(!versions)
-            .on_mouse_down(
-                MouseButton::Left,
-                cx.listener(|s, _, _, cx| s.show_history_tab(HistorySubTab::Backups, cx)),
-            )
-            .child(format!(
-                "{}  {}",
-                text("Backups", "备份"),
-                self.cached_backups.len()
-            ));
+        let count = self.backup_panel.backups.len();
         let mut controls = div()
             .flex()
-            .flex_wrap()
             .flex_shrink_0()
             .items_center()
-            .gap(px(4.))
-            .child(version_tab)
-            .child(backup_tab)
-            .child(div().flex_1());
-        if !self.backup_busy
-            && !self.store.is_read_only()
-            && (!versions || self.history_target.is_some())
-        {
+            .gap(px(8.))
+            .child(
+                div()
+                    .flex_1()
+                    .text_xs()
+                    .text_color(theme.fg_secondary)
+                    .child(if self.ui.chinese {
+                        format!("{count} 份备份")
+                    } else {
+                        format!("Backups · {count}")
+                    }),
+            );
+        if !self.backup_busy && !self.store.is_read_only() {
             controls = controls.child(
                 button(false)
-                    .id(if versions {
-                        "btn-version-save"
-                    } else {
-                        "btn-backup-now"
-                    })
+                    .id("btn-backup-now")
                     .role(Role::Button)
                     .aria_label(new_label)
                     .aria_keyshortcuts("N")
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|s, _, _, cx| {
-                            if s.history_tab == HistorySubTab::Versions {
-                                s.save_version(cx);
-                            } else {
-                                s.start_backup(cx);
-                            }
-                        }),
+                        cx.listener(|s, _, _, cx| s.start_backup(cx)),
                     )
                     .child(new_label),
             );
         }
-        let items: Vec<_> = if versions {
-            self.cached_versions
-                .iter()
-                .map(|(id, rev, label, time)| {
-                    let label = match label.as_str() {
-                        "Before restore" => text("Before restore", "恢复前"),
-                        "Manual" => text("Manual", "手动"),
-                        other => other,
-                    };
-                    (
-                        id.clone(),
-                        format!("{} {rev}  ·  {label}", text("Revision", "修订")),
-                        *time,
-                    )
-                })
-                .collect()
-        } else {
-            self.cached_backups
-                .iter()
-                .map(|b| {
-                    (
-                        b.id.clone(),
-                        format!(
-                            "{}  ·  {} {}",
-                            if b.manual_locked {
-                                text("Locked backup", "已锁定备份")
-                            } else {
-                                text("Automatic backup", "自动备份")
-                            },
-                            b.assets.len(),
-                            text("assets", "个资源")
-                        ),
-                        b.created_at_secs,
-                    )
-                })
-                .collect()
-        };
         let mut rows = div()
-            .id(if versions {
-                "history-version-list"
-            } else {
-                "history-backup-list"
-            })
+            .id("history-backup-list")
             .role(Role::Group)
-            .aria_label(if versions {
-                text("Saved versions", "已保存的版本")
-            } else {
-                text("Library backups", "文库备份")
-            })
+            .aria_label(text("Library backups", "文库备份"))
             .aria_description(text(
-                "Use Up and Down to compare snapshots",
-                "按上下方向键选择快照并查看差异",
+                "Use Up and Down to preview this note in a backup",
+                "按上下方向键预览备份中的当前笔记",
             ))
             .flex_1()
             .min_h(px(40.))
             .overflow_y_scroll()
+            .track_scroll(&self.backup_panel.scroll)
             .flex()
             .flex_col()
             .gap(px(3.));
-        if items.is_empty() {
+        if count == 0 {
             rows = rows.child(
                 div()
                     .text_color(theme.fg_muted)
                     .text_sm()
                     .py(px(16.))
-                    .child(if versions {
-                        text(
-                            "No versions yet. Press N to save one.",
-                            "暂无版本。按 N 保存当前稿件。",
-                        )
-                    } else {
-                        text(
-                            "No backups yet. Create a verified backup of this library.",
-                            "暂无备份。按 N 创建并验证完整文库备份。",
-                        )
-                    }),
+                    .child(text(
+                        "This library has no backups yet.",
+                        "这个文库还没有备份。",
+                    )),
             );
         }
-        for (key, label, time) in items {
-            let active = selected == Some(key.as_str());
+        let can_preview = self.backup_panel.target.is_some() && !self.backup_busy;
+        for (index, backup) in self.backup_panel.backups.iter().enumerate() {
+            let key = &backup.id;
+            let active = self.backup_panel.selected == Some(index);
+            let time = backup.created_at_secs;
+            let label = format!(
+                "{}  ·  {} {}",
+                if backup.manual_locked {
+                    text("Locked backup", "已锁定备份")
+                } else {
+                    text("Automatic backup", "自动备份")
+                },
+                backup.assets.len(),
+                text("assets", "个资源")
+            );
             rows = rows.child(
                 div()
                     .id(gpui_kit::ElementId::Name(format!("history-{key}").into()))
@@ -657,12 +477,14 @@ impl WriterWorkspace {
                     } else {
                         theme.fg_primary
                     })
-                    .cursor_pointer()
-                    .when(!active, |row| row.hover(|r| r.bg(theme.bg_button_hover)))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, _, cx| s.preview_history(key.clone(), cx)),
-                    )
+                    .when(can_preview, |row| {
+                        row.cursor_pointer()
+                            .when(!active, |row| row.hover(|r| r.bg(theme.bg_button_hover)))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(move |s, _, _, cx| s.preview_backup(index, cx)),
+                            )
+                    })
                     .child(div().flex_1().min_w_0().truncate().child(label))
                     .child(
                         div()
@@ -676,9 +498,9 @@ impl WriterWorkspace {
             );
         }
         let mut content = div()
-            .id("versions-backups-dialog")
+            .id("library-backups-dialog")
             .role(Role::Dialog)
-            .aria_label(text("Versions and Backups", "版本与备份"))
+            .aria_label(text("Library backups", "文库备份"))
             .aria_description(title.clone())
             .occlude()
             .w(px(width))
@@ -705,7 +527,10 @@ impl WriterWorkspace {
                             .truncate()
                             .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                             .text_sm()
-                            .child(format!("{}   ·   {title}", text("History", "历史记录"))),
+                            .child(format!(
+                                "{}   ·   {title}",
+                                text("Library backups", "文库备份")
+                            )),
                     )
                     .child(
                         button(false)
@@ -716,7 +541,7 @@ impl WriterWorkspace {
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|s, _, w, cx| {
-                                    if !s.backup_busy || s.version_preview.is_none() {
+                                    if !s.backup_busy || s.backup_panel.preview.is_none() {
                                         s.leave_overlay(w, cx);
                                     }
                                 }),
@@ -726,12 +551,12 @@ impl WriterWorkspace {
             )
             .child(controls)
             .child(rows);
-        if let Some((_, preview)) = &self.version_preview {
+        if let Some(preview) = &self.backup_panel.preview {
             content = content.child(
                 div()
                     .id("history-diff")
                     .role(Role::Region)
-                    .aria_label(text("Snapshot comparison", "快照差异"))
+                    .aria_label(text("Note in backup", "备份中的笔记"))
                     .aria_description(preview.clone())
                     .bg(theme.bg_code)
                     .rounded(px(8.))
@@ -742,15 +567,24 @@ impl WriterWorkspace {
                     .child(preview.clone()),
             );
         }
-        let status = if self.status_banner.is_empty() {
+        let status = if !self.status_banner.is_empty() {
+            self.status_banner.as_str()
+        } else if self.backup_panel.target.is_none() {
             text(
-                "← → Switch tabs · ↑ ↓ Compare · N Create · Enter Restore",
-                "← → 切换  ·  ↑ ↓ 比较  ·  N 新建  ·  回车恢复",
+                "Open a note to preview or restore its backup.",
+                "打开笔记后可在这里预览或恢复副本。",
             )
-            .to_string()
+        } else if self.store.is_read_only() {
+            text("Read-only · ↑ ↓ Preview", "只读 · ↑ ↓ 预览")
+        } else if self.backup_panel.preview.is_some() {
+            text(
+                "Restoring a copy leaves the original note unchanged.",
+                "恢复副本会保留原笔记。",
+            )
         } else {
-            self.status_banner.clone()
-        };
+            text("↑ ↓ Preview · N Create backup", "↑ ↓ 预览  ·  N 创建备份")
+        }
+        .to_owned();
         let mut footer = div()
             .flex()
             .items_center()
@@ -769,7 +603,7 @@ impl WriterWorkspace {
                     .text_color(theme.fg_secondary)
                     .child(status),
             );
-        if self.version_preview.is_some() && !self.backup_busy && !self.store.is_read_only() {
+        if self.backup_panel.preview.is_some() && !self.backup_busy && !self.store.is_read_only() {
             footer = footer.child(
                 button(true)
                     .id("history-restore")
@@ -778,7 +612,7 @@ impl WriterWorkspace {
                     .aria_keyshortcuts("Enter")
                     .on_mouse_down(
                         MouseButton::Left,
-                        cx.listener(|s, _, w, cx| s.restore_history(w, cx)),
+                        cx.listener(|s, _, w, cx| s.restore_backup_copy(w, cx)),
                     )
                     .child(restore_label),
             );
@@ -790,6 +624,7 @@ impl WriterWorkspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::TestAppContext;
     #[test]
     fn history_comparison_finds_changes_across_unicode_lines() {
         let a = SheetSnapshot::new(SheetId("a".into()), GroupId("g".into()), "一🙂\n母稿");
@@ -799,5 +634,85 @@ mod tests {
         assert!(compare(&a, &b, true).contains("第 2 行"));
         assert_eq!(timestamp(0), "1970-01-01  00:00:00 UTC");
         assert_eq!(timestamp(951_782_400), "2000-02-29  00:00:00 UTC");
+    }
+
+    #[gpui_kit::test]
+    fn backups_preview_current_note_and_restore_only_an_independent_copy(cx: &mut TestAppContext) {
+        let (workspace, view, _vault) = crate::tests::interaction::setup(cx);
+        let (id, original) = view.update(|window, app| {
+            workspace.update(app, |s, cx| {
+                let id = s.command_target().unwrap();
+                let original = s.store.load_sheet(&id).unwrap().text_string();
+                s.open_backups(window, cx);
+                (id, original)
+            })
+        });
+        view.simulate_keystrokes("n");
+        view.run_until_parked();
+        view.update(|_, app| {
+            let s = workspace.read(app);
+            assert_eq!(s.backup_panel.backups.len(), 1, "{}", s.status_banner);
+            assert!(s.backup_panel.backups[0].manual_locked);
+            assert!(s.backup_panel.preview.is_none());
+        });
+        view.simulate_keystrokes("escape home x ctrl-s");
+        view.run_until_parked();
+        view.update(|window, app| {
+            workspace.update(app, |s, cx| {
+                assert_eq!(
+                    s.store.load_sheet(&id).unwrap().text_string(),
+                    format!("x{original}")
+                );
+                assert!(s.repo.list_versions(&id).unwrap().is_empty());
+                assert_eq!(s.backups.list_backups().unwrap().len(), 1);
+                s.open_backups(window, cx);
+            });
+        });
+        view.simulate_keystrokes("down");
+        view.run_until_parked();
+        view.update(|_, app| {
+            let s = workspace.read(app);
+            let preview = s.backup_panel.preview.as_ref().unwrap();
+            assert!(preview.ends_with(&original));
+            assert!(preview.contains(&format!("x{original}")));
+            assert_eq!(s.sheets.len(), 3);
+        });
+        view.simulate_keystrokes("enter");
+        view.run_until_parked();
+        view.update(|_, app| {
+            let s = workspace.read(app);
+            assert_eq!(s.overlay, OverlayMode::None, "{}", s.status_banner);
+            let copy = s.command_target().unwrap();
+            assert_ne!(copy, id);
+            let restored = s.store.load_sheet(&copy).unwrap();
+            assert_eq!(restored.group_id, GroupId("inbox".into()));
+            assert_eq!(restored.text_string(), original);
+            assert_eq!(
+                s.store.load_sheet(&id).unwrap().text_string(),
+                format!("x{original}")
+            );
+            assert_eq!(s.sheets.len(), 4);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn backup_creation_does_not_require_an_open_note(cx: &mut TestAppContext) {
+        let (workspace, view, _vault) = crate::tests::interaction::setup(cx);
+        view.update(|window, app| {
+            workspace.update(app, |s, cx| {
+                s.clear_active_sheet(cx);
+                s.open_backups(window, cx);
+            });
+        });
+        view.simulate_keystrokes("n");
+        view.run_until_parked();
+        view.simulate_keystrokes("down enter");
+        view.run_until_parked();
+        view.update(|_, app| {
+            let s = workspace.read(app);
+            assert_eq!(s.backup_panel.backups.len(), 1, "{}", s.status_banner);
+            assert!(s.backup_panel.preview.is_none());
+            assert_eq!(s.sheets.len(), 3);
+        });
     }
 }

@@ -1094,7 +1094,6 @@ fn handle_split_sheet(
         writer_core::ByteOffset(split_byte),
         manual_order_group && mode == "manual",
     )?;
-    handle_create_version(conn, id, "Before split", now_secs)?;
     let mut order = ordered_ids(conn, &group)?;
     save_revision(conn, &split.left, now_secs)?;
     insert_sheet(conn, &split.right, now_secs)?;
@@ -1140,7 +1139,6 @@ fn handle_merge_many(
     }
     // A multi-sheet operation produces one new, observable revision.
     merged.rev = next;
-    handle_create_version(conn, &ids[0], "Before merge", now_secs)?;
     let batch = uuid::Uuid::new_v4().to_string();
     detach_sheet(conn, &ids[0])?;
     for id in &ids[1..] {

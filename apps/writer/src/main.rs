@@ -5,7 +5,7 @@
 //! - Centered Markdown XL Editor with IME, Clipboard, Drag-select, Split View & Markup Bar
 //! - Real interactive Find & Replace (`Ctrl+F`) and Quick Open (`Ctrl+O`) using GPUI Kit `Input`
 //! - Note sidebar (`Ctrl+4`) with outline, annotations, elements, tags and counts
-//! - Export Preview & Save to Disk (Markdown / HTML / RTF / EPUB 3) + Versions & Online Backups UI
+//! - Export Preview & Save to Disk (Markdown / Text / HTML / RTF / EPUB 3) + library backups
 mod agent;
 mod brand;
 mod commands;
@@ -58,7 +58,7 @@ use writer_io::{
 };
 use writer_store::library::SearchScope;
 use writer_store::{
-    backup::{BackupManager, BackupManifest},
+    backup::BackupManager,
     library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
     preferences::{ThemeMode, WriterPreferences, resolve_active_vault_dir, save_active_vault_dir},
     writer_queue::WriterStore,
@@ -115,7 +115,7 @@ enum OverlayMode {
     QuickOpen,
     FindReplace,
     ExportDialog,
-    VersionsBackups,
+    LibraryBackups,
     NewProjectDialog,
     ExternalFolderDialog,
     PreferencesDialog,
@@ -133,12 +133,6 @@ enum FontPickerSlot {
     Cjk,
     Latin,
     Code,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum HistorySubTab {
-    Versions,
-    Backups,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,8 +248,7 @@ struct WriterWorkspace {
     list: library_view::SheetList,
     ui: toolbar::Chrome,
     keyword_undo: Option<(SheetId, String, bool)>,
-    version_preview: Option<(String, String)>,
-    history_target: Option<SheetId>,
+    backup_panel: history::BackupPanel,
     project_layouts: HashMap<GroupId, writer_store::m04_ops::ProjectLayout>,
     prior_focus: Option<FocusHandle>,
 
@@ -332,10 +325,6 @@ struct WriterWorkspace {
     font_search_input: Entity<InputState>,
     vault_path_input: Entity<InputState>,
     prefs_notice: String,
-    // Versions & Backups cache
-    history_tab: HistorySubTab,
-    cached_versions: Vec<(String, u64, String, i64)>,
-    cached_backups: Vec<BackupManifest>,
     /// Debounced background task that refreshes sidebar summaries & workspace state after rapid typing pauses.
     sidebar_sync_task: Option<gpui_kit::Task<()>>,
     /// B08: Persistent durability error banner (never overwritten by transient status messages).
@@ -488,8 +477,7 @@ impl WriterWorkspace {
             search: Default::default(),
             dashboard: dashboard::Dashboard::new(window, cx),
             keyword_undo: None,
-            version_preview: None,
-            history_target: None,
+            backup_panel: Default::default(),
             project_layouts: HashMap::new(),
             prior_focus: None,
             backup_busy: false,
@@ -559,9 +547,6 @@ impl WriterWorkspace {
             font_search_input,
             vault_path_input,
             prefs_notice: String::new(),
-            history_tab: HistorySubTab::Versions,
-            cached_versions: Vec::new(),
-            cached_backups: Vec::new(),
             sidebar_sync_task: None,
             save_error: None,
             status_banner: initial_error,
@@ -1105,7 +1090,12 @@ impl WriterWorkspace {
         let shift = event.keystroke.modifiers.shift;
 
         if !self.waiting_for_save {
-            if self.overlay == OverlayMode::VersionsBackups && self.history_key(key, window, cx) {
+            if self.overlay == OverlayMode::LibraryBackups
+                && !ctrl
+                && !shift
+                && !alt
+                && self.backup_key(key, window, cx)
+            {
                 return;
             }
             if self.overlay == OverlayMode::ExportDialog && self.delivery_key(key, window, cx) {
@@ -1369,8 +1359,19 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        if ctrl && !shift && !alt && key == "s" {
-            self.after_save(window, cx, |s, _, cx| s.save_version(cx));
+        // Ctrl+S waits for the normal save queue. It never creates a separate snapshot.
+        if ctrl
+            && !shift
+            && !alt
+            && key == "s"
+            && self.command_target().is_some()
+            && !self.has_child(cx)
+            && !self.store.is_read_only()
+        {
+            self.after_save(window, cx, |s, _, cx| {
+                s.status_banner = s.ui.text("Saved", "已保存").into();
+                cx.notify();
+            });
         }
     }
 

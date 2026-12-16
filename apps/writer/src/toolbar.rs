@@ -92,7 +92,7 @@ enum Tool {
     Find,
     Split,
     Export,
-    History,
+    Backups,
     Dashboard,
     Prefs,
     More,
@@ -114,7 +114,7 @@ const MENU: [Tool; 15] = [
     Find,
     Split,
     Export,
-    History,
+    Backups,
     Dashboard,
     Prefs,
     Hide,
@@ -290,7 +290,7 @@ impl WriterWorkspace {
                 s.focus_editor(w, cx);
             }),
             Export => self.after_save(w, cx, Self::open_export),
-            History => self.after_save(w, cx, Self::open_versions_backups),
+            Backups => self.after_save(w, cx, Self::open_backups),
             Dashboard => self.show_pane(Pane::Dashboard, true, w, cx),
             Prefs => self.open_preferences_dialog(w, cx),
             Hide => self.toggle_hide_interface(cx),
@@ -386,11 +386,11 @@ impl WriterWorkspace {
                 false,
                 self.command_target().is_some(),
             ),
-            History => (
-                "history",
+            Backups => (
+                "backups",
                 "rotate-cw",
-                "Versions & Backups",
-                "版本与备份",
+                "Library Backups",
+                "文库备份",
                 false,
                 true,
             ),
@@ -592,17 +592,12 @@ impl WriterWorkspace {
         }
         let mut actions = div().flex().flex_shrink_0().items_center().gap(px(3.));
         if !compact {
-            for t in [Find, Split, History] {
+            for t in [Find, Split] {
                 actions = actions.child(self.tool(t, false, cx));
             }
         }
         if width >= 530. {
-            actions = actions
-                .child(self.tool(Export, false, cx))
-                .child(self.tool(Dashboard, false, cx));
-        }
-        if !compact {
-            actions = actions.child(self.tool(Prefs, false, cx));
+            actions = actions.child(self.tool(Dashboard, false, cx));
         }
         actions = actions
             .child(self.tool(More, false, cx))
@@ -737,8 +732,8 @@ impl WriterWorkspace {
                 .bg(gpui_kit::rgba(0x12162235));
             if self.overlay == OverlayMode::ExportDialog {
                 modal = modal.child(self.render_export_dialog(window, cx));
-            } else if self.overlay == OverlayMode::VersionsBackups {
-                modal = modal.child(self.render_history_dialog(window, cx));
+            } else if self.overlay == OverlayMode::LibraryBackups {
+                modal = modal.child(self.render_backup_dialog(window, cx));
             } else {
                 modal = modal.on_mouse_down(
                     MouseButton::Left,

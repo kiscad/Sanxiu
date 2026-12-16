@@ -154,6 +154,14 @@ fn version_restore_after_split_must_not_conflict_with_moved_object() {
     let a = add(&store, "inbox", "a", "A(fn)", 1);
     let v = store.create_version(&a, "before", 2).unwrap();
     let (_, right, _) = store.split_sheet(&a, 1, true, 3).unwrap();
+    // Preserve the existing version without generating a second one on split.
+    assert_eq!(
+        LibraryRepository::new(store.db_path())
+            .list_versions(&a)
+            .unwrap()
+            .len(),
+        1
+    );
     let before = store.restore_version(&a, &v, 4).unwrap();
     assert_eq!(before.text_string(), "A(fn)");
     assert_ne!(
@@ -299,9 +307,7 @@ fn group_merge_succeeds_or_leaves_all_rows_untouched() {
     let merged = store.merge_many(&ids, "\n\n", 7).unwrap();
     assert_eq!(merged.text_string(), "aa\n\nbb\n\ncc");
     assert_eq!(merged.rev, Revision(1));
-    let versions = repo.list_versions(&a).unwrap();
-    assert_eq!(versions.len(), 1);
-    assert_eq!(repo.version_source(&a, &versions[0].0).unwrap(), "aa");
+    assert!(repo.list_versions(&a).unwrap().is_empty());
     assert_eq!(repo.list_trashed_sheets().unwrap().len(), 2);
 }
 
