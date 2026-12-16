@@ -1,7 +1,7 @@
 use crate::model::SheetId;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
-use unicode_segmentation::UnicodeSegmentation;
+use unicode_segmentation::GraphemeCursor;
 
 /// UTF-8 byte offset within a sheet's source text.
 #[derive(
@@ -119,48 +119,37 @@ pub fn is_grapheme_boundary(text: &str, byte_offset: usize) -> bool {
     if byte_offset > text.len() || !text.is_char_boundary(byte_offset) {
         return false;
     }
-    text.grapheme_indices(true)
-        .any(|(idx, _)| idx == byte_offset)
+    // The complete string is available, so the cursor never needs another
+    // chunk. Start at the edit, avoiding a scan of every preceding character.
+    GraphemeCursor::new(byte_offset, text.len(), true)
+        .is_boundary(text, 0)
+        .expect("complete UTF-8 string")
 }
 
-/// Clamp any byte offset down to the nearest valid extended grapheme cluster boundary <= `byte_offset`.
+/// Clamp a byte offset down to the nearest extended grapheme cluster boundary.
 pub fn clamp_to_grapheme_boundary(text: &str, byte_offset: usize) -> usize {
-    if byte_offset >= text.len() {
-        return text.len();
+    let at = text.floor_char_boundary(byte_offset);
+    if is_grapheme_boundary(text, at) {
+        at
+    } else {
+        prev_grapheme_boundary(text, at)
     }
-    let mut last = 0usize;
-    for (idx, _) in text.grapheme_indices(true) {
-        if idx > byte_offset {
-            break;
-        }
-        last = idx;
-    }
-    last
 }
 
 /// Previous extended grapheme boundary strictly before `byte_offset` (or 0).
 pub fn prev_grapheme_boundary(text: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(text.len());
-    let mut prev = 0usize;
-    for (idx, _) in text.grapheme_indices(true) {
-        if idx >= clamped {
-            break;
-        }
-        prev = idx;
-    }
-    prev
+    GraphemeCursor::new(text.ceil_char_boundary(byte_offset), text.len(), true)
+        .prev_boundary(text, 0)
+        .expect("complete UTF-8 string")
+        .unwrap_or(0)
 }
 
 /// Next extended grapheme boundary strictly after `byte_offset` (or `text.len()`).
 pub fn next_grapheme_boundary(text: &str, byte_offset: usize) -> usize {
-    let clamped = byte_offset.min(text.len());
-    for (idx, g) in text.grapheme_indices(true) {
-        let end = idx + g.len();
-        if end > clamped {
-            return end;
-        }
-    }
-    text.len()
+    GraphemeCursor::new(text.floor_char_boundary(byte_offset), text.len(), true)
+        .next_boundary(text, 0)
+        .expect("complete UTF-8 string")
+        .unwrap_or(text.len())
 }
 
 /// Convert a UTF-8 byte offset in a `Rope` to a UTF-16 code unit offset.

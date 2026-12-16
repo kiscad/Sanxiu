@@ -1,4 +1,7 @@
-use crate::coords::{AnchorBias, ByteOffset, is_grapheme_boundary, relocate_offset};
+use crate::coords::{
+    AnchorBias, ByteOffset, clamp_to_grapheme_boundary, is_grapheme_boundary,
+    next_grapheme_boundary, relocate_offset,
+};
 use crate::model::{
     InlineObject, ObjectId, ObjectKind, Revision, Selection, SheetId, SheetSnapshot, SubDocument,
 };
@@ -130,6 +133,13 @@ pub struct HistoryEntry {
     pub inverse_object_ops: Vec<ObjectOp>,
 }
 
+/// An inline badge is an atom. A combining mark next to its source
+/// delimiter belongs to the adjacent plain text, never to the badge.
+fn is_edit_boundary(source: &str, i: usize, objects: &[InlineObject]) -> bool {
+    is_grapheme_boundary(source, i)
+        || (source.is_char_boundary(i) && objects.iter().any(|o| o.start.0 == i || o.end.0 == i))
+}
+
 /// Apply an `EditTransaction` to a `SheetSnapshot`, returning the next snapshot and inverse entry.
 pub fn apply_transaction(
     snapshot: &SheetSnapshot,
@@ -163,10 +173,10 @@ pub fn apply_transaction(
         if s < prev_end {
             return Err(CoreError::OverlappingEdits);
         }
-        if !is_grapheme_boundary(&source, s) {
+        if !is_edit_boundary(&source, s, &snapshot.objects) {
             return Err(CoreError::InvalidGraphemeBoundary { offset: s });
         }
-        if !is_grapheme_boundary(&source, e) {
+        if !is_edit_boundary(&source, e, &snapshot.objects) {
             return Err(CoreError::InvalidGraphemeBoundary { offset: e });
         }
         // Reject edits that partially cut across an existing inline object
@@ -319,6 +329,50 @@ pub fn apply_transaction(
 
     next_objects.sort_by_key(|o| (o.start, o.end));
 
+    // Inserting a combining mark or ZWJ may have joined formerly separate
+    // graphemes. Undo must replace each affected *whole* cluster so that its
+    // transaction is valid both here and when replayed by the storage queue.
+    if !inverse_edits.is_empty() {
+        let updated = next_rope.to_string();
+        let mut safe = Vec::<TextEdit>::new();
+        for edit in inverse_edits.into_iter().rev() {
+            let start = if is_edit_boundary(&updated, edit.start.0, &next_objects) {
+                edit.start.0
+            } else {
+                clamp_to_grapheme_boundary(&updated, edit.start.0)
+            };
+            let end = if is_edit_boundary(&updated, edit.end.0, &next_objects) {
+                edit.end.0
+            } else {
+                next_grapheme_boundary(&updated, edit.end.0)
+            };
+            if let Some(previous) = safe.last_mut()
+                && end > previous.start.0
+            {
+                // Both edits landed in the same cluster. Their original
+                // ranges were disjoint. Apply them right to left.
+                previous
+                    .replacement
+                    .insert_str(0, &updated[start..previous.start.0]);
+                previous.start = ByteOffset(start);
+                previous
+                    .replacement
+                    .replace_range(edit.start.0 - start..edit.end.0 - start, &edit.replacement);
+            } else {
+                let mut replacement = updated[start..end].to_owned();
+                replacement
+                    .replace_range(edit.start.0 - start..edit.end.0 - start, &edit.replacement);
+                safe.push(TextEdit::replace(
+                    ByteOffset(start),
+                    ByteOffset(end),
+                    replacement,
+                ));
+            }
+        }
+        safe.reverse();
+        inverse_edits = safe;
+    }
+
     let next_snapshot = SheetSnapshot {
         id: snapshot.id.clone(),
         group_id: snapshot.group_id.clone(),
@@ -368,7 +422,7 @@ impl HistoryStack {
         &mut self,
         current: &SheetSnapshot,
     ) -> Result<Option<(SheetSnapshot, Selection, EditTransaction)>, CoreError> {
-        let Some(entry) = self.undo_stack.pop() else {
+        let Some(entry) = self.undo_stack.last() else {
             return Ok(None);
         };
         let undo_tx = EditTransaction {
@@ -382,6 +436,7 @@ impl HistoryStack {
             label: format!("Undo: {}", entry.forward.label),
         };
         let (next_snapshot, redo_entry) = apply_transaction(current, &undo_tx)?;
+        self.undo_stack.pop();
         self.redo_stack.push(redo_entry);
         Ok(Some((next_snapshot, undo_tx.selection_after, undo_tx)))
     }
@@ -390,7 +445,7 @@ impl HistoryStack {
         &mut self,
         current: &SheetSnapshot,
     ) -> Result<Option<(SheetSnapshot, Selection, EditTransaction)>, CoreError> {
-        let Some(entry) = self.redo_stack.pop() else {
+        let Some(entry) = self.redo_stack.last() else {
             return Ok(None);
         };
         let redo_tx = EditTransaction {
@@ -404,6 +459,7 @@ impl HistoryStack {
             label: format!("Redo: {}", entry.forward.label),
         };
         let (next_snapshot, undo_entry) = apply_transaction(current, &redo_tx)?;
+        self.redo_stack.pop();
         self.undo_stack.push(undo_entry);
         Ok(Some((next_snapshot, redo_tx.selection_after, redo_tx)))
     }
@@ -433,7 +489,7 @@ pub fn split_sheet(
             len: source.len(),
         });
     }
-    if !is_grapheme_boundary(&source, pos) {
+    if !is_edit_boundary(&source, pos, &sheet.objects) {
         return Err(CoreError::InvalidGraphemeBoundary { offset: pos });
     }
     for obj in &sheet.objects {
@@ -571,6 +627,34 @@ mod tests {
             apply_transaction(&zwj, &bad_tx),
             Err(CoreError::InvalidGraphemeBoundary { .. })
         ));
+    }
+
+    #[test]
+    fn multiple_inserts_can_join_one_cluster_and_failed_history_is_retryable() {
+        let snap = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), "👩👧👧");
+        let mut tx = EditTransaction::simple_text(
+            snap.rev,
+            TextEdit::insert(ByteOffset(4), "\u{200d}"),
+            Selection::caret(ByteOffset(4)),
+            Selection::caret(ByteOffset(18)),
+            false,
+            "family",
+        );
+        tx.edits.push(TextEdit::insert(ByteOffset(8), "\u{200d}"));
+        let (joined, entry) = apply_transaction(&snap, &tx).unwrap();
+        assert_eq!(joined.text_string(), "👩‍👧‍👧");
+        assert_eq!(entry.inverse_edits.len(), 1);
+        let empty = SheetSnapshot::new(snap.id.clone(), snap.group_id.clone(), "");
+        let mut history = HistoryStack::new();
+        history.push(entry);
+        assert!(history.undo(&empty).is_err());
+        assert_eq!((history.undo_len(), history.redo_len()), (1, 0));
+        let (restored, _, _) = history.undo(&joined).unwrap().unwrap();
+        assert_eq!(restored.text_string(), snap.text_string());
+        assert!(history.redo(&empty).is_err());
+        assert_eq!((history.undo_len(), history.redo_len()), (0, 1));
+        let (again, _, _) = history.redo(&restored).unwrap().unwrap();
+        assert_eq!(again.text_string(), joined.text_string());
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Snapshot-based search (S01 in-sheet find/replace including footnotes, S03 quick-open ranking).
 
-use crate::coords::ByteOffset;
+use crate::coords::{ByteOffset, is_grapheme_boundary};
 use crate::model::{ObjectId, ObjectKind, Revision, SheetId, SheetSnapshot};
 use crate::xl::parse_xl;
 use serde::{Deserialize, Serialize};
@@ -20,7 +20,7 @@ pub struct SearchHit {
     pub byte_range: Range<usize>,
 }
 
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct SearchOptions {
     pub case_sensitive: bool,
     pub whole_word: bool,
@@ -54,6 +54,15 @@ pub fn find_in_sheet(snapshot: &SheetSnapshot, query: &str, opts: SearchOptions)
             }
         }
     }
+    let anchors = snapshot
+        .objects
+        .iter()
+        .map(|o| (&o.id, o.start.0))
+        .collect::<std::collections::HashMap<_, _>>();
+    hits.sort_by_key(|h| match &h.field {
+        MatchField::Body => h.byte_range.start,
+        MatchField::Footnote(id) => anchors[id],
+    });
     hits
 }
 
@@ -72,46 +81,48 @@ fn find_ranges(haystack: &str, query: &str, opts: SearchOptions) -> Vec<Range<us
         return out;
     }
 
-    let q_lower = query.to_lowercase();
-    let h_chars: Vec<(usize, char)> = haystack.char_indices().collect();
-    let q_chars: Vec<char> = q_lower.chars().collect();
-    if q_chars.is_empty() || h_chars.len() < q_chars.len() {
-        return out;
+    // Fold text while retaining the original byte boundaries. Expansion
+    // (İ, ß) must neither corrupt subsequent offsets nor match half a letter.
+    let fold = |ch: char| -> String {
+        match ch {
+            'ß' | 'ẞ' => "ss".to_string(),
+            'ς' => "σ".to_string(),
+            _ => ch.to_lowercase().collect(),
+        }
+    };
+    let folded_query: String = query.chars().map(fold).collect();
+    let mut folded = String::with_capacity(haystack.len());
+    let mut boundaries = Vec::with_capacity(haystack.len() + 1);
+    for (byte, ch) in haystack.char_indices() {
+        boundaries.push((folded.len(), byte));
+        if ch.is_ascii() {
+            folded.push(ch.to_ascii_lowercase());
+        } else {
+            folded.push_str(&fold(ch));
+        }
     }
-
-    let mut i = 0usize;
-    while i + q_chars.len() <= h_chars.len() {
-        let mut matched = true;
-        for (j, qc) in q_chars.iter().enumerate() {
-            let hc = h_chars[i + j]
-                .1
-                .to_lowercase()
-                .next()
-                .unwrap_or(h_chars[i + j].1);
-            if hc != *qc {
-                matched = false;
-                break;
-            }
+    boundaries.push((folded.len(), haystack.len()));
+    let source_index = |index| {
+        boundaries
+            .binary_search_by_key(&index, |row| row.0)
+            .ok()
+            .map(|i| boundaries[i].1)
+    };
+    for (at, text) in folded.match_indices(&folded_query) {
+        if let Some(start) = source_index(at)
+            && let Some(end) = source_index(at + text.len())
+            && boundary_ok(haystack, start, end, opts)
+        {
+            out.push(start..end);
         }
-        if matched {
-            let start = h_chars[i].0;
-            let end = if i + q_chars.len() < h_chars.len() {
-                h_chars[i + q_chars.len()].0
-            } else {
-                haystack.len()
-            };
-            if boundary_ok(haystack, start, end, opts) {
-                out.push(start..end);
-                i += q_chars.len();
-                continue;
-            }
-        }
-        i += 1;
     }
     out
 }
 
 fn boundary_ok(text: &str, start: usize, end: usize, opts: SearchOptions) -> bool {
+    if !is_grapheme_boundary(text, start) || !is_grapheme_boundary(text, end) {
+        return false;
+    }
     let is_word = |c: char| c.is_alphanumeric() || c == '_';
     if opts.whole_word || opts.word_prefix {
         let before_ok = text[..start]
@@ -211,10 +222,137 @@ pub fn build_replace_all_edits(
     edits
 }
 
+/// A search result is a write capability only for the specific revision
+/// and field that produced it. Keep objects (including nested notes) intact.
+pub fn can_replace_hit(snapshot: &SheetSnapshot, hit: &SearchHit) -> bool {
+    if hit.sheet_id != snapshot.id || hit.source_rev != snapshot.rev {
+        return false;
+    }
+    let objects = match &hit.field {
+        MatchField::Body => &snapshot.objects,
+        MatchField::Footnote(id) => {
+            let Some(ObjectKind::Footnote { body }) = snapshot.object_by_id(id).map(|o| &o.kind)
+            else {
+                return false;
+            };
+            &body.objects
+        }
+    };
+    !objects
+        .iter()
+        .any(|o| hit.byte_range.start < o.end.0 && hit.byte_range.end > o.start.0)
+}
+
+/// Build one undoable replacement over body and footnote ranges. Apply note
+/// replacements through the same transaction machinery so nested anchors
+/// move with the text. Any invalid range rejects the entire request.
+pub fn replacement_transaction(
+    snapshot: &SheetSnapshot,
+    hits: &[SearchHit],
+    replacement: &str,
+    selection: crate::Selection,
+) -> Option<crate::EditTransaction> {
+    use crate::{EditTransaction, ObjectOp, Selection, TextEdit, TransactionId, apply_transaction};
+    let mut tx = EditTransaction {
+        id: TransactionId::generate(),
+        base_rev: snapshot.rev,
+        edits: vec![],
+        object_ops: vec![],
+        selection_before: selection,
+        selection_after: selection,
+        mergeable: false,
+        label: "Replace".to_string(),
+    };
+    let mut notes = std::collections::HashMap::<_, Vec<TextEdit>>::new();
+    for hit in hits {
+        if !can_replace_hit(snapshot, hit) {
+            return None;
+        }
+        let edit = TextEdit::replace(
+            ByteOffset(hit.byte_range.start),
+            ByteOffset(hit.byte_range.end),
+            replacement,
+        );
+        match &hit.field {
+            MatchField::Body => tx.edits.push(edit),
+            MatchField::Footnote(id) => notes.entry(id).or_default().push(edit),
+        }
+    }
+    tx.edits.sort_by_key(|edit| edit.start);
+    let mut after = selection.head;
+    for edit in tx.edits.iter().rev() {
+        after = crate::coords::relocate_offset(
+            after,
+            crate::AnchorBias::Right,
+            edit.start,
+            edit.end,
+            replacement.len(),
+        );
+    }
+    tx.selection_after = Selection::caret(after);
+    for (id, edits) in notes {
+        let ObjectKind::Footnote { body } = &snapshot.object_by_id(id)?.kind else {
+            return None;
+        };
+        let mut draft =
+            SheetSnapshot::new(snapshot.id.clone(), snapshot.group_id.clone(), &body.source);
+        draft.objects = body.objects.clone();
+        let sub_tx = EditTransaction {
+            id: TransactionId::generate(),
+            base_rev: draft.rev,
+            edits,
+            object_ops: vec![],
+            selection_before: Selection::default(),
+            selection_after: Selection::default(),
+            mergeable: false,
+            label: "Replace inside note".into(),
+        };
+        let (draft, _) = apply_transaction(&draft, &sub_tx).ok()?;
+        tx.object_ops.push(ObjectOp::UpdateFootnoteBody {
+            id: id.clone(),
+            body: crate::SubDocument {
+                source: draft.text_string(),
+                objects: draft.objects,
+            },
+        });
+    }
+    (!hits.is_empty()).then_some(tx)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::model::{GroupId, InlineObject, SubDocument};
+
+    #[test]
+    fn mapped_case_expansion_and_undo_across_fields() {
+        let mut snapshot =
+            SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "İ Straße(fn)");
+        let end = snapshot.len_bytes();
+        snapshot.objects.push(InlineObject {
+            start: ByteOffset(end - 4),
+            end: ByteOffset(end),
+            id: ObjectId("fn".into()),
+            kind: ObjectKind::Footnote {
+                body: SubDocument::new("STRASSE 路"),
+            },
+        });
+        let opts = SearchOptions::default();
+        assert_eq!(find_in_sheet(&snapshot, "İ", opts)[0].byte_range, 0..2);
+        let hits = find_in_sheet(&snapshot, "strasse", opts);
+        assert_eq!(hits.len(), 2);
+        let tx =
+            replacement_transaction(&snapshot, &hits, "路", crate::Selection::default()).unwrap();
+        let (next, entry) = crate::apply_transaction(&snapshot, &tx).unwrap();
+        assert_eq!(next.text_string(), "İ 路(fn)");
+        assert!(matches!(&next.objects[0].kind,ObjectKind::Footnote{body} if body.source=="路 路"));
+        assert!(replacement_transaction(&next, &hits, "", crate::Selection::default()).is_none());
+        let mut history = crate::HistoryStack::new();
+        history.push(entry);
+        let (restored, _, _) = history.undo(&next).unwrap().unwrap();
+        assert_eq!(restored.text_string(), snapshot.text_string());
+        assert_eq!(restored.objects, snapshot.objects);
+    }
 
     #[test]
     fn finds_body_and_footnote_and_ranks_quick_open() {

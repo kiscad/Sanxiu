@@ -287,7 +287,7 @@ fn classify_block(line: &str, base: usize) -> BlockKind {
     BlockKind::Paragraph
 }
 
-fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<SemanticSpan> {
+pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<SemanticSpan> {
     let mut spans = Vec::new();
     let bytes = line.as_bytes();
     let len = bytes.len();
