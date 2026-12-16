@@ -5,6 +5,32 @@ use writer_core::{
 };
 use writer_store::{library::LibraryRepository, schema::StoreError, writer_queue::WriterStore};
 
+#[test]
+fn new_drafts_precede_reordered_and_restored_sheets_without_renumbering() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+    let repo = LibraryRepository::new(store.db_path());
+    let group = GroupId("inbox".into());
+    let sheet = |name: &str| SheetSnapshot::new(SheetId(name.into()), group.clone(), name);
+    let rows = || repo.list_sheets_in_group(&group).unwrap();
+    for name in ["a", "b"] {
+        store.create_sheet(sheet(name), 5).unwrap();
+    }
+    repo.reorder_sheets(&group, &[sheet("b").id, sheet("a").id])
+        .unwrap();
+    let original = rows();
+    let draft = sheet("draft");
+    store.create_sheet_at_start(draft.clone(), 5).unwrap();
+    repo.trash_sheet(&draft.id, 6).unwrap();
+    // Simultaneous creation and even a backwards clock must not break order.
+    store.create_sheet_at_start(sheet("newer"), 4).unwrap();
+    repo.restore_trashed_sheet(&draft.id, 7).unwrap();
+    let current = rows();
+    assert_eq!(current[0].id.0, "newer");
+    assert_eq!(current[1].id, draft.id);
+    assert_eq!(&current[2..], &original);
+}
+
 /// T09: On F1 layout (旅行 -> N1, 东岸 -> N2, 其他 -> N3), create a persistent "城市" filter
 /// under 旅行 (matches N1 & N2, excludes N3), move filter into 东岸 (matches only N2),
 /// then add AND "雨" condition (matches empty). Deleting filter does not delete sheets.

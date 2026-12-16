@@ -267,12 +267,23 @@ impl WriterStore {
         rx.recv().map_err(|_| writer_closed())?
     }
 
+    /// Append in source order for imports and library construction.
     pub fn create_sheet(
         &self,
         sheet: SheetSnapshot,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
         self.write(move |conn| insert_sheet(conn, &sheet, now_secs))
+    }
+
+    /// A user-created sheet goes first in the group's manual order, even
+    /// when the current view is temporarily sorted by title or date.
+    pub fn create_sheet_at_start(
+        &self,
+        sheet: SheetSnapshot,
+        now_secs: i64,
+    ) -> Result<DurableReceipt, StoreError> {
+        self.write(move |conn| insert_sheet_at(conn, &sheet, now_secs, SheetPosition::First))
     }
 
     pub fn create_seeded_project(
@@ -630,16 +641,42 @@ pub(crate) fn insert_sheet(
     sheet: &SheetSnapshot,
     now_secs: i64,
 ) -> Result<DurableReceipt, StoreError> {
+    insert_sheet_at(conn, sheet, now_secs, SheetPosition::Last)
+}
+
+enum SheetPosition {
+    First,
+    Last,
+}
+
+fn insert_sheet_at(
+    conn: &Connection,
+    sheet: &SheetSnapshot,
+    now_secs: i64,
+    position: SheetPosition,
+) -> Result<DurableReceipt, StoreError> {
     conn.execute(
         "INSERT OR IGNORE INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode)
          VALUES (?1, 'notes', NULL, 'group', ?1, 0, 'manual')",
         [&sheet.group_id.0],
     )?;
     ensure_group_writable(conn, &sheet.group_id)?;
+    // The group/order index finds either end without rewriting older rows.
+    // Include trashed sheets so a subsequent put-back keeps its original slot.
+    let (edge, step) = match position {
+        SheetPosition::First => ("SELECT MIN(manual_order) FROM sheets WHERE group_id=?1", -1),
+        SheetPosition::Last => ("SELECT MAX(manual_order) FROM sheets WHERE group_id=?1", 1),
+    };
+    let order = match conn.query_row(edge, [&sheet.group_id.0], |r| r.get::<_, Option<i64>>(0))? {
+        None => 0,
+        Some(previous) => previous.checked_add(step).ok_or_else(|| {
+            StoreError::IntegrityFailed("sheet order exceeds integer range".into())
+        })?,
+    };
     conn.execute(
         "INSERT INTO sheets (id,group_id,manual_order,markup,material,favorite,created_at,updated_at,head_rev,checkpoint_rev,deleted)
-         VALUES (?1,?2,(SELECT COALESCE(MAX(manual_order),-1)+1 FROM sheets WHERE group_id=?2),?3,?4,?5,?6,?6,?7,?7,0)",
-        params![sheet.id.0,sheet.group_id.0,sheet.markup,sheet.material,sheet.favorite,now_secs,sheet.rev.0 as i64],
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?7,?8,?8,0)",
+        params![sheet.id.0,sheet.group_id.0,order,sheet.markup,sheet.material,sheet.favorite,now_secs,sheet.rev.0 as i64],
     )?;
     write_checkpoint(conn, sheet)?;
     Ok(DurableReceipt {
