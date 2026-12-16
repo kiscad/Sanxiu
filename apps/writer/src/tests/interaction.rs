@@ -530,11 +530,58 @@ fn create_paste_first_key_and_reopen(cx: &mut TestAppContext) {
         ws.update(cx, |s, cx| {
             assert!(s.editor_session.read(cx).focus_handle.is_focused(w));
             assert!(s.saved(cx));
-            s.command_target().unwrap()
+            let id = s.command_target().unwrap();
+            assert_eq!(s.sheets[0].id, id);
+            assert_eq!(s.sheets[1].id.0, "alpha");
+            assert_eq!(s.selected_sheets, std::slice::from_ref(&id));
+            id
         })
     });
     let s = WriterStore::open(&root.0).unwrap();
     assert_eq!(s.load_sheet(&id).unwrap().text_string(), "早晨");
+    let rows = LibraryRepository::new(s.db_path())
+        .list_sheets_in_group(&GroupId("inbox".into()))
+        .unwrap();
+    assert_eq!(rows[0].id, id);
+}
+
+#[gpui_kit::test]
+fn new_sheet_uses_the_target_groups_own_sort_mode(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    let group = GroupId("chapter".into());
+    v.update(|w, cx| {
+        ws.update(cx, |s, cx| {
+            s.repo.create_group(group.clone(), "Chapter", None).unwrap();
+            s.store
+                .create_sheet(
+                    SheetSnapshot::new(SheetId("old".into()), group.clone(), "Apple"),
+                    now_secs(),
+                )
+                .unwrap();
+            let title = SortMode::Title { reversed: false };
+            s.repo.set_group_sort_mode(&group, title).unwrap();
+            s.create_sheet_in_group(Some(group.clone()), w, cx);
+            assert_eq!(s.active_group_id, group);
+            assert_eq!(s.sort_mode, title);
+        });
+    });
+    v.simulate_input("Zebra");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        ws.update(cx, |s, cx| {
+            assert!(s.saved(cx));
+            let new_id = s.command_target().unwrap();
+            s.refresh_lists();
+            assert_eq!(s.sheets[0].title, "Apple");
+            assert_eq!(s.sheets[1].id, new_id);
+            s.repo
+                .set_group_sort_mode(&group, SortMode::Manual)
+                .unwrap();
+            s.refresh_lists();
+            assert_eq!(s.sheets[0].id, new_id);
+            assert_eq!(s.sheets[1].title, "Apple");
+        });
+    });
 }
 
 #[gpui_kit::test]
@@ -771,7 +818,8 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
     let expected = v.update(|_, cx| {
         ws.update(cx, |s, cx| {
             assert_eq!(s.list.visible.len(), 2);
-            assert_eq!(s.selected_sheets, vec![first.clone(), second.clone()]);
+            // The newer draft starts the group. Glue follows visible order.
+            assert_eq!(s.selected_sheets, vec![second.clone(), first.clone()]);
             s.glue_selected_sheets(cx);
             s.sheet_filter_off();
             s.open_sheet(first.clone(), cx);
@@ -783,8 +831,8 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
             let chains = s.repo.list_all_glued_chains().unwrap();
             assert_eq!(chains.len(), 1);
             assert_eq!(chains[0].len(), 3);
-            assert_eq!(chains[0][0], first);
-            assert_eq!(chains[0][2], second);
+            assert_eq!(chains[0][0], second);
+            assert_eq!(chains[0][1], first);
             let (ir, text, _) = s.build_current_export_preview();
             assert_eq!(ir.plan.included_ids, chains[0]);
             for phrase in ["序言", "山谷手记", "小溪旁", "第一格", "第二格", "山谷续章"]
@@ -794,9 +842,9 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
             assert!(!text.contains("内部评价"));
             let backup = s.backups.create_backup(&s.store, now_secs(), true).unwrap();
             let restored = s.backups.restore_full_library(&backup.id, &target).unwrap();
-            let middle = restored.load_sheet(&chains[0][1]).unwrap();
-            assert_eq!(middle.objects.len(), 2);
-            assert!(middle.objects.iter().any(
+            let tail = restored.load_sheet(&chains[0][2]).unwrap();
+            assert_eq!(tail.objects.len(), 2);
+            assert!(tail.objects.iter().any(
                 |o| matches!(&o.kind,ObjectKind::Footnote{body} if body.source.contains("内部评价"))
             ));
             chains[0].clone()
@@ -812,7 +860,7 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
         delivery::export_cli(&repo, first).unwrap(),
         delivery::export_cli(&repo, second).unwrap()
     );
-    assert_eq!(reopened.load_sheet(&expected[1]).unwrap().objects.len(), 2);
+    assert_eq!(reopened.load_sheet(&expected[2]).unwrap().objects.len(), 2);
 }
 
 #[gpui_kit::test]
@@ -912,6 +960,52 @@ fn quick_open_reuses_completed_pages_only_until_close_or_save(cx: &mut TestAppCo
     v.update(|w, cx| {
         ws.update(cx, |s, cx| {
             assert_eq!(s.quick_results("a", w, cx).len(), 2);
+        })
+    });
+}
+
+#[gpui_kit::test]
+fn group_pins_stay_first_for_every_sort_and_do_not_leak_into_other_views(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    v.update(|window, cx| {
+        ws.update(cx, |s, cx| {
+            let inbox = GroupId("inbox".into());
+            let alpha = SheetId("alpha".into());
+            let beta = SheetId("beta".into());
+            let gamma = SheetId("gamma".into());
+            let group = LibraryFilterView::Group(inbox.clone());
+            s.request_pin(gamma.clone(), true, window, cx);
+            assert_eq!(s.library_view, group);
+            assert_eq!(s.active_sheet_id, Some(alpha.clone()));
+            assert_eq!(s.editor_session.read(cx).snapshot.id, alpha);
+            assert_eq!(s.sheets[0].id, gamma);
+            for reversed in [false, true] {
+                for mode in [
+                    SortMode::Title { reversed },
+                    SortMode::CreatedAt { reversed },
+                    SortMode::UpdatedAt { reversed },
+                ] {
+                    s.repo.set_group_sort_mode(&inbox, mode).unwrap();
+                    s.refresh_lists();
+                    assert_eq!(s.sheets[0].id, gamma);
+                    assert!(s.sheets[0].pinned);
+                    if matches!(mode, SortMode::Title { .. }) {
+                        assert_eq!(&s.sheets[1].id, if reversed { &beta } else { &alpha });
+                    }
+                }
+            }
+            s.library_view = LibraryFilterView::All;
+            s.refresh_lists();
+            s.sort_mode = SortMode::Title { reversed: false };
+            s.resort();
+            assert_eq!(s.sheets[0].id, alpha);
+            assert_eq!(s.sheets[2].id, gamma);
+            s.request_pin(gamma.clone(), false, window, cx);
+            assert!(s.repo.sheet_summary(&gamma).unwrap().pinned);
+            s.library_view = group;
+            s.refresh_lists();
+            s.request_pin(gamma.clone(), false, window, cx);
+            assert!(!s.repo.sheet_summary(&gamma).unwrap().pinned);
         })
     });
 }

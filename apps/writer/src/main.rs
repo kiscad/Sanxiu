@@ -625,6 +625,13 @@ impl WriterWorkspace {
                 .collect(),
             LibraryFilterView::Trash => self.repo.list_trashed_sheets().unwrap_or_default(),
             LibraryFilterView::Group(gid) => {
+                // A group context-menu action can change the destination without
+                // selecting it first. Always use that group's own saved ordering.
+                self.sort_mode = self
+                    .groups
+                    .iter()
+                    .find(|g| &g.id == gid)
+                    .map_or(SortMode::Manual, |g| SortMode::from_db_str(&g.sort_mode));
                 self.repo.list_sheets_in_group(gid).unwrap_or_default()
             }
         };
@@ -657,6 +664,13 @@ impl WriterWorkspace {
                     if reversed { ord.reverse() } else { ord }
                 });
             }
+        }
+        // The repository already partitions manual order. Keep the same
+        // boundary for every other sort, independent of its direction.
+        if matches!(self.library_view, LibraryFilterView::Group(_))
+            && self.sort_mode != SortMode::Manual
+        {
+            list.sort_by_key(|row| !row.pinned);
         }
         if self.selected_sheets.len() > 1 {
             let selected = self.selected_sheets.drain(..).collect::<HashSet<_>>();
@@ -711,23 +725,36 @@ impl WriterWorkspace {
     }
 
     fn create_new_sheet(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_sheet_in_group(None, window, cx);
+    }
+
+    fn create_sheet_in_group(
+        &mut self,
+        target: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if !self.saved(cx) || self.has_child(cx) {
             return;
         }
         let new_id = SheetId::generate();
         // L04: Brand-new sheet starts truly empty (0 words, no placeholder `# Untitled`)
-        let snap = SheetSnapshot::new(new_id.clone(), self.active_group_id.clone(), "");
-        if let Err(e) = self.store.create_sheet(snap, now_secs()) {
+        let group = target.as_ref().unwrap_or(&self.active_group_id).clone();
+        let snap = SheetSnapshot::new(new_id.clone(), group.clone(), "");
+        if let Err(e) = self.store.create_sheet_at_start(snap, now_secs()) {
             self.status_banner = format!("New sheet failed · {e}");
             cx.notify();
         } else {
             let filtered = self.show_sheet_filter;
             self.sheet_filter_off();
-            if matches!(
-                self.library_view,
-                LibraryFilterView::Trash | LibraryFilterView::Favorites
-            ) {
-                self.library_view = LibraryFilterView::Group(self.active_group_id.clone());
+            if target.is_some()
+                || matches!(
+                    self.library_view,
+                    LibraryFilterView::Trash | LibraryFilterView::Favorites
+                )
+            {
+                self.active_group_id = group.clone();
+                self.library_view = LibraryFilterView::Group(group);
             }
             self.refresh_lists();
             self.open_sheet(new_id, cx);
@@ -2330,9 +2357,7 @@ impl Render for WriterWorkspace {
                                         this.context_menu = None;
                                         let gid = gid_sheet.clone();
                                         this.after_save(window, cx, move |s, w, cx| {
-                                            s.active_group_id = gid.clone();
-                                            s.library_view = LibraryFilterView::Group(gid);
-                                            s.create_new_sheet(w, cx);
+                                            s.create_sheet_in_group(Some(gid), w, cx);
                                         });
                                     }),
                                 )
@@ -2656,6 +2681,39 @@ impl Render for WriterWorkspace {
                                         }),
                                 )
                             })
+                            .when(
+                                matches!(self.library_view, LibraryFilterView::Group(_)),
+                                |el| {
+                                    let pinned = summary.as_ref().is_some_and(|s| s.pinned);
+                                    el.child(
+                                        div()
+                                            .id("ctx-sheet-pin")
+                                            .debug_selector(|| "ctx-sheet-pin".into())
+                                            .role(gpui_kit::Role::MenuItem)
+                                            .flex_shrink_0()
+                                            .px(px(10.))
+                                            .py(px(6.))
+                                            .cursor_pointer()
+                                            .flex()
+                                            .items_center()
+                                            .justify_between()
+                                            .hover(move |s| s.bg(menu_hover))
+                                            .on_mouse_down(
+                                                MouseButton::Left,
+                                                cx.listener(move |s, _, w, cx| {
+                                                    cx.stop_propagation();
+                                                    s.request_pin(id.clone(), !pinned, w, cx);
+                                                }),
+                                            )
+                                            .child(self.pin_action_label(pinned))
+                                            .child(
+                                                div()
+                                                    .text_color(self.theme().fg_muted)
+                                                    .child("Ctrl+P"),
+                                            ),
+                                    )
+                                },
+                            )
                             .child(div().h(px(1.0)).my(px(2.0)).bg(hairline))
                             .child(
                                 div()
@@ -2904,7 +2962,7 @@ fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32>
             println!("Usage:");
             println!("  writer                             Launch desktop GUI");
             println!(
-                "  writer new-sheet [--group ID]      Create a new sheet reading body from stdin"
+                "  writer new-sheet [--group ID]      Insert stdin at the start of the group as a new sheet"
             );
             println!(
                 "  writer list-sheets [--group ID]    List sheets in a group (default: inbox)"
@@ -2929,7 +2987,7 @@ fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32>
             }
             let sid = SheetId::generate();
             let snap = SheetSnapshot::new(sid.clone(), group_id, &body);
-            match store.create_sheet(snap, now_secs()) {
+            match store.create_sheet_at_start(snap, now_secs()) {
                 Ok(_) => {
                     println!("{}", sid.0);
                     Some(0)

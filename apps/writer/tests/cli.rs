@@ -129,6 +129,35 @@ fn help_identifies_sanxiu_and_preserves_writer_commands() {
 }
 
 #[test]
+fn new_sheet_prepends_only_in_its_destination_group() {
+    let profile = Profile::new();
+    seed(&profile.current, "旧稿", 2);
+    let older = profile.create(b"older");
+    let newer = profile.create(b"newer");
+    for body in [b"one", b"two"] {
+        success(profile.run(None, &["new-sheet", "--group", "outline"], body));
+    }
+    let inbox = String::from_utf8(success(profile.run(None, &["list-sheets"], b""))).unwrap();
+    assert_eq!(
+        inbox,
+        format!("{newer}\tnewer\n{older}\tolder\nid-1\t旧稿 1\nid-2\t旧稿 2\n")
+    );
+    let outline = String::from_utf8(success(profile.run(
+        None,
+        &["list-sheets", "--group", "outline"],
+        b"",
+    )))
+    .unwrap();
+    assert_eq!(
+        outline
+            .lines()
+            .map(|line| line.split_once('\t').unwrap().1)
+            .collect::<Vec<_>>(),
+        ["two", "one"]
+    );
+}
+
+#[test]
 fn legacy_only_finds_all_twelve_sheets_without_seeding_a_new_vault() {
     let profile = Profile::new();
     seed(&profile.legacy, "旧稿", 12);

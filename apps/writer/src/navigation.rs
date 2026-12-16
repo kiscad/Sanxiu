@@ -406,14 +406,7 @@ impl WriterWorkspace {
             self.active_editor_pane = EditorPaneSide::Primary;
         }
         self.library_view = view;
-        self.sort_mode = if matches!(self.library_view, LibraryFilterView::Group(_)) {
-            self.groups
-                .iter()
-                .find(|g| g.id == self.active_group_id)
-                .map_or(SortMode::Manual, |g| SortMode::from_db_str(&g.sort_mode))
-        } else {
-            SortMode::Manual
-        };
+        self.sort_mode = SortMode::Manual;
         self.refresh_lists();
         if let Some(first) = self.sheets.first()
             && self.library_view != LibraryFilterView::Trash

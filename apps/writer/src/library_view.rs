@@ -1,7 +1,17 @@
 //! All list actions, including shift ranges, operate on the projected rows.
 //! The separate source index is only dereferenced when GPUI asks to draw a row.
 use super::*;
-use gpui_kit::{AnyElement, ScrollStrategy, UniformListScrollHandle, uniform_list};
+use gpui_kit::{
+    AnyElement, ScrollStrategy, UniformListScrollHandle, component::tooltip::Tooltip, svg,
+    uniform_list,
+};
+use writer_store::schema::StoreError;
+
+// Only the common subset of GPUI Kit icons is embedded by the app. Draw
+// the same pushpin in outline and solid so state also reads in monochrome.
+const PIN_OUTLINE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M11.5 1.8 18.2 8.5H16l-4.3 4.3.2 3-7.7-7.7 3 .2L11.5 4zM8 12 2 18" stroke="black" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.6" fill="none"/></svg>"#;
+const PIN_SOLID: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M11.5 1.8 18.2 8.5H16l-4.3 4.3.2 3-7.7-7.7 3 .2L11.5 4zM8 12 2 18" stroke="black" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.6" fill="black"/></svg>"#;
+
 #[derive(Default)]
 pub(super) struct SheetList {
     pub(super) visible: Vec<usize>,
@@ -44,7 +54,7 @@ pub(super) struct DraggedSheet {
 impl Render for DraggedSheet {
     fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
         div()
-            .bg(rgb(0x305be5))
+            .bg(rgb(0x145e55))
             .text_color(rgb(0xffffff))
             .px(px(12.))
             .py(px(6.))
@@ -228,7 +238,7 @@ impl WriterWorkspace {
                     .child(match scope {
                         SearchScope::All => self.ui.text("Text", "全文"),
                         SearchScope::Title => self.ui.text("Title", "标题"),
-                        SearchScope::Keywords => self.ui.text("Tags", "关键词"),
+                        SearchScope::Keywords => self.ui.text("Tags", "标签"),
                     }),
             )
             .child(
@@ -303,6 +313,70 @@ impl WriterWorkspace {
         cx.notify();
     }
 
+    pub(super) fn pin_action_label(&self, pinned: bool) -> &'static str {
+        if pinned {
+            self.ui.text("Unpin from Group", "取消置顶")
+        } else {
+            self.ui.text("Pin to Top of Group", "在组内置顶")
+        }
+    }
+
+    pub(super) fn request_pin(
+        &mut self,
+        id: SheetId,
+        pinned: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.context_menu = None;
+        cx.notify();
+        let LibraryFilterView::Group(group) = self.library_view.clone() else {
+            return;
+        };
+        if self.list.pending || !self.list.includes(&id) {
+            return;
+        }
+        self.after_save(window, cx, move |s, _, cx| {
+            if s.library_view != LibraryFilterView::Group(group.clone()) {
+                return;
+            }
+            let result = if s.store.is_read_only() {
+                Err(StoreError::ReadOnly)
+            } else {
+                s.repo.set_sheet_pinned(&group, &id, pinned)
+            };
+            match result {
+                Ok(()) => {
+                    // The order snapshot for a previous drag is scoped to
+                    // its old partition. Never replay it across the boundary.
+                    s.list.undo = None;
+                    s.status_banner.clear();
+                    s.refresh_lists();
+                    s.refresh_query(cx);
+                    s.sync_continuous_stream(cx);
+                }
+                Err(StoreError::SheetPinLimit) => {
+                    s.status_banner =
+                        s.ui.text(
+                            "This group has 3 pinned sheets. Unpin one first.",
+                            "每组最多置顶 3 篇稿件，请先取消一篇置顶。",
+                        )
+                        .into();
+                }
+                Err(StoreError::ReadOnly) => {
+                    s.status_banner =
+                        s.ui.text(
+                            "This group is read-only. Pins cannot be changed.",
+                            "当前组为只读，无法更改置顶。",
+                        )
+                        .into();
+                }
+                Err(error) => s.status_banner = error.to_string(),
+            }
+            cx.notify();
+        });
+    }
+
     fn reorder(&mut self, id: &SheetId, target: &SheetId, cx: &mut Context<Self>) {
         if id == target || !self.saved(cx) {
             return;
@@ -313,19 +387,9 @@ impl WriterWorkspace {
         if self.sort_mode != SortMode::Manual {
             return;
         }
-        let mut ids = self
-            .list
-            .visible
-            .iter()
-            .filter_map(|i| self.sheets.get(*i).map(|x| x.id.clone()))
-            .collect::<Vec<_>>();
-        let (Some(from), Some(to)) = (
-            ids.iter().position(|x| x == id),
-            ids.iter().position(|x| x == target),
-        ) else {
+        let Some(row) = self.sheets.iter().find(|r| r.id == *id) else {
             return;
         };
-        let previous = ids.clone();
         let selected: HashSet<_> = if self.selected_sheets.contains(id) {
             self.selected_sheets.iter().collect()
         } else {
@@ -334,6 +398,36 @@ impl WriterWorkspace {
         if selected.contains(target) {
             return;
         }
+        if self
+            .sheets
+            .iter()
+            .any(|r| (r.id == *target || selected.contains(&r.id)) && r.pinned != row.pinned)
+        {
+            self.status_banner = self
+                .ui
+                .text(
+                    "Drag within the same section, or use the pin button to change sections.",
+                    "请在同一区域内拖动，点击图钉可置顶或取消置顶。",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let mut ids = self
+            .list
+            .visible
+            .iter()
+            .filter_map(|i| self.sheets.get(*i))
+            .filter(|r| r.pinned == row.pinned)
+            .map(|r| r.id.clone())
+            .collect::<Vec<_>>();
+        let (Some(from), Some(to)) = (
+            ids.iter().position(|x| x == id),
+            ids.iter().position(|x| x == target),
+        ) else {
+            return;
+        };
+        let previous = ids.clone();
         let moving = ids
             .iter()
             .filter(|k| selected.contains(k))
@@ -458,16 +552,26 @@ impl WriterWorkspace {
             } else {
                 0.
             };
+        let group_view = matches!(self.library_view, LibraryFilterView::Group(_));
+        let pinned = group_view && row.pinned;
+        let label = if pinned {
+            format!("{} · {title}", self.ui.text("Pinned", "已置顶"))
+        } else {
+            title.clone()
+        };
         let mut card = div()
             .debug_selector(|| format!("sheet-{}", row.id.0))
             .id(gpui_kit::ElementId::Name(
                 format!("sheet-{}", row.id.0).into(),
             ))
             .role(gpui_kit::Role::ListBoxOption)
-            .aria_label(title.clone())
+            .aria_label(label)
+            .group("sheet-row")
             .h(px(height - 4.))
             .px(px(11.))
-            .py(px(9.))
+            // With the 19px pin, the title and each preview line need
+            // a fixed height. Do not let flex shrink the final preview line.
+            .py(px(7.))
             .rounded(px(8.))
             .bg(bg)
             .text_color(fg)
@@ -530,10 +634,64 @@ impl WriterWorkspace {
             )
             .child(
                 div()
+                    .flex()
+                    .items_center()
+                    .gap(px(4.))
+                    .h(px(19.))
+                    .flex_shrink_0()
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_sm()
-                    .truncate()
-                    .child(title.clone()),
+                    .line_height(px(19.))
+                    .child(div().flex_1().min_w_0().truncate().child(title.clone()))
+                    .when(group_view, |bar| {
+                        let a11y_id = row.id.clone();
+                        let accessible = cx.listener(move |s, _: &(), w, cx| {
+                            s.request_pin(a11y_id.clone(), !pinned, w, cx)
+                        });
+                        let id = row.id.clone();
+                        let label = self.pin_action_label(pinned);
+                        let pin_color = if selected && focused {
+                            fg
+                        } else if pinned {
+                            theme.accent
+                        } else {
+                            muted
+                        };
+                        bar.child(
+                            div()
+                                .debug_selector(|| format!("pin-{}", id.0))
+                                .id(gpui_kit::ElementId::Name(format!("pin-{}", id.0).into()))
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(label)
+                                .aria_keyshortcuts("Ctrl+P")
+                                .aria_toggled(pinned.into())
+                                .size(px(19.))
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(4.))
+                                .opacity(if pinned { 1. } else { 0. })
+                                .group_hover("sheet-row", |el| el.opacity(1.))
+                                .hover(|el| el.bg(gpui_kit::rgba(0x6b9b8133)))
+                                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+                                .on_a11y_action(
+                                    gpui_kit::AccessibleAction::Click,
+                                    move |_, w, cx| accessible(&(), w, cx),
+                                )
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                                .on_click(cx.listener(move |s, _: &gpui_kit::ClickEvent, w, cx| {
+                                    cx.stop_propagation();
+                                    s.request_pin(id.clone(), !pinned, w, cx);
+                                }))
+                                .child(
+                                    svg()
+                                        .data(if pinned { PIN_SOLID } else { PIN_OUTLINE })
+                                        .size(px(15.))
+                                        .text_color(pin_color),
+                                ),
+                        )
+                    }),
             );
         if trash {
             let id = row.id.clone();
@@ -543,7 +701,7 @@ impl WriterWorkspace {
                         format!("put-back-{}", row.id.0).into(),
                     ))
                     .text_xs()
-                    .text_color(theme.accent)
+                    .text_color(if selected && focused { fg } else { theme.accent })
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -559,17 +717,13 @@ impl WriterWorkspace {
                             .text_xs()
                             .line_height(px(17.))
                             .max_h(px(17. * lines))
+                            .flex_shrink_0()
                             .overflow_hidden()
                             .text_color(muted)
                             .child(preview),
                     )
                 })
                 .when(self.prefs.show_sheet_details, |card| {
-                    let goal = self
-                        .goals
-                        .get(&row.id)
-                        .map(|g| format!(" · {} {}", g.0, self.ui.text("words", "字")))
-                        .unwrap_or_default();
                     let days = now_secs().saturating_sub(row.updated_at) / 86400;
                     let time = if days == 0 {
                         self.ui.text("Today", "今天").to_owned()
@@ -580,8 +734,9 @@ impl WriterWorkspace {
                         div()
                             .text_xs()
                             .text_color(muted)
+                            .line_height(px(15.))
                             .truncate()
-                            .child(format!("{time}{goal}")),
+                            .child(time),
                     )
                 })
                 .on_drag(
@@ -644,6 +799,21 @@ impl WriterWorkspace {
                 self.focus_editor(window, cx);
             }
             cx.notify();
+            return true;
+        }
+        if list
+            && mods.control
+            && !mods.alt
+            && !mods.shift
+            && key == "p"
+            && matches!(self.library_view, LibraryFilterView::Group(_))
+        {
+            if !ev.is_held
+                && let Some(id) = self.list.lead.as_ref().or(self.active_sheet_id.as_ref())
+                && let Some(row) = self.sheets.iter().find(|r| &r.id == id)
+            {
+                self.request_pin(id.clone(), !row.pinned, window, cx);
+            }
             return true;
         }
         if list
@@ -763,7 +933,7 @@ impl WriterWorkspace {
                     } else {
                         "○"
                     },
-                    self.ui.text("Modified & goal", "修改时间与目标")
+                    self.ui.text("Modified date", "修改时间")
                 )),
         )
     }
