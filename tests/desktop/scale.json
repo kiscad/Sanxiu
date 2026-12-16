@@ -1,0 +1,174 @@
+{
+  "first_heading_ms": 504.627,
+  "start": {
+    "VmHWM": 215384,
+    "VmRSS": 215384,
+    "rchar": 45984918,
+    "wchar": 18392060,
+    "syscr": 13446,
+    "syscw": 223
+  },
+  "cpu": "12th Gen Intel(R) Core(TM) i5-12400",
+  "kernel": "6.8.0-155-generic",
+  "display": "Xvfb 1440x900x24",
+  "sheets": 10000,
+  "bytes_per_sheet": 1024,
+  "protocol": "X11/XTest",
+  "writer_sha256": "bb80db9a427ba8e71d3b68501e91c4b4e4e347e9b6fcfb73be689aec697d487a",
+  "input": {
+    "VmHWM": 220672,
+    "VmRSS": 220672,
+    "rchar": 49694530,
+    "wchar": 4661636237,
+    "syscr": 31139,
+    "syscw": 35954,
+    "head_revision": 1000,
+    "committed_inputs": 1000,
+    "repository_reads": {
+      "summary_queries": 1,
+      "summary_rows": 1,
+      "sheet_batches": 0,
+      "sheet_reads": 0,
+      "sheet_bytes": 0,
+      "quick_queries": 0,
+      "quick_rows": 0,
+      "search_queries": 0,
+      "search_rows": 0
+    },
+    "gpui_frames": {
+      "no_frame_signal": 634,
+      "draw": {
+        "count": 1672,
+        "over_8_ms": 2,
+        "ms": {
+          "p50": 1.896,
+          "p95": 2.757,
+          "p99": 3.129,
+          "p100": 8.954
+        }
+      },
+      "work": {
+        "count": 369,
+        "over_8_ms": 1,
+        "ms": {
+          "p50": 1.814,
+          "p95": 2.519,
+          "p99": 3.052,
+          "p100": 8.479
+        }
+      },
+      "input": {
+        "count": 5,
+        "over_8_ms": 0,
+        "ms": {
+          "p50": 1.827,
+          "p95": 2.529,
+          "p99": 2.529,
+          "p100": 2.529
+        }
+      }
+    },
+    "total": 1000,
+    "first_visible_ms": 34.33,
+    "hot_visible_ms": {
+      "p50": 15.883,
+      "p95": 20.141,
+      "p99": 24.045,
+      "p100": 26.262
+    },
+    "hot_main_cpu_ms": {
+      "p50": 4.321,
+      "p95": 6.012,
+      "p99": 6.782,
+      "p100": 9.695
+    },
+    "slow": 1
+  },
+  "query": {
+    "VmHWM": 232160,
+    "VmRSS": 232008,
+    "rchar": 193141751,
+    "wchar": 5173467477,
+    "syscr": 67831,
+    "syscw": 37089,
+    "repository_reads": {
+      "summary_queries": 0,
+      "summary_rows": 0,
+      "sheet_batches": 0,
+      "sheet_reads": 0,
+      "sheet_bytes": 0,
+      "quick_queries": 10,
+      "quick_rows": 1000,
+      "search_queries": 0,
+      "search_rows": 0
+    },
+    "gpui_frames": {
+      "no_frame_signal": 100,
+      "draw": {
+        "count": 212,
+        "over_8_ms": 1,
+        "ms": {
+          "p50": 2.138,
+          "p95": 3.222,
+          "p99": 4.714,
+          "p100": 9.38
+        }
+      },
+      "work": {
+        "count": 11,
+        "over_8_ms": 0,
+        "ms": {
+          "p50": 2.695,
+          "p95": 5.865,
+          "p99": 5.865,
+          "p100": 5.865
+        }
+      },
+      "input": {
+        "count": 1,
+        "over_8_ms": 0,
+        "ms": {
+          "p50": 1.716,
+          "p95": 1.716,
+          "p99": 1.716,
+          "p100": 1.716
+        }
+      }
+    },
+    "total": 100,
+    "first_visible_ms": 37.843,
+    "hot_visible_ms": {
+      "p50": 15.86,
+      "p95": 50.196,
+      "p99": 71.597,
+      "p100": 71.597
+    },
+    "hot_main_cpu_ms": {
+      "p50": 5.065,
+      "p95": 9.37,
+      "p99": 17.906,
+      "p100": 17.906
+    },
+    "slow": 0
+  },
+  "touched_sheets": 1,
+  "changes": 1000,
+  "end": {
+    "VmHWM": 232648,
+    "VmRSS": 232648,
+    "rchar": 193141776,
+    "wchar": 5228320805,
+    "syscr": 67887,
+    "syscw": 37150
+  },
+  "read_io": {
+    "input": {
+      "syscr": 17693,
+      "rchar": 3709612
+    },
+    "query": {
+      "syscr": 36692,
+      "rchar": 143447221
+    }
+  }
+}
