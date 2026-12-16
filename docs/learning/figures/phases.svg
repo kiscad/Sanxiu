@@ -1,58 +1,48 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 558" role="img" aria-labelledby="title desc">
-  <title id="title">散修的分期与依赖</title>
-  <desc id="desc">先完成 S0 和 S1。S1 以后，单选段导师、网页剪藏、电子书与复习排期可以独立做。多来源条件满足后可以检索，生成另需选段导师。代理需要跨来源检索和对照评测。作品可从 S1 开始。</desc>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1200 494" width="1200" height="494" role="img" aria-labelledby="title desc">
+  <title id="title">散修的下一步 · 每天都用得上的资料库</title>
+  <desc id="desc">先用三站样本检验入口。S2A 依次交付本地收集、浏览器与渠道、统一阅读与引用。日常使用可靠后再启动离线读答、导师与长期学习计划。</desc>
   <style>
     text{font-family:"Noto Sans CJK SC","Source Han Sans SC","Microsoft YaHei",sans-serif;fill:#203637;font-size:20px}
-    .tag{fill:#166153;font-size:16px;font-weight:700;letter-spacing:1px}
-    .title{font-weight:700;font-size:22px}
-    .note{font-size:17px;fill:#526662}
-    .card{fill:#fff;stroke:#d1ddd6;stroke-width:1.4}
-    .line{stroke:#7b9990;stroke-width:2;fill:none}
+    .tag{fill:#146457;font-size:17px;font-weight:700;letter-spacing:1px}
+    .lead{font-size:29px;font-weight:700}
+    .title{font-weight:700;font-size:24px}
+    .note{font-size:18px;fill:#49625d}
+    .card{fill:#fff;stroke:#ccdad4;stroke-width:1.4}
     .on{fill:#fff}
+    .pale{fill:#c9eae0}
+    .arrow{stroke:#56857a;stroke-width:2;fill:none;stroke-linecap:round;stroke-linejoin:round}
   </style>
-  <defs><marker id="end" viewBox="0 0 8 8" refX="7" refY="4" markerWidth="6" markerHeight="6" orient="auto"><path d="M0 0L8 4 0 8Z" fill="#7b9990"/></marker></defs>
-  <rect width="1200" height="558" rx="18" fill="#f3f5f0"/>
-  <text class="tag" x="36" y="43">01　先打通一条路</text>
-  <text class="tag" x="422" y="43">02　按当前困难选一项</text>
-  <text class="tag" x="810" y="43">03　有实际需求再增加深度</text>
-  <g class="line">
-    <path d="M181 271H209" marker-end="url(#end)"/>
-    <path d="M363 271H392M392 115V430"/>
-    <path d="M392 115H419" marker-end="url(#end)"/>
-    <path d="M392 220H419" marker-end="url(#end)"/>
-    <path d="M392 325H419" marker-end="url(#end)"/>
-    <path d="M392 430H419" marker-end="url(#end)"/>
-    <path d="M985 186V216" marker-end="url(#end)"/>
+  <rect width="1200" height="494" rx="22" fill="#f1f5f1"/>
+  <text x="40" y="53" class="lead">先让每天收下的内容，随时可以读、可以用</text>
+  <text x="40" y="93" class="note">S0　用 X、Substack、微博的真实样本，先验证各站能保存的范围和操作成本。</text>
+  <g transform="translate(40,125)">
+    <rect width="347" height="211" rx="16" fill="#145e55"/>
+    <text x="26" y="42" class="tag pale">S2A.1　/　先用起来</text>
+    <text x="26" y="88" class="title on">本地收件箱</text>
+    <text x="26" y="131" class="on">粘贴链接、选段或正文</text>
+    <text x="26" y="166" class="on">用同一份结构离线阅读</text>
+    <path d="M363 105h20m-7-7 7 7-7 7" class="arrow"/>
   </g>
-  <rect class="card" x="34" y="210" width="147" height="122" rx="13"/>
-  <text class="tag" x="51" y="242">S0</text>
-  <text class="title" x="51" y="275">手工验证</text><text class="note" x="51" y="305">找到障碍</text>
-  <rect x="213" y="210" width="150" height="122" rx="13" fill="#145e55"/>
-  <text class="tag on" x="230" y="242">S1</text>
-  <text class="title on" x="230" y="275">离线读答</text><text class="note on" x="230" y="305">第一份作品</text>
-  <g transform="translate(423 71)">
-    <rect width="327" height="87" rx="11" fill="#e0ece5" stroke="#94b7a8"/>
-    <text class="title" x="18" y="34">S2B　选段导师</text><text class="note" x="18" y="64">读过了，没发现自己误解在哪</text>
-    <rect class="card" y="105" width="327" height="87" rx="11"/>
-    <text class="title" x="18" y="139">S2A　网页剪藏</text><text class="note" x="18" y="169">复制麻烦，帖子缺上下文</text>
-    <rect class="card" y="210" width="327" height="87" rx="11"/>
-    <text class="title" x="18" y="244">S3A / B　PDF 或 EPUB</text><text class="note" x="18" y="274">材料在书里，批注难回原处</text>
-    <rect class="card" y="315" width="327" height="87" rx="11"/>
-    <text class="title" x="18" y="349">S4a　复习排期</text><text class="note" x="18" y="379">手工安排反复占用学习时间</text>
+  <g transform="translate(427,125)">
+    <rect width="346" height="211" rx="16" class="card"/>
+    <text x="26" y="42" class="tag">S2A.2　/　减少搬运</text>
+    <text x="26" y="88" class="title">三站主动收集</text>
+    <text x="26" y="131">从浏览器保存文章和帖子</text>
+    <text x="26" y="166">看清作者、关系与缺口</text>
+    <path d="M362 105h20m-7-7 7 7-7 7" class="arrow"/>
   </g>
-  <g transform="translate(810 71)">
-    <rect class="card" width="352" height="114" rx="11"/>
-    <text class="title" x="19" y="34">S4b　跨资料查证</text>
-    <text class="note" x="19" y="65">从 S1 积累到多个来源即可检索</text>
-    <text class="note" x="19" y="91">生成证据表另需 S2B</text>
-    <rect class="card" y="148" width="352" height="114" rx="11"/>
-    <text class="title" x="19" y="182">S5　受限代理</text>
-    <text class="note" x="19" y="213">多次查证确有必要，且同等预算下</text>
-    <text class="note" x="19" y="239">稳定优于固定流程，才启用</text>
-    <rect y="302" width="352" height="100" rx="11" fill="#f4ead8"/>
-    <text class="title" x="19" y="340">S5　作品复盘</text>
-    <text class="note" x="19" y="374">有作品就能开始，无需等待代理</text>
+  <g transform="translate(813,125)">
+    <rect width="347" height="211" rx="16" class="card"/>
+    <text x="26" y="42" class="tag">S2A.3　/　用进笔记</text>
+    <text x="26" y="88" class="title">统一阅读与回查</text>
+    <text x="26" y="131">搜到原句，选段写入笔记</text>
+    <text x="26" y="166">内容改版后仍能跳回原处</text>
   </g>
-  <path d="M34 497H1162" stroke="#d7dfd6"/>
-  <text class="note" x="34" y="533">箭头表示前置能力。浅绿表示建议优先试验的方向。章节 AI 需要对应的阅读器和选段导师都通过验收。</text>
+  <path stroke="#cbd9d4" d="M40 370H1160"/>
+  <text x="40" y="413" class="tag">通过日常试用后</text>
+  <text x="230" y="413">S1　离线读答</text>
+  <path d="M402 405h20m-7-7 7 7-7 7" class="arrow"/>
+  <text x="454" y="413">S2B　选段导师</text>
+  <text x="710" y="413">S3–S5　电子书、排期、查证与作品</text>
+  <text x="40" y="458" class="note">沿用原阶段编号。导师与电子书阅读可独立推进，生成和代理各有启用条件。</text>
 </svg>

@@ -22,7 +22,7 @@
 
 以下是计划中的学习流程，当前版本尚未接入 AI、社交平台采集或电子书阅读器。
 
-查看[多阶段功能需求与开发路线图](docs/LEARNING_ROADMAP.zh-CN.md)，或在浏览器中打开[本地交互样稿](docs/learning/prototype.html)，体验一次从阅读到换题应用的练习。
+[多阶段路线图](docs/LEARNING_ROADMAP.zh-CN.md)当前优先开发 [X、Substack、微博的收集与统一阅读](docs/learning/CAPTURE.zh-CN.md)。离线读答与 AI 导师后续再做。可在浏览器中打开[后续读答样稿](docs/learning/prototype.html)。
 
 1. **带着问题收集。** 把 X / Twitter、Substack、微博等来源的资料整理为统一的阅读版式，保留作者、原文链接和引用位置。
 2. **边读边想。** 在 PDF 和 EPUB 上标注、记笔记。读前用 AI 梳理本章需要的背景，读后合上书，试着回答几个问题。

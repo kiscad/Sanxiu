@@ -108,7 +108,7 @@ writer read-note "$NOTE_ID" --json
 | X、微博 | 每帖保留平台 ID、作者、时间、回复、引用和转发关系。可参考 [X 数据字典](https://docs.x.com/x-api/fundamentals/data-dictionary)的会话和引用字段。缺失或受限的父帖明确留空 | 当前帖及获准读取的上下文，区分本人原话、转述与引用。按平台分别定义字段映射 |
 | PDF、EPUB | 在有权保存的范围内保留原件、来源版本、页码或章节和文本锚点。结合[精确引文及前后文](https://www.w3.org/TR/annotation-model/#text-quote-selector)帮助重新定位 | 引用片段、版本及页码或章节。无法唯一定位就标成待核对，避免跳错位置 |
 
-来源、个人笔记、首次作答和作品各有身份。网页更新不能覆盖旧引用或个人思考。后续先实现手工资料与可回跳的引文，再做单次剪藏，最后扩展到线程、长文和电子书。参见[长期阶段与验收](LEARNING_ROADMAP.zh-CN.md#phases)。
+来源、个人笔记、首次作答和作品各有身份。网页更新不能覆盖旧引用或个人思考。后续先做[三站资料收集、统一阅读与引文回跳](learning/CAPTURE.zh-CN.md)，之后再推进读答、导师与电子书。参见[长期阶段与验收](LEARNING_ROADMAP.zh-CN.md#phases)。
 
 ## 怎样验证
 
