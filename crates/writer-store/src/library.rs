@@ -15,7 +15,8 @@ use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use writer_core::{
-    GoalDirection, GroupId, InlineObject, ObjectKind, SheetId, SheetSnapshot, parse_xl,
+    BlockKind, GoalDirection, GroupId, InlineObject, ObjectKind, ParsedBlock, SheetId,
+    SheetSnapshot, parse_xl,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -961,6 +962,12 @@ fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
         return ("Untitled".to_string(), String::new());
     }
     let parsed = parse_xl(snap);
+    // Strip list syntax before trimming, so source offsets still align with
+    // links and other objects. A list-like line inside fenced code is literal.
+    let body = |block: &ParsedBlock| {
+        let start = block.list.map_or(block.source_range.start, |r| r.body);
+        &src[start..block.source_range.end]
+    };
     let mut title_block_idx: Option<usize> = None;
     let title = if let Some(h) = parsed.headings.first() {
         let t = src[h.byte_range.clone()].trim();
@@ -980,8 +987,18 @@ fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
     } else {
         let mut first = "Untitled".to_string();
         for blk in &parsed.blocks {
-            let trimmed = src[blk.source_range.clone()].trim();
-            if !trimmed.is_empty() {
+            if matches!(
+                blk.kind,
+                BlockKind::CodeBlock {
+                    role: writer_core::CodeLineRole::FenceOpen
+                        | writer_core::CodeLineRole::FenceClose,
+                    ..
+                }
+            ) {
+                continue;
+            }
+            let trimmed = body(blk).trim();
+            if !trimmed.is_empty() && trimmed != "(toc)" {
                 title_block_idx = Some(blk.block_index);
                 first = trimmed.trim_start_matches('#').trim().to_string();
                 break;
@@ -997,9 +1014,9 @@ fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
         }
         if matches!(
             blk.kind,
-            writer_core::BlockKind::LineComment
-                | writer_core::BlockKind::Divider
-                | writer_core::BlockKind::CodeBlock {
+            BlockKind::LineComment
+                | BlockKind::Divider
+                | BlockKind::CodeBlock {
                     role: writer_core::CodeLineRole::FenceOpen
                         | writer_core::CodeLineRole::FenceClose,
                     ..
@@ -1007,8 +1024,8 @@ fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
         ) {
             continue;
         }
-        let raw = src[blk.source_range.clone()].trim();
-        if raw.is_empty() {
+        let raw = body(blk).trim();
+        if raw.is_empty() || raw == "(toc)" {
             continue;
         }
         let cleaned = strip_preview_markup(raw);
