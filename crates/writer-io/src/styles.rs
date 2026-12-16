@@ -127,8 +127,12 @@ impl ExportStyleIr {
     pub fn to_css(&self) -> String {
         format!(
             "body {{ font-family: {}; font-size: {}pt; line-height: {}; max-width: 42em; margin: 2em auto; padding: 0 1.5em; }}\n\
-             p {{ text-indent: {}em; margin: 0.5em 0; }}\n",
-            self.font_family, self.font_size_pt, self.line_height, self.first_line_indent_em
+             p {{ text-indent: {}em; margin: 0.5em 0; white-space: pre-wrap; }} table {{ border-collapse: collapse; }} td, th {{ padding: .3em .5em; border: 1px solid #aaa; }} pre {{ white-space: pre-wrap; }}\n",
+            self.font_family
+                .replace(['<', '>', ';', '{', '}', '\\'], ""),
+            self.font_size_pt,
+            self.line_height,
+            self.first_line_indent_em
         )
     }
 }
@@ -144,69 +148,167 @@ pub struct UlssParseResult {
 /// Known properties map into `ExportStyleIr`; unknown properties are preserved with warnings.
 pub fn parse_ulss(id: &str, name: &str, source: &str) -> UlssParseResult {
     let mut style = ExportStyleIr::manuscript();
-    style.id = id.to_string();
-    style.name = name.to_string();
+    style.id = id.to_owned();
+    style.name = name.to_owned();
     let mut warnings = Vec::new();
-
-    let mut current_selector = String::new();
-    for raw_line in source.lines() {
-        let line = raw_line.trim();
-        if line.is_empty() || line.starts_with("//") {
-            continue;
+    let mut selector = "";
+    let mut start = 0;
+    let mut quote = None;
+    let mut comment = false;
+    let mut escaped = false;
+    let mut line = 1;
+    let mut col = 1;
+    let mut origin = None;
+    // Declarations can be separated by newlines or semicolons. Braces,
+    // semicolons and comment markers in quoted values are literal.
+    for (i, c) in source
+        .char_indices()
+        .chain(std::iter::once((source.len(), '\n')))
+    {
+        if c == '\n' {
+            line += 1;
+            col = 0;
         }
-        if let Some(sel) = line.strip_suffix('{') {
-            current_selector = sel.trim().to_string();
-            continue;
-        }
-        if line == "}" {
-            current_selector.clear();
-            continue;
-        }
-        let cleaned = line.trim_end_matches(';');
-        if let Some((k, v)) = cleaned.split_once(':') {
-            let key = k.trim();
-            let val = v.trim().trim_matches('"');
-            match (current_selector.as_str(), key) {
-                ("defaults" | "document-settings" | "", "font-family") => {
-                    style.font_family = val.to_string();
+        if comment {
+            if c == '\n' {
+                comment = false;
+                start = i + 1;
+                origin = None;
+            }
+        } else if escaped {
+            escaped = false;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            } else if c == '\\' {
+                escaped = true;
+            }
+        } else if matches!(c, '"' | '\'') {
+            quote = Some(c);
+        } else if matches!(c, ';' | '{' | '}' | '\n') || source[i..].starts_with("//") {
+            let raw = source[start..i].trim();
+            let (row, column) = origin.unwrap_or((line, col));
+            if c == '{' {
+                if !selector.is_empty() || raw.is_empty() {
+                    warnings.push(format!("{row}:{column} · invalid selector"));
                 }
-                ("defaults" | "paragraph" | "", "font-size") => {
-                    if let Ok(pt) = val.trim_end_matches("pt").parse::<f32>() {
-                        style.font_size_pt = pt;
+                selector = raw;
+            } else {
+                if !raw.is_empty()
+                    && let Err(warning) = apply(&mut style, selector, raw)
+                {
+                    warnings.push(format!("{row}:{column} · {warning}"));
+                }
+                if c == '}' {
+                    if selector.is_empty() {
+                        warnings.push(format!("{row}:{column} · unmatched closing brace"));
                     }
+                    selector = "";
                 }
-                ("defaults" | "paragraph" | "", "line-height") => {
-                    if let Ok(lh) = val.parse::<f32>() {
-                        style.line_height = lh;
-                    }
-                }
-                ("paragraph", "first-line-indent") => {
-                    if let Ok(em) = val.trim_end_matches("em").parse::<f32>() {
-                        style.first_line_indent_em = em;
-                    }
-                }
-                ("document-settings", "paper-format") => {
-                    style.page_size = match val.to_lowercase().as_str() {
-                        "letter" => PageSize::Letter,
-                        "trade6x9" => PageSize::Trade6x9,
-                        _ => PageSize::A4,
-                    };
-                }
-                ("document-settings", "baseline-grid") => {
-                    style.baseline_grid_pdf_only = val == "yes" || val == "true";
-                }
-                _ => {
-                    let full_key = if current_selector.is_empty() {
-                        key.to_string()
-                    } else {
-                        format!("{current_selector}.{key}")
-                    };
-                    warnings.push(format!("preserved unknown ULSS property: {full_key}"));
-                    style.unknown_properties.insert(full_key, val.to_string());
+                if c == '/' {
+                    comment = true;
                 }
             }
+            start = i + 1;
+            origin = None;
+        } else if !c.is_whitespace() && origin.is_none() {
+            origin = Some((line, col));
+        }
+        col += 1;
+    }
+    if quote.is_some() {
+        warnings.push(format!("{line}:1 · unterminated string"));
+    }
+    if !selector.is_empty() {
+        warnings.push(format!("{line}:1 · unclosed {selector}"));
+    }
+    UlssParseResult { style, warnings }
+}
+
+fn apply(style: &mut ExportStyleIr, selector: &str, raw: &str) -> Result<(), String> {
+    let (key, val) = raw.split_once(':').ok_or("expected key and value")?;
+    let key = key.trim();
+    let val = val.trim().trim_matches(['"', '\'']);
+    let bad = || format!("invalid {key} value");
+    let number = |suffix: &str, range: std::ops::RangeInclusive<f32>| {
+        val.strip_suffix(suffix)
+            .unwrap_or(val)
+            .trim()
+            .parse::<f32>()
+            .ok()
+            .filter(|v| range.contains(v))
+            .ok_or_else(bad)
+    };
+    let flag = || match val {
+        "yes" | "true" => Ok(true),
+        "no" | "false" => Ok(false),
+        _ => Err(bad()),
+    };
+    match (selector, key) {
+        ("defaults" | "document-settings" | "paragraph" | "", "font-family") => {
+            if val.is_empty() || val.contains([';', '{', '}', '<', '>', '\\', '(', ')']) {
+                return Err(bad());
+            }
+            style.font_family = val.to_owned();
+        }
+        ("defaults" | "paragraph" | "", "font-size") => {
+            style.font_size_pt = number("pt", 1.0..=200.)?
+        }
+        ("defaults" | "paragraph" | "", "line-height") => {
+            style.line_height = number("", 0.5..=10.)?
+        }
+        ("defaults" | "paragraph" | "", "first-line-indent") => {
+            style.first_line_indent_em = number("em", 0.0..=30.)?
+        }
+        ("document-settings", "paper-format") => {
+            style.page_size = match val.to_ascii_lowercase().as_str() {
+                "letter" => PageSize::Letter,
+                "trade6x9" | "6x9" => PageSize::Trade6x9,
+                "a4" => PageSize::A4,
+                _ => return Err(bad()),
+            }
+        }
+        ("document-settings", "baseline-grid") => style.baseline_grid_pdf_only = flag()?,
+        ("document-settings", "header-text") => style.header_text = val.into(),
+        ("document-settings", "footer-page-number") => style.footer_page_number = flag()?,
+        ("document-settings", "toc-depth") => {
+            style.toc_depth = val.parse::<u8>().ok().filter(|v| *v <= 6).ok_or_else(bad)?
+        }
+        _ => {
+            let name = if selector.is_empty() {
+                key.into()
+            } else {
+                format!("{selector}.{key}")
+            };
+            style
+                .unknown_properties
+                .insert(name.clone(), val.to_owned());
+            return Err(format!("preserved unknown ULSS property {name}"));
         }
     }
+    Ok(())
+}
 
-    UlssParseResult { style, warnings }
+impl ExportStyleIr {
+    /// Keep the editable source next to the effective style so manual
+    /// format adjustments also survive a restart.
+    pub fn saved_style(&self, source: &str) -> Option<String> {
+        serde_json::to_string(&(self, source)).ok()
+    }
+
+    pub fn from_saved_style(raw: &str) -> Option<(Self, String)> {
+        let (style, source): (Self, String) = serde_json::from_str(raw).ok()?;
+        if style.schema_version != 1
+            || !(1.0..=200.).contains(&style.font_size_pt)
+            || !(0.5..=10.).contains(&style.line_height)
+            || !(0.0..=30.).contains(&style.first_line_indent_em)
+            || style
+                .font_family
+                .contains([';', '{', '}', '<', '>', '\\', '(', ')'])
+            || style.toc_depth > 6
+        {
+            return None;
+        }
+        Some((style, source))
+    }
 }

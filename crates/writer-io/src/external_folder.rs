@@ -78,9 +78,11 @@ impl ExternalFolderMount {
             ));
         }
         let mut found = Vec::new();
-        for entry in fs::read_dir(&self.root)?.flatten() {
+        let mut additions = Vec::new();
+        for entry in fs::read_dir(&self.root)? {
+            let entry = entry?;
             let path = entry.path();
-            if path.is_file()
+            if entry.file_type()?.is_file()
                 && path
                     .extension()
                     .and_then(|e| e.to_str())
@@ -91,7 +93,7 @@ impl ExternalFolderMount {
                 if !self.tracked.contains_key(&rel) {
                     let content = fs::read_to_string(&path)?;
                     let hash = sha256_str(&content);
-                    self.tracked.insert(
+                    additions.push((
                         rel.clone(),
                         ExternalFileState {
                             relative_path: rel,
@@ -99,11 +101,16 @@ impl ExternalFolderMount {
                             content,
                             dirty: false,
                         },
-                    );
+                    ));
                 }
             }
         }
         found.sort();
+        // Only replace the listing after the complete scan succeeds. Keep
+        // dirty orphaned buffers recoverable, but never recreate a deleted file.
+        self.tracked
+            .retain(|path, state| state.dirty || found.binary_search(path).is_ok());
+        self.tracked.extend(additions);
         Ok(found)
     }
 
@@ -132,13 +139,16 @@ impl ExternalFolderMount {
         if !self.root.is_dir() {
             return Ok(ExternalSyncEvent::RootUnavailable);
         }
-        let abs = self.root.join(rel);
-        let disk_content = fs::read_to_string(&abs)?;
-        let disk_hash = sha256_str(&disk_content);
-
         let Some(st) = self.tracked.get_mut(rel) else {
-            return Ok(ExternalSyncEvent::Unchanged);
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "File is no longer mounted",
+            )
+            .into());
         };
+        let abs = self.root.join(rel);
+        let disk_content = read_regular(&abs)?;
+        let disk_hash = sha256_str(&disk_content);
         if disk_hash == st.baseline_sha256 {
             return Ok(ExternalSyncEvent::Unchanged);
         }
@@ -170,27 +180,20 @@ impl ExternalFolderMount {
         }
 
         let abs = self.root.join(rel);
-        if abs.exists() {
-            let disk_content = fs::read_to_string(&abs)?;
-            if sha256_str(&disk_content) != st.baseline_sha256 {
-                return Err(ExternalFolderError::Conflict {
-                    path: abs,
-                    disk_content,
-                    local_content: st.content.clone(),
-                });
-            }
+        let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
+        tmp.as_file()
+            .set_permissions(fs::symlink_metadata(&abs)?.permissions())?;
+        tmp.write_all(st.content.as_bytes())?;
+        tmp.as_file().sync_all()?;
+        let disk_content = read_regular(&abs)?;
+        if sha256_str(&disk_content) != st.baseline_sha256 {
+            return Err(ExternalFolderError::Conflict {
+                path: abs,
+                disk_content,
+                local_content: st.content.clone(),
+            });
         }
-
-        let tmp = self.root.join(format!(
-            ".writer-tmp-{}",
-            rel.file_name().unwrap().to_string_lossy()
-        ));
-        {
-            let mut f = File::create(&tmp)?;
-            f.write_all(st.content.as_bytes())?;
-            f.sync_all()?;
-        }
-        fs::rename(&tmp, &abs)?;
+        tmp.persist(&abs).map_err(|e| e.error)?;
         if let Ok(dir) = File::open(&self.root) {
             let _ = dir.sync_all();
         }
@@ -198,6 +201,17 @@ impl ExternalFolderMount {
         st.dirty = false;
         Ok(true)
     }
+}
+
+fn read_regular(path: &Path) -> Result<String, ExternalFolderError> {
+    if !fs::symlink_metadata(path)?.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Expected a regular file in the mounted folder",
+        )
+        .into());
+    }
+    Ok(fs::read_to_string(path)?)
 }
 
 fn sha256_str(s: &str) -> String {
