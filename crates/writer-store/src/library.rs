@@ -38,6 +38,9 @@ pub struct SheetSummary {
     pub manual_order: i64,
     pub material: bool,
     pub favorite: bool,
+    /// Presentation metadata scoped to this sheet's current group.
+    #[serde(default)]
+    pub pinned: bool,
     pub glued_chain_id: Option<String>,
     pub head_rev: u64,
     pub created_at: i64,
@@ -419,10 +422,14 @@ impl LibraryRepository {
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<SheetSummary>, StoreError> {
-        self.summaries(
+        let mut rows = self.summaries(
             "s.deleted=0 AND s.group_id=?1 ORDER BY s.manual_order,s.created_at,s.rowid",
             [&group_id.0],
-        )
+        )?;
+        // Keep the indexed manual order for both partitions. Pinning must
+        // never rewrite the positions used by undo, split or unpin.
+        rows.sort_by_key(|row| !row.pinned);
+        Ok(rows)
     }
 
     pub fn sheet_summary(&self, id: &SheetId) -> Result<SheetSummary, StoreError> {
@@ -445,9 +452,19 @@ impl LibraryRepository {
         params: impl rusqlite::Params,
     ) -> Result<Vec<SheetSummary>, StoreError> {
         let conn = self.open_conn()?;
+        // Read-only vaults and older backups cannot run the additive DDL.
+        let pins = if conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sheet_pins')",
+            [],
+            |r| r.get::<_, bool>(0),
+        )? {
+            "EXISTS(SELECT 1 FROM sheet_pins p WHERE p.sheet_id=s.id AND p.group_id=s.group_id)"
+        } else {
+            "0"
+        };
         let mut stmt = conn.prepare(&format!(
             "SELECT s.id,s.group_id,s.manual_order,s.material,s.favorite,s.head_rev,
-                    s.created_at,s.updated_at,g.chain_id,i.title,i.preview
+                    s.created_at,s.updated_at,g.chain_id,i.title,i.preview,{pins}
              FROM sheets s
              LEFT JOIN glue_members g ON g.sheet_id=s.id
              LEFT JOIN sheet_index i ON i.sheet_id=s.id AND i.rev=s.head_rev
@@ -469,6 +486,7 @@ impl LibraryRepository {
                         .get::<_, Option<String>>(9)?
                         .unwrap_or_else(|| "[Unreadable sheet]".into()),
                     preview: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
+                    pinned: r.get(11)?,
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
@@ -741,6 +759,42 @@ impl LibraryRepository {
         txn.execute("DELETE FROM trash WHERE entity_id=?1", [&id.0])?;
         txn.commit()?;
         Ok(group)
+    }
+
+    /// Set a group-local pin under the same writer lock as the membership
+    /// check. Repeating a successful action is harmless, even at capacity.
+    pub fn set_sheet_pinned(
+        &self,
+        group: &GroupId,
+        sheet: &SheetId,
+        pinned: bool,
+    ) -> Result<(), StoreError> {
+        let conn = self.open_conn()?;
+        let txn = write_transaction(&conn)?;
+        if ensure_sheet_writable(&txn, sheet)? != *group {
+            return Err(writer_core::CoreError::GroupMismatch.into());
+        }
+        if !pinned {
+            txn.execute("DELETE FROM sheet_pins WHERE sheet_id=?1", [&sheet.0])?;
+        } else if !txn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM sheet_pins WHERE sheet_id=?1)",
+            [&sheet.0],
+            |r| r.get::<_, bool>(0),
+        )? {
+            let inserted = txn.execute(
+                "WITH slots(slot) AS (VALUES(1),(2),(3))
+                 INSERT INTO sheet_pins(sheet_id,group_id,slot)
+                 SELECT ?1,?2,slot FROM slots
+                 WHERE slot NOT IN (SELECT slot FROM sheet_pins WHERE group_id=?2)
+                 LIMIT 1",
+                params![sheet.0, group.0],
+            )?;
+            if inserted == 0 {
+                return Err(StoreError::SheetPinLimit);
+            }
+        }
+        txn.commit()?;
+        Ok(())
     }
 
     /// Toggle `favorite` or `material` flag on a sheet.

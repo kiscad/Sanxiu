@@ -266,6 +266,21 @@ pub(crate) fn init_schema_with_status(
             direction TEXT NOT NULL CHECK (direction IN ('at_least','about','at_most'))
         );
 
+        -- A pin is group-local metadata. Slots enforce the cap even for
+        -- concurrent writers. Their numbers have no bearing on display order.
+        CREATE TABLE IF NOT EXISTS sheet_pins (
+            sheet_id TEXT PRIMARY KEY NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
+            group_id TEXT NOT NULL REFERENCES nodes(id) ON DELETE CASCADE,
+            slot INTEGER NOT NULL CHECK (slot IN (1,2,3)),
+            UNIQUE (group_id, slot)
+        );
+        CREATE TRIGGER IF NOT EXISTS clear_departing_sheet_pin
+        AFTER UPDATE OF group_id, deleted ON sheets
+        WHEN NEW.group_id <> OLD.group_id OR NEW.deleted <> 0
+        BEGIN
+            DELETE FROM sheet_pins WHERE sheet_id = OLD.id;
+        END;
+
         CREATE TABLE IF NOT EXISTS sheet_keywords (
             sheet_id TEXT NOT NULL REFERENCES sheets(id) ON DELETE CASCADE,
             keyword_id TEXT NOT NULL REFERENCES keywords(id) ON DELETE CASCADE,
