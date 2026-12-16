@@ -11,8 +11,10 @@ use gpui_kit::{
 use std::{ops::Range, rc::Rc};
 use writer_core::{BlockKind, InlineSpanKind, ParsedBlock};
 
-// Our auxiliary face has just one blank glyph, U+10FFFD, advance 40/1000 em.
-// It has no mappings for any standard character, even ordinary spaces.
+// Our auxiliary face supplies one private blank advance, 40/1000 em.
+// GPUI's Linux font loader requires an 'm' metric to register an explicit
+// fallback. Its ASCII fast path always uses the primary font for a real 'm'.
+// Without this metric, each gap would trigger a system-wide font search.
 const GAP: char = '\u{10fffd}';
 const FONT: &str = "Sanxiu Tracking";
 struct Installed(bool);
@@ -26,7 +28,11 @@ pub(super) fn fallbacks(
 ) -> Option<FontFallbacks> {
     if cx.try_global::<Installed>().is_none() {
         let bytes = include_bytes!("SanxiuTracking.ttf").as_slice();
-        let installed = cx.text_system().add_fonts(vec![bytes.into()]).is_ok();
+        let fonts = cx.text_system();
+        let installed = fonts.add_fonts(vec![bytes.into()]).is_ok()
+            && fonts
+                .get_font_for_id(fonts.resolve_font(&gpui_kit::font(FONT)))
+                .is_some_and(|f| f.family == FONT);
         cx.set_global(Installed(installed));
     }
     if !cx.global::<Installed>().0 {
@@ -42,6 +48,16 @@ pub(super) fn fallbacks(
     families.push(FONT.into());
     let fallbacks = FontFallbacks::from_fonts(families);
     font.fallbacks = Some(fallbacks.clone());
+
+    // A missing primary font can discard the whole fallback chain until
+    // user-installed fonts have finished loading in the background.
+    let fonts = cx.text_system();
+    if fonts
+        .get_font_for_id(fonts.resolve_font(&font))
+        .is_none_or(|face| face.fallbacks != font.fallbacks)
+    {
+        return None;
+    }
 
     // Some text backends ignore fallback lists, or a primary face might
     // already map this private character. Never show tofu or a wide space.
