@@ -4,7 +4,9 @@ use crate::outline::Outline;
 use crate::projection::{DocumentProjection, PreeditOverlay};
 use gpui_kit::{
     Bounds, Context, EntityInputHandler, FocusHandle, Focusable, Pixels, Point, UTF16Selection,
-    Window, base::text::editor_host::LeafGeometry, px,
+    Window,
+    base::text::editor_host::{Caret, CaretAffinity, LeafGeometry},
+    px,
 };
 use std::collections::HashMap;
 use std::ops::Range;
@@ -322,6 +324,8 @@ pub struct EditorSession {
     pub(crate) paste_options: Option<(gpui_kit::ClipboardItem, usize)>,
     /// Selection local to a child popover, in UTF-8 bytes.
     child_selection: Selection,
+    /// Preferred offset from the cell's left edge across vertical moves.
+    child_goal_x: Option<Pixels>,
     pub(crate) child_geometry: Option<LeafGeometry>,
     pub(crate) ime_spot: std::cell::Cell<Option<Bounds<Pixels>>>,
     child_undo: Vec<ChildState>,
@@ -366,6 +370,7 @@ impl EditorSession {
             clipboard_scope: String::new(),
             paste_options: None,
             child_selection: Selection::default(),
+            child_goal_x: None,
             child_geometry: None,
             ime_spot: std::cell::Cell::new(None),
             child_undo: Vec::new(),
@@ -1930,6 +1935,7 @@ impl EditorSession {
         }
         self.child_objects = state.objects;
         self.child_selection = state.selection;
+        self.child_goal_x = None;
         self.child_geometry = None;
         self.ime_state = None;
         true
@@ -1937,6 +1943,7 @@ impl EditorSession {
 
     /// Search results use source bytes inside the active note or table cell.
     pub fn select_child_range(&mut self, range: Range<usize>) {
+        self.child_goal_x = None;
         if let Some(text) = self.child_text() {
             self.child_selection = snap_selection(
                 text,
@@ -2010,6 +2017,7 @@ impl EditorSession {
 
     fn enter_child(&mut self) {
         self.ime_state = None;
+        self.child_goal_x = None;
         self.child_selection = Selection::caret(ByteOffset(self.child_text().map_or(0, str::len)));
         self.child_geometry = None;
         self.focus_generation += 1;
@@ -2066,14 +2074,10 @@ impl EditorSession {
                     self.select_table_cell(i / cols, i % cols);
                     return;
                 }
-                "up" | "down" | "enter" | "left" | "right" if !shift && !ctrl => {
-                    let (dy, dx) = match key {
-                        "up" => (-1, 0),
-                        "left" => (0, -1),
-                        "right" => (0, 1),
-                        _ => (1, 0),
-                    };
-                    self.table_move_cell(dy, dx);
+                // Enter advances one row. Arrows belong to the text editor
+                // even at the first and last grapheme of a cell.
+                "enter" if !shift && !ctrl => {
+                    self.table_move_cell(1, 0);
                     return;
                 }
                 _ => {}
@@ -2087,7 +2091,7 @@ impl EditorSession {
         let step = |right| step_boundary(src, &self.child_objects, pos, right);
         let target = match key {
             "a" if ctrl => {
-                self.child_selection = Selection::range(ByteOffset::ZERO, ByteOffset(src.len()));
+                self.select_child_range(0..src.len());
                 return;
             }
             "left" if !shift && !range.is_empty() => range.start,
@@ -2098,9 +2102,21 @@ impl EditorSession {
             "end" if !ctrl => src[pos..].find('\n').map_or(src.len(), |i| pos + i),
             "up" | "down" if !ctrl && self.child_geometry.is_some() => {
                 let g = self.child_geometry.as_ref().unwrap();
-                let mut point = g.position_for_index(pos.min(g.len()));
+                let mut point = Self::child_caret_position(g, self.child_selection);
+                let bounds = g.bounds();
+                let x = self.child_goal_x.unwrap_or(point.x - bounds.left());
+                point.x = bounds.left() + x;
                 point.y += g.line_height() * if key == "up" { -0.5 } else { 1.5 };
-                clamp_to_grapheme_boundary(src, g.index_for_position(point))
+                let target = if point.y < bounds.top() {
+                    Caret::new(0)
+                } else if point.y >= bounds.bottom() {
+                    Caret::new(src.len())
+                } else {
+                    g.caret_for_position(point)
+                };
+                self.select_child_caret(target, shift);
+                self.child_goal_x = Some(x);
+                return;
             }
             "home" | "up" => 0,
             "end" | "down" => src.len(),
@@ -2148,16 +2164,33 @@ impl EditorSession {
         (text, cursor)
     }
 
+    // A soft wrap has a single byte offset but two visual caret positions.
+    // Use the same affinity for navigation, painting, scrolling and the IME.
+    pub(crate) fn child_caret_position(g: &LeafGeometry, selection: Selection) -> Point<Pixels> {
+        let byte = selection.head.0.min(g.len());
+        g.position_for_caret(match selection.affinity {
+            writer_core::CaretAffinity::Upstream => Caret::upstream(byte),
+            writer_core::CaretAffinity::Downstream => Caret::new(byte),
+        })
+    }
+
+    fn select_child_caret(&mut self, caret: Caret, extend: bool) {
+        let anchor = if extend {
+            self.child_selection.anchor.0
+        } else {
+            caret.index
+        };
+        self.select_child_range(anchor..caret.index);
+        if caret.affinity == CaretAffinity::Upstream {
+            self.child_selection.affinity = writer_core::CaretAffinity::Upstream;
+        }
+    }
+
     pub(crate) fn child_hit(&mut self, point: Point<Pixels>, extend: bool) {
         if let Some(geometry) = &self.child_geometry {
-            let byte = geometry.index_for_position(point);
-            let anchor = if extend {
-                self.child_selection.anchor.0
-            } else {
-                byte
-            };
+            let caret = geometry.caret_for_position(point);
             self.cancel_ime_composition();
-            self.select_child_range(anchor..byte);
+            self.select_child_caret(caret, extend);
         }
     }
 
@@ -3086,11 +3119,16 @@ impl EntityInputHandler for EditorSession {
         _cx: &mut Context<Self>,
     ) -> Option<Bounds<Pixels>> {
         if self.child_active() {
-            let (text, _) = self.child_display();
+            let (text, selection) = self.child_display();
             let geometry = self.child_geometry.as_ref()?;
             let byte = bytes_for_utf16(&text, range_utf16).start;
+            let caret = if byte == selection.head.0 {
+                selection
+            } else {
+                Selection::caret(ByteOffset(byte))
+            };
             return Some(Bounds::new(
-                geometry.position_for_index(byte.min(geometry.len())),
+                Self::child_caret_position(geometry, caret),
                 gpui_kit::size(px(2.), geometry.line_height()),
             ));
         }

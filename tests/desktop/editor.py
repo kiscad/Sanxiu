@@ -121,7 +121,7 @@ class EditorCase(Case):
             self.shot("open")
             source, initial = self.snapshot("insert", 3)
             require(len(initial) == 1 and "Table" in initial[0]["kind"], "No table")
-            self.key("a", "b", "Right", "c", "d", "Tab")
+            self.key("a", "b", "Tab", "c", "d", "Tab")
             sleep(0.2)
             require(
                 self.snapshot("draft", 3) == (source, initial),

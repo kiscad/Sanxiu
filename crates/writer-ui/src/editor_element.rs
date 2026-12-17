@@ -271,7 +271,7 @@ impl Element for EditorElement {
             if let Some(geometry) = &session.child_geometry
                 && session.focus_handle.is_focused(window)
             {
-                let point = geometry.position_for_index(selection.head.0.min(geometry.len()));
+                let point = EditorSession::child_caret_position(geometry, selection);
                 window.paint_quad(fill(
                     Bounds::new(point, size(px(2.), geometry.caret_height())),
                     self.colors.caret_color,
@@ -308,7 +308,7 @@ impl Element for EditorElement {
                 let (_, selection) = session.child_display();
                 session.child_geometry.as_ref().map(|g| {
                     Bounds::new(
-                        g.position_for_index(selection.head.0.min(g.len())),
+                        EditorSession::child_caret_position(g, selection),
                         size(px(2.), g.line_height()),
                     )
                 })
@@ -2178,7 +2178,15 @@ impl EditorView {
             Some((card, next))
         };
 
-        let mut tables = self.table_previews(proj, &visible_blocks, neighbor, cx);
+        let mut table_style = window.text_style();
+        if let Some(family) = effective_body_font.as_ref() {
+            table_style.font_family = family.clone();
+        }
+        if let Some(fallbacks) = content_col.style().text.font_fallbacks.as_ref() {
+            table_style.font_fallbacks = Some(fallbacks.clone());
+        }
+        let mut tables =
+            self.table_previews(proj, &visible_blocks, neighbor, window, &table_style, cx);
         let mut idx = 0usize;
         while idx < block_nodes.len() {
             if !visible_blocks.get(idx).copied().unwrap_or(true) {

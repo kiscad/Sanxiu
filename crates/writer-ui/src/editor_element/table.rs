@@ -3,7 +3,8 @@
 use super::*;
 use crate::theme::WriterTheme;
 use gpui_kit::{
-    ScrollHandle, component::scroll::ScrollbarAxis, component::tooltip::Tooltip, relative,
+    ScrollHandle, TextStyle, anchored, component::scroll::ScrollbarAxis,
+    component::tooltip::Tooltip, deferred, point,
 };
 use writer_core::{ObjectId, ObjectKind, TableCell};
 
@@ -11,12 +12,13 @@ use writer_core::{ObjectId, ObjectKind, TableCell};
 pub(super) struct GridScroll {
     handle: ScrollHandle,
     last: Option<(u64, usize, usize, Selection, gpui_kit::Size<Pixels>)>,
+    expanded: bool,
 }
 
 impl GridScroll {
     pub(super) fn reset(&mut self) {
-        if self.last.take().is_some() {
-            self.handle = ScrollHandle::new();
+        if self.last.is_some() {
+            *self = Self::default();
         }
     }
 
@@ -29,7 +31,7 @@ impl GridScroll {
         window: &mut Window,
     ) {
         let view = handle.bounds();
-        if cell.size.height > view.size.height
+        if (cell.size.height > view.size.height || cell.size.width > view.size.width)
             && let Some(caret) = caret
         {
             cell = caret;
@@ -55,6 +57,77 @@ impl GridScroll {
             handle.set_offset(offset);
             window.on_next_frame(|w, _| w.refresh());
         }
+    }
+}
+
+// Measure once per column, not per row during flex layout. Short headings and
+// values get their natural width before the longer columns shrink. A single
+// long pasted paragraph should not squeeze all other text into narrow strips.
+#[derive(Clone, Copy)]
+struct Column {
+    minimum: f32,
+    preferred: f32,
+}
+
+impl Column {
+    fn measure(
+        rows: &[Vec<TableCell>],
+        window: &Window,
+        mut style: TextStyle,
+        font_size: f32,
+        editing: bool,
+    ) -> Vec<Self> {
+        let count = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        // Include padding, rules and a small allowance for pixel rounding.
+        let padding = if editing { 18. } else { 19. };
+        let floor = if editing {
+            84.
+        } else {
+            (font_size * 3.4).max(48.)
+        };
+        let mut columns = vec![
+            Self {
+                minimum: floor,
+                preferred: floor
+            };
+            count
+        ];
+        let normal = style.font_weight;
+        for (r, row) in rows.iter().enumerate() {
+            style.font_weight = if r == 0 && !editing {
+                gpui_kit::FontWeight::SEMIBOLD
+            } else {
+                normal
+            };
+            for (column, cell) in columns.iter_mut().zip(row) {
+                if cell.is_placeholder || cell.text.is_empty() {
+                    continue;
+                }
+                let text = &cell.text;
+                if let Ok(lines) = window.text_system().shape_text(
+                    text.clone().into(),
+                    px(font_size),
+                    &[style.to_run(text.len())],
+                    None,
+                    None,
+                ) {
+                    for line in lines {
+                        let width = f32::from(line.width()).ceil() + padding;
+                        column.preferred = column.preferred.max(width.min(font_size * 26.));
+                        column.minimum = column.minimum.max(width.min(font_size * 6.));
+                    }
+                }
+            }
+        }
+        columns
+    }
+
+    fn apply(self, cell: gpui_kit::Div) -> gpui_kit::Div {
+        // The horizontal scroller measures its child's intrinsic width. Only
+        // the column minima should force scrolling, never the unwrapped text.
+        cell.flex_basis(px(0.))
+            .min_w(px(self.minimum))
+            .flex_grow(self.preferred)
     }
 }
 
@@ -115,6 +188,8 @@ impl EditorView {
         proj: &DocumentProjection,
         visible: &[bool],
         neighbor: Option<(&SheetId, &Neighbor, bool)>,
+        window: &Window,
+        style: &TextStyle,
         cx: &Context<Self>,
     ) -> HashMap<usize, Vec<AnyElement>> {
         let mut grids = HashMap::<usize, Vec<AnyElement>>::new();
@@ -148,10 +223,12 @@ impl EditorView {
                 .as_ref()
                 .filter(|draft| neighbor.is_none() && draft.object_id == object.id)
                 .map_or(rows, |draft| &draft.rows);
+            let columns =
+                Column::measure(rows, window, style.clone(), self.font_size_px * 0.92, false);
             grids
                 .entry(idx)
                 .or_default()
-                .push(self.table_preview(&target, caption, rows, cx));
+                .push(self.table_preview(&target, caption, rows, &columns, cx));
         }
         grids
     }
@@ -161,10 +238,11 @@ impl EditorView {
         target: &Rc<TableTarget>,
         caption: &str,
         rows: &[Vec<TableCell>],
+        columns: &[Column],
         cx: &Context<Self>,
     ) -> AnyElement {
         let theme = WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
-        let width = rows.iter().map(Vec::len).max().unwrap_or(0).max(1);
+        let width = columns.len();
         let height = rows.len().max(1);
         let key = format!("tbl-preview-{}", target.object.0);
         let mut grid = div()
@@ -181,7 +259,7 @@ impl EditorView {
             .flex()
             .flex_col()
             .w_full()
-            .min_w(px(width as f32 * 94.))
+            .min_w(px(columns.iter().map(|col| col.minimum).sum::<f32>() + 2.))
             .text_size(px(self.font_size_px * 0.92))
             .line_height(px((self.font_size_px * 1.4).round()))
             .rounded(px(5.))
@@ -196,7 +274,7 @@ impl EditorView {
                 .w_full()
                 .flex()
                 .when(r > 0, |d| d.border_t_1().border_color(theme.hairline));
-            for c in 0..width {
+            for (c, column) in columns.iter().enumerate() {
                 let value = rows
                     .get(r)
                     .and_then(|row| row.get(c))
@@ -204,7 +282,8 @@ impl EditorView {
                     .map_or("", |cell| cell.text.as_str());
                 let target = target.clone();
                 row = row.child(
-                    div()
+                    column
+                        .apply(div())
                         .id(("col", c))
                         .debug_selector(|| format!("{key}-{r}-{c}"))
                         .role(Role::GridCell)
@@ -212,10 +291,8 @@ impl EditorView {
                         .aria_row_index(r)
                         .aria_column_index(c)
                         .when(!value.is_empty(), |d| d.aria_value(value.to_owned()))
-                        .flex_1()
-                        .min_w_0()
                         .min_h(px(32.))
-                        .px(px(10.))
+                        .px(px(8.))
                         .py(px(5.))
                         .overflow_hidden()
                         .when(c > 0, |d| d.border_l_1().border_color(theme.hairline))
@@ -294,6 +371,23 @@ impl EditorView {
         let table = session.active_table.as_ref().unwrap();
         let rows = table.rows.len();
         let cols = table.rows[0].len();
+        let columns = Column::measure(&table.rows, window, window.text_style(), 14., true);
+        let expanded = self.table_grid.expanded;
+        let viewport = window.viewport_size();
+        let available = (f32::from(viewport.width) - 32.).max(1.);
+        let width = if expanded {
+            available
+        } else {
+            (760. + cols.saturating_sub(3) as f32 * 90.)
+                .min(1120.)
+                .min(available)
+        };
+        let top = if expanded {
+            14.
+        } else {
+            (f32::from(viewport.height) * 0.1).min(98.)
+        };
+        let height = (f32::from(viewport.height) - 2. * top).max(1.);
         let active = (table.active_row, table.active_col);
         let handle = &self.table_grid.handle;
         let (_, selection) = session.child_display();
@@ -305,6 +399,8 @@ impl EditorView {
             window.viewport_size(),
         );
         let reveal = self.table_grid.last.replace(position) != Some(position);
+        let min_width =
+            columns.iter().map(|c| c.minimum).sum::<f32>() + cols.saturating_sub(1) as f32 * 3.;
         let mut grid = div()
             .id("table-grid")
             .debug_selector(|| "table-grid".into())
@@ -322,7 +418,7 @@ impl EditorView {
         for (r, row) in table.rows.iter().enumerate() {
             let mut line = div()
                 .w_full()
-                .min_w(px(cols as f32 * 96.))
+                .min_w(px(min_width))
                 .flex_shrink_0()
                 .flex()
                 .gap(px(3.));
@@ -333,7 +429,7 @@ impl EditorView {
                     if let Some(cell) = cells.get(active.1) {
                         let caret = session.read(cx).child_geometry.as_ref().map(|g| {
                             Bounds::new(
-                                g.position_for_index(selection.head.0.min(g.len())),
+                                EditorSession::child_caret_position(g, selection),
                                 size(px(2.), g.line_height()),
                             )
                         });
@@ -352,10 +448,11 @@ impl EditorView {
                         .child(format!("{} · {}", r + 1, c + 1))
                         .into_any_element()
                 } else {
-                    div().truncate().child(cell.text.clone()).into_any_element()
+                    div().child(cell.text.clone()).into_any_element()
                 };
                 line = line.child(
-                    div()
+                    columns[c]
+                        .apply(div())
                         .id(("table-cell", c))
                         .debug_selector(|| format!("tbl-cell-{r}-{c}"))
                         .role(Role::GridCell)
@@ -366,12 +463,10 @@ impl EditorView {
                         .when(!selected && !cell.is_placeholder, |d| {
                             d.aria_value(cell.text.clone())
                         })
-                        .flex_1()
-                        .min_w_0()
-                        .min_h(px(29.))
+                        .min_h(px(33.))
                         .overflow_hidden()
-                        .px(px(6.))
-                        .py(px(4.))
+                        .px(px(7.))
+                        .py(px(6.))
                         .rounded(px(4.))
                         .border_1()
                         .border_color(if selected {
@@ -379,7 +474,11 @@ impl EditorView {
                         } else {
                             theme.border_popover
                         })
-                        .bg(theme.bg_editor)
+                        .bg(if r == 0 && !selected {
+                            theme.bg_toolbar
+                        } else {
+                            theme.bg_editor
+                        })
                         .text_size(px(14.))
                         .line_height(px(19.))
                         .cursor_text()
@@ -450,13 +549,18 @@ impl EditorView {
                 })
                 .child(label)
         };
+        let resize = if expanded {
+            self.tr("Restore", "还原")
+        } else {
+            self.tr("Expand", "展开")
+        };
         let controls = div()
             .w_full()
             .flex_shrink_0()
             .flex()
             .flex_wrap()
             .gap(px(6.))
-            .justify_between()
+            .items_center()
             .child(
                 div()
                     .flex()
@@ -486,6 +590,7 @@ impl EditorView {
                     .flex()
                     .gap(px(4.))
                     .items_center()
+                    .ml(px(10.))
                     .child(self.tr("Cols", "列"))
                     .child(button(
                         "tbl-remove-col",
@@ -508,7 +613,31 @@ impl EditorView {
             .child(
                 div()
                     .flex()
+                    .ml_auto()
                     .gap(px(4.))
+                    .child(
+                        div()
+                            .id("tbl-expand")
+                            .debug_selector(|| "tbl-expand".into())
+                            .role(Role::Button)
+                            .aria_label(resize)
+                            .cursor_pointer()
+                            .px(px(7.))
+                            .h(px(25.))
+                            .flex()
+                            .items_center()
+                            .rounded(px(5.))
+                            .text_color(theme.accent)
+                            .hover(move |d| d.bg(theme.bg_button_hover))
+                            .on_editor_action(cx.listener(|this, _, w, cx| {
+                                cx.stop_propagation();
+                                w.focus(&this.session.read(cx).focus_handle.clone(), cx);
+                                this.table_grid.expanded = !this.table_grid.expanded;
+                                this.table_grid.last = None;
+                                cx.notify();
+                            }))
+                            .child(resize),
+                    )
                     .child(button(
                         "tbl-cancel",
                         self.tr("Cancel", "取消"),
@@ -527,16 +656,14 @@ impl EditorView {
                     )),
             );
 
-        div()
+        let dialog = div()
             .id("floating-table-popover")
+            .debug_selector(|| "table-editor".into())
             .role(Role::Dialog)
             .aria_label(self.tr("Table editor", "编辑表格"))
-            .absolute()
-            .top(px(56.))
-            .right(relative(0.025))
-            .w(px(400.))
-            .max_w(relative(0.95))
-            .max_h(relative(0.8))
+            .w(px(width))
+            .max_h(px(height))
+            .flex_shrink_0()
             .p(px(12.))
             .bg(theme.bg_popover)
             .text_color(theme.fg_primary)
@@ -547,7 +674,7 @@ impl EditorView {
             .occlude()
             .flex()
             .flex_col()
-            .gap(px(8.))
+            .gap(px(10.))
             .text_xs()
             .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
             .child(controls)
@@ -557,10 +684,28 @@ impl EditorView {
                     .flex_shrink_0()
                     .text_color(theme.fg_secondary)
                     .child(self.tr(
-                        "Tab / arrows to move · Ctrl+Enter to save · Esc to cancel",
-                        "Tab 或方向键移动 · Ctrl+Enter 保存 · Esc 取消",
+                        "Tab / Shift+Tab: change cell · Arrows: move cursor · Ctrl+Enter: save · Esc: cancel",
+                        "Tab / Shift+Tab 切换单元格 · 方向键移动光标 · Ctrl+Enter 保存 · Esc 取消",
                     )),
-            )
+            );
+        // Fit to the application window, even when sidebars leave a narrow
+        // writing pane. Keep the top stable when a row wraps while typing.
+        let panel = div()
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(viewport.width)
+            .h(viewport.height)
+            .pt(px(top))
+            .flex()
+            .flex_col()
+            .items_center()
+            .bg(rgba(0x12272330))
+            .occlude()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .child(dialog);
+        deferred(anchored().position(point(px(0.), px(0.))).child(panel))
+            .with_priority(1)
             .into_any_element()
     }
 }

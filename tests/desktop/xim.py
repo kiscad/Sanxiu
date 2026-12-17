@@ -78,12 +78,14 @@ class XimCase(Case):
         left, top = int(geometry["X"]) - ox, int(geometry["Y"]) - oy
         width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
         require(width > 160 and height >= 24, f"{label} candidate window too small")
-        # The light-theme caret is a two-pixel vertical stroke. Restrict the
-        # search to the article and first row of inline controls, excluding Save.
+        # The table now spans the entire window, so its first cell can
+        # appear to the left of the writing column. Ignore the sidebar
+        # for the article and footnote cases.
+        start_x = 150 if label == "table-preedit" else 530
         pixels = image.load()
         points = [
             (x, y)
-            for x in range(530, 1190)
+            for x in range(start_x, 1190)
             for y in range(86, 205)
             if pixels[x, y][:3] == pixels[x + 1, y][:3] == (20, 94, 85)
             and pixels[x, y + 10][:3] == pixels[x + 1, y + 10][:3] == (20, 94, 85)

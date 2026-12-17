@@ -250,7 +250,7 @@ fn table_typing_via_keyboard(cx: &mut TestAppContext) {
         })
     });
     vcx.run_until_parked();
-    vcx.simulate_keystrokes("a b right c d tab ctrl-enter");
+    vcx.simulate_keystrokes("a b right tab c d shift-tab ctrl-enter");
     vcx.run_until_parked();
     vcx.update(|_, c| {
         let s = s.read(c);
