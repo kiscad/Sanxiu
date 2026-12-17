@@ -661,7 +661,11 @@ impl WriterWorkspace {
                             w.start_window_move();
                         }
                     })
-                    .child(div().truncate().child(text.to_owned())),
+                    .child(
+                        div()
+                            .truncate()
+                            .child(writer_ui::preview::link_labels(text).0),
+                    ),
             )
             .child(actions)
     }

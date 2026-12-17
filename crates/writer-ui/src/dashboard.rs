@@ -13,7 +13,7 @@ use gpui_kit::{
 use std::rc::Rc;
 use writer_core::{
     ByteOffset, InlineSpanKind, ObjectKind, Selection, SheetSnapshot, StandardPageConfig,
-    compute_sheet_statistics, compute_text_statistics, parse_xl,
+    compute_sheet_statistics, compute_text_statistics, xl::parse_for_display,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -425,7 +425,7 @@ impl DashboardIndex {
 
     pub fn new(snapshot: &SheetSnapshot, chinese: bool) -> Self {
         use writer_core::BlockKind;
-        let parsed = parse_xl(snapshot);
+        let parsed = parse_for_display(snapshot);
         let source = snapshot.text_string();
         let tr = |en: &'static str, zh: &'static str| if chinese { zh } else { en };
         let title = if source.trim().is_empty() {
@@ -434,10 +434,12 @@ impl DashboardIndex {
             parsed.derived_title(&source)
         }
         .trim_start_matches('#')
-        .trim()
-        .chars()
-        .take(90)
-        .collect::<String>();
+        .trim();
+        let title = crate::preview::link_labels(title)
+            .0
+            .chars()
+            .take(90)
+            .collect::<String>();
         let mut outline = vec![];
         let mut annotations = vec![];
         let mut elements = vec![];
@@ -445,7 +447,7 @@ impl DashboardIndex {
             outline.push(Entry {
                 offset: ByteOffset(h.byte_range.start),
                 depth: h.level.saturating_sub(1),
-                title: h.title.clone(),
+                title: crate::preview::link_labels(&h.title).0,
             });
         }
         let item = |label: &str, body: &str, offset| Entry {
@@ -518,9 +520,7 @@ impl DashboardIndex {
                 let label = match span.kind {
                     // Plain Markdown links have no sidecar object. Bare XL
                     // brackets can be a task marker, so require a destination.
-                    InlineSpanKind::Link { .. }
-                        if source[span.full_range.end..block.source_range.end].starts_with('(') =>
-                    {
+                    InlineSpanKind::Link { .. } if span.has_link_destination() => {
                         elements.push(item(
                             tr("Link", "链接"),
                             &source[span.content_range.clone()],

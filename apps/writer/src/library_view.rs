@@ -524,13 +524,13 @@ impl WriterWorkspace {
         if row.favorite {
             title.push_str("★ ");
         }
-        title.push_str(self.ui.note_title(&row.title));
+        title.push_str(&writer_ui::preview::link_labels(self.ui.note_title(&row.title)).0);
         let preview = self
             .list
             .snippets
             .get(&row.id)
-            .unwrap_or(&row.preview)
-            .clone();
+            .cloned()
+            .unwrap_or_else(|| writer_ui::preview::summary_labels(&row.preview));
         let target = row.id.clone();
         let release = target.clone();
         let lines = if trash {

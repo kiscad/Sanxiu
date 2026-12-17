@@ -1,5 +1,5 @@
 use std::ops::Range;
-use writer_core::{ByteOffset, InlineObject, ObjectId, SheetSnapshot};
+use writer_core::{ByteOffset, InlineObject, ObjectId, ObjectKind, ParsedDocument, SheetSnapshot};
 
 /// One visual paragraph projected from a `SheetSnapshot`.
 #[derive(Debug, Clone)]
@@ -19,6 +19,18 @@ pub struct DisplayBlock {
 }
 
 impl DisplayBlock {
+    pub(crate) fn push_text(&mut self, range: Range<usize>, text: &str) {
+        if range.is_empty() {
+            return;
+        }
+        let start = self.display_text.len();
+        self.display_text.push_str(text);
+        self.segments.push(ProjectedSegment::Text {
+            source_range: range,
+            display_range: start..self.display_text.len(),
+        });
+    }
+
     pub(crate) fn equation_at(&self, byte: usize) -> Option<(ByteOffset, Option<ObjectId>)> {
         self.segments.iter().find_map(|s| match s {
             ProjectedSegment::Equation {
@@ -39,9 +51,17 @@ pub enum ProjectedSegment {
         source_range: Range<usize>,
         display_range: Range<usize>,
     },
+    /// A Markdown link delimiter or destination occupies no visual space.
+    /// Its visible label remains ordinary text, including any inline formula.
+    LinkMarkup {
+        opening: bool,
+        source_range: Range<usize>,
+        display_range: Range<usize>,
+    },
     /// Atomic inline object (e.g. `(fn)` -> `〔脚注〕`). Cursor cannot enter its interior.
     Object {
         object_id: ObjectId,
+        is_link: bool,
         source_range: Range<usize>,
         display_range: Range<usize>,
     },
@@ -209,12 +229,20 @@ impl DocumentProjection {
                     );
                 }
                 let d_start = display_text.len();
-                let badge = obj.display_badge();
+                let badge = match &obj.kind {
+                    ObjectKind::Link { fallback_label, .. }
+                        if !fallback_label.trim().is_empty() =>
+                    {
+                        fallback_label
+                    }
+                    _ => obj.display_badge(),
+                };
                 display_text.push_str(badge);
                 // In IME projection, an inline object occupies a single UTF-16 unit (U+FFFC).
                 ime_text.push('\u{FFFC}');
                 segments.push(ProjectedSegment::Object {
                     object_id: obj.id.clone(),
+                    is_link: matches!(obj.kind, ObjectKind::Link { .. }),
                     source_range: obj.start.0..obj.end.0,
                     display_range: d_start..display_text.len(),
                 });
@@ -251,6 +279,87 @@ impl DocumentProjection {
             ime_text,
             total_source_bytes,
         }
+    }
+
+    /// Fold only complete links within a single uninterrupted text run. The
+    /// input context, offsets and source text are never rewritten. A partial
+    /// selection, caret or search inside a destination exposes just that link.
+    pub(crate) fn project_links(
+        &mut self,
+        parsed: &ParsedDocument,
+        selection: Option<&Range<usize>>,
+        matches: &[Range<usize>],
+    ) -> bool {
+        let mut projected = false;
+        for (block, parsed) in self.blocks.iter_mut().zip(&parsed.blocks) {
+            let mut links = parsed
+                .spans
+                .iter()
+                .filter(|s| {
+                    let r = &s.full_range;
+                    let inside = |i| r.start < i && i < r.end;
+                    s.has_link_destination()
+                        && !selection.is_some_and(|sel| inside(sel.start) || inside(sel.end))
+                        && !matches
+                            .iter()
+                            .any(|m| m.start < r.end && m.end > s.content_range.end)
+                })
+                .peekable();
+            if links.peek().is_none() {
+                continue;
+            }
+            projected = true;
+            let text = std::mem::take(&mut block.display_text);
+            for mut seg in std::mem::take(&mut block.segments) {
+                let display = match &mut seg {
+                    ProjectedSegment::Text {
+                        source_range,
+                        display_range,
+                    } => {
+                        let mut cursor = source_range.start;
+                        let slice = |i| display_range.start + (i - source_range.start);
+                        while let Some(link) =
+                            links.next_if(|s| s.full_range.start < source_range.end)
+                        {
+                            let r = &link.full_range;
+                            let label = &link.content_range;
+                            if r.start < cursor || r.end > source_range.end {
+                                continue;
+                            }
+                            for (before, hidden) in [
+                                (cursor..r.start, r.start..label.start),
+                                (label.clone(), label.end..r.end),
+                            ] {
+                                block.push_text(
+                                    before.clone(),
+                                    &text[slice(before.start)..slice(before.end)],
+                                );
+                                let at = block.display_text.len();
+                                block.segments.push(ProjectedSegment::LinkMarkup {
+                                    opening: hidden.start == r.start,
+                                    source_range: hidden,
+                                    display_range: at..at,
+                                });
+                            }
+                            cursor = r.end;
+                        }
+                        block.push_text(
+                            cursor..source_range.end,
+                            &text[slice(cursor)..display_range.end],
+                        );
+                        continue;
+                    }
+                    ProjectedSegment::Object { display_range, .. }
+                    | ProjectedSegment::Composition { display_range, .. } => display_range,
+                    _ => unreachable!("project links before typesetting"),
+                };
+                let start = block.display_text.len();
+                block.display_text.push_str(&text[display.clone()]);
+                *display = start..block.display_text.len();
+                block.segments.push(seg);
+            }
+        }
+        projected
     }
 
     /// Byte in the visible composition. Used by both caret and IME candidate
@@ -292,7 +401,12 @@ impl DocumentProjection {
                             );
                         }
                     }
-                    ProjectedSegment::Equation {
+                    ProjectedSegment::LinkMarkup {
+                        source_range,
+                        display_range,
+                        ..
+                    }
+                    | ProjectedSegment::Equation {
                         source_range,
                         display_range,
                         ..
@@ -335,8 +449,27 @@ impl DocumentProjection {
             return ByteOffset(self.total_source_bytes);
         };
         let clamped = writer_core::clamp_to_grapheme_boundary(&block.display_text, display_byte);
+        // The edges of the label are the outer edges of the complete link.
+        // In particular a click after the last character must not put the
+        // caret before the closing bracket or into the hidden destination.
+        for seg in &block.segments {
+            if let ProjectedSegment::LinkMarkup {
+                opening,
+                source_range,
+                display_range,
+            } = seg
+                && clamped == display_range.start
+            {
+                return ByteOffset(if *opening {
+                    source_range.start
+                } else {
+                    source_range.end
+                });
+            }
+        }
         for seg in &block.segments {
             match seg {
+                ProjectedSegment::LinkMarkup { .. } => {}
                 ProjectedSegment::Text {
                     source_range,
                     display_range,

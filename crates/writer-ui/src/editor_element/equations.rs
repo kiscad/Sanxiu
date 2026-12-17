@@ -171,18 +171,19 @@ impl EditorView {
                                 continue;
                             }
                             let before = d + f.range.start - cursor;
-                            push_text(block, cursor..f.range.start, &text[d..before]);
+                            block.push_text(cursor..f.range.start, &text[d..before]);
                             push_equation(block, f);
                             d = before + f.range.len();
                             cursor = f.range.end;
                         }
-                        push_text(block, cursor..source_range.end, &text[d..display_range.end]);
+                        block.push_text(cursor..source_range.end, &text[d..display_range.end]);
                         continue;
                     }
                     ProjectedSegment::Object {
                         object_id,
                         display_range,
                         source_range,
+                        ..
                     } => {
                         while remaining
                             .next_if(|f| f.range.start < source_range.start)
@@ -196,7 +197,8 @@ impl EditorView {
                         }
                         display_range
                     }
-                    ProjectedSegment::Composition { display_range, .. } => display_range,
+                    ProjectedSegment::LinkMarkup { display_range, .. }
+                    | ProjectedSegment::Composition { display_range, .. } => display_range,
                     ProjectedSegment::Equation { .. } => {
                         unreachable!("project a source frame only")
                     }
@@ -207,18 +209,6 @@ impl EditorView {
             }
         }
     }
-}
-
-fn push_text(block: &mut DisplayBlock, range: Range<usize>, text: &str) {
-    if range.is_empty() {
-        return;
-    }
-    let start = block.display_text.len();
-    block.display_text.push_str(text);
-    block.segments.push(ProjectedSegment::Text {
-        source_range: range,
-        display_range: start..block.display_text.len(),
-    });
 }
 
 fn push_equation(block: &mut DisplayBlock, f: &Formula) {
@@ -546,7 +536,7 @@ mod tests {
     fn inline_equations_separated_by_chinese_punctuation() {
         let src = "    - 代入 $a=3$、$b=4$，得到 **答案** $c=5$。";
         let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
-        let formulas = collect(&sheet, &parse_xl(&sheet));
+        let formulas = collect(&sheet, &parse_for_display(&sheet));
         assert_eq!(
             formulas
                 .iter()

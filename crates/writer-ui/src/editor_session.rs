@@ -1,7 +1,7 @@
 pub(crate) mod outline;
 pub use crate::editor_element::tracking::TextGeometry;
 use crate::outline::Outline;
-use crate::projection::{DocumentProjection, PreeditOverlay};
+use crate::projection::{DocumentProjection, PreeditOverlay, ProjectedSegment};
 use gpui_kit::{
     Bounds, Context, EntityInputHandler, FocusHandle, Focusable, Pixels, Point, UTF16Selection,
     Window,
@@ -274,6 +274,20 @@ pub struct ActiveTableEditor {
     pub return_selection: Selection,
 }
 
+impl ActiveTableEditor {
+    pub(crate) fn at_last_cell(&self) -> bool {
+        self.active_row + 1 == self.rows.len() && self.active_col + 1 == self.rows[0].len()
+    }
+
+    fn append_row(&mut self) {
+        self.active_row = self.rows.len();
+        self.rows.push(vec![
+            writer_core::TableCell::placeholder("");
+            self.rows[0].len()
+        ]);
+    }
+}
+
 /// History confined to the open draft. GPUI and menu actions operate on the
 /// same cursor and history. Nothing is sent to the store before confirmation.
 #[derive(Clone)]
@@ -285,7 +299,7 @@ struct ChildState {
 }
 
 #[derive(Clone)]
-pub(crate) struct MathLayout {
+pub(crate) struct InlineLayout {
     pub revision: Revision,
     pub selection: Selection,
     pub preedit: Option<PreeditOverlay>,
@@ -305,9 +319,9 @@ pub struct EditorSession {
     pub(crate) block_ids: Vec<u64>,
     next_block_id: u64,
     pub hit_map: HitMap,
-    // Only formula-bearing frames need a special projection. Keep it paired
-    // with its geometry until a new frame replaces both.
-    pub(crate) math_layout: Option<MathLayout>,
+    // Formulas and links change the display byte ranges. Keep the projection
+    // paired with its geometry until a new frame replaces both.
+    pub(crate) inline_layout: Option<InlineLayout>,
     pub desired_x_px: Option<f32>,
     pub ime_state: Option<ImeSessionState>,
     pub active_footnote: Option<ActiveFootnotePopover>,
@@ -358,7 +372,7 @@ impl EditorSession {
             focus_generation: 1,
             layout_generation: 0,
             hit_map: HitMap::default(),
-            math_layout: None,
+            inline_layout: None,
             desired_x_px: None,
             ime_state: None,
             active_footnote: None,
@@ -448,7 +462,7 @@ impl EditorSession {
     }
 
     pub fn projection(&self) -> DocumentProjection {
-        if let Some(layout) = &self.math_layout
+        if let Some(layout) = &self.inline_layout
             && layout.revision == self.snapshot.rev
             && layout.selection == self.selection
             && layout.preedit.as_ref() == self.preedit()
@@ -656,6 +670,47 @@ impl EditorSession {
                         return Some(hit);
                     }
                     let display_idx = geom.index_for_position(point);
+                    // Nearest-caret rounding puts both halves of a one-letter
+                    // link on its outer boundaries. A click on the ink enters
+                    // the label, while a click in adjacent prose stays outside.
+                    for seg in &block.segments {
+                        match seg {
+                            ProjectedSegment::LinkMarkup {
+                                opening,
+                                source_range,
+                                display_range,
+                            } if display_range.start == display_idx => {
+                                let edge = geom.position_for_index(display_idx);
+                                if point.y >= edge.y
+                                    && point.y < edge.y + geom.line_height()
+                                    && (point.x >= edge.x) == *opening
+                                {
+                                    return Some((
+                                        ByteOffset(if *opening {
+                                            source_range.end
+                                        } else {
+                                            source_range.start
+                                        }),
+                                        None,
+                                    ));
+                                }
+                            }
+                            ProjectedSegment::Object {
+                                is_link: true,
+                                display_range,
+                                object_id,
+                                source_range,
+                            } if display_idx == display_range.end
+                                && point.x < geom.position_for_index(display_idx).x =>
+                            {
+                                return Some((
+                                    ByteOffset(source_range.end),
+                                    Some(object_id.clone()),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
                     let src = proj.display_to_source(block.block_index, display_idx);
                     let obj = proj.object_at_display(block.block_index, display_idx);
                     return Some((src, obj));
@@ -2064,6 +2119,12 @@ impl EditorSession {
                 }
             }
             match key {
+                "tab" if !shift && !ctrl && table.at_last_cell() => {
+                    return self.edit_table_shape(|table| {
+                        table.append_row();
+                        table.active_col = 0;
+                    });
+                }
                 "tab" => {
                     let cols = table.rows.first().map_or(0, Vec::len);
                     if cols == 0 {
@@ -2477,13 +2538,7 @@ impl EditorSession {
     }
 
     pub fn table_add_row(&mut self) {
-        self.edit_table_shape(|table| {
-            table.active_row = table.rows.len();
-            table.rows.push(vec![
-                writer_core::TableCell::placeholder("");
-                table.rows[0].len()
-            ]);
-        });
+        self.edit_table_shape(ActiveTableEditor::append_row);
     }
 
     pub fn table_add_col(&mut self) {
@@ -2559,7 +2614,7 @@ impl EditorSession {
         self.set_selection(Selection::caret(ByteOffset::ZERO));
         self.focus_generation += 1;
         self.layout_generation += 1;
-        self.math_layout = None;
+        self.inline_layout = None;
         self.hit_map = HitMap::default();
     }
 
@@ -2692,7 +2747,7 @@ impl EditorSession {
         self.find_ranges.clear();
         self.history = peer_history;
         self.set_selection(sel);
-        self.math_layout = None;
+        self.inline_layout = None;
         self.hit_map = HitMap::default();
     }
 

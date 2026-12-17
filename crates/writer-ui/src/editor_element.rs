@@ -25,7 +25,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use writer_core::{
     BlockKind, ByteOffset, CodeLineRole, InlineSpanKind, ParsedDocument, Revision, Selection,
-    SheetId, TextStatistics, parse_xl,
+    SheetId, TextStatistics, xl::parse_for_display,
 };
 
 mod decoration;
@@ -100,7 +100,7 @@ pub struct EditorElement {
     colors: crate::theme::WriterTheme,
     session: Entity<EditorSession>,
     inner: Option<AnyElement>,
-    math_layout: Option<crate::editor_session::MathLayout>,
+    inline_layout: Option<crate::editor_session::InlineLayout>,
     captured_leaves: Rc<RefCell<HashMap<u64, TextGeometry>>>,
     tracking: HashMap<u64, Tracking>,
     width_px: f32,
@@ -111,7 +111,7 @@ pub struct EditorElement {
 
 impl EditorElement {
     fn projection(&self, session: &EditorSession) -> Rc<DocumentProjection> {
-        self.math_layout
+        self.inline_layout
             .as_ref()
             .map(|layout| layout.projection.clone())
             .unwrap_or_else(|| Rc::new(session.source_projection()))
@@ -122,7 +122,7 @@ impl EditorElement {
             session,
             inner: Some(inner),
             colors: crate::theme::WriterTheme::for_mode(false),
-            math_layout: None,
+            inline_layout: None,
             captured_leaves: Rc::new(RefCell::new(HashMap::new())),
             tracking: HashMap::new(),
             width_px,
@@ -245,7 +245,7 @@ impl Element for EditorElement {
         let width_px = self.width_px;
         self.session.update(cx, |sess, _| {
             // Publish the projection together with the geometry it describes.
-            sess.math_layout = self.math_layout.clone();
+            sess.inline_layout = self.inline_layout.clone();
             sess.update_hit_map(width_px, leaves);
         });
     }
@@ -619,10 +619,12 @@ impl EditorView {
                 .filter(|n| same && n.version == sheet.rev)
                 .unwrap_or_else(|| {
                     changed = true;
-                    let parsed = parse_xl(&sheet);
+                    let parsed = parse_for_display(&sheet);
+                    let mut projection = DocumentProjection::build(&sheet, None);
+                    projection.project_links(&parsed, None, &[]);
                     Neighbor {
                         formulas: equations::collect(&sheet, &parsed),
-                        projection: DocumentProjection::build(&sheet, None),
+                        projection,
                         parsed,
                         tables: std::mem::take(&mut sheet.objects)
                             .into_iter()
@@ -1185,7 +1187,7 @@ impl EditorView {
                         cx.notify();
                         return;
                     }
-                    let parsed = parse_xl(&sess.snapshot);
+                    let parsed = parse_for_display(&sess.snapshot);
                     let src = sess.snapshot.text_string();
                     for blk in &parsed.blocks {
                         for span in &blk.spans {
@@ -1193,8 +1195,16 @@ impl EditorView {
                                 && offset.0 >= span.full_range.start
                                 && offset.0 <= span.full_range.end
                             {
-                                let target =
-                                    src.get(span.content_range.clone()).unwrap_or("").trim();
+                                let target = if span.has_link_destination() {
+                                    let destination =
+                                        &src[span.content_range.end + 2..span.full_range.end - 1];
+                                    let Some(heading) = destination.trim().strip_prefix('#') else {
+                                        continue;
+                                    };
+                                    heading
+                                } else {
+                                    src[span.content_range.clone()].trim()
+                                };
                                 if sess.jump_to_internal_heading(target) {
                                     cx.notify();
                                     return;
@@ -1850,6 +1860,14 @@ impl EditorView {
             // Style projected object badges (e.g. 〔脚注〕) and active IME preedit underline
             for seg in &block.segments {
                 match seg {
+                    ProjectedSegment::Object {
+                        display_range,
+                        is_link: true,
+                        ..
+                    } => {
+                        fg_ranges.push((display_range.clone(), palette.link));
+                        marks.push((display_range.clone(), TextMark::default().underline()));
+                    }
                     ProjectedSegment::Object { display_range, .. } => {
                         fg_ranges.push((display_range.clone(), palette.object_badge));
                         marks.push((display_range.clone(), TextMark::default().bold()));
@@ -1858,7 +1876,9 @@ impl EditorView {
                         fg_ranges.push((display_range.clone(), palette.preedit));
                         marks.push((display_range.clone(), TextMark::default().underline()));
                     }
-                    ProjectedSegment::Text { .. } | ProjectedSegment::Equation { .. } => {}
+                    ProjectedSegment::Text { .. }
+                    | ProjectedSegment::LinkMarkup { .. }
+                    | ProjectedSegment::Equation { .. } => {}
                 }
             }
 
@@ -2816,7 +2836,7 @@ impl Render for EditorView {
             .as_ref()
             .is_none_or(|c| c.sheet_id != snap_id || c.rev != snap_rev);
         if needs_reparse {
-            let parsed = parse_xl(&session_ref.snapshot);
+            let parsed = parse_for_display(&session_ref.snapshot);
             let stats = writer_core::compute_sheet_statistics(
                 &session_ref.snapshot,
                 writer_core::StandardPageConfig::default(),
@@ -2882,6 +2902,11 @@ impl Render for EditorView {
             && session_ref.paste_options.is_none();
         let read_only = session_ref.read_only;
         let child_label = self.child_label(session_ref);
+        let links = proj.project_links(
+            parsed,
+            (!read_only).then_some(&active_sel),
+            &session_ref.find_ranges,
+        );
         let preview = self.show_math_image_preview && !cached.formulas.is_empty();
         if preview {
             self.project_math(
@@ -2891,7 +2916,7 @@ impl Render for EditorView {
             );
         }
         let proj = Rc::new(proj);
-        let math_layout = preview.then(|| crate::editor_session::MathLayout {
+        let inline_layout = (preview || links).then(|| crate::editor_session::InlineLayout {
             revision: session_ref.snapshot.rev,
             selection: session_ref.selection,
             preedit: session_ref.preedit().cloned(),
@@ -2915,7 +2940,7 @@ impl Render for EditorView {
         );
         let ui_theme = crate::theme::WriterTheme::for_mode(dark).with_contrast(self.high_contrast);
         editor_elem.colors = ui_theme;
-        editor_elem.math_layout = math_layout;
+        editor_elem.inline_layout = inline_layout;
         editor_elem.tracking = tracking;
         let session = self.session.read(cx);
         let position = (

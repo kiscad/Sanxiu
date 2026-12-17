@@ -45,6 +45,47 @@ class Elements(Case):
         sleep(0.35)
         return self.shot(label).convert("RGB")
 
+    def links(self):
+        web = "https://example.org/books/guide_(2026)/chapter_01?mode=read"
+        path = "../学习资料/工程实践 (第二版)/笔记_01.md#示例"
+        source = f"""# 设计与工程
+先读[设计手册]({web})，再查阅[本地笔记]({path})。
+## 延伸阅读
+- [工程实践](docs/工程实践_01.md)
+- [架构模式](https://example.org/architecture/patterns)
+- **参考 · [设计案例](./examples/ui_cases.md)**
+> 详见[本节小结](#小结)。
+## 小结
+把链接留在上下文中，便于随时回顾。"""
+        self.seed(source)
+        for theme in ("light", "dark"):
+            (self.vault / "preferences.json").write_text(
+                json.dumps({"theme": theme, "chinese": True})
+            )
+            with self.open():
+                self.key("ctrl+Home")
+                preview = self.frame("links-" + theme)
+
+                # The text and two labels should fit in a single short line.
+                # Exclude the title and the next heading from this sample.
+                def ink(image, box):
+                    bg = image.getpixel((1242, 202))
+                    return sum(
+                        n
+                        for n, color in image.crop(box).getcolors(65536)
+                        if max(abs(a - b) for a, b in zip(color, bg, strict=True)) > 48
+                    )
+
+                box = (1030, 140, 1255, 170)
+                self.check(theme + "_labels", ink(preview, box) == 0)
+                self.click(651, 153)
+                edit = self.frame("editing-" + theme)
+                self.check(theme + "_edit_url", ink(edit, box) > 60)
+                self.key("ctrl+Home")
+                restored = self.frame("restored-" + theme)
+                self.check(theme + "_restored", ink(restored, box) == 0)
+                self.expect(theme + "_source", [source])
+
     def elements(self):
         self.seed(DOCUMENT)
         self.record["elements_sha256"] = digest(Path(__file__).read_bytes())
@@ -124,4 +165,4 @@ class Elements(Case):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(Elements, ("elements",)))
+    raise SystemExit(main(Elements, ("elements", "links")))

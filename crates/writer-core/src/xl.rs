@@ -122,6 +122,15 @@ pub fn parse_xl(snapshot: &SheetSnapshot) -> ParsedDocument {
 
 /// Parse raw XL source text + attached inline objects.
 pub fn parse_xl_str(source: &str, objects: &[InlineObject]) -> ParsedDocument {
+    parse_blocks(source, objects, false)
+}
+
+/// Keep link destinations out of the styled spans of the surrounding prose.
+pub fn parse_for_display(snapshot: &SheetSnapshot) -> ParsedDocument {
+    parse_blocks(&snapshot.text_string(), &snapshot.objects, true)
+}
+
+fn parse_blocks(source: &str, objects: &[InlineObject], display: bool) -> ParsedDocument {
     let mut blocks = Vec::new();
     let mut headings = Vec::new();
 
@@ -146,6 +155,7 @@ pub fn parse_xl_str(source: &str, objects: &[InlineObject]) -> ParsedDocument {
             | BlockKind::RawSourceBlock
             | BlockKind::LineComment
             | BlockKind::Divider => Vec::new(),
+            _ if display => display_spans(line, range.start, objects),
             _ => parse_inline_spans(line, range.start, objects),
         };
 
@@ -568,6 +578,127 @@ fn equation_range(src: &str, width: usize) -> Option<Range<usize>> {
 }
 
 pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<SemanticSpan> {
+    scan_inline_spans(line, base, objects, false)
+}
+
+impl SemanticSpan {
+    /// Only complete, labelled Markdown links have a destination to hide.
+    pub fn has_link_destination(&self) -> bool {
+        matches!(self.kind, InlineSpanKind::Link { .. })
+            && self.full_range.end > self.content_range.end + 1
+    }
+}
+
+/// Preserve the original XL boundaries for editing and export. For display,
+/// include destinations and discover links inside surrounding formatting.
+fn display_spans(line: &str, base: usize, objects: &[InlineObject]) -> Vec<SemanticSpan> {
+    fn nested(
+        line: &str,
+        base: usize,
+        parent: &SemanticSpan,
+        depth: u8,
+        out: &mut Vec<SemanticSpan>,
+    ) {
+        if depth >= 48
+            || !matches!(
+                parent.kind,
+                InlineSpanKind::Bold
+                    | InlineSpanKind::Emphasis
+                    | InlineSpanKind::Annotation
+                    | InlineSpanKind::Highlight
+                    | InlineSpanKind::Deletion
+                    | InlineSpanKind::InlineComment
+            )
+        {
+            return;
+        }
+        let r = &parent.content_range;
+        let inner = &line[r.start - base..r.end - base];
+        if inner.contains("](") {
+            for child in scan_inline_spans(inner, r.start, &[], true) {
+                if child.has_link_destination() {
+                    out.push(child);
+                } else {
+                    nested(inner, r.start, &child, depth + 1, out);
+                }
+            }
+        }
+    }
+    let mut spans = scan_inline_spans(line, base, objects, true);
+    if line.contains("](") {
+        let mut extra = Vec::new();
+        for span in &spans {
+            nested(line, base, span, 0, &mut extra);
+        }
+        if !extra.is_empty() {
+            spans.extend(extra);
+            spans.sort_by_key(|s| s.full_range.start);
+        }
+    }
+    spans
+}
+
+/// Ranges of complete Markdown links in a plain text field such as a table cell.
+pub fn display_links(text: &str) -> Vec<SemanticSpan> {
+    if !text.contains("](") {
+        return Vec::new();
+    }
+    let mut base = 0;
+    let mut links = Vec::new();
+    for line in text.split('\n') {
+        if line.contains("](") {
+            links.extend(
+                display_spans(line, base, &[])
+                    .into_iter()
+                    .filter(SemanticSpan::has_link_destination),
+            );
+        }
+        base += line.len() + 1;
+    }
+    links
+}
+
+// Include balanced parentheses in paths, escaped delimiters, angle-bracket
+// destinations and an optional quoted title. Never cross a physical line.
+fn link_suffix_len(tail: &str) -> Option<usize> {
+    let inner = tail.strip_prefix('(')?;
+    let mut depth = 0;
+    let mut closing = None;
+    let mut escaped = false;
+    for (i, c) in inner.char_indices() {
+        if matches!(c, '\n' | '\r') {
+            return None;
+        }
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if let Some(end) = closing {
+            if c == end {
+                closing = None;
+            }
+        } else {
+            match c {
+                '<' if inner[..i].trim().is_empty() => closing = Some('>'),
+                '"' | '\'' if depth == 0 && inner[..i].ends_with(char::is_whitespace) => {
+                    closing = Some(c);
+                }
+                '(' => depth += 1,
+                ')' if depth == 0 => return Some(i + 2),
+                ')' => depth -= 1,
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn scan_inline_spans(
+    line: &str,
+    base: usize,
+    objects: &[InlineObject],
+    display: bool,
+) -> Vec<SemanticSpan> {
     let mut spans = Vec::new();
     let bytes = line.as_bytes();
     let len = bytes.len();
@@ -646,7 +777,7 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
 
         // X22: {annotated text}
         if bytes[i] == b'{'
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "}")
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "}", display)
             && close_rel > 0
         {
             let content_start = base + i + 1;
@@ -664,7 +795,7 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
         // X27: ~raw inline~
         if bytes[i] == b'~'
             && !line[i..].starts_with("~~")
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "~")
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "~", false)
             && close_rel > 0
         {
             let content_start = base + i + 1;
@@ -693,7 +824,7 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
         };
 
         if let Some((delim, kind)) = two_char_pair
-            && let Some(close_rel) = find_unescaped(&line[i + 2..], delim)
+            && let Some(close_rel) = find_unescaped(&line[i + 2..], delim, display)
             && close_rel > 0
         {
             let content_start = base + i + 2;
@@ -710,7 +841,7 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
 
         // X09: _emphasis_
         if bytes[i] == b'_'
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "_")
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "_", display)
             && close_rel > 0
         {
             let content_start = base + i + 1;
@@ -727,12 +858,15 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
 
         // X15: [link label]
         if bytes[i] == b'['
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "]")
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "]", false)
             && close_rel > 0
         {
             let content_start = base + i + 1;
             let content_end = base + i + 1 + close_rel;
-            let full_end = content_end + 1;
+            let mut full_end = content_end + 1;
+            if display && !line[..i].ends_with('!') {
+                full_end += link_suffix_len(&line[full_end - base..]).unwrap_or(0);
+            }
             spans.push(SemanticSpan {
                 full_range: (base + i)..full_end,
                 content_range: content_start..content_end,
@@ -740,7 +874,7 @@ pub fn parse_inline_spans(line: &str, base: usize, objects: &[InlineObject]) -> 
                     label_range: content_start..content_end,
                 },
             });
-            i += 1 + close_rel + 1;
+            i = full_end - base;
             continue;
         }
 
@@ -765,7 +899,14 @@ pub fn equation_spans(line: &str, base: usize, spans: &[SemanticSpan]) -> Vec<Se
         if depth > 48 || !line.contains('$') {
             return;
         }
+        // Display spans can also include links nested in these styles.
+        // Walk each parent once so that a formula in a label appears once.
+        let mut covered = base;
         for span in spans {
+            if span.full_range.start < covered {
+                continue;
+            }
+            covered = span.full_range.end;
             match span.kind {
                 InlineSpanKind::EquationInline => out.push(span.clone()),
                 InlineSpanKind::Bold
@@ -779,7 +920,7 @@ pub fn equation_spans(line: &str, base: usize, spans: &[SemanticSpan]) -> Vec<Se
                         && let Some(inner) = line.get(start - base..span.content_range.end - base)
                         && inner.contains('$')
                     {
-                        let nested = parse_inline_spans(inner, start, &[]);
+                        let nested = scan_inline_spans(inner, start, &[], true);
                         collect(inner, start, &nested, out, depth + 1);
                     }
                 }
@@ -793,7 +934,7 @@ pub fn equation_spans(line: &str, base: usize, spans: &[SemanticSpan]) -> Vec<Se
     out
 }
 
-fn find_unescaped(haystack: &str, needle: &str) -> Option<usize> {
+fn find_unescaped(haystack: &str, needle: &str, display: bool) -> Option<usize> {
     let mut i = 0usize;
     let bytes = haystack.as_bytes();
     // Never let an unclosed formula change the boundaries of hidden
@@ -807,6 +948,14 @@ fn find_unescaped(haystack: &str, needle: &str) -> Option<usize> {
         }
         if haystack[i..].starts_with(needle) {
             return Some(i);
+        }
+        if display
+            && can_contain_math
+            && bytes[i] == b']'
+            && let Some(len) = link_suffix_len(&haystack[i + 1..])
+        {
+            i += 1 + len;
+            continue;
         }
         if can_contain_math && bytes[i] == b'$' {
             let width = haystack[i..].bytes().take_while(|&c| c == b'$').count();
@@ -836,6 +985,34 @@ mod tests {
     use super::*;
     use crate::coords::ByteOffset;
     use crate::model::{GroupId, SheetId, SubDocument};
+
+    #[test]
+    fn display_links_preserve_xl_boundaries_and_isolate_destinations() {
+        let source = concat!(
+            r#"[文档](../note_one(1).md "附)注") [网页](https://example.org/a_b)"#,
+            "\n",
+            r"_内含 [公式 $x_i$](<目录/文件_02(版本.md>)_ 和 [转义](a\)b.md)",
+            "\n",
+            r"\[忽略](url) `[代码](path)` ![图片](image.png) [未完成](foo [单独] ~[原文](path)~",
+        );
+        let links = display_links(source);
+        let labels = links
+            .iter()
+            .map(|s| &source[s.content_range.clone()])
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["文档", "网页", "公式 $x_i$", "转义"]);
+        assert_eq!(
+            &source[links[0].full_range.clone()],
+            r#"[文档](../note_one(1).md "附)注")"#
+        );
+        assert_eq!(&source[links[3].full_range.clone()], r"[转义](a\)b.md)");
+        let xl = parse_xl_str(source, &[]);
+        assert_eq!(&source[xl.blocks[0].spans[0].full_range.clone()], "[文档]");
+        let line = "**图示 [计算 $x_i$](file_$y$.md)**";
+        let math = equation_spans(line, 0, &display_spans(line, 0, &[]));
+        assert_eq!(math.len(), 1);
+        assert_eq!(&line[math[0].content_range.clone()], "x_i");
+    }
 
     #[test]
     fn math_spans_isolate_xl_tokens_and_keep_absolute_utf8_ranges() {

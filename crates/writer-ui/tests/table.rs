@@ -98,6 +98,60 @@ fn table_arrows_select_graphemes_inside_cell_and_tab_moves_between_cells(cx: &mu
 }
 
 #[gpui_kit::test]
+fn tab_in_last_cell_appends_one_undoable_row_and_focuses_its_first_cell(cx: &mut TestAppContext) {
+    let (s, _view, v) = setup(cx, fixture());
+    click(v, "tbl-preview-t-3-2");
+    v.simulate_keystrokes("a b left tab");
+    v.update(|_, cx| {
+        let s = s.read(cx);
+        let t = s.active_table.as_ref().unwrap();
+        assert_eq!((t.rows.len(), t.active_row, t.active_col), (5, 4, 0));
+        assert_eq!(t.rows[4], vec![TableCell::placeholder(""); 3]);
+        assert_eq!(t.rows[3][2].text, "ab");
+        assert_eq!(committed(s).len(), 4);
+    });
+    v.simulate_keystrokes("ctrl-z");
+    v.update(|w, cx| {
+        s.update(cx, |s, cx| {
+            let t = s.active_table.as_ref().unwrap();
+            assert_eq!((t.rows.len(), t.active_row, t.active_col), (4, 3, 2));
+            assert_eq!(s.selected_text_range(false, w, cx).unwrap().range, 1..1);
+        });
+    });
+    v.simulate_keystrokes("ctrl-shift-z shift-tab c tab d ctrl-enter");
+    v.update(|_, cx| {
+        let s = s.read(cx);
+        let rows = committed(s);
+        assert_eq!(rows.len(), 5);
+        assert_eq!(rows[3][2].text, "abc");
+        assert_eq!(rows[4][0].text, "d");
+        assert_eq!(s.history.undo_len(), 1);
+    });
+    v.simulate_keystrokes("ctrl-z");
+    v.update(|_, cx| assert_eq!(s.read(cx).snapshot.objects, fixture().objects));
+}
+
+#[gpui_kit::test]
+fn single_cell_tab_grows_forward_only_and_cancel_discards_new_rows(cx: &mut TestAppContext) {
+    let mut sheet = fixture();
+    sheet.objects[0].kind = ObjectKind::Table {
+        caption: String::new(),
+        rows: vec![vec![TableCell::value("a")]],
+    };
+    let (s, _view, v) = setup(cx, sheet);
+    v.simulate_keystrokes("f2 shift-tab tab tab shift-tab");
+    v.update(|_, cx| {
+        let t = s.read(cx).active_table.as_ref().unwrap();
+        assert_eq!((t.rows.len(), t.active_row, t.active_col), (3, 1, 0));
+    });
+    v.simulate_keystrokes("escape");
+    v.update(|_, cx| {
+        assert_eq!(committed(s.read(cx)).len(), 1);
+        assert_eq!(s.read(cx).history.undo_len(), 0);
+    });
+}
+
+#[gpui_kit::test]
 fn table_vertical_arrows_keep_goal_column_across_short_lines(cx: &mut TestAppContext) {
     let (s, _view, v) = setup(cx, fixture());
     v.simulate_keystrokes("f2");
@@ -244,9 +298,13 @@ fn table_keyboard_growth_reveals_edge_cell_in_narrow_window(cx: &mut TestAppCont
         "{save:?} {grid:?}"
     );
     assert!(grid.contains(&last.center()), "{grid:?} {last:?}");
+    v.simulate_keystrokes("tab");
+    redraw(v);
+    let next = v.debug_bounds("tbl-cell-12-0").unwrap();
+    assert!(grid.contains(&next.center()), "{grid:?} {next:?}");
     v.simulate_keystrokes("ctrl-enter");
     redraw(v);
-    assert!(v.debug_bounds("tbl-preview-t-11-10").is_some());
+    assert!(v.debug_bounds("tbl-preview-t-12-10").is_some());
 }
 
 #[gpui_kit::test]
@@ -350,7 +408,7 @@ fn table_empty_import_can_be_edited_and_read_only_or_cancel_leaves_original(
             cx.notify()
         });
     });
-    v.simulate_keystrokes("f2 ctrl-shift-right ctrl-shift-down a ctrl-enter");
+    v.simulate_keystrokes("f2 tab ctrl-shift-right ctrl-shift-down a ctrl-enter");
     v.update(|_, cx| {
         assert!(committed(s.read(cx)).is_empty());
         assert!(!s.read(cx).child_active());
@@ -420,5 +478,30 @@ fn table_in_list_and_quote_renders_beneath_its_own_line(cx: &mut TestAppContext)
         let t = s.read(cx).active_table.as_ref().unwrap();
         assert_eq!(t.object_id.0, "t1");
         assert_eq!((t.active_row, t.active_col), (1, 0));
+    });
+}
+
+#[gpui_kit::test]
+fn table_sizes_columns_using_visible_labels_but_edits_the_whole_link(cx: &mut TestAppContext) {
+    let mut snap = fixture();
+    let link = format!("[笔记](../{}/readme.md)", "目录".repeat(80));
+    snap.objects[0].kind = ObjectKind::Table {
+        caption: String::new(),
+        rows: vec![vec![TableCell::value(&link), TableCell::value("笔记")]],
+    };
+    let (s, _, v) = setup(cx, snap);
+    let a = v.debug_bounds("tbl-preview-t-0-0").unwrap();
+    let b = v.debug_bounds("tbl-preview-t-0-1").unwrap();
+    assert!((a.size.width - b.size.width).abs() < px(2.));
+    assert!(a.size.height < px(45.));
+    click(v, "tbl-preview-t-0-0");
+    let end = link.encode_utf16().count();
+    assert_eq!(cell_selection(&s, v), end..end);
+    v.simulate_keystrokes("home right x tab ctrl-enter");
+    v.update(|_, cx| {
+        assert_eq!(
+            committed(s.read(cx))[0][0].text,
+            link.replace("笔记", "x笔记")
+        )
     });
 }

@@ -162,6 +162,14 @@ class TableCase(EditorCase):
             self.click(*self.controls("remove-column")[2])
             self.click(*self.controls("minimum")[-1])
             self.check_table("buttons", 9, [["City"]])
+            self.key("F2", "Tab")
+            self.type_text("Chengdu")
+            self.check_table("tab-draft", 9, [["City"]])
+            self.key("ctrl+Return")
+            self.check_table("tab-append", 10, [["City"], ["Chengdu"]])
+            self.check_cells("tab-preview", rows=2, cols=1)
+            self.key("ctrl+z")
+            self.check_table("undo-tab-append", 11, [["City"]])
 
     def sample(self):
         self.record["table_script_sha256"] = digest(Path(__file__).read_bytes())
@@ -171,9 +179,18 @@ class TableCase(EditorCase):
         title = "学习计划"
         source = title + "\n(tbl)"
         self.seed(source)
+        # Long links must not inflate the grid or disappear on save.
+        materials = [row.copy() for row in MATERIALS]
+        for i, row in enumerate(materials[1:], 1):
+            dest = (
+                f"https://example.org/materials/engineering/reading_list/part_{i}"
+                if i % 2
+                else f"../学习资料/工程实践 (第二版)/参考文章_{i}.md"
+            )
+            row[1] = f"[{row[1]}]({dest})"
         rows = [
             [{"text": text, "is_placeholder": False} for text in row]
-            for row in MATERIALS
+            for row in materials
         ]
         obj = {
             "id": "sample",
@@ -210,15 +227,21 @@ class TableCase(EditorCase):
             require(self.controls("restored") == edited, "Dialog did not restore")
             # The caret between '.' and 'h' must survive both layout changes.
             self.key("5", "Down", "Home", "Delete", "4")
-            self.check_table("private-draft", 0, MATERIALS, title)
+            self.check_table("private-draft", 0, materials, title)
             self.resize(900, 600)
             self.controls("small-window")
             self.key("ctrl+Return")
-            updated = [row.copy() for row in MATERIALS]
+            updated = [row.copy() for row in materials]
             updated[1][3] = "4.5h"
             self.check_table("saved", 1, updated, title)
             self.resize(1360, 840)
             self.check_cells("after-save", 7, 5)
+            self.click((xs[-2] + xs[-1]) // 2, (ys[-2] + ys[-1]) // 2)
+            self.controls("last-cell")
+            self.key("Tab", "A")
+            self.controls("next-row")
+            self.key("ctrl+Return")
+            self.check_table("tab-saved", 2, updated + [["A", "", "", "", ""]], title)
 
 
 if __name__ == "__main__":

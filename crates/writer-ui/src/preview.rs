@@ -5,6 +5,42 @@
 
 use std::path::{Path, PathBuf};
 
+/// Compact labels and their byte ranges in a non-editable text field.
+/// No URL lookup or path resolution is needed to show a link.
+pub fn link_labels(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
+    let mut value = String::with_capacity(text.len());
+    let mut labels = vec![];
+    let mut cursor = 0;
+    for link in writer_core::xl::display_links(text) {
+        value.push_str(&text[cursor..link.full_range.start]);
+        let start = value.len();
+        value.push_str(&text[link.content_range]);
+        labels.push(start..value.len());
+        cursor = link.full_range.end;
+    }
+    value.push_str(&text[cursor..]);
+    (value, labels)
+}
+
+/// The sheet index may already have truncated the preview in the middle
+/// of a destination. Resolve that final label without guessing missing text
+/// in the actual document or changing what is indexed for search.
+pub fn summary_labels(text: &str) -> String {
+    let (value, labels) = link_labels(text);
+    let remaining = labels.last().map_or(0, |r| r.end);
+    if text.ends_with('…')
+        && value[remaining..].contains("](")
+        && let Some((prefix, _)) = text.rsplit_once("](")
+    {
+        let (mut short, ranges) = link_labels(&format!("{prefix}]()"));
+        if ranges.last().is_some_and(|label| label.end == short.len()) {
+            short.push('…');
+            return short;
+        }
+    }
+    value
+}
+
 /// Supported image file extensions for drag-and-drop insertion.
 pub fn is_image_path(path: &Path) -> bool {
     let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
@@ -520,4 +556,26 @@ fn latex_command_to_unicode(cmd: &str) -> Option<&'static str> {
         "det" => "det",
         _ => return None,
     })
+}
+
+#[cfg(test)]
+mod link_tests {
+    use super::*;
+
+    #[test]
+    fn only_the_sheet_summary_can_shorten_a_truncated_destination() {
+        let clipped = "参阅[网页](https://example.org)，或[笔记](../资料/第(一)版…";
+        assert_eq!(summary_labels(clipped), "参阅网页，或笔记…");
+        assert_eq!(
+            summary_labels("[文字](a) 接下来的内容…"),
+            "文字 接下来的内容…"
+        );
+        assert_eq!(
+            link_labels(clipped).0,
+            "参阅网页，或[笔记](../资料/第(一)版…"
+        );
+        let (text, labels) = link_labels("读[网页](a)\n见[文档](b)！");
+        assert_eq!(text, "读网页\n见文档！");
+        assert_eq!(&text[labels[1].clone()], "文档");
+    }
 }

@@ -60,6 +60,54 @@ impl GridScroll {
     }
 }
 
+/// Measure and draw the same visible text. Only the focused cell exposes
+/// the destination for editing. Reuse the shaped text for column sizing.
+#[derive(Default)]
+struct CellDisplay {
+    text: gpui_kit::SharedString,
+    links: Vec<Range<usize>>,
+}
+
+impl CellDisplay {
+    fn rows(rows: &[Vec<TableCell>], editing: Option<(usize, usize)>) -> Vec<Vec<Self>> {
+        rows.iter()
+            .enumerate()
+            .map(|(r, row)| {
+                row.iter()
+                    .enumerate()
+                    .map(|(c, cell)| {
+                        if cell.is_placeholder {
+                            return Self::default();
+                        }
+                        let (text, links) = if editing == Some((r, c)) {
+                            (cell.text.clone(), vec![])
+                        } else {
+                            crate::preview::link_labels(&cell.text)
+                        };
+                        Self {
+                            text: text.into(),
+                            links,
+                        }
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    fn render(&self, theme: &WriterTheme) -> gpui_kit::StyledText {
+        let style = gpui_kit::HighlightStyle {
+            color: Some(theme.accent),
+            underline: Some(gpui_kit::UnderlineStyle {
+                thickness: px(1.),
+                ..Default::default()
+            }),
+            ..Default::default()
+        };
+        gpui_kit::StyledText::new(self.text.clone())
+            .with_highlights(self.links.iter().cloned().map(|r| (r, style)))
+    }
+}
+
 // Measure once per column, not per row during flex layout. Short headings and
 // values get their natural width before the longer columns shrink. A single
 // long pasted paragraph should not squeeze all other text into narrow strips.
@@ -71,7 +119,7 @@ struct Column {
 
 impl Column {
     fn measure(
-        rows: &[Vec<TableCell>],
+        rows: &[Vec<CellDisplay>],
         window: &Window,
         mut style: TextStyle,
         font_size: f32,
@@ -100,12 +148,12 @@ impl Column {
                 normal
             };
             for (column, cell) in columns.iter_mut().zip(row) {
-                if cell.is_placeholder || cell.text.is_empty() {
+                if cell.text.is_empty() {
                     continue;
                 }
                 let text = &cell.text;
                 if let Ok(lines) = window.text_system().shape_text(
-                    text.clone().into(),
+                    text.clone(),
                     px(font_size),
                     &[style.to_run(text.len())],
                     None,
@@ -223,12 +271,18 @@ impl EditorView {
                 .as_ref()
                 .filter(|draft| neighbor.is_none() && draft.object_id == object.id)
                 .map_or(rows, |draft| &draft.rows);
-            let columns =
-                Column::measure(rows, window, style.clone(), self.font_size_px * 0.92, false);
+            let cells = CellDisplay::rows(rows, None);
+            let columns = Column::measure(
+                &cells,
+                window,
+                style.clone(),
+                self.font_size_px * 0.92,
+                false,
+            );
             grids
                 .entry(idx)
                 .or_default()
-                .push(self.table_preview(&target, caption, rows, &columns, cx));
+                .push(self.table_preview(&target, caption, &cells, &columns, cx));
         }
         grids
     }
@@ -237,7 +291,7 @@ impl EditorView {
         &self,
         target: &Rc<TableTarget>,
         caption: &str,
-        rows: &[Vec<TableCell>],
+        rows: &[Vec<CellDisplay>],
         columns: &[Column],
         cx: &Context<Self>,
     ) -> AnyElement {
@@ -266,6 +320,7 @@ impl EditorView {
             .border_1()
             .border_color(theme.border_popover)
             .overflow_hidden();
+        let empty = CellDisplay::default();
         for r in 0..height {
             let mut row = div()
                 .id(("row", r))
@@ -275,11 +330,7 @@ impl EditorView {
                 .flex()
                 .when(r > 0, |d| d.border_t_1().border_color(theme.hairline));
             for (c, column) in columns.iter().enumerate() {
-                let value = rows
-                    .get(r)
-                    .and_then(|row| row.get(c))
-                    .filter(|cell| !cell.is_placeholder)
-                    .map_or("", |cell| cell.text.as_str());
+                let value = rows.get(r).and_then(|row| row.get(c)).unwrap_or(&empty);
                 let target = target.clone();
                 row = row.child(
                     column
@@ -290,7 +341,7 @@ impl EditorView {
                         .aria_label(self.cell_name(r, c))
                         .aria_row_index(r)
                         .aria_column_index(c)
-                        .when(!value.is_empty(), |d| d.aria_value(value.to_owned()))
+                        .when(!value.text.is_empty(), |d| d.aria_value(value.text.clone()))
                         .min_h(px(32.))
                         .px(px(8.))
                         .py(px(5.))
@@ -329,7 +380,7 @@ impl EditorView {
                                 target.open_cell(&session, r, c, w, cx);
                             }
                         }))
-                        .child(value.to_owned()),
+                        .child(value.render(&theme)),
                 );
             }
             grid = grid.child(row);
@@ -371,7 +422,9 @@ impl EditorView {
         let table = session.active_table.as_ref().unwrap();
         let rows = table.rows.len();
         let cols = table.rows[0].len();
-        let columns = Column::measure(&table.rows, window, window.text_style(), 14., true);
+        let active = (table.active_row, table.active_col);
+        let cells = CellDisplay::rows(&table.rows, Some(active));
+        let columns = Column::measure(&cells, window, window.text_style(), 14., true);
         let expanded = self.table_grid.expanded;
         let viewport = window.viewport_size();
         let available = (f32::from(viewport.width) - 32.).max(1.);
@@ -388,7 +441,6 @@ impl EditorView {
             (f32::from(viewport.height) * 0.1).min(98.)
         };
         let height = (f32::from(viewport.height) - 2. * top).max(1.);
-        let active = (table.active_row, table.active_col);
         let handle = &self.table_grid.handle;
         let (_, selection) = session.child_display();
         let position = (
@@ -448,7 +500,7 @@ impl EditorView {
                         .child(format!("{} · {}", r + 1, c + 1))
                         .into_any_element()
                 } else {
-                    div().child(cell.text.clone()).into_any_element()
+                    div().child(cells[r][c].render(&theme)).into_any_element()
                 };
                 line = line.child(
                     columns[c]
@@ -461,7 +513,7 @@ impl EditorView {
                         .aria_column_index(c)
                         .aria_selected(selected)
                         .when(!selected && !cell.is_placeholder, |d| {
-                            d.aria_value(cell.text.clone())
+                            d.aria_value(cells[r][c].text.clone())
                         })
                         .min_h(px(33.))
                         .overflow_hidden()
@@ -683,10 +735,17 @@ impl EditorView {
                 div()
                     .flex_shrink_0()
                     .text_color(theme.fg_secondary)
-                    .child(self.tr(
-                        "Tab / Shift+Tab: change cell · Arrows: move cursor · Ctrl+Enter: save · Esc: cancel",
-                        "Tab / Shift+Tab 切换单元格 · 方向键移动光标 · Ctrl+Enter 保存 · Esc 取消",
-                    )),
+                    .child(if writable && table.at_last_cell() {
+                        self.tr(
+                            "Tab: append row · Shift+Tab: previous cell · Ctrl+Enter: save · Esc: cancel",
+                            "Tab 追加一行 · Shift+Tab 上一格 · Ctrl+Enter 保存 · Esc 取消",
+                        )
+                    } else {
+                        self.tr(
+                            "Tab / Shift+Tab: change cell · Arrows: move cursor · Ctrl+Enter: save · Esc: cancel",
+                            "Tab / Shift+Tab 切换单元格 · 方向键移动光标 · Ctrl+Enter 保存 · Esc 取消",
+                        )
+                    }),
             );
         // Fit to the application window, even when sidebars leave a narrow
         // writing pane. Keep the top stable when a row wraps while typing.
