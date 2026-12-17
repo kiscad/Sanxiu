@@ -304,6 +304,7 @@ impl WriterWorkspace {
                                     cx.stop_propagation();
                                     if this.open_font_picker == Some(slot) {
                                         this.open_font_picker = None;
+                                        window.focus(&this.shell_focus, cx);
                                     } else {
                                         this.open_font_picker = Some(slot);
                                         window.focus(
@@ -368,8 +369,8 @@ impl WriterWorkspace {
                                 let is_sel = current.eq_ignore_ascii_case(&fam);
                                 let fam_pick = fam.clone();
                                 let preview_sample = match slot {
-                                    FontPickerSlot::Cjk => "中文排版 Aa 123",
-                                    FontPickerSlot::Latin => "The quick brown fox",
+                                    FontPickerSlot::Cjk => "中文排版，字里行间",
+                                    FontPickerSlot::Latin => "Designing Text 123",
                                     FontPickerSlot::Code => "fn main() => !=",
                                 };
                                 let is_default_opt = opt_idx == 0;
@@ -392,7 +393,7 @@ impl WriterWorkspace {
                                             .items_center()
                                             .justify_between()
                                             .gap(px(8.0))
-                                            .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.accent_ink)).on_click(cx.listener(move |this, _, _, cx| {
+                                            .tab_index(0).focus(|s|s.bg(theme.accent).text_color(theme.accent_ink)).on_click(cx.listener(move |this, _, window, cx| {
                                                     cx.stop_propagation();
                                                     match slot {
                                                         FontPickerSlot::Cjk => {
@@ -407,6 +408,7 @@ impl WriterWorkspace {
                                                         }
                                                     }
                                                     this.open_font_picker = None;
+                                                    window.focus(&this.shell_focus, cx);
                                                     this.apply_preferences_to_ui(true, cx);
                                                 }),
                                             )
@@ -532,11 +534,10 @@ impl WriterWorkspace {
                     .child(render_font_picker_row(
                         FontPickerSlot::Cjk,
                         "cjk",
-                        self.ui
-                            .text("Chinese / CJK Font (Primary)", "中文与 CJK 字体（优先）"),
+                        self.ui.text("Chinese / CJK Font", "中文与 CJK 字体"),
                         self.ui.text(
-                            "Takes top priority in the editor for CJK & mixed text",
-                            "中英混排优先选用此字体",
+                            "For CJK text in prose and tables",
+                            "用于正文和表格中的汉字及全角标点",
                         ),
                         "System Default",
                         &self.prefs.font_cjk,
@@ -547,11 +548,10 @@ impl WriterWorkspace {
                     .child(render_font_picker_row(
                         FontPickerSlot::Latin,
                         "latin",
-                        self.ui
-                            .text("English / Latin Font (Fallback)", "英文与拉丁字体（回退）"),
+                        self.ui.text("English / Latin Font", "英文与拉丁字体"),
                         self.ui.text(
-                            "Used as fallback or when CJK Font is System Default",
-                            "优先字体缺字或使用系统默认时生效",
+                            "For Latin letters, digits and punctuation",
+                            "用于英文字母、数字和半角标点",
                         ),
                         "System Default",
                         &self.prefs.font_latin,
@@ -573,12 +573,11 @@ impl WriterWorkspace {
                         true,
                         self.prefs.code_ligatures,
                     ))
-                    .child(
-                        div()
-                            .text_xs()
-                            .text_color(muted)
-                            .child(fonts::sample(window, &self.prefs)),
-                    )
+                    .child(div().text_xs().text_color(muted).child(fonts::sample(
+                        window,
+                        &self.prefs,
+                        fg,
+                    )))
                     .child(
                         div()
                             .flex()

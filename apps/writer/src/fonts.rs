@@ -77,7 +77,37 @@ pub(super) fn matches(family: &str, query: &str) -> bool {
             .is_some_and(|aliases| aliases.contains(&query))
 }
 
+/// GPUI maps .SystemUIFont to IBM Plex Sans on Linux. Use GPUI's own
+/// catalog and the proportional families in its fallback order so the
+/// first frame can request the intended weight from an installed face.
+#[cfg(target_os = "linux")]
+fn ui_family(available: &[String]) -> Option<&'static str> {
+    [
+        "IBM Plex Sans",
+        "Helvetica",
+        "Segoe UI",
+        "Ubuntu",
+        "Adwaita Sans",
+        "Cantarell",
+        "Noto Sans",
+        "DejaVu Sans",
+        "Arial",
+        "Liberation Sans",
+    ]
+    .into_iter()
+    .find(|name| available.iter().any(|family| family == name))
+}
+
 pub(super) fn init(cx: &mut App) {
+    #[cfg(target_os = "linux")]
+    {
+        use gpui_kit::component::Theme;
+        if Theme::global(cx).font_family == ".SystemUIFont"
+            && let Some(family) = ui_family(&cx.text_system().all_font_names())
+        {
+            Theme::update(cx, |theme| theme.font_family = family.into());
+        }
+    }
     cx.set_global(Fonts::default());
     cx.background_spawn(async {
         LazyLock::force(&CATALOG);
@@ -144,25 +174,29 @@ pub(super) fn load(cx: &mut App, names: [&str; 3]) {
 pub(super) fn sample(
     window: &gpui_kit::Window,
     p: &writer_store::preferences::WriterPreferences,
-) -> String {
-    use gpui_kit::{FontFallbacks, px};
-    let cjk = resolve_installed_font_family(&p.font_cjk);
-    let latin = resolve_installed_font_family(&p.font_latin).or_else(|| {
-        if cjk.is_some() {
-            None
-        } else {
-            writer_ui::code_highlight::default_body_font()
-        }
-    });
-    let mut style = window.text_style().clone();
-    if let Some(body) = cjk.as_ref().or(latin.as_ref()) {
-        style.font_family = body.clone().into();
-        if cjk.is_some()
-            && let Some(fallback) = latin
-        {
-            style.font_fallbacks = Some(FontFallbacks::from_fonts(vec![fallback]));
-        }
+    foreground: gpui_kit::Hsla,
+) -> gpui_kit::Div {
+    use gpui_kit::{div, prelude::*, px};
+    let mut style = writer_ui::code_highlight::body_text_style(
+        window.text_style(),
+        Some(&p.font_latin),
+        Some(&p.font_cjk),
+    );
+    // GPUI records a public family name only for directly resolved faces.
+    // Populate the reverse lookup for the chosen fallback as well. We still
+    // report the actual shaped run below, never just the preference value.
+    if let Some(family) = resolve_installed_font_family(&p.font_cjk) {
+        let mut font = style.font();
+        font.family = family.into();
+        font.fallbacks = None;
+        window.text_system().resolve_font(&font);
     }
+    let mut preview = div()
+        .font_family(style.font_family.clone())
+        .text_color(foreground)
+        .text_size(px(p.font_size_px))
+        .child("字体与排版 · Designing Text 123");
+    preview.style().text.font_fallbacks = style.font_fallbacks.clone();
     let zh = p.chinese.unwrap_or(false);
     let mut labels = Vec::new();
     for text in ["字", "A", "🙂", "=>"] {
@@ -205,5 +239,25 @@ pub(super) fn sample(
         };
         labels.push(format!("{text} · {family}"));
     }
-    labels.join("     ")
+    div()
+        .flex()
+        .flex_col()
+        .gap(px(4.))
+        .child(preview)
+        .child(labels.join("     "))
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::ui_family;
+
+    #[test]
+    fn ui_font_uses_gpui_families_and_keeps_the_editor_choice_independent() {
+        let mut available = vec!["LXGW WenKai".into(), "Lilex".into()];
+        assert_eq!(ui_family(&available), None);
+        available.extend(["Noto Sans".into(), "Ubuntu".into()]);
+        assert_eq!(ui_family(&available), Some("Ubuntu"));
+        available.push("IBM Plex Sans".into());
+        assert_eq!(ui_family(&available), Some("IBM Plex Sans"));
+    }
 }

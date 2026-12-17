@@ -85,50 +85,59 @@ fn is_style_variant_family(name: &str) -> bool {
     SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
-/// Run `fc-list` with an optional pattern and extract clean, deduplicated primary family names.
+/// Read raw names rather than fontconfig's escaped pattern syntax (such
+/// as `Family\-Bold`). GPUI's Linux fontdb cannot open X11 Type 1 fonts.
+fn fc_families(pattern: &str) -> Vec<String> {
+    let Ok(output) = std::process::Command::new("fc-list")
+        .args([pattern, "--format", "%{family}\t%{fontformat}\n"])
+        .output()
+    else {
+        return Vec::new();
+    };
+    if !output.status.success() {
+        return Vec::new();
+    }
+    String::from_utf8_lossy(&output.stdout)
+        .lines()
+        .filter_map(|line| line.split_once('\t'))
+        .filter(|(_, format)| matches!(*format, "TrueType" | "CFF" | "CFF2"))
+        .map(|(names, _)| names.to_owned())
+        .collect()
+}
+
+/// Extract one display name per installed family.
 fn query_fc_families(pattern: &str, prefer_short_ascii: bool) -> Vec<String> {
     let mut out = Vec::new();
-    let mut cmd = std::process::Command::new("fc-list");
-    if pattern.is_empty() {
-        cmd.args([":", "family"]);
-    } else {
-        cmd.args([pattern, "family"]);
-    }
-    if let Ok(output) = cmd.output()
-        && output.status.success()
-    {
-        let stdout = String::from_utf8_lossy(&output.stdout);
-        for line in stdout.lines() {
-            let parts: Vec<&str> = line
-                .split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .collect();
-            if parts.is_empty() {
-                continue;
-            }
-            // Prefer the OpenType ASCII primary name when multiple aliases exist on one line
-            // (e.g. "LXGW WenKai GB Screen,霞鹜文楷 GB 屏幕阅读版" -> "LXGW WenKai GB Screen";
-            //  "JetBrainsMono Nerd Font Mono,JetBrainsMono NFM" -> "JetBrainsMono NFM").
-            let chosen = if prefer_short_ascii {
-                parts
-                    .iter()
-                    .copied()
-                    .filter(|p| p.is_ascii() && !is_style_variant_family(p))
-                    .min_by_key(|p| p.len())
-                    .or_else(|| parts.iter().copied().find(|p| p.is_ascii()))
-                    .unwrap_or(parts[0])
-            } else {
-                parts
-                    .iter()
-                    .copied()
-                    .find(|p| p.is_ascii() && !is_style_variant_family(p))
-                    .or_else(|| parts.iter().copied().find(|p| p.is_ascii()))
-                    .unwrap_or(parts[0])
-            };
-            if !is_style_variant_family(chosen) {
-                out.push(chosen.to_string());
-            }
+    for line in fc_families(pattern) {
+        let parts: Vec<&str> = line
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.is_empty() {
+            continue;
+        }
+        // Prefer the OpenType ASCII primary name when multiple aliases exist on one line
+        // (e.g. "LXGW WenKai GB Screen,霞鹜文楷 GB 屏幕阅读版" -> "LXGW WenKai GB Screen";
+        //  "JetBrainsMono Nerd Font Mono,JetBrainsMono NFM" -> "JetBrainsMono NFM").
+        let chosen = if prefer_short_ascii {
+            parts
+                .iter()
+                .copied()
+                .filter(|p| p.is_ascii() && !is_style_variant_family(p))
+                .min_by_key(|p| p.len())
+                .or_else(|| parts.iter().copied().find(|p| p.is_ascii()))
+                .unwrap_or(parts[0])
+        } else {
+            parts
+                .iter()
+                .copied()
+                .find(|p| p.is_ascii() && !is_style_variant_family(p))
+                .or_else(|| parts.iter().copied().find(|p| p.is_ascii()))
+                .unwrap_or(parts[0])
+        };
+        if !is_style_variant_family(chosen) {
+            out.push(chosen.to_string());
         }
     }
     out.sort();
@@ -192,6 +201,7 @@ pub fn installed_latin_fonts() -> &'static [String] {
                 && !l.contains("mono")
                 && !l.contains("nfm")
                 && !l.contains("cjk")
+                && !installed_cjk_fonts().contains(f)
         });
         list
     });
@@ -202,20 +212,13 @@ pub fn installed_latin_fonts() -> &'static [String] {
 fn installed_font_families() -> &'static [String] {
     static ALL_FAMILIES: LazyLock<Vec<String>> = LazyLock::new(|| {
         let mut out = Vec::new();
-        if let Ok(output) = std::process::Command::new("fc-list")
-            .args([":", "family"])
-            .output()
-            && output.status.success()
-        {
-            let stdout = String::from_utf8_lossy(&output.stdout);
-            for fam in stdout
-                .lines()
-                .flat_map(|line| line.split(','))
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                out.push(fam.to_string());
-            }
+        for line in fc_families(":") {
+            out.extend(
+                line.split(',')
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned),
+            );
         }
         out.sort();
         out.dedup();
@@ -301,6 +304,35 @@ pub fn default_body_font() -> Option<String> {
     }
     #[cfg(not(target_os = "linux"))]
     None
+}
+
+/// Use the same family chain for shaping, measuring, and previewing prose.
+/// GPUI on Linux always takes ASCII from the primary face. Most CJK fonts
+/// include ASCII too, so they must come after the Latin face, even when
+/// the user has only customized the Chinese font.
+pub fn body_text_style(
+    mut style: gpui_kit::TextStyle,
+    latin: Option<&str>,
+    cjk: Option<&str>,
+) -> gpui_kit::TextStyle {
+    if let Some(family) = latin
+        .and_then(resolve_installed_font_family)
+        .or_else(default_body_font)
+    {
+        style.font_family = family.into();
+    }
+    if let Some(family) = cjk.and_then(resolve_installed_font_family)
+        && style.font_family != family
+    {
+        let mut fallbacks = style
+            .font_fallbacks
+            .as_ref()
+            .map_or_else(Vec::new, |f| f.fallback_list().to_vec());
+        fallbacks.retain(|name| name != &family);
+        fallbacks.insert(0, family);
+        style.font_fallbacks = Some(gpui_kit::FontFallbacks::from_fonts(fallbacks));
+    }
+    style
 }
 
 /// Detect the best installed programming monospace font family on the current system.

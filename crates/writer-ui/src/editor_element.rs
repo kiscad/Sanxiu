@@ -1490,6 +1490,14 @@ impl EditorView {
         }
     }
 
+    fn body_text_style(&self, window: &Window) -> gpui_kit::TextStyle {
+        crate::code_highlight::body_text_style(
+            window.text_style(),
+            self.font_latin.as_deref(),
+            self.font_cjk.as_deref(),
+        )
+    }
+
     /// Common text, typography, object projection and hit geometry. Passive
     /// sections never install an input handler or claim keyboard focus.
     fn render_sheet(
@@ -1547,38 +1555,8 @@ impl EditorView {
             .and_then(resolve_installed_font_family)
             .unwrap_or_else(|| resolve_code_font_family().to_string())
             .into();
-        let resolved_latin = self
-            .font_latin
-            .as_deref()
-            .and_then(resolve_installed_font_family);
-        let resolved_cjk = self
-            .font_cjk
-            .as_deref()
-            .and_then(resolve_installed_font_family);
-        let (effective_body_font, body_fallbacks): (
-            Option<gpui_kit::SharedString>,
-            Option<gpui_kit::FontFallbacks>,
-        ) = match (resolved_cjk, resolved_latin) {
-            // Chinese / CJK font takes primary priority so CJK glyphs ALWAYS render with the chosen
-            // CJK font (e.g. LXGW WenKai GB Screen) instead of being intercepted by Latin/system
-            // fallback chains. Latin font is placed in fallbacks for any glyph absent from the CJK face.
-            (Some(cjk), Some(latin)) => (
-                Some(cjk.into()),
-                Some(gpui_kit::FontFallbacks::from_fonts(vec![latin])),
-            ),
-            (Some(cjk), None) => (Some(cjk.into()), None),
-            (None, Some(latin)) => (Some(latin.into()), None),
-            (None, None) => (
-                crate::code_highlight::default_body_font().map(Into::into),
-                None,
-            ),
-        };
-        let spaced_fallbacks = tracking::fallbacks(
-            window,
-            cx,
-            effective_body_font.as_ref(),
-            body_fallbacks.as_ref(),
-        );
+        let mut body_style = self.body_text_style(window);
+        let spaced_fallbacks = tracking::fallbacks(window, cx, body_style.font());
         let mut tracking = HashMap::new();
         let code_ligatures = if self.code_ligatures {
             code_ligature_features()
@@ -1665,13 +1643,6 @@ impl EditorView {
         };
         let max_width = width_px.min(available - 84.);
         let indent_room = (max_width - 130.).max(30.);
-        let mut body_style = window.text_style();
-        if let Some(family) = effective_body_font.as_ref() {
-            body_style.font_family = family.clone();
-        }
-        if let Some(fallbacks) = body_fallbacks.as_ref() {
-            body_style.font_fallbacks = Some(fallbacks.clone());
-        }
         let list_layouts = outline::ListLayout::measure(
             &proj.outline,
             indent_room,
@@ -1952,13 +1923,13 @@ impl EditorView {
             .line_height(px((self.font_size_px * self.line_height).round()))
             .w_full()
             .max_w(px(width_px))
-            .when_some(effective_body_font.clone(), |el, fam| el.font_family(fam));
-        if let Some(fb) = spaced_fallbacks
-            .filter(|_| !tracking.is_empty())
-            .or(body_fallbacks)
+            .font_family(body_style.font_family.clone());
+        if !tracking.is_empty()
+            && let Some(fb) = spaced_fallbacks
         {
-            content_col.style().text.font_fallbacks = Some(fb);
+            body_style.font_fallbacks = Some(fb);
         }
+        content_col.style().text.font_fallbacks = body_style.font_fallbacks.clone();
 
         let fold_btn_color = surface.fg_muted;
         let fold_btn_bg = surface.bg_button;
@@ -2212,9 +2183,6 @@ impl EditorView {
             Some((card, next))
         };
 
-        if let Some(fallbacks) = content_col.style().text.font_fallbacks.as_ref() {
-            body_style.font_fallbacks = Some(fallbacks.clone());
-        }
         let mut tables =
             self.table_previews(proj, &visible_blocks, neighbor, window, &body_style, cx);
         let mut idx = 0usize;
@@ -2501,11 +2469,8 @@ impl EditorView {
                     .display_text
                     .get(..hash_count)
                     .unwrap_or("");
-                let mut style = window.text_style().clone();
+                let mut style = body_style.clone();
                 style.font_weight = gpui_kit::FontWeight::SEMIBOLD;
-                if let Some(family) = effective_body_font.as_ref() {
-                    style.font_family = family.clone();
-                }
                 let hash_outdent = f32::from(
                     window
                         .text_system()

@@ -68,6 +68,10 @@ flowchart TD
 
 ## 中文排版
 
+按 `Ctrl+,` 打开「偏好设置」，切到[「字体与主题」](editor/font-preferences.png)。在「中文与 CJK 字体」中选择中文字体，保留「英文与拉丁字体」的「系统默认」即可沿用编辑器原来的英文字体。也可以分别选择两套字体，例如用 **LXGW WenKai GB Screen** 排中文，用 **Literata** 排英文和数字。下方的混排预览会显示实际效果。
+
+标题、正文、列表、[表格](editor/mixed-fonts.png)和编辑中的单元格共用这两项设置。某个字在所选字体中缺失时，系统会尝试其他可用字体。行内代码和代码块仍使用单独的「等宽代码字体」设置。
+
 相邻汉字之间增加 **0.04 em** 的字距。正文使用默认 16.5 像素字号时，每处约增加 0.66 像素。字体变大时，字距按比例增加。标点两侧、英文字母之间、代码、公式和输入法预编辑文本保持原间距。
 
 字距只影响屏幕排版和自动换行。笔记正文、搜索词、剪贴板和导出文件都不会多出空格。可以在「偏好设置」中调整字体、字号、行高和正文宽度。如果当前字体环境无法提供准确的间距，编辑器会沿用字体的自然间距。
@@ -89,7 +93,7 @@ flowchart TD
 
 - [置顶存储](../crates/writer-store/tests/pins.rs)验证旧库升级、并发争用、排序与移组。[笔记列表实窗](../tests/desktop/pins.py)核对图标、快捷键、右键、上限、拖动、重启和数据库内容。
 - [结构与命中测试](../crates/writer-ui/tests/elements.rs)验证方向键经过分隔线、编辑撤销、行内对象命中和切换焦点的布局稳定性。[渲染实窗](../tests/desktop/elements.py)检查亮暗主题、标题前缀、分隔线和当前段落底色。
-- [字距测试](../crates/writer-ui/tests/tracking.rs)在 Linux 文字排版引擎上检查间距、换行、点击、选区、复制、输入法定位及撤销。[行距实窗](../tests/desktop/typography.py)比较同一段中文在三档行高下的实际行距。
+- [字距测试](../crates/writer-ui/tests/tracking.rs)在 Linux 文字排版引擎上检查间距、换行、点击、选区、复制、输入法定位及撤销。[排版实窗](../tests/desktop/typography.py)比较三档行高，并在正文、表格和编辑中的单元格里分别切换中英文字体，检查另一种文字的像素是否保持不变。复跑 `--case fonts` 需要 Noto Sans CJK SC、Noto Serif CJK SC 和 DejaVu Serif。
 - [代码块实窗](../tests/desktop/code_list.py)对照相同代码的两种布局，逐像素核对行号、正文和语言标签。[大纲实窗](../tests/desktop/outline.py)与[竖线实窗](../tests/desktop/rails.py)覆盖拖动、折叠和恢复。
 - [Mermaid 渲染与布局](../crates/writer-ui/src/editor_element/mermaid/render.rs)包含长流程折行、配色和错误输入测试。[编辑器交互测试](../crates/writer-ui/tests/mermaid.rs)覆盖跨笔记定位、搜索、编辑和撤销。[实窗测试](../tests/desktop/mermaid.py)检查亮暗主题、窗口缩放、看图模式、列表折叠和正文完整性。
 - [备份交互测试](../apps/writer/src/history.rs)和[桌面回放](../tests/desktop/x11.py)检查建备份、查看差异、恢复副本和保留原笔记。

@@ -13,6 +13,63 @@ fn draw(v: &mut VisualTestContext) {
 }
 
 #[test]
+fn changing_cjk_keeps_latin_advances_and_inherited_fallbacks() {
+    use writer_ui::code_highlight::{body_text_style, installed_cjk_fonts, installed_latin_fonts};
+
+    let Some(cjk) = installed_cjk_fonts().first() else {
+        // No Chinese font to compare on minimal Linux installations.
+        return;
+    };
+    let inherited = gpui_kit::TextStyle {
+        font_fallbacks: Some(gpui_kit::FontFallbacks::from_fonts(vec![
+            "Noto Color Emoji".into(),
+            cjk.clone(),
+        ])),
+        ..Default::default()
+    };
+    let base = body_text_style(inherited.clone(), None, None);
+    let mixed = body_text_style(inherited, Some("System Default"), Some(cjk));
+    assert_eq!(mixed.font_family, base.font_family);
+    assert_eq!(
+        mixed.font_fallbacks.as_ref().unwrap().fallback_list(),
+        &[cjk.as_str(), "Noto Color Emoji"]
+    );
+    assert!(!installed_latin_fonts().contains(cjk));
+
+    let backend = gpui_kit::platform::current_platform(true);
+    let mut cx =
+        TestAppContext::build_with_text_system(TestDispatcher::new(0), None, backend.text_system());
+    cx.update(gpui_kit::init);
+    let latin = "Designing Text 123";
+    let src = format!("中文{latin}排版");
+    let snap = SheetSnapshot::new(SheetId("mixed".into()), GroupId("g".into()), &src);
+    let session = cx.new(|c| EditorSession::new(snap, c));
+    let (editor, v) =
+        cx.add_window_view(|_, c| EditorView::new_observing(session.clone(), 600., c));
+    let mut advances = |family: Option<String>| {
+        v.update(|_, c| {
+            editor.update(c, |editor, c| {
+                editor.font_cjk = family;
+                c.notify();
+            })
+        });
+        draw(v);
+        v.update(|_, c| {
+            let leaf = &session.read(c).hit_map.leaves[&1000];
+            let start = "中文".len();
+            (start..start + latin.len())
+                .map(|i| leaf.position_for_index(i + 1).x - leaf.position_for_index(i).x)
+                .collect::<Vec<_>>()
+        })
+    };
+    let before = advances(None);
+    let after = advances(Some(cjk.clone()));
+    for (a, b) in before.iter().zip(&after) {
+        assert!((*a - *b).abs() < px(0.01), "{a:?} vs {b:?}");
+    }
+}
+
+#[test]
 fn han_spacing_preserves_wrapping_hit_targets_clipboard_and_composition() {
     let backend = gpui_kit::platform::current_platform(true);
     let mut cx =

@@ -424,7 +424,8 @@ impl EditorView {
         let cols = table.rows[0].len();
         let active = (table.active_row, table.active_col);
         let cells = CellDisplay::rows(&table.rows, Some(active));
-        let columns = Column::measure(&cells, window, window.text_style(), 14., true);
+        let style = self.body_text_style(window);
+        let columns = Column::measure(&cells, window, style.clone(), 14., true);
         let expanded = self.table_grid.expanded;
         let viewport = window.viewport_size();
         let available = (f32::from(viewport.width) - 32.).max(1.);
@@ -464,9 +465,11 @@ impl EditorView {
             .min_h_0()
             .overflow_scroll()
             .track_scroll(handle)
+            .font_family(style.font_family)
             .flex()
             .flex_col()
             .gap(px(3.));
+        grid.style().text.font_fallbacks = style.font_fallbacks;
         for (r, row) in table.rows.iter().enumerate() {
             let mut line = div()
                 .w_full()

@@ -5,7 +5,7 @@
 use super::equations::Formula;
 use crate::projection::{DisplayBlock, ProjectedSegment};
 use gpui_kit::{
-    App, Bounds, FontFallbacks, Global, Pixels, Point, SharedString, TextRun, Window,
+    App, Bounds, FontFallbacks, Global, Pixels, Point, TextRun, Window,
     base::text::editor_host::LeafGeometry, px,
 };
 use std::{ops::Range, rc::Rc};
@@ -23,8 +23,7 @@ impl Global for Installed {}
 pub(super) fn fallbacks(
     window: &Window,
     cx: &mut App,
-    body: Option<&SharedString>,
-    previous: Option<&FontFallbacks>,
+    mut font: gpui_kit::Font,
 ) -> Option<FontFallbacks> {
     if cx.try_global::<Installed>().is_none() {
         let bytes = include_bytes!("SanxiuTracking.ttf").as_slice();
@@ -38,12 +37,9 @@ pub(super) fn fallbacks(
     if !cx.global::<Installed>().0 {
         return None;
     }
-    let mut font = window.text_style().font();
-    if let Some(family) = body {
-        font.family = family.clone();
-    }
-    let mut families = previous
-        .or(font.fallbacks.as_ref())
+    let mut families = font
+        .fallbacks
+        .as_ref()
         .map_or_else(Vec::new, |f| f.fallback_list().to_vec());
     families.push(FONT.into());
     let fallbacks = FontFallbacks::from_fonts(families);
