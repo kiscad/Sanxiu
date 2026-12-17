@@ -30,6 +30,7 @@ use writer_core::{
 
 mod decoration;
 mod equations;
+mod mermaid;
 mod outline;
 mod table;
 pub(crate) mod tracking;
@@ -499,7 +500,7 @@ pub struct EditorView {
     pub dark_theme: bool,
     pub hide_chrome: bool,
     pub show_markup_bar: bool,
-    /// Render standalone `$$...$$` math and image previews when caret is outside the block.
+    /// Show live equation, image and Mermaid previews outside the edit range.
     pub show_math_image_preview: bool,
     /// Seamless Ulysses-style continuous sheet browsing within the active group.
     pub continuous_mode: bool,
@@ -534,6 +535,8 @@ pub struct EditorView {
     drag_drop_target_block: Option<usize>,
     cached_analysis: Option<CachedRenderAnalysis>,
     math_cache: RefCell<equations::Cache>,
+    diagrams: RefCell<mermaid::Cache>,
+    viewer: Option<mermaid::Viewer>,
 }
 
 impl EditorView {
@@ -578,6 +581,8 @@ impl EditorView {
             drag_drop_target_block: None,
             cached_analysis: None,
             math_cache: RefCell::default(),
+            diagrams: RefCell::default(),
+            viewer: None,
         }
     }
 
@@ -1650,6 +1655,15 @@ impl EditorView {
         };
         let max_width = width_px.min(available - 84.);
         let indent_room = (max_width - 130.).max(30.);
+        let indent_at = |idx| {
+            proj.outline.row(idx).map_or(0., |r| {
+                let task = proj
+                    .outline
+                    .row(r.owner)
+                    .is_some_and(|row| row.task.is_some());
+                (r.depth as f32 * outline::INDENT).min(indent_room) + if task { 46. } else { 24. }
+            })
+        };
         for (idx, block) in proj.blocks.iter().enumerate() {
             let parsed_block = parsed.blocks.get(idx);
             let mut marks: Vec<(Range<usize>, TextMark)> = Vec::new();
@@ -1873,13 +1887,7 @@ impl EditorView {
                 render_ctx = render_ctx.with_foreground_ranges(block.leaf_key, fg_ranges);
             }
 
-            let indent = proj.outline.row(idx).map_or(0., |r| {
-                let task = proj
-                    .outline
-                    .row(r.owner)
-                    .is_some_and(|row| row.task.is_some());
-                (r.depth as f32 * outline::INDENT).min(indent_room) + if task { 46. } else { 24. }
-            });
+            let indent = indent_at(idx);
             let side = if block.equation_number.is_some() {
                 90.
             } else {
@@ -2001,6 +2009,65 @@ impl EditorView {
                     cx,
                 )
             };
+            let mermaid = self.show_math_image_preview
+                && closed
+                && end > body
+                && fence_lang.eq_ignore_ascii_case("mermaid");
+            let mut failure = None;
+            let mut expand = None;
+            if mermaid && let Some(result) = self.diagram(proj, body..end, cx) {
+                let s = self.session.read(cx);
+                // A sheet can consist entirely of a diagram. Keep the source
+                // accessible from either end without needing a blank paragraph.
+                let before = start == 0 && active_sel.start == first.list.map_or(0, |r| r.body);
+                let after = next == parsed.blocks.len() && active_sel.start == last;
+                let edge =
+                    editing && active_sel.is_empty() && (before || after) && s.ime_state.is_none();
+                let searching = active
+                    && s.find_ranges
+                        .iter()
+                        .any(|r| r.start < last && r.end > first.source_range.start);
+                match result {
+                    Ok(diagram) if (!editing || edge) && !searching => {
+                        let (sheet, rev) = neighbor
+                            .map_or((&s.snapshot.id, s.snapshot.rev), |(id, n, _)| {
+                                (id, n.version)
+                            });
+                        let target = mermaid::Fence {
+                            start,
+                            sheet: sheet.clone(),
+                            rev,
+                            above: neighbor.map(|(_, _, above)| above),
+                            at: proj.display_to_source(body, 0),
+                            available: (max_width - indent_at(start) - 16.).max(32.),
+                        };
+                        // Retain real text geometry for caret painting and Up/Down.
+                        let mut anchor = div()
+                            .absolute()
+                            .inset_0()
+                            .opacity(0.)
+                            .child(line(body, window, cx));
+                        if edge {
+                            anchor = anchor.child(
+                                div()
+                                    .absolute()
+                                    .left_0()
+                                    .w_full()
+                                    .when(before, |d| d.top_0())
+                                    .when(after, |d| d.bottom_0())
+                                    .child(line(if before { start } else { end }, window, cx)),
+                            );
+                        }
+                        return Some((
+                            self.diagram_card(target, diagram, anchor, window, cx),
+                            next,
+                        ));
+                    }
+                    Ok(diagram) => expand = Some(self.diagram_button(start, diagram, cx)),
+                    Err(reason) if !editing || edge => failure = Some(reason),
+                    Err(_) => {}
+                }
+            }
             let mut label = fenced.then(|| {
                 let lang_label = if fence_lang.is_empty() {
                     self.tr("Plain Text", "纯文本").to_owned()
@@ -2063,12 +2130,22 @@ impl EditorView {
                 })
                 .py(px(3.))
                 .px(px(6.));
+            if let Some(reason) = failure {
+                card = card.child(
+                    div()
+                        .debug_selector(|| format!("mermaid-error-{start}"))
+                        .text_size(px(code_aux_px))
+                        .text_color(surface.warning)
+                        .child(reason.message(self.chinese)),
+                );
+            }
             if fenced && !compact {
                 card = card.child(
                     div()
                         .flex()
                         .items_center()
                         .child(div().flex_1().min_w_0().child(line(start, window, cx)))
+                        .children(expand)
                         .children(label.take().map(|l| l.bg(code_badge_bg))),
                 );
             }
@@ -2691,6 +2768,7 @@ impl Render for EditorView {
                 let cache = this.math_cache.get_mut();
                 cache.begin();
                 cache.finish(cx);
+                this.diagrams.get_mut().finish(cx);
             })
             .detach();
             let focus = self.session.read(cx).focus_handle.clone();
@@ -2712,6 +2790,7 @@ impl Render for EditorView {
             self.folded_headings.clear();
             self.folded_keys.clear();
             self.rail_folds.clear();
+            self.viewer = None;
             self.folded_sheet_id = Some(current_sheet_id);
         }
 
@@ -2973,6 +3052,7 @@ impl Render for EditorView {
         }
 
         self.math_cache.get_mut().finish(cx);
+        self.diagrams.get_mut().finish(cx);
         let mut root = div()
             .id("writer-editor-root")
             .role(Role::Region)
@@ -3550,7 +3630,7 @@ impl Render for EditorView {
             );
         }
 
-        root
+        root.children(self.diagram_viewer(window, cx))
     }
 }
 

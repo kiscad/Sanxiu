@@ -32,6 +32,30 @@
 
 笔记侧栏可展开大纲、批注、文内元素和标签。批注、脚注和文内元素可回到原文查看。独占一行的本地 Markdown 图片可以预览。[数学公式](EQUATIONS.zh-CN.md)和表格沿用各自的预览与编辑方式。
 
+## Mermaid 图表
+
+把下方示例连同首尾两行一起粘贴到笔记里，移出代码块就能查看流程图。也可以通过 `/` 插入「代码块」，把第一行的 `rust` 改为 `mermaid`。嵌套在列表里的图表会随父项一起折叠和展开。
+
+````markdown
+```mermaid
+flowchart TD
+    A[提交代码] --> B{测试通过？}
+    B -->|是| C[发布]
+    B -->|否| D[修复问题]
+    D --> A
+```
+````
+
+[![1000 × 620 窗口中的完整流程图和后面的代码块](editor/mermaid-narrow.png)](editor/mermaid-narrow.png)
+
+图表按正文宽度和编辑区可见高度等比缩放，图像高度通常不超过编辑区的 70%，上限为 620 像素。遇到特别长的流程，编辑器会尝试把[横向流程分行](editor/mermaid-rows.png)，或把[没有分支的纵向流程分栏](editor/mermaid-columns.png)。沿箭头阅读即可，原文中的方向和连接关系保持不变。
+
+- **查看细节**。点右上角「放大」进入[看图模式](editor/mermaid-viewer.png)。打开时会显示全图。用 `+`、`-` 缩放，滚动查看局部，按 `0` 重新适应窗口，按 `Esc` 返回。
+- **修改图表**。点击图面或用方向键进入代码块即可编辑。选中文本或搜索命中时也会显示源码。整篇笔记只有一张图时，用 `Ctrl+Home` 或 `Ctrl+End` 回到预览。
+- **切换显示**。图表跟随[深色主题](editor/mermaid-dark.png)。在「偏好设置」里关闭「实时预览」会同时关闭图表、公式和图片预览。
+
+已验证常用的流程图、[类图](editor/mermaid-class.png)、时序图、状态图、实体关系图、思维导图、饼图和甘特图示例。图表由本机 Rust 渲染器生成，无需联网。与 Mermaid.js 的语法和排版存在差异。围栏未闭合、解析失败或超出预览限制时，编辑器保留可编辑源码。单图限制包括 64 KiB、512 行、160 个节点和 320 条连线。预览不会把图片写入笔记，Markdown 导出保留源码。
+
 ## 中文排版
 
 相邻汉字之间增加 **0.04 em** 的字距。正文使用默认 16.5 像素字号时，每处约增加 0.66 像素。字体变大时，字距按比例增加。标点两侧、英文字母之间、代码、公式和输入法预编辑文本保持原间距。
@@ -57,6 +81,7 @@
 - [结构与命中测试](../crates/writer-ui/tests/elements.rs)验证方向键经过分隔线、编辑撤销、行内对象命中和切换焦点的布局稳定性。[渲染实窗](../tests/desktop/elements.py)检查亮暗主题、标题前缀、分隔线和当前段落底色。
 - [字距测试](../crates/writer-ui/tests/tracking.rs)在 Linux 文字排版引擎上检查间距、换行、点击、选区、复制、输入法定位及撤销。[行距实窗](../tests/desktop/typography.py)比较同一段中文在三档行高下的实际行距。
 - [代码块实窗](../tests/desktop/code_list.py)对照相同代码的两种布局，逐像素核对行号、正文和语言标签。[大纲实窗](../tests/desktop/outline.py)与[竖线实窗](../tests/desktop/rails.py)覆盖拖动、折叠和恢复。
+- [Mermaid 渲染与布局](../crates/writer-ui/src/editor_element/mermaid/render.rs)包含长流程折行、配色和错误输入测试。[编辑器交互测试](../crates/writer-ui/tests/mermaid.rs)覆盖跨笔记定位、搜索、编辑和撤销。[实窗测试](../tests/desktop/mermaid.py)检查亮暗主题、窗口缩放、看图模式、列表折叠和正文完整性。
 - [备份交互测试](../apps/writer/src/history.rs)和[桌面回放](../tests/desktop/x11.py)检查建备份、查看差异、恢复副本和保留原笔记。
 
 ### 维护字距辅助字体

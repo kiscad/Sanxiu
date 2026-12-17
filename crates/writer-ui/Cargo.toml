@@ -7,6 +7,9 @@ license.workspace = true
 [dependencies]
 gpui-kit.workspace = true
 latex-rust.workspace = true
+mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
+resvg = { version = "0.49", default-features = false, features = ["text", "system-fonts"] }
+image = { version = "0.25", default-features = false }
 syntect.workspace = true
 two-face.workspace = true
 writer-core.workspace = true

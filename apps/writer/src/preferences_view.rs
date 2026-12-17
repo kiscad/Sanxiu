@@ -808,10 +808,10 @@ impl WriterWorkspace {
                     ))
                     .child(toggle_row(
                         "prefs-md-preview",
-                        self.ui.text("Live Math & Image Preview", "公式和图片预览"),
+                        self.ui.text("Live Previews", "实时预览"),
                         self.ui.text(
-                            "Preview $…$ and $$…$$ equations and images outside the edit range",
-                            "在编辑范围外预览行内公式、独立公式和图片",
+                            "Preview equations, images and Mermaid diagrams outside the edit range",
+                            "在编辑范围外预览公式、图片和 Mermaid 图表",
                         ),
                         self.prefs.show_math_image_preview,
                         1,
