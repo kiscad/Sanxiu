@@ -1,3 +1,4 @@
+mod numbering;
 pub(crate) mod outline;
 pub use crate::editor_element::tracking::TextGeometry;
 use crate::outline::Outline;
@@ -608,6 +609,14 @@ impl EditorSession {
                     | SlashCommandKind::Link
                     | SlashCommandKind::Annotation => unreachable!(),
                 };
+                if matches!(
+                    kind,
+                    SlashCommandKind::BulletList | SlashCommandKind::OrderedList
+                ) && let Some(changed) =
+                    self.switch_marker(slash_start..slash_end, replacement, true)
+                {
+                    return changed;
+                }
                 let caret_after = ByteOffset(slash_start + caret_rel);
                 let tx = EditTransaction::simple_text(
                     self.snapshot.rev,
@@ -830,7 +839,7 @@ impl EditorSession {
             false,
             "backspace",
         );
-        self.commit_transaction(tx)
+        self.commit_deletion(tx)
     }
 
     /// Delete one grapheme or inline object forward of the caret (`Delete` key).
@@ -862,7 +871,7 @@ impl EditorSession {
             false,
             "delete forward",
         );
-        self.commit_transaction(tx)
+        self.commit_deletion(tx)
     }
 
     /// Return the currently selected plain text (empty if caret collapsed).
@@ -1259,7 +1268,7 @@ impl EditorSession {
             false,
             "cut",
         );
-        if self.commit_transaction(tx) {
+        if self.commit_deletion(tx) {
             Some(text)
         } else {
             None
@@ -2791,15 +2800,24 @@ impl EditorSession {
         }
         match apply_transaction(&self.snapshot, &tx) {
             Ok((next, entry)) => {
-                self.relocate_blocks(&tx);
-                self.snapshot = next;
-                self.set_selection(tx.selection_after);
-                self.history.push(entry);
-                self.record_transaction(tx);
+                self.finish_transaction(tx, next, entry);
                 true
             }
             Err(_) => false,
         }
+    }
+
+    fn finish_transaction(
+        &mut self,
+        tx: EditTransaction,
+        next: SheetSnapshot,
+        entry: writer_core::transaction::HistoryEntry,
+    ) {
+        self.relocate_blocks(&tx);
+        self.snapshot = next;
+        self.set_selection(tx.selection_after);
+        self.history.push(entry);
+        self.record_transaction(tx);
     }
 
     fn source_bytes_to_utf16_range(&self, r: Range<usize>) -> Range<usize> {
@@ -3012,6 +3030,15 @@ impl EntityInputHandler for EditorSession {
                 "ime commit",
             );
             self.commit_transaction(tx);
+            cx.notify();
+            return;
+        }
+
+        if start == end
+            && new_text.find(' ').is_some_and(|i| i <= 2)
+            && !new_text.contains('\n')
+            && self.switch_marker(range, new_text, false).is_some()
+        {
             cx.notify();
             return;
         }

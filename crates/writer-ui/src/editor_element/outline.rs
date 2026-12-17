@@ -6,7 +6,93 @@ use crate::{
 
 /// A child starts at the edge of its parent's 12 px rail hitbox.
 /// Keep the full 24 px bullet target and the source indentation intact.
-pub(super) const INDENT: f32 = 18.;
+const INDENT: f32 = 18.;
+const MARKER: f32 = 24.;
+const TASK: f32 = 22.;
+const NUMBER_SCALE: f32 = 0.86;
+const NUMBER_PAD: f32 = 2.;
+const NUMBER_GAP: f32 = 4.;
+
+/// A continuous list shares its marker column, including hidden branches.
+/// Use the same geometry for hanging indents and embedded math / diagrams.
+#[derive(Clone, Copy, Default)]
+pub(super) struct ListLayout {
+    pub end: usize,
+    columns: usize,
+    step: f32,
+    marker: f32,
+}
+
+impl ListLayout {
+    pub(super) fn measure(
+        outline: &Outline,
+        indent_room: f32,
+        font_size: f32,
+        style: &gpui_kit::TextStyle,
+        window: &Window,
+    ) -> Vec<Self> {
+        let mut layouts = vec![Self::default(); outline.len()];
+        let mut metrics = None;
+        let mut start = 0;
+        while start < outline.len() {
+            let mut end = start;
+            let mut depth = 0;
+            let mut largest = None;
+            while let Some(row) = outline.row(end) {
+                end += 1;
+                depth = depth.max(row.depth);
+                largest = largest.max(row.number);
+            }
+            if start == end {
+                start += 1;
+                continue;
+            }
+            let mut marker = MARKER;
+            if let Some(n) = largest {
+                // Probe once per font, even on a long sheet. The largest
+                // ordinal need not be the widest in a proportional face.
+                let (digit, dot) = *metrics.get_or_insert_with(|| {
+                    let sample = "0123456789.";
+                    let line = window.text_system().shape_line(
+                        sample.into(),
+                        px(font_size * NUMBER_SCALE),
+                        &[style.to_run(sample.len())],
+                        None,
+                    );
+                    let advance = |i| f32::from(line.x_for_index(i + 1) - line.x_for_index(i));
+                    ((0..10).map(advance).fold(0., f32::max), advance(10))
+                });
+                let digits = (n.max(1).ilog10() + 1) as f32;
+                let label = (digits * digit + dot).ceil() + 2. * NUMBER_PAD + NUMBER_GAP;
+                marker = marker.max(label);
+            }
+            // Compress the rail spacing only if the deepest branch needs it.
+            let room = (indent_room - (marker - MARKER)).max(30.);
+            let columns = depth.min((room / 5.) as usize);
+            let step = (room / columns.max(1) as f32).min(INDENT);
+            layouts[start..end].fill(Self {
+                end,
+                columns,
+                step,
+                marker,
+            });
+            start = end;
+        }
+        layouts
+    }
+
+    fn offset(self, row: Row) -> f32 {
+        self.step * row.depth.min(self.columns) as f32
+    }
+
+    fn prefix_width(self, task: bool) -> f32 {
+        self.marker + if task { TASK } else { 0. }
+    }
+
+    pub(super) fn text_inset(self, row: Row, task: bool) -> f32 {
+        self.offset(row) + self.prefix_width(task)
+    }
+}
 
 pub(super) struct OutlineDrag {
     origin: gpui_kit::Point<Pixels>,
@@ -370,7 +456,7 @@ impl EditorView {
             folded,
             can_fold,
             bullet,
-            step,
+            layout,
             ..
         } = *style;
         let height = (self.font_size_px * self.line_height).round();
@@ -394,7 +480,7 @@ impl EditorView {
                     rgba(0x75d9b966)
                 })
             });
-        let offset = step * row.depth.min(style.columns) as f32;
+        let offset = layout.offset(row);
         line = line.pl(px(offset));
         if let Some(tint) = style.tint.filter(|_| !style.selected) {
             line = line.child(decoration::backdrop(
@@ -408,7 +494,7 @@ impl EditorView {
         if row.continued {
             line = line.child(
                 div()
-                    .w(px(if style.task_continuation { 46. } else { 24. }))
+                    .w(px(layout.prefix_width(style.task_continuation)))
                     .flex_shrink_0(),
             );
         } else {
@@ -423,12 +509,13 @@ impl EditorView {
                 .aria_label(label)
                 .aria_level(row.depth + 1)
                 .when(can_fold, |el| el.aria_expanded(!folded))
-                .min_w(px(24.))
+                .w(px(layout.marker))
                 .h(px(height))
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .justify_center();
+                .justify_center()
+                .when(row.number.is_some(), |d| d.justify_end().pr(px(NUMBER_GAP)));
             if active {
                 let action = cx.listener(move |v, _: &(), _, cx| v.toggle_branch(idx, cx));
                 marker = marker
@@ -457,8 +544,8 @@ impl EditorView {
                     .on_a11y_action(AccessibleAction::Click, move |_, w, cx| action(&(), w, cx));
             }
             let disk = div()
-                .min_w(px(16.))
                 .h(px(16.))
+                .flex_shrink_0()
                 .rounded_full()
                 .flex()
                 .items_center()
@@ -467,10 +554,15 @@ impl EditorView {
                 .when(active, |d| d.hover(move |d| d.bg(halo)));
             let disk = match row.number {
                 Some(n) => disk
-                    .text_size(px(self.font_size_px * 0.86))
+                    .debug_selector(|| format!("outline-number-{idx}"))
+                    .px(px(NUMBER_PAD))
+                    .whitespace_nowrap()
+                    .text_size(px(self.font_size_px * NUMBER_SCALE))
                     .text_color(bullet)
                     .child(format!("{n}.")),
-                None => disk.child(div().size(px(6.)).rounded_full().bg(bullet)),
+                None => disk
+                    .w(px(16.))
+                    .child(div().size(px(6.)).rounded_full().bg(bullet)),
             };
             line = line.child(marker.child(disk));
             if let Some(task) = row.task {
@@ -494,7 +586,7 @@ impl EditorView {
                         Task::Done => self.tr("Completed", "已完成"),
                     })
                     .h(px(height))
-                    .w(px(22.))
+                    .w(px(TASK))
                     .flex_shrink_0()
                     .flex()
                     .items_center();
@@ -541,7 +633,7 @@ impl EditorView {
         if selected {
             let placement = target.unwrap().1;
             let inset = if placement == Placement::Child {
-                step
+                layout.step
             } else {
                 0.
             };
@@ -569,8 +661,7 @@ pub(super) struct OutlineStyle {
     pub folded: bool,
     pub can_fold: bool,
     pub bullet: Hsla,
-    pub step: f32,
-    pub columns: usize,
+    pub layout: ListLayout,
 }
 
 struct Rail {
@@ -593,7 +684,7 @@ pub(super) struct ListColumn {
 
 impl ListColumn {
     pub(super) fn push(&mut self, item: Row, row: gpui_kit::Div, style: &OutlineStyle) {
-        let depth = item.depth.min(style.columns);
+        let depth = item.depth.min(style.layout.columns);
         let line = self.rows.len();
         while self.open.len() > depth {
             self.rails[self.open.pop().unwrap()].lines.end = line;
@@ -623,7 +714,7 @@ impl ListColumn {
         mut self,
         view: &EditorView,
         active: bool,
-        step: f32,
+        layout: ListLayout,
         guide: Hsla,
         cx: &mut Context<EditorView>,
     ) -> gpui_kit::Div {
@@ -636,6 +727,10 @@ impl ListColumn {
         for i in self.open {
             self.rails[i].lines.end = end;
         }
+        let step = layout.step;
+        // Stay under the marker, but never draw a guide over a child number
+        // on a compressed branch or a list with unusually long ordinals.
+        let center = (layout.marker * 0.5).min(step);
         let count = self.rails.len();
         let mut rails = Vec::with_capacity(count);
         for rail in self.rails {
@@ -659,7 +754,7 @@ impl ListColumn {
                     if top.top() >= clip.bottom() || bottom <= clip.top() {
                         continue;
                     }
-                    let left = top.left() + px(12. + step * rail.depth as f32);
+                    let left = top.left() + px(center + step * rail.depth as f32);
                     let width = px(step.min(12.));
                     let origin = gpui_kit::point(left - width * 0.5, top.top());
                     element.prepaint_as_root(

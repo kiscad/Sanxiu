@@ -74,6 +74,47 @@ fn folds(v: &mut VisualTestContext, editor: &Entity<EditorView>, expected: &[usi
 }
 
 #[gpui_kit::test]
+fn ordered_markers_align_across_digits_tasks_and_mixed_nested_rows(cx: &mut TestAppContext) {
+    let text = "9. 增加指标\n  1. 均线\n    - 周期\n  - 波幅\n10. 导出报告\n    续行\n11. [ ] 校对\n    记录\n\n99. 数据\n100. 结算";
+    let (s, view, v) = setup(cx, text);
+    let first = v.debug_bounds("outline-number-0").unwrap();
+    let child = v.debug_bounds("outline-number-1").unwrap();
+    let tenth = v.debug_bounds("outline-number-4").unwrap();
+    let last = v.debug_bounds("outline-number-10").unwrap();
+    assert_eq!(first.right(), tenth.right());
+    assert_eq!(child.right() - first.right(), px(18.));
+    assert_eq!(
+        last.right(),
+        v.debug_bounds("outline-number-9").unwrap().right()
+    );
+    assert!(last.right() > tenth.right());
+    let rail = v.debug_bounds(ROOT).unwrap();
+    assert!(rail.center().x >= first.left() && rail.center().x <= first.right());
+    assert!(rail.right() <= child.left());
+    v.update(|_, cx| {
+        let session = s.read(cx);
+        let left = |i| session.hit_map.leaves[&i].bounds().left();
+        assert_eq!(left(1000), left(1004));
+        assert_eq!(left(1004), left(1005));
+        assert_eq!(left(1001), left(1003));
+        assert_eq!(left(1002) - left(1001), px(18.));
+        assert_eq!(left(1006), left(1007));
+        assert_eq!(left(1009), left(1010));
+        assert!(left(1004) - tenth.right() >= px(4.));
+        assert!(left(1010) - last.right() >= px(4.));
+    });
+    for expected in [&[0][..], &[]] {
+        v.simulate_click(first.center(), Default::default());
+        folds(v, &view, expected);
+        assert_eq!(
+            v.debug_bounds("outline-number-4").unwrap().right(),
+            tenth.right()
+        );
+    }
+    v.update(|_, cx| assert_eq!(s.read(cx).snapshot.text_string(), text));
+}
+
+#[gpui_kit::test]
 fn narrow_pane_compresses_each_list_independently_without_changing_the_document(
     cx: &mut TestAppContext,
 ) {

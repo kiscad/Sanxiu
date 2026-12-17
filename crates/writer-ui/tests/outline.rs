@@ -477,3 +477,152 @@ fn external_code_paste_and_copy_round_trip_without_the_list_padding(cx: &mut Tes
         });
     });
 }
+
+#[gpui_kit::test]
+fn ordered_levels_restart_and_resume_without_counting_grandchildren(cx: &mut TestAppContext) {
+    let (s, _, v) = setup(cx, sheet("6. 根\n7. 尾(fn)"));
+    v.simulate_keystrokes("end enter tab a enter tab b enter shift-tab c enter tab d");
+    let nested = "6. 根\n  1. a\n    1. b\n  2. c\n    1. d";
+    verify_notes(v, &s, &format!("{nested}\n7. 尾(fn)"), &["0"]);
+    v.simulate_keystrokes("enter enter enter e");
+    verify_notes(v, &s, &format!("{nested}\n7. e\n8. 尾(fn)"), &["0"]);
+    jump(v, &s, "a");
+    v.simulate_keystrokes("enter");
+    verify_notes(
+        v,
+        &s,
+        "6. 根\n  1. \n  2. a\n    1. b\n  3. c\n    1. d\n7. e\n8. 尾(fn)",
+        &["0"],
+    );
+    v.simulate_keystrokes("ctrl-z");
+    verify_notes(v, &s, &format!("{nested}\n7. e\n8. 尾(fn)"), &["0"]);
+}
+
+#[gpui_kit::test]
+fn mixed_list_markers_switch_by_typing_or_slash_without_duplication(cx: &mut TestAppContext) {
+    let (s, _, v) = setup(cx, sheet("1. 方案"));
+    v.simulate_keystrokes("end enter tab");
+    v.simulate_input("-");
+    v.simulate_input(" ");
+    v.simulate_keystrokes("a enter b enter shift-tab c");
+    assert_eq!(text(v, &s), "1. 方案\n  - a\n  - b\n2. c");
+    v.simulate_keystrokes("enter tab");
+    v.simulate_input("* ");
+    v.simulate_keystrokes("x enter y enter enter z");
+    assert_eq!(
+        text(v, &s),
+        "1. 方案\n  - a\n  - b\n2. c\n  * x\n  * y\n3. z"
+    );
+    jump(v, &s, "a");
+    v.simulate_input("1. ");
+    assert!(text(v, &s).contains("\n  1. a\n  - b"));
+    jump(v, &s, "b");
+    v.simulate_keystrokes("ctrl-enter / up up up up enter");
+    assert!(text(v, &s).contains("\n  1. a\n  2. [ ] b"));
+    v.simulate_keystrokes("/ up up up up up enter");
+    assert!(text(v, &s).contains("\n  1. a\n  - [ ] b"));
+    v.simulate_keystrokes("end");
+    v.simulate_input(" - ");
+    assert!(text(v, &s).contains("  - [ ] b - "));
+}
+
+#[gpui_kit::test]
+fn ordered_edits_keep_code_notes_and_undo_at_digit_boundaries(cx: &mut TestAppContext) {
+    let src =
+        "8. 甲(fn)\n9. ```md\n   9. literal\n     more\n   ```\n10. 乙(fn)\n\n3. 另起\n6. 不动";
+    let (s, _, v) = setup(cx, sheet(src));
+    v.simulate_keystrokes("end enter");
+    let inserted = "8. 甲(fn)\n9. \n10. ```md\n    9. literal\n      more\n    ```\n11. 乙(fn)\n\n3. 另起\n6. 不动";
+    verify_notes(v, &s, inserted, &["0", "1"]);
+    v.simulate_keystrokes("ctrl-z");
+    verify_notes(v, &s, src, &["0", "1"]);
+    v.simulate_keystrokes("ctrl-shift-z alt-down delete");
+    verify_notes(v, &s, src, &["0", "1"]);
+    v.simulate_keystrokes("ctrl-home alt-down delete");
+    verify_notes(
+        v,
+        &s,
+        "8. ```md\n   9. literal\n     more\n   ```\n9. 乙(fn)\n\n3. 另起\n6. 不动",
+        &["1"],
+    );
+    v.simulate_keystrokes("ctrl-z");
+    verify_notes(v, &s, src, &["0", "1"]);
+}
+
+#[gpui_kit::test]
+fn ordered_move_and_reindent_keep_fold_selection_and_anchors(cx: &mut TestAppContext) {
+    let src = "9. 甲(fn)\n  1. 子(fn)\n10. 乙(fn)\n11. 丙";
+    let (s, editor, v) = setup(cx, sheet(src));
+    v.simulate_keystrokes("ctrl-up alt-shift-down");
+    draw(v);
+    verify_notes(
+        v,
+        &s,
+        "9. 乙(fn)\n10. 甲(fn)\n  1. 子(fn)\n11. 丙",
+        &["2", "0", "1"],
+    );
+    v.update(|_, c| assert!(editor.read(c).folded_headings.contains(&1)));
+    v.simulate_keystrokes("ctrl-z ctrl-down");
+    verify_notes(v, &s, src, &["0", "1", "2"]);
+    jump(v, &s, "乙");
+    v.simulate_keystrokes("alt-down tab");
+    verify_notes(
+        v,
+        &s,
+        "9. 甲(fn)\n  1. 子(fn)\n  2. 乙(fn)\n10. 丙",
+        &["0", "1", "2"],
+    );
+    v.update(|_, c| assert_eq!(s.read(c).selected_text(), "  2. 乙(fn)"));
+    v.simulate_keystrokes("shift-tab");
+    verify_notes(v, &s, src, &["0", "1", "2"]);
+    v.update(|_, c| assert_eq!(s.read(c).selected_text(), "10. 乙(fn)"));
+}
+
+#[gpui_kit::test]
+fn pasted_branch_adopts_destination_numbers_and_relocates_notes(cx: &mut TestAppContext) {
+    let src = "1. 源(fn)\n  1. 子(fn)\n\n9. 目标\n10. \n11. 末";
+    let (s, _, v) = setup(cx, sheet(src));
+    v.simulate_keystrokes("alt-down ctrl-c");
+    jump(v, &s, "\n11.");
+    v.simulate_keystrokes("ctrl-v");
+    let dst = "1. 源(fn)\n  1. 子(fn)\n\n9. 目标\n10. 源(fn)\n  1. 子(fn)\n11. 末";
+    assert_eq!(text(v, &s), dst);
+    v.update(|_, c| {
+        let sess = s.read(c);
+        assert_eq!(sess.snapshot.objects.len(), 4);
+        assert_eq!(sess.selection.head.0, dst.find("\n11.").unwrap());
+        for obj in &sess.snapshot.objects {
+            assert_eq!(&dst[obj.byte_range()], "(fn)");
+        }
+    });
+    v.simulate_keystrokes("ctrl-z");
+    verify_notes(v, &s, src, &["0", "1"]);
+}
+
+#[gpui_kit::test]
+fn outdenting_first_child_restarts_its_new_children_and_join_closes_gaps(cx: &mut TestAppContext) {
+    let src = "6. 根\n  1. 甲\n  2. 乙\n  3. 丙\n7. 尾";
+    let (s, _, v) = setup(cx, sheet(src));
+    jump(v, &s, "甲");
+    v.simulate_keystrokes("shift-tab");
+    assert_eq!(text(v, &s), "6. 根\n7. 甲\n  1. 乙\n  2. 丙\n8. 尾");
+    v.simulate_keystrokes("ctrl-z backspace");
+    assert_eq!(text(v, &s), "6. 根甲\n  1. 乙\n  2. 丙\n7. 尾");
+    v.simulate_keystrokes("ctrl-z ctrl-home end delete");
+    assert_eq!(text(v, &s), "6. 根甲\n  1. 乙\n  2. 丙\n7. 尾");
+}
+
+#[gpui_kit::test]
+fn mixed_list_batch_input_and_empty_indent_use_the_sibling_style(cx: &mut TestAppContext) {
+    let (s, _, v) = setup(cx, sheet("1. 甲\n\t- 乙\n2. "));
+    v.simulate_keystrokes("ctrl-end tab");
+    assert_eq!(text(v, &s), "1. 甲\n\t- 乙\n  - ");
+    v.simulate_input("丙");
+    v.simulate_keystrokes("enter enter d enter tab");
+    v.update(|w, c| s.update(c, |s, c| s.replace_text_in_range(None, "- 方案", w, c)));
+    assert_eq!(text(v, &s), "1. 甲\n\t- 乙\n  - 丙\n2. d\n  - 方案");
+    v.simulate_keystrokes("ctrl-z");
+    assert_eq!(text(v, &s), "1. 甲\n\t- 乙\n  - 丙\n2. d\n  1. ");
+    v.simulate_keystrokes("ctrl-shift-z enter enter e");
+    assert!(text(v, &s).ends_with("\n  - 方案\n3. e"));
+}

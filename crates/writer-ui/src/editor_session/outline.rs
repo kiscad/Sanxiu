@@ -118,7 +118,7 @@ impl EditorSession {
                 ));
             }
         }
-        Some(!edits.is_empty() && self.change_prefixes(edits, "indent code lines"))
+        Some(!edits.is_empty() && self.change_prefixes(edits, "indent code lines", None))
     }
 
     /// Do not turn the first/last code line into a fence's info string
@@ -156,6 +156,56 @@ impl EditorSession {
                 )
             })
         })
+    }
+
+    /// At the first visible character a typed Markdown marker or a slash
+    /// command changes the existing item. Keep tasks and the body intact.
+    pub(super) fn switch_marker(
+        &mut self,
+        range: Range<usize>,
+        text: &str,
+        slash: bool,
+    ) -> Option<bool> {
+        // Skip the document scan on an ordinary space in running text.
+        if !slash
+            && text.starts_with(' ')
+            && !matches!(
+                self.snapshot.rope.get_byte(range.start.checked_sub(1)?),
+                Some(b'-' | b'*' | b'.')
+            )
+        {
+            return None;
+        }
+        let src = self.snapshot.text_string();
+        let row = Outline::new(&src, &self.snapshot.objects).at(&src, range.start)?;
+        if row.continued
+            || row.code.is_some()
+            || range.start < row.body
+            || range.start - row.body > 2
+            || slash && range.start != row.body
+        {
+            return None;
+        }
+        let (head, body) = text.split_once(' ')?;
+        let marker = format!("{}{head}", &src[row.body..range.start]);
+        match marker.as_str() {
+            "-" | "*" if slash || row.number.is_some() => {}
+            "1." if slash || row.number.is_none() => {}
+            _ => return None,
+        }
+        let start = row.start + row.leading;
+        let task = &src[row.marker_end()..row.body];
+        let replacement = format!("{marker} {task}{body}");
+        let caret = ByteOffset(start + replacement.len());
+        let tx = EditTransaction::simple_text(
+            self.snapshot.rev,
+            TextEdit::replace(ByteOffset(start), ByteOffset(range.end), replacement),
+            self.selection,
+            Selection::caret(caret),
+            false,
+            "change list marker",
+        );
+        Some(self.commit_outline(tx, row))
     }
 
     /// Return None for ordinary paragraphs so fenced code and quotes retain
@@ -236,8 +286,8 @@ impl EditorSession {
             let prefix = if expanded {
                 let first = model.row(child)?;
                 let spaces = &src[first.start..first.start + first.leading];
-                if first.number.is_some() {
-                    format!("{spaces}1. ")
+                if let Some(n) = first.number {
+                    format!("{spaces}{n}. ")
                 } else {
                     src[first.start..first.marker_end()].to_owned()
                 }
@@ -273,7 +323,7 @@ impl EditorSession {
                             moved.end.0 = tx.selection_after.head.0 + (obj.end.0 - r.end);
                             tx.object_ops.push(ObjectOp::Insert(moved));
                         }
-                        return Some(self.commit_transaction(tx));
+                        return Some(self.commit_outline(tx, item));
                     }
                     r = last.end..last.end;
                 }
@@ -282,14 +332,15 @@ impl EditorSession {
             format!("\n{prefix}")
         };
         let after = ByteOffset(caret.unwrap_or(r.start + text.len()));
-        Some(self.commit_transaction(EditTransaction::simple_text(
+        let tx = EditTransaction::simple_text(
             self.snapshot.rev,
             TextEdit::replace(ByteOffset(r.start), ByteOffset(r.end), text),
             self.selection,
             Selection::caret(after),
             false,
             "new outline line",
-        )))
+        );
+        Some(self.commit_outline(tx, item))
     }
 
     /// Tab operates on whole branches, preserving relative nesting, selection
@@ -338,24 +389,48 @@ impl EditorSession {
         if delta == 0 {
             return false;
         }
+        let Some(first) = model.row(range.start) else {
+            return false;
+        };
+        // An empty placeholder follows the style of its new preceding sibling.
+        // A populated branch keeps its own list type when it moves.
+        let inherit = if range.len() == 1 && first.body == first.end && first.task.is_none() {
+            let indent = first.indent.saturating_add_signed(delta);
+            (0..range.start)
+                .rev()
+                .map_while(|i| model.row(i))
+                .find(|r| !r.continued && r.indent <= indent)
+                .filter(|r| r.indent == indent)
+        } else {
+            None
+        };
         let mut edits = Vec::new();
         for i in range {
             let Some(row) = model.row(i) else {
                 return false;
             };
-            let Some(prefix) = shifted_indent(src, row, delta) else {
+            let Some(mut prefix) = shifted_indent(src, row, delta) else {
                 return false;
             };
+            let mut end = row.start + row.leading;
+            if let Some(sibling) = inherit {
+                end = row.marker_end();
+                if let Some(n) = sibling.number {
+                    prefix.push_str(&format!("{}. ", n.saturating_add(1)));
+                } else {
+                    prefix.push_str(&src[sibling.start + sibling.leading..sibling.marker_end()]);
+                }
+            }
             edits.push(TextEdit::replace(
                 ByteOffset(row.start),
-                ByteOffset(row.start + row.leading),
+                ByteOffset(end),
                 prefix,
             ));
         }
-        self.change_prefixes(edits, "indent outline branch")
+        self.change_prefixes(edits, "indent outline branch", Some(first))
     }
 
-    fn change_prefixes(&mut self, edits: Vec<TextEdit>, label: &str) -> bool {
+    fn change_prefixes(&mut self, edits: Vec<TextEdit>, label: &str, origin: Option<Row>) -> bool {
         let mut selection = self.selection;
         let start = selection.ordered_range().start;
         for edit in edits.iter().rev() {
@@ -368,7 +443,7 @@ impl EditorSession {
                 *p = relocate_offset(*p, bias, edit.start, edit.end, edit.replacement.len());
             }
         }
-        self.commit_transaction(EditTransaction {
+        let tx = EditTransaction {
             id: TransactionId::generate(),
             base_rev: self.snapshot.rev,
             edits,
@@ -377,7 +452,12 @@ impl EditorSession {
             selection_after: selection,
             mergeable: false,
             label: label.into(),
-        })
+        };
+        if let Some(row) = origin {
+            self.commit_outline(tx, row)
+        } else {
+            self.commit_transaction(tx)
+        }
     }
 
     pub(crate) fn outline_task(&mut self, index: Option<usize>) -> bool {
@@ -408,6 +488,7 @@ impl EditorSession {
                 next,
             )],
             "cycle outline task",
+            None,
         )
     }
 
@@ -418,21 +499,25 @@ impl EditorSession {
             return None;
         }
         let src = self.snapshot.text_string();
-        Outline::new(&src, &self.snapshot.objects).whole_branches(&src, self.selection)?;
+        let model = Outline::new(&src, &self.snapshot.objects);
+        let (first, _) = model.whole_branches(&src, self.selection)?;
         let mut r = self.selection.ordered_usize();
         if r.end < src.len() {
             r.end += 1;
         } else {
             r.start = r.start.saturating_sub(1);
         }
-        Some(self.commit_transaction(EditTransaction::simple_text(
-            self.snapshot.rev,
-            TextEdit::delete(ByteOffset(r.start), ByteOffset(r.end)),
-            self.selection,
-            Selection::caret(ByteOffset(r.start)),
-            false,
-            "delete outline branches",
-        )))
+        Some(self.commit_outline(
+            EditTransaction::simple_text(
+                self.snapshot.rev,
+                TextEdit::delete(ByteOffset(r.start), ByteOffset(r.end)),
+                self.selection,
+                Selection::caret(ByteOffset(r.start)),
+                false,
+                "delete outline branches",
+            ),
+            model.row(first)?,
+        ))
     }
 
     /// Clipboard text originating strictly within the same code body does
@@ -542,7 +627,7 @@ impl EditorSession {
             object.end.0 = new + (object.end.0 - old);
             tx.object_ops.push(ObjectOp::Insert(object));
         }
-        Some(self.commit_transaction(tx))
+        Some(self.commit_outline(tx, target))
     }
 
     pub(super) fn outline_backspace(&mut self) -> Option<bool> {
@@ -563,7 +648,7 @@ impl EditorSession {
         } else {
             row.start
         };
-        Some(self.commit_transaction(EditTransaction::simple_text(
+        Some(self.commit_deletion(EditTransaction::simple_text(
             self.snapshot.rev,
             TextEdit::delete(ByteOffset(start), ByteOffset(pos)),
             self.selection,
@@ -837,7 +922,7 @@ impl EditorSession {
         }
         tx.selection_after = after;
         tx.object_ops = ops;
-        self.commit_transaction(tx)
+        self.commit_outline(tx, model.row(range.start.min(dest)).unwrap())
     }
 }
 
@@ -851,13 +936,14 @@ pub(super) struct BranchMove<'a> {
     second: usize,
     new_left: &'a str,
     new_right: &'a str,
+    following: &'a [TextEdit],
 }
 impl<'a> BranchMove<'a> {
     pub(super) fn from_tx(src: &'a str, tx: &'a EditTransaction) -> Option<Self> {
         if !tx.label.ends_with(MOVE_BRANCH) {
             return None;
         }
-        let [a, b] = tx.edits.as_slice() else {
+        let [a, b, following @ ..] = tx.edits.as_slice() else {
             return None;
         };
         if a.end.0 + 1 != b.start.0 {
@@ -878,6 +964,7 @@ impl<'a> BranchMove<'a> {
             second: b.start.0,
             new_left: &a.replacement,
             new_right: &b.replacement,
+            following,
         })
     }
     pub(super) fn rotate(&self, ids: &mut [u64]) {
@@ -894,6 +981,9 @@ impl<'a> BranchMove<'a> {
         let last = self.second + self.right.len();
         let base = self.start + self.new_left.len() + 1;
         if p.0 > last {
+            let p = self.following.iter().rev().fold(p, |pos, e| {
+                relocate_offset(pos, AnchorBias::Right, e.start, e.end, e.replacement.len())
+            });
             return ByteOffset(base + self.new_right.len() + p.0 - last);
         }
         let (offset, old, new, at) = if p.0 >= self.second {
@@ -908,7 +998,7 @@ impl<'a> BranchMove<'a> {
                 return ByteOffset(new_start);
             }
             if offset <= old_start + before.len() {
-                // Only leading whitespace can differ on the corresponding line.
+                // Indentation and ordinal width can change, but not the body.
                 return ByteOffset(
                     new_start
                         + after

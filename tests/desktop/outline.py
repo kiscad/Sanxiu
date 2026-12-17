@@ -135,6 +135,45 @@ class Outline(Case):
             self.check("reopened", final, 14)
             self.frame("reopened")
 
+    def ordered(self):
+        self.record["outline_sha256"] = digest(Path(__file__).read_bytes())
+        roots = (
+            "1. 打开一只股票的历史行情\n2. 实现逐日推进\n"
+            "3. 完成一次完整的买入、卖出和资金结算\n4. 保存和恢复训练状态\n"
+            "5. 增加交易复盘\n6. 增加指标扩展能力"
+        )
+        tail = "\n7. 统计收益\n8. 计算回撤\n9. 导出报告"
+        self.seed(roots + tail)
+        with self.open():
+            # Nest below 6 in the middle of a list. Each Tab must return
+            # the following roots to their original numbers.
+            self.key(
+                "ctrl+End", "Up", "Up", "Up", "End", "Return", "Tab", "s", "m", "a"
+            )
+            branch = roots + "\n  1. sma"
+            self.check("first_ordered_child", branch + tail, 5)
+            self.key("Return", "Tab", "5", "d")
+            branch += "\n    1. 5d"
+            self.check("first_ordered_grandchild", branch + tail, 9)
+            self.key("Return", "shift+Tab", "r", "s", "i")
+            branch += "\n  2. rsi"
+            self.check("resume_child_numbering", branch + tail, 14)
+
+            self.key("Return", "Tab", "minus", "space", "g", "a", "i", "n")
+            self.key("Return", "l", "o", "s", "s")
+            branch += "\n    - gain\n    - loss"
+            self.check("bullets_under_ordered_item", branch + tail, 27)
+            self.frame("mixed")
+            self.key("Return", "Return")
+            self.check("leave_bullets", branch + "\n  3. " + tail, 29)
+            self.key("Return", "t", "e", "s", "t")
+            final = branch + "\n7. test\n8. 统计收益\n9. 计算回撤\n10. 导出报告"
+            self.check("resume_root_numbering", final, 34)
+            self.frame("renumbered")
+        with self.open():
+            self.check("reopened", final, 34)
+            self.frame("reopened")
+
     def boundaries(self):
         self.record["outline_sha256"] = digest(Path(__file__).read_bytes())
         self.seed(SEED)
@@ -327,6 +366,14 @@ class Outline(Case):
 if __name__ == "__main__":
     raise SystemExit(
         main(
-            Outline, ("branches", "continuation", "boundaries", "selection", "pointer")
+            Outline,
+            (
+                "branches",
+                "continuation",
+                "ordered",
+                "boundaries",
+                "selection",
+                "pointer",
+            ),
         )
     )

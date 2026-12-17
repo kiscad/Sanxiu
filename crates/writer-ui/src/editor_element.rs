@@ -1665,13 +1665,27 @@ impl EditorView {
         };
         let max_width = width_px.min(available - 84.);
         let indent_room = (max_width - 130.).max(30.);
+        let mut body_style = window.text_style();
+        if let Some(family) = effective_body_font.as_ref() {
+            body_style.font_family = family.clone();
+        }
+        if let Some(fallbacks) = body_fallbacks.as_ref() {
+            body_style.font_fallbacks = Some(fallbacks.clone());
+        }
+        let list_layouts = outline::ListLayout::measure(
+            &proj.outline,
+            indent_room,
+            self.font_size_px,
+            &body_style,
+            window,
+        );
         let indent_at = |idx| {
             proj.outline.row(idx).map_or(0., |r| {
                 let task = proj
                     .outline
                     .row(r.owner)
                     .is_some_and(|row| row.task.is_some());
-                (r.depth as f32 * outline::INDENT).min(indent_room) + if task { 46. } else { 24. }
+                list_layouts[idx].text_inset(r, task)
             })
         };
         for (idx, block) in proj.blocks.iter().enumerate() {
@@ -2198,15 +2212,11 @@ impl EditorView {
             Some((card, next))
         };
 
-        let mut table_style = window.text_style();
-        if let Some(family) = effective_body_font.as_ref() {
-            table_style.font_family = family.clone();
-        }
         if let Some(fallbacks) = content_col.style().text.font_fallbacks.as_ref() {
-            table_style.font_fallbacks = Some(fallbacks.clone());
+            body_style.font_fallbacks = Some(fallbacks.clone());
         }
         let mut tables =
-            self.table_previews(proj, &visible_blocks, neighbor, window, &table_style, cx);
+            self.table_previews(proj, &visible_blocks, neighbor, window, &body_style, cx);
         let mut idx = 0usize;
         while idx < block_nodes.len() {
             if !visible_blocks.get(idx).copied().unwrap_or(true) {
@@ -2354,17 +2364,8 @@ impl EditorView {
             };
             if proj.outline.row(idx).is_some() {
                 let mut list_col = outline::ListColumn::default();
-                let mut end = idx;
-                let mut max_depth = 0;
-                while let Some(row) = proj.outline.row(end) {
-                    end += 1;
-                    max_depth = max_depth.max(row.depth);
-                }
-                // Preserve the actual hierarchy even on a narrow split pane.
-                // Compress the rail spacing only when the deepest branch needs it.
-                let columns = max_depth.min((indent_room / 5.) as usize);
-                let step = (indent_room / columns.max(1) as f32).min(outline::INDENT);
-                while idx < end {
+                let layout = list_layouts[idx];
+                while idx < layout.end {
                     if !visible_blocks[idx] {
                         idx += 1;
                         continue;
@@ -2409,8 +2410,7 @@ impl EditorView {
                         } else {
                             rgb(0xbcc1c7).into()
                         },
-                        step,
-                        columns,
+                        layout,
                     };
                     // Keep the grid inside the item's text column so nested
                     // guides and checkboxes stay aligned across the table.
@@ -2427,8 +2427,13 @@ impl EditorView {
                     list_col.push(item, row, &style);
                     idx = next_idx;
                 }
-                content_col =
-                    content_col.child(list_col.finish(self, active, step, palette.list_guide, cx));
+                content_col = content_col.child(list_col.finish(
+                    self,
+                    active,
+                    layout,
+                    palette.list_guide,
+                    cx,
+                ));
                 continue;
             }
 

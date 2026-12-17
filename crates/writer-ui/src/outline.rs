@@ -10,17 +10,55 @@ pub(crate) struct Outline {
 
 impl Outline {
     pub fn new(src: &str, objects: &[InlineObject]) -> Self {
+        Self::numbered(src, objects, None)
+    }
+
+    /// Keep byte ranges tied to the literal XL markers. Only the number
+    /// shown in the gutter and used for continuation is derived. An edit
+    /// that replaces the head of a run can supply its previous starting
+    /// number, e.g. deleting "9. A" should move "10. B" into slot 9.
+    pub fn numbered(src: &str, objects: &[InlineObject], origin: Option<Row>) -> Self {
         if !src.contains("- ") && !src.contains("* ") && !src.contains(". ") {
             return Self::default();
         }
         let mut scanner = BlockScanner::default();
         let mut start = 0;
+        let mut levels = Vec::<Row>::new();
         let rows = src
             .split('\n')
             .map(|line| {
                 let (_, row) = scanner.scan(line, start, objects);
                 start += line.len() + 1;
-                row
+                let Some(mut row) = row else {
+                    levels.clear();
+                    return None;
+                };
+                if !row.continued {
+                    let previous = levels
+                        .get(row.depth)
+                        .filter(|p| p.indent == row.indent)
+                        .copied();
+                    levels.truncate(row.depth);
+                    if let Some(n) = row.number {
+                        row.number = Some(match previous.and_then(|p| p.number) {
+                            Some(prev) => prev.saturating_add(1),
+                            // An ordered sublist is independent of the parent's
+                            // ordinal, even in drafts with inherited numbers.
+                            None if previous.is_none()
+                                && levels.last().is_some_and(|p| p.number.is_some()) =>
+                            {
+                                1
+                            }
+                            _ => match origin.filter(|r| r.owner == row.owner) {
+                                Some(old) if old.indent != row.indent => 1,
+                                Some(old) => old.number.unwrap_or(n),
+                                None => n,
+                            },
+                        });
+                    }
+                    levels.push(row);
+                }
+                Some(row)
             })
             .collect();
         Self { rows }
@@ -115,6 +153,31 @@ impl Outline {
                 }
             }
             _ => pos,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn old_outlines_render_by_sibling_and_keep_source_coordinates() {
+        let src =
+            "6. 甲\n  7. 子\n    8. 孙\n  8. 乙\n    9. 丙\n9. 丁\n10. 戊\n\n9. 新\n  续行\n9. 末";
+        let tree = Outline::new(src, &[]);
+        let numbers: Vec<_> = tree
+            .rows
+            .iter()
+            .flatten()
+            .filter_map(|r| r.number)
+            .collect();
+        assert_eq!(numbers, [6, 1, 1, 2, 1, 7, 8, 9, 10]);
+        for row in tree.rows.iter().flatten() {
+            assert_eq!(
+                src[row.body..row.end].chars().count(),
+                if row.continued { 2 } else { 1 }
+            );
         }
     }
 }
