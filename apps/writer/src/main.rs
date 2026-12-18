@@ -10,6 +10,7 @@ mod agent;
 mod brand;
 mod commands;
 mod delivery;
+mod drive;
 mod fonts;
 mod history;
 mod library_view;
@@ -17,7 +18,9 @@ mod library_view;
 mod metrics_probe;
 mod navigation;
 mod saving;
+mod sync;
 mod toolbar;
+mod vps;
 use toolbar::Pane;
 mod dashboard;
 mod diagnostics;
@@ -126,6 +129,7 @@ enum PrefsTab {
     General,
     FontsTheme,
     Markdown,
+    Sync,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -194,6 +198,7 @@ struct WriterWorkspace {
     prior_focus: Option<FocusHandle>,
 
     backup_busy: bool,
+    sync: sync::Panel,
 
     store: Arc<WriterStore>,
     repo: LibraryRepository,
@@ -281,6 +286,19 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let seed = store.is_new_library();
+        Self::from_store(store, repo, backups, data_root, seed, window, cx)
+    }
+
+    fn from_store(
+        store: Arc<WriterStore>,
+        repo: LibraryRepository,
+        backups: BackupManager,
+        data_root: PathBuf,
+        seed: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let (saved, extras) = repo.load_workspace_with_extras().unwrap_or_default();
         let mut groups = repo.list_groups().unwrap_or_default();
         let projects = repo.list_projects().unwrap_or_default();
@@ -295,7 +313,7 @@ impl WriterWorkspace {
             .unwrap_or_default();
         // B01: Only seed demo sheet on a brand-new empty library (total sheets including trash == 0).
         // If the user deleted/trashed the last sheet, NEVER re-seed or panic on restart.
-        if store.is_new_library()
+        if seed
             && !store.is_read_only()
             && sheets.is_empty()
             && repo
@@ -421,6 +439,7 @@ impl WriterWorkspace {
             project_layouts: HashMap::new(),
             prior_focus: None,
             backup_busy: false,
+            sync: sync::Panel::new(&data_root, window, cx),
             store,
             repo,
             backups,
@@ -512,6 +531,7 @@ impl WriterWorkspace {
         ws.apply_preferences_to_ui(false, cx);
         ws.localize_window(window, cx);
         ws.sync_continuous_stream(cx);
+        ws.start_sync_timer(window, cx);
         ws.reveal_selection();
         if ws.active_sheet_id.is_some() {
             ws.focus_editor(window, cx);
@@ -1031,6 +1051,12 @@ impl WriterWorkspace {
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
 
+        if self.sync.blocking() || (self.sync.busy() && self.on_sync_tab()) {
+            if key == "escape" {
+                self.cancel_sync(cx);
+            }
+            return;
+        }
         if !self.waiting_for_save {
             if self.overlay == OverlayMode::LibraryBackups
                 && !ctrl
@@ -1192,6 +1218,10 @@ impl WriterWorkspace {
                 s.toggle_split_editor(cx);
                 s.focus_editor(w, cx);
             });
+            return;
+        }
+        if ctrl && shift && !alt && key == "s" {
+            self.open_sync(window, cx);
             return;
         }
         if ctrl && !shift && !alt && key == "," {
@@ -2828,7 +2858,8 @@ impl Render for WriterWorkspace {
             );
         }
 
-        self.render_frontmost(root, window, cx)
+        let root = self.render_frontmost(root, window, cx);
+        self.sync_shield(root)
     }
 }
 
@@ -2978,9 +3009,29 @@ fn main() {
         println!("  writer list-sheets [--group ID]    List notes in a group (default: inbox)");
         println!("  writer export <SHEET_ID>           Export a note as Markdown to stdout");
         println!(
+            "  writer restore-bundle FILE DIR     Verify and restore a sync snapshot to an empty directory"
+        );
+        println!(
             "  writer read-note <ID> [--json]     Read one saved note as Markdown or JSON (read-only)"
         );
         println!("  writer open <writer-local://...>   Validate and print local deep-link target");
+        return;
+    }
+    // Recovery must never open the active vault or inherit its sync settings.
+    if command.as_deref() == Some(std::ffi::OsStr::new("restore-bundle")) {
+        use writer_store::drive::{MAX_BUNDLE_BYTES, VaultBundle};
+        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
+        let [file, target] = args.as_slice() else {
+            eprintln!("usage: writer restore-bundle FILE EMPTY_DIRECTORY");
+            std::process::exit(2);
+        };
+        match VaultBundle::restore(file, target, MAX_BUNDLE_BYTES) {
+            Ok(store) => println!("Restored · {}", store.db_path().display()),
+            Err(e) => {
+                eprintln!("Could not restore snapshot · {e}");
+                std::process::exit(1);
+            }
+        }
         return;
     }
     let choice = writer_store::preferences::ambiguous_vaults();

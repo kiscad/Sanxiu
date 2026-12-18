@@ -12,6 +12,8 @@
 
 按 `Ctrl+N` 新建笔记，`Ctrl+O` 搜索文库，`Ctrl+4` 查看大纲，`Ctrl+.` 进入沉浸模式。笔记自动保存。文库备份、导出和偏好设置都在「更多操作」里，按 `F10` 即可打开。`Ctrl+6` 可直接导出 Markdown、纯文本、HTML、RTF 或 EPUB 3。
 
+按 **Ctrl+Shift+S** 打开[文库同步](docs/VAULT_SYNC.zh-CN.md)。可以手动同步到 Google Drive，也可以在自己的 VPS 上通过 SSH 同步。SSH 支持可选的 10 秒自动检查。两台机器接力时请先同步再编辑，遇到两边都改过的情况，散修会请你选择要保留的版本。
+
 ![散修浅色工作区，产品设计课题下的笔记与右侧大纲、标签](docs/learning/figures/workspace-light.png)
 
 [深色界面](docs/learning/figures/workspace-dark.png) · [沉浸模式](docs/learning/figures/workspace-dark-immersive.png) · [编辑和恢复](docs/EDITOR.zh-CN.md) · [功能盘点和数据升级](docs/LEARNING_ADJUSTMENTS.zh-CN.md)

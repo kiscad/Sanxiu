@@ -48,6 +48,10 @@ impl WriterWorkspace {
         cx.notify();
     }
     pub(super) fn leave_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.on_sync_tab() && self.sync.busy() {
+            self.cancel_sync(cx);
+            return;
+        }
         if self.overlay == OverlayMode::QuickOpen {
             self.search.open_pending = None;
             self.invalidate_quick_open();

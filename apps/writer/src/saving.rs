@@ -138,6 +138,7 @@ impl WriterWorkspace {
         if batch.is_empty() {
             return;
         }
+        self.sync.edited();
         let peer = if primary {
             self.secondary_session.clone()
         } else {
@@ -405,6 +406,17 @@ impl WriterWorkspace {
         if self.waiting_for_save {
             return;
         }
+        if self.sync.busy() {
+            self.status_banner = self
+                .ui
+                .text(
+                    "Sync in progress · retry close when finished",
+                    "正在同步，完成后请再关闭窗口",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
         if self.has_child(cx) || self.backup_busy {
             self.status_banner = if self.backup_busy {
                 self.ui.text(
@@ -425,6 +437,6 @@ impl WriterWorkspace {
         self.save_state(cx);
         // Wait for the queued layout as well, even when the last action was
         // only a selection change. This keeps shutdown off the UI thread.
-        self.after_barrier(true, window, cx, |_, w, _| w.remove_window());
+        self.after_barrier(true, window, cx, Self::finish_close);
     }
 }

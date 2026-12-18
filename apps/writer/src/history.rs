@@ -4,7 +4,7 @@ use super::*;
 use gpui_kit::Role;
 use writer_store::backup::BackupManifest;
 
-fn timestamp(seconds: i64) -> String {
+pub(super) fn timestamp(seconds: i64) -> String {
     // Decompose days since Unix epoch into a Gregorian 400-year cycle.
     let day = seconds.div_euclid(86_400) + 719_468;
     let era = day.div_euclid(146_097);

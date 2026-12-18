@@ -91,6 +91,7 @@ fn ensure_flushed(failures: &HashMap<SheetId, (String, String)>) -> Result<(), S
 /// Single-writer SQLite WAL store handle.
 pub struct WriterStore {
     db_path: PathBuf,
+    pub(crate) digest_cache: Mutex<Option<crate::drive::DigestCache>>,
     assets: AssetStore,
     tx: mpsc::Sender<StoreCommand>,
     faults: Arc<Mutex<FaultInjector>>,
@@ -166,6 +167,7 @@ impl WriterStore {
 
         Ok(Self {
             db_path,
+            digest_cache: Mutex::new(None),
             assets,
             tx,
             faults,

@@ -409,7 +409,17 @@ class Case:
                         (width - offset - 8, 12, width - offset + 8, 34)
                     ).convert("L")
                     require(icon.getextrema()[0] < 190, "Missing titlebar control")
-                self.record["checks"].append({"step": label, "icons": 3, "ok": True})
+                # The jade bottle is the first item, before the library toggle.
+                badge = frame.crop((10, 6, 36, 40)).convert("RGB")
+                green = sum(
+                    count
+                    for count, (r, g, b) in badge.getcolors(badge.width * badge.height)
+                    if g - r > 30 and g - b > 20
+                )
+                require(green > 80, "Missing green bottle on the left of the titlebar")
+                self.record["checks"].append(
+                    {"step": label, "icons": 3, "bottle_pixels": green, "ok": True}
+                )
             self.key("ctrl+period")
             sleep(0.4)
             bare = self.shot("writing")

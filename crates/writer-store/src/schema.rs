@@ -125,7 +125,7 @@ pub(crate) fn init_schema_with_status(
         let path = db.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
             StoreError::IntegrityFailed("a file-backed vault is required for upgrade".into())
         })?;
-        crate::backup::BackupManager::before_upgrade(path)?;
+        crate::backup::BackupManager::before_replacement(path)?;
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_meta (
@@ -323,6 +323,12 @@ pub(crate) fn init_schema_with_status(
     conn.execute(
         "INSERT OR REPLACE INTO schema_meta (key, value) VALUES ('schema_version', ?1)",
         [CURRENT_SCHEMA_VERSION.to_string()],
+    )?;
+    // A new database at a previously used path must never inherit a grant to
+    // upload automatically. This identifier is deliberately absent from bundles.
+    conn.execute(
+        "INSERT OR IGNORE INTO schema_meta (key, value) VALUES ('local_id', ?1)",
+        [uuid::Uuid::new_v4().to_string()],
     )?;
 
     // Seed default local spaces (Notes + Projects) + Inbox group if empty.

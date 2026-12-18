@@ -9176,7 +9176,9 @@ dependencies = [
  "image",
  "resvg",
  "rusqlite",
+ "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "tracing",
  "tracing-subscriber",
@@ -9218,6 +9220,7 @@ dependencies = [
 name = "writer-store"
 version = "0.1.0"
 dependencies = [
+ "flate2",
  "ropey 1.6.1",
  "rusqlite",
  "serde",

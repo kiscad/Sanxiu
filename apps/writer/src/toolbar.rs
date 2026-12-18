@@ -93,6 +93,7 @@ enum Tool {
     Split,
     Export,
     Backups,
+    Sync,
     Dashboard,
     Prefs,
     More,
@@ -105,7 +106,7 @@ enum Tool {
     Diagnostics,
 }
 use Tool::*;
-const MENU: [Tool; 15] = [
+const MENU: [Tool; 16] = [
     New,
     List,
     Back,
@@ -115,6 +116,7 @@ const MENU: [Tool; 15] = [
     Split,
     Export,
     Backups,
+    Sync,
     Dashboard,
     Prefs,
     Hide,
@@ -290,6 +292,7 @@ impl WriterWorkspace {
                 s.focus_editor(w, cx);
             }),
             Export => self.after_save(w, cx, Self::open_export),
+            Sync => self.open_sync(w, cx),
             Backups => self.after_save(w, cx, Self::open_backups),
             Dashboard => self.show_pane(Pane::Dashboard, true, w, cx),
             Prefs => self.open_preferences_dialog(w, cx),
@@ -385,6 +388,14 @@ impl WriterWorkspace {
                 "导出 · Ctrl+6",
                 false,
                 self.command_target().is_some(),
+            ),
+            Sync => (
+                "vault-sync",
+                "refresh-cw",
+                "Vault sync · Ctrl+Shift+S",
+                "文库同步 · Ctrl+Shift+S",
+                false,
+                true,
             ),
             Backups => (
                 "backups",
@@ -556,30 +567,22 @@ impl WriterWorkspace {
     ) -> Root {
         let theme = self.theme();
         let compact = width < 900.;
-        let show_name = width >= 1080.;
         let mut group = div()
             .flex()
             .items_center()
             .flex_shrink_0()
             .gap(px(3.))
-            .when(width >= 530., |group| {
-                group.child(
-                    div()
-                        .debug_selector(|| "sanxiu-brand".into())
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .mr(px(5.))
-                        .child(brand::logo(26., window, cx))
-                        .when(show_name, |badge| {
-                            badge
-                                .text_color(theme.fg_primary)
-                                .text_size(px(13.))
-                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
-                                .child(self.ui.text(brand::NAME, brand::NAME_ZH))
-                        }),
-                )
-            })
+            .child(
+                div()
+                    .id("sanxiu-brand")
+                    .debug_selector(|| "sanxiu-brand".into())
+                    .role(Role::Image)
+                    .aria_label(self.ui.text(brand::NAME, brand::NAME_ZH))
+                    .flex()
+                    .flex_shrink_0()
+                    .mr(px(4.))
+                    .child(brand::logo(26., window, cx)),
+            )
             .child(self.tool(Library, false, cx));
         if width >= 530. {
             group = group.child(self.tool(List, false, cx));
@@ -611,19 +614,18 @@ impl WriterWorkspace {
             .command_target()
             .and_then(|id| self.sheets.iter().find(|r| r.id == id))
             .map(|r| self.ui.note_title(&r.title))
-            .unwrap_or_else(|| {
-                if show_name {
-                    self.ui.text("No note selected", "未选择笔记")
-                } else {
-                    self.ui.text(brand::NAME, brand::NAME_ZH)
-                }
-            });
+            .unwrap_or_else(|| self.ui.text("No note selected", "未选择笔记"));
         let text = if self.save_error.is_some() {
             self.ui.text("Unsaved", "未保存")
         } else if self.saves.pending() {
             self.ui.text("Saving…", "保存中…")
         } else if self.store.is_read_only() {
             self.ui.text("Read only", "只读")
+        } else if self.sync.paused() {
+            self.ui.text(
+                "SSH sync paused · Ctrl+Shift+S",
+                "SSH 同步已暂停 · Ctrl+Shift+S",
+            )
         } else {
             title
         };

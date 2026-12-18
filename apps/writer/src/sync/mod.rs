@@ -1,0 +1,659 @@
+//! Manual Drive sync and opt-in periodic SSH handoff. The UI can keep
+//! accepting edits during background transfers. Only a verified, still
+//! applicable incoming snapshot briefly takes exclusive control of the UI.
+use super::*;
+use protocol::{Choice, Decision, Outcome, Result, Review, Settings, Tip, err};
+use std::{
+    path::Path,
+    time::{Duration, Instant},
+};
+mod protocol;
+mod view;
+
+type Shell = gpui_kit::Stateful<gpui_kit::Div>;
+const INTERVAL: Duration = Duration::from_secs(10);
+const RETRY_INTERVAL: Duration = Duration::from_secs(30);
+
+#[derive(Clone, Copy)]
+enum Action {
+    Provider(bool),
+    Connect,
+    Logout,
+    Check,
+    Local,
+    Remote(usize),
+    Confirm,
+    Back,
+    Cancel,
+    Auto,
+    Setup,
+}
+
+enum Job {
+    Login,
+    Logout,
+    BeforeClose,
+    Check(Option<Decision>),
+}
+enum Reply {
+    Auth,
+    UnchangedOnClose,
+    Transfer(Outcome),
+    Applied(Tip),
+}
+
+struct Running {
+    cancel: Arc<AtomicBool>,
+    applying: bool,
+    auto: bool,
+    closing: bool,
+}
+
+pub(super) struct Panel {
+    settings: Settings,
+    // Selection and unsaved fields never affect a background job.
+    ssh: bool,
+    endpoint: Entity<InputState>,
+    channel: Entity<InputState>,
+    connected: bool,
+    task: Option<Running>,
+    timer: Option<gpui_kit::Task<()>>,
+    review: Option<Review>,
+    pending: Option<Choice>,
+    message: String,
+    warning: bool,
+    paused: bool,
+    retry_at: Option<Instant>,
+    last_edit: Instant,
+}
+
+impl Panel {
+    pub(super) fn new(vault: &Path, w: &mut Window, cx: &mut Context<WriterWorkspace>) -> Self {
+        let result = Settings::path(vault).and_then(|p| Settings::load(&p));
+        let warning = result.is_err();
+        let message = result.as_ref().err().cloned().unwrap_or_default();
+        let settings = result.unwrap_or_default();
+        let mut input = |value: String, hint: &'static str| {
+            cx.new(|cx| {
+                let mut input = InputState::new(w, cx).placeholder(hint);
+                input.set_value(value, w, cx);
+                input
+            })
+        };
+        Self {
+            ssh: settings.ssh,
+            endpoint: input(settings.endpoint.clone(), "user@host:/home/user/sanxiu"),
+            channel: input(settings.channel.clone(), "main"),
+            connected: connected(),
+            settings,
+            task: None,
+            timer: None,
+            review: None,
+            pending: None,
+            message,
+            warning,
+            paused: false,
+            retry_at: None,
+            last_edit: Instant::now(),
+        }
+    }
+    pub(super) fn busy(&self) -> bool {
+        self.task.is_some()
+    }
+    pub(super) fn blocking(&self) -> bool {
+        self.task.as_ref().is_some_and(|t| t.applying || t.closing)
+    }
+    pub(super) fn edited(&mut self) {
+        self.last_edit = Instant::now();
+    }
+    fn auto_enabled(&self) -> bool {
+        self.settings.automatic
+            && self.settings.ssh
+            && self.settings.base().is_some()
+            && !self.paused
+    }
+    fn reset(&mut self) {
+        self.review = None;
+        self.pending = None;
+        self.warning = false;
+        self.message.clear();
+    }
+    fn restore_inputs(&mut self, w: &mut Window, cx: &mut Context<WriterWorkspace>) {
+        self.ssh = self.settings.ssh;
+        for (input, value) in [
+            (&self.endpoint, &self.settings.endpoint),
+            (&self.channel, &self.settings.channel),
+        ] {
+            if input.read(cx).value().as_str() != value {
+                input.update(cx, |field, cx| field.set_value(value.clone(), w, cx));
+            }
+        }
+    }
+    pub(super) fn paused(&self) -> bool {
+        self.paused && self.settings.automatic
+    }
+    fn inputs(&self, cx: &Context<WriterWorkspace>) -> Settings {
+        let mut next = self.settings.clone();
+        next.ssh = self.ssh;
+        next.channel = self.channel.read(cx).value().trim().into();
+        if next.ssh {
+            next.endpoint = self
+                .endpoint
+                .read(cx)
+                .value()
+                .trim()
+                .trim_end_matches('/')
+                .into();
+        }
+        if next != self.settings {
+            next.automatic = false;
+        }
+        next
+    }
+    fn store_settings(&mut self, vault: &Path, next: Settings) -> Result<()> {
+        if next != self.settings {
+            let path = Settings::path(vault)?;
+            if Settings::load(&path)? != self.settings {
+                return Err(
+                    "Settings changed. Reopen this vault · 同步设置已改变，请重新打开文库".into(),
+                );
+            }
+            next.save(&path)?;
+            self.settings = next;
+        }
+        Ok(())
+    }
+}
+fn connected() -> bool {
+    drive::Drive::new(Arc::default()).is_ok_and(|d| d.connected())
+}
+
+impl WriterWorkspace {
+    pub(super) fn open_sync(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.prefs_tab = PrefsTab::Sync;
+        self.open_preferences_dialog(w, cx);
+    }
+    pub(super) fn on_sync_tab(&self) -> bool {
+        self.overlay == OverlayMode::PreferencesDialog && self.prefs_tab == PrefsTab::Sync
+    }
+    pub(super) fn cancel_sync(&mut self, cx: &mut Context<Self>) {
+        if let Some(run) = &self.sync.task
+            && !run.applying
+        {
+            run.cancel.store(true, Ordering::Release);
+            self.sync.message = self.ui.text("Cancelling transfer…", "正在取消传输…").into();
+            cx.notify();
+        }
+    }
+    fn sync_error(&mut self, message: String, cx: &mut Context<Self>) {
+        self.sync.reset();
+        self.sync.message = message;
+        self.sync.warning = true;
+        if !self.on_sync_tab() {
+            self.status_banner = self.sync.message.clone();
+        }
+        cx.notify();
+    }
+
+    fn sync_action(&mut self, action: Action, w: &mut Window, cx: &mut Context<Self>) {
+        if matches!(action, Action::Cancel) {
+            self.cancel_sync(cx);
+            return;
+        }
+        if self.sync.busy() || !self.on_sync_tab() {
+            return;
+        }
+        w.focus(&self.shell_focus, cx);
+        match action {
+            Action::Provider(ssh) => {
+                self.sync.ssh = ssh;
+                self.sync.reset();
+            }
+            Action::Setup => {
+                let dir = drive::config_dir();
+                match dir.and_then(|dir| {
+                    use std::os::unix::fs::DirBuilderExt;
+                    std::fs::DirBuilder::new()
+                        .recursive(true)
+                        .mode(0o700)
+                        .create(&dir)
+                        .map_err(err)?;
+                    Ok(dir)
+                }) {
+                    Ok(dir) => cx.open_with_system(&dir),
+                    Err(e) => self.sync_error(e, cx),
+                }
+            }
+            Action::Connect => self.start_job(Job::Login, false, w, cx),
+            Action::Logout => self.start_job(Job::Logout, false, w, cx),
+            Action::Back => self.sync.reset(),
+            Action::Local => self.sync.pending = Some(Choice::Local),
+            Action::Remote(i) => self.sync.pending = Some(Choice::Cloud(i)),
+            Action::Auto => {
+                let mut prefs = self.sync.settings.clone();
+                if !prefs.automatic
+                    && (self.sync.inputs(cx) != prefs || !prefs.ssh || prefs.base().is_none())
+                {
+                    self.sync_error(
+                        self.ui
+                            .text(
+                                "Sync this SSH destination first",
+                                "请先手动同步一次此 SSH 目录",
+                            )
+                            .into(),
+                        cx,
+                    );
+                    return;
+                }
+                prefs.automatic = !prefs.automatic;
+                match self.sync.store_settings(&self.data_root, prefs) {
+                    Ok(()) => {
+                        self.sync.paused = false;
+                        self.sync.retry_at = None;
+                        self.sync.reset();
+                        self.start_sync_timer(w, cx);
+                    }
+                    Err(e) => self.sync_error(e, cx),
+                }
+            }
+            Action::Check | Action::Confirm => {
+                let decision = if matches!(action, Action::Confirm) {
+                    let (Some(review), Some(choice)) =
+                        (self.sync.review.clone(), self.sync.pending.clone())
+                    else {
+                        return;
+                    };
+                    Some(Decision(review, choice))
+                } else {
+                    None
+                };
+                let next = self.sync.inputs(cx);
+                if let Err(e) = next
+                    .validate()
+                    .and_then(|_| self.sync.store_settings(&self.data_root, next))
+                {
+                    self.sync_error(e, cx);
+                    return;
+                }
+                self.start_sync_timer(w, cx);
+                self.after_save(w, cx, move |s, w, cx| {
+                    s.start_job(Job::Check(decision), false, w, cx)
+                });
+            }
+            Action::Cancel => {}
+        }
+        cx.notify();
+    }
+
+    pub(super) fn start_sync_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync.timer = None;
+        if !self.sync.auto_enabled() || self.store.is_read_only() {
+            return;
+        }
+        self.sync.timer = Some(cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(INTERVAL).await;
+                let keep = cx
+                    .update(|w, cx| {
+                        this.update(cx, |s, cx| {
+                            if !s.sync.auto_enabled() {
+                                return false;
+                            }
+                            if !s.sync.busy()
+                                && s.sync_idle(cx)
+                                && s.sync.retry_at.is_none_or(|at| Instant::now() >= at)
+                            {
+                                s.start_job(Job::Check(None), true, w, cx);
+                            }
+                            true
+                        })
+                        .unwrap_or(false)
+                    })
+                    .unwrap_or(false);
+                if !keep {
+                    break;
+                }
+            }
+        }));
+    }
+
+    fn sync_idle(&self, cx: &Context<Self>) -> bool {
+        self.overlay == OverlayMode::None
+            && !self.ui.more
+            && !self.ui.diagnostics
+            && self.context_menu.is_none()
+            && self.renaming_group.is_none()
+            && !self.dashboard.editing_keyword()
+            && !self.waiting_for_save
+            && !self.saves.pending()
+            && self.save_error.is_none()
+            && !self.has_child(cx)
+            && !self.backup_busy
+            && self.sync.last_edit.elapsed() >= Duration::from_secs(2)
+    }
+
+    // Called only after the writer has acknowledged all queued edits. A
+    // failed final upload leaves the window open and allows an offline exit.
+    pub(super) fn finish_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.sync.auto_enabled()
+            && !self.store.is_read_only()
+            && !self.dashboard.editing_keyword()
+            && self.renaming_group.is_none()
+        {
+            w.focus(&self.shell_focus, cx);
+            self.start_job(Job::BeforeClose, true, w, cx);
+        } else {
+            w.remove_window();
+        }
+    }
+
+    fn start_job(&mut self, job: Job, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.sync.busy() {
+            return;
+        }
+        if matches!(job, Job::Check(_) | Job::BeforeClose)
+            && (self.has_child(cx)
+                || self.dashboard.editing_keyword()
+                || self.renaming_group.is_some()
+                || self.backup_busy
+                || self.store.is_read_only()
+                || !self.saved(cx))
+        {
+            self.sync_error(
+                self.ui
+                    .text(
+                        "Finish edits and backups in a writable vault before syncing",
+                        "请在可写文库中完成编辑与备份后再同步",
+                    )
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        if auto {
+            // A background conflict must show the destination that was
+            // actually compared, even if an earlier dialog left a draft.
+            self.sync.restore_inputs(window, cx);
+        }
+        self.sync.reset();
+        self.sync.task = Some(Running {
+            cancel: cancel.clone(),
+            applying: false,
+            auto,
+            closing: matches!(job, Job::BeforeClose),
+        });
+        self.sync.message = match job {
+            Job::Login => self.ui.text(
+                "Finish signing in with your browser…",
+                "请在浏览器中完成 Google 授权…",
+            ),
+            Job::Logout => self.ui.text("Disconnecting…", "正在断开连接…"),
+            Job::BeforeClose => self.ui.text(
+                "Syncing before closing… Esc to cancel",
+                "正在同步最后的更改，按 Esc 取消关闭…",
+            ),
+            Job::Check(_) => self
+                .ui
+                .text("Comparing and verifying snapshots…", "正在比对并校验快照…"),
+        }
+        .into();
+        let store = self.store.clone();
+        let settings = self.sync.settings.clone();
+        let root = self.data_root.clone();
+        let generation = self.generation;
+        let task = cx.background_spawn(async move {
+            match job {
+                Job::Login => drive::Drive::new(cancel)?.connect().map(|_| Reply::Auth),
+                Job::Logout => drive::Drive::new(cancel)?.disconnect().map(|_| Reply::Auth),
+                Job::Check(_) | Job::BeforeClose => {
+                    let path = Settings::path(&root)?;
+                    if settings != Settings::load(&path)? {
+                        return Err("Reopen the vault · 请重新打开文库".into());
+                    }
+                    let decision = if let Job::Check(decision) = job {
+                        decision
+                    } else {
+                        let local = writer_store::drive::VaultBundle::logical_digest(&store)
+                            .map_err(err)?;
+                        if settings.base().is_some_and(|b| b.digest == local) {
+                            return Ok(Reply::UnchangedOnClose);
+                        }
+                        None
+                    };
+                    protocol::run(&store, &settings, decision, cancel).map(Reply::Transfer)
+                }
+            }
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let reply = task.await;
+            let _ = cx.update(|w, cx| {
+                this.update(cx, |s, cx| {
+                    if generation == s.generation {
+                        s.finish_job(reply, w, cx);
+                    }
+                })
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn finish_job(&mut self, reply: Result<Reply>, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(mut run) = self.sync.task.take() else {
+            return;
+        };
+        let auto = run.auto;
+        if run.closing && run.cancel.load(Ordering::Acquire) {
+            self.sync.paused = true;
+            self.focus_editor(w, cx);
+            self.sync_error(
+                self.ui
+                    .text(
+                        "Saved locally. Sync manually or close again to exit.",
+                        "已保存在本机，请手动同步或再次关闭退出。",
+                    )
+                    .into(),
+                cx,
+            );
+            return;
+        }
+        let mut reload = false;
+        let mut notice = true;
+        self.sync.reset();
+        match reply {
+            Err(mut e) => {
+                if run.closing {
+                    self.sync.paused = true;
+                    self.focus_editor(w, cx);
+                    e.push_str(self.ui.text(
+                        " · Saved locally. Sync manually or close again to exit.",
+                        " · 已保存在本机，请手动同步或再次关闭退出。",
+                    ));
+                } else if auto && run.applying {
+                    self.focus_editor(w, cx);
+                }
+                if auto && !run.closing && !run.cancel.load(Ordering::Acquire) {
+                    if vps::retryable(&e) {
+                        self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+                        e.push_str(self.ui.text(" · Retrying in 30s", " · 30 秒后重试"));
+                    } else {
+                        self.sync.paused = true;
+                    }
+                }
+                self.sync_error(e, cx);
+                return;
+            }
+            Ok(Reply::UnchangedOnClose) => {
+                w.remove_window();
+                return;
+            }
+            Ok(Reply::Auth) => {
+                self.sync.connected = connected();
+                self.sync.message = if self.sync.connected {
+                    self.ui.text("Connected on this computer", "已在本机登录")
+                } else {
+                    self.ui.text(
+                        "Signed out locally. Remote files kept.",
+                        "本机已退出，云端文件已保留",
+                    )
+                }
+                .into();
+            }
+            Ok(Reply::Transfer(Outcome::Review(review))) => {
+                self.sync.retry_at = None;
+                self.sync.warning = !review.first || review.heads.len() > 1;
+                self.sync.paused = true;
+                self.sync.review = Some(review);
+                self.sync.message = self
+                    .ui
+                    .text(
+                        "Sync paused · choose a version with Ctrl+Shift+S",
+                        "同步已暂停，请按 Ctrl+Shift+S 选择版本",
+                    )
+                    .into();
+                if run.closing {
+                    self.focus_editor(w, cx);
+                    self.open_sync(w, cx);
+                }
+            }
+            Ok(Reply::Transfer(Outcome::Incoming(incoming))) => {
+                if run.cancel.load(Ordering::Acquire)
+                    || (auto && !self.sync_idle(cx))
+                    || self.has_child(cx)
+                    || self.dashboard.editing_keyword()
+                    || self.renaming_group.is_some()
+                    || self.backup_busy
+                    || !self.saved(cx)
+                {
+                    self.sync.message = self
+                        .ui
+                        .text("Download postponed while editing", "正在编辑，本次下载暂缓")
+                        .into();
+                    cx.notify();
+                    return;
+                }
+                // Keep the editor and current transaction in agreement. Do not
+                // allow edits or vault switches between the digest check and reload.
+                run.applying = true;
+                self.sync.task = Some(run);
+                self.sync.message = self
+                    .ui
+                    .text(
+                        "Backing up this vault and applying the verified version…",
+                        "正在备份本地文库并应用已验证的版本…",
+                    )
+                    .into();
+                self.save_state(cx);
+                w.focus(&self.shell_focus, cx);
+                let store = self.store.clone();
+                let task =
+                    cx.background_spawn(async move { incoming.apply(&store).map(Reply::Applied) });
+                cx.spawn_in(w, async move |this, cx| {
+                    let result = task.await;
+                    let _ = cx.update(|w, cx| this.update(cx, |s, cx| s.finish_job(result, w, cx)));
+                })
+                .detach();
+                cx.notify();
+                return;
+            }
+            Ok(outcome) => {
+                self.sync.retry_at = None;
+                let (tip, text) = match outcome {
+                    Reply::Transfer(Outcome::Current(t)) => {
+                        notice = false;
+                        (t, self.ui.text("Already in sync", "已是最新版本"))
+                    }
+                    Reply::Transfer(Outcome::Published(t)) => (
+                        t,
+                        self.ui
+                            .text("Uploaded a verified snapshot", "已上传文库快照"),
+                    ),
+                    Reply::Applied(t) => {
+                        reload = true;
+                        (
+                            t,
+                            self.ui.text(
+                                "Updated from remote · local backup saved",
+                                "已应用远端版本，原文库已备份",
+                            ),
+                        )
+                    }
+                    _ => unreachable!(),
+                };
+                self.sync.message = text.into();
+                let mut cfg = self.sync.settings.clone();
+                // Avoid writing local settings on every unchanged polling cycle.
+                if cfg.base().is_none_or(|base| base.revision != tip.id()) {
+                    cfg.record(&tip);
+                }
+                if let Err(e) = self.sync.store_settings(&self.data_root, cfg) {
+                    self.sync.paused = true;
+                    if run.closing {
+                        self.focus_editor(w, cx);
+                    }
+                    self.sync_error(format!("{text} · {e}"), cx);
+                } else if run.closing {
+                    w.remove_window();
+                    return;
+                } else if self.sync.paused {
+                    self.sync.paused = false;
+                    self.start_sync_timer(w, cx);
+                }
+            }
+        }
+        if reload {
+            let generation = self.generation + 1;
+            let message = self.sync.message.clone();
+            let failed = self.sync.warning;
+            self.delivery.cancel();
+            self.sidebar_sync_task = None;
+            let mut next = Self::from_store(
+                self.store.clone(),
+                self.repo.clone(),
+                self.backups.clone(),
+                self.data_root.clone(),
+                false,
+                w,
+                cx,
+            );
+            next.generation = generation;
+            next.sync_continuous_stream(cx);
+            next.sync.message = message;
+            next.sync.warning = failed;
+            next.sync.paused = failed;
+            if !auto {
+                next.open_sync(w, cx);
+            }
+            *self = next;
+        }
+        if auto && notice {
+            self.status_banner = self.sync.message.clone();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn sync_shield(&self, root: Shell) -> Shell {
+        if !self.sync.blocking() {
+            return root;
+        }
+        let theme = self.theme();
+        root.child(
+            div()
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui_kit::rgba(0x11111155))
+                .child(
+                    div()
+                        .bg(theme.bg_popover)
+                        .p(px(14.))
+                        .rounded(px(9.))
+                        .child(self.sync.message.clone()),
+                ),
+        )
+    }
+}

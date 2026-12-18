@@ -130,9 +130,9 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.saved(cx) || self.has_child(cx) || self.backup_busy {
+        if !self.saved(cx) || self.has_child(cx) || self.backup_busy || self.sync.busy() {
             self.prefs_notice =
-                "Finish pending edits, dialogs and backups before switching vaults".into();
+                "Finish edits, backups and synchronization before switching vaults".into();
             cx.notify();
             return;
         }

@@ -49,6 +49,13 @@ class AppearanceCase(Case):
                 self.run("xdotool", "getwindowname", self.window) == "Sanxiu",
             )
             self.capture("menu", "F10", "Up", "Up", "Up")
+            # The release binary embeds only GPUI Kit's default icon subset.
+            # A missing SVG is logged on each repaint without crashing the UI.
+            self.check(
+                "menu_assets_loaded",
+                b"could not find asset at path"
+                not in (self.root / "console.log").read_bytes(),
+            )
             chinese = self.capture("zh", "Return")
             self.check(
                 "title_zh",

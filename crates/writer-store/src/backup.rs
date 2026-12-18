@@ -60,10 +60,10 @@ impl BackupManager {
         Ok(manifest)
     }
 
-    /// The upgrader holds BEGIN IMMEDIATE and has made no changes yet.
+    /// The upgrader or sync transaction holds BEGIN IMMEDIATE and has made no changes yet.
     /// An independent reader can back up exactly the last committed state.
-    /// Never rotate other backups during migration.
-    pub(crate) fn before_upgrade(db: &Path) -> Result<(), StoreError> {
+    /// Never rotate other backups during replacement.
+    pub(crate) fn before_replacement(db: &Path) -> Result<(), StoreError> {
         let root = db
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -408,7 +408,7 @@ fn is_backup_id(id: &str) -> bool {
     id.starts_with("bk-") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
-fn snapshot_assets(db: &Path) -> Result<Vec<String>, StoreError> {
+pub(crate) fn snapshot_assets(db: &Path) -> Result<Vec<String>, StoreError> {
     let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     if crate::schema::has_newer_schema(&conn)? {
         return Err(StoreError::ReadOnly);
@@ -474,7 +474,7 @@ fn verify_dir(dir: &Path, id: &str) -> Result<BackupManifest, StoreError> {
     Ok(manifest)
 }
 
-fn copy_blob(from: &Path, to: &Path, hash: &str) -> Result<(), StoreError> {
+pub(crate) fn copy_blob(from: &Path, to: &Path, hash: &str) -> Result<(), StoreError> {
     if !from.is_file() {
         return Err(StoreError::IntegrityFailed(format!(
             "missing source {hash}"

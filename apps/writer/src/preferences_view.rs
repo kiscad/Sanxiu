@@ -64,7 +64,8 @@ impl WriterWorkspace {
         use PrefsTab::*;
         self.prefs_tab = match (self.prefs_tab, reverse) {
             (General, false) | (Markdown, true) => FontsTheme,
-            (FontsTheme, false) | (General, true) => Markdown,
+            (FontsTheme, false) | (Sync, true) => Markdown,
+            (Markdown, false) | (General, true) => Sync,
             _ => General,
         };
         self.open_font_picker = None;
@@ -111,6 +112,9 @@ impl WriterWorkspace {
                 .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
+                    if this.sync.busy() {
+                        return;
+                    }
                     this.open_font_picker = None;
                     w.focus(&this.shell_focus, cx);
                     this.prefs_tab = tab;
@@ -130,6 +134,7 @@ impl WriterWorkspace {
             .gap(px(12.0));
 
         match self.prefs_tab {
+            PrefsTab::Sync => body = body.child(self.sync_panel(cx)),
             PrefsTab::General => {
                 body = body.child(self.list_preferences(cx));
                 let prefs_file = WriterPreferences::file_path(&self.data_root);
@@ -960,19 +965,27 @@ impl WriterWorkspace {
                             "prefs-tab-md",
                             self.ui.text("Markdown & Editor", "Markdown 与编辑器"),
                             PrefsTab::Markdown,
+                        ))
+                        .child(tab_btn(
+                            "prefs-tab-sync",
+                            self.ui.text("Sync", "同步"),
+                            PrefsTab::Sync,
                         )),
                 )
                 .child(body)
-                .when(!self.prefs_notice.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .pt(px(6.0))
-                            .border_t_1()
-                            .border_color(hairline)
-                            .text_color(muted)
-                            .child(self.prefs_notice.clone()),
-                    )
-                }),
+                .when(
+                    !self.prefs_notice.is_empty() && self.prefs_tab != PrefsTab::Sync,
+                    |el| {
+                        el.child(
+                            div()
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(hairline)
+                                .text_color(muted)
+                                .child(self.prefs_notice.clone()),
+                        )
+                    },
+                ),
         );
         root
     }
