@@ -776,14 +776,10 @@ impl WriterWorkspace {
                                                 !this.prefs.show_math_image_preview;
                                         }
                                         2 => {
-                                            this.prefs.show_markup_bar =
-                                                !this.prefs.show_markup_bar;
-                                        }
-                                        3 => {
                                             this.prefs.smart_list_continuation =
                                                 !this.prefs.smart_list_continuation;
                                         }
-                                        4 => {
+                                        3 => {
                                             this.prefs.auto_pair_brackets =
                                                 !this.prefs.auto_pair_brackets;
                                         }
@@ -821,16 +817,6 @@ impl WriterWorkspace {
                         1,
                     ))
                     .child(toggle_row(
-                        "prefs-md-bar",
-                        self.ui.text("Show Markup Bar", "显示标记栏"),
-                        self.ui.text(
-                            "Display quick Markdown formatting bar at the bottom of the editor",
-                            "在编辑器底部显示 Markdown 格式工具",
-                        ),
-                        self.prefs.show_markup_bar,
-                        2,
-                    ))
-                    .child(toggle_row(
                         "prefs-md-lists",
                         self.ui.text("Smart List Continuation", "智能列表续行"),
                         self.ui.text(
@@ -838,7 +824,7 @@ impl WriterWorkspace {
                             "按回车键继续项目符号或编号列表",
                         ),
                         self.prefs.smart_list_continuation,
-                        3,
+                        2,
                     ))
                     .child(toggle_row(
                         "prefs-md-pairs",
@@ -848,7 +834,7 @@ impl WriterWorkspace {
                             "在代码块内自动补全括号和引号",
                         ),
                         self.prefs.auto_pair_brackets,
-                        4,
+                        3,
                     ))
                     .child(
                         div()

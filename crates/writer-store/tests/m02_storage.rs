@@ -6,9 +6,103 @@ use writer_core::{
 use writer_store::{
     assets::AssetStore,
     backup::BackupManager,
+    library::LibraryRepository,
     schema::StoreError,
     writer_queue::{FaultInjector, WriterStore},
 };
+
+#[test]
+fn orphan_asset_gc_removes_blob_and_metadata_on_reopen() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+    let orphan = store.assets().write_blob(b"orphan-dotlottie").unwrap();
+    let path = store.assets().path_for(&orphan.0);
+    assert!(path.exists());
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    assert_eq!(store.assets().gc_orphans(&conn).unwrap(), 1);
+    assert!(!path.exists());
+    assert!(
+        !conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM assets WHERE sha256=?1)",
+                [&orphan.0],
+                |row| row.get::<_, bool>(0),
+            )
+            .unwrap()
+    );
+}
+
+#[test]
+fn referenced_dotlottie_preview_sidecars_survive_gc() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+    let sheet_id = SheetId("sheet-dotlottie-sidecars".into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "animation"),
+            10,
+        )
+        .unwrap();
+    let blob = store.assets().write_blob(b"dotlottie-archive").unwrap();
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    AssetStore::register_asset_ref(
+        &conn,
+        &blob,
+        "application/zip+dotlottie",
+        17,
+        "animation.lottie",
+        "sheet",
+        &sheet_id.0,
+        "dotlottie",
+        10,
+    )
+    .unwrap();
+    let asset_path = store.assets().path_for(&blob.0);
+    let poster = asset_path.with_extension("poster.png");
+    let frame = asset_path.with_file_name(format!("{}.frame-00000.png", blob.0));
+    let gif = asset_path.with_extension("preview.gif");
+    let marker = asset_path.with_extension("preview.thorvg");
+    for sidecar in [&poster, &frame, &gif, &marker] {
+        std::fs::write(sidecar, b"cache").unwrap();
+    }
+    assert_eq!(store.assets().gc_orphans(&conn).unwrap(), 0);
+    for sidecar in [&poster, &frame, &gif, &marker] {
+        assert!(sidecar.exists(), "GC removed {}", sidecar.display());
+    }
+}
+
+#[test]
+fn purging_old_trash_releases_sheet_asset_references() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+    let sheet_id = SheetId("sheet-purge-assets".into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "asset"),
+            10,
+        )
+        .unwrap();
+    let blob = store.assets().write_blob(b"purge-me").unwrap();
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    AssetStore::register_asset_ref(
+        &conn,
+        &blob,
+        "application/zip+dotlottie",
+        8,
+        "demo.lottie",
+        "sheet",
+        &sheet_id.0,
+        "dotlottie",
+        10,
+    )
+    .unwrap();
+    LibraryRepository::new(store.db_path())
+        .trash_sheet(&sheet_id, 20)
+        .unwrap();
+    assert_eq!(store.purge_trashed_sheets(20).unwrap(), 1);
+    assert!(!store.assets().path_for(&blob.0).exists());
+    assert!(store.load_sheet(&sheet_id).is_err());
+}
 
 /// T05: Transaction durability, fault injection before/after commit, idempotent tx replay,
 /// read-only & simulated disk-full protection, and restart recovery.

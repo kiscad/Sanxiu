@@ -117,6 +117,33 @@ impl AssetStore {
         Ok(())
     }
 
+    /// Drop sheet-scoped references whose content-addressed URI no longer
+    /// appears in the saved source. This keeps deleting an embedded animation
+    /// from a note from retaining its blob forever.
+    pub fn reconcile_sheet_refs(
+        conn: &Connection,
+        sheet_id: &str,
+        source: &str,
+    ) -> Result<usize, StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT sha256 FROM asset_refs
+             WHERE owner_kind='sheet' AND owner_id=?1 AND role='dotlottie'",
+        )?;
+        let hashes = stmt
+            .query_map([sheet_id], |row| row.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut removed = 0usize;
+        for hash in hashes {
+            if !source.contains(&hash) {
+                removed += conn.execute(
+                    "DELETE FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1 AND sha256=?2",
+                    params![sheet_id, hash],
+                )?;
+            }
+        }
+        Ok(removed)
+    }
+
     /// Verify that a stored blob exists and matches its SHA-256 hash.
     pub fn verify_blob(&self, sha256: &str) -> Result<bool, StoreError> {
         let path = self.path_for(sha256);
@@ -152,14 +179,33 @@ impl AssetStore {
                 if let Ok(files) = fs::read_dir(prefix_dir.path()) {
                     for file in files.flatten() {
                         let name = file.file_name().to_string_lossy().to_string();
-                        if !name.starts_with(".tmp-") && !referenced.contains(&name) {
-                            let _ = fs::remove_file(file.path());
-                            removed += 1;
+                        let is_preview_sidecar = name.len() > 64
+                            && name.as_bytes().get(64) == Some(&b'.')
+                            && referenced.contains(&name[..64])
+                            && (name[64..].starts_with(".frame-")
+                                || &name[64..] == ".poster.png"
+                                || &name[64..] == ".preview.gif"
+                                || &name[64..] == ".preview.thorvg");
+                        if !name.starts_with(".tmp-")
+                            && !referenced.contains(&name)
+                            && !is_preview_sidecar
+                        {
+                            if fs::remove_file(file.path()).is_ok() {
+                                removed += 1;
+                            }
                         }
                     }
+                    let _ = fs::remove_dir(prefix_dir.path());
                 }
             }
         }
+        // Metadata is disposable once no sheet reference remains. This keeps
+        // repeated imports and later cleanup from leaving an ever-growing
+        // `assets` table after the blob has been removed.
+        conn.execute(
+            "DELETE FROM assets WHERE sha256 NOT IN (SELECT DISTINCT sha256 FROM asset_refs)",
+            [],
+        )?;
         Ok(removed)
     }
 }

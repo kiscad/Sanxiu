@@ -1,0 +1,47 @@
+[package]
+name = "dotlottie-rs"
+version = "0.1.62"
+edition = "2021"
+rust-version = "1.89"
+description = "Pinned dotLottie runtime for Sanxiu"
+license = "MIT"
+repository = "https://github.com/LottieFiles/dotlottie-rs"
+readme = "README.md"
+links = "thorvg"
+
+[lib]
+name = "dotlottie_rs"
+crate-type = ["rlib"]
+path = "src/lib.rs"
+
+[features]
+default = ["dotlottie", "state-machines", "theming", "tvg-cpu", "tvg-png", "tvg-jpg", "tvg-ttf", "tvg-lottie-expressions", "tvg-threads"]
+dotlottie = ["dep:miniz_oxide"]
+state-machines = ["dotlottie"]
+theming = ["dotlottie"]
+tvg = []
+tvg-cpu = ["tvg"]
+tvg-jpg = []
+tvg-png = []
+tvg-ttf = []
+tvg-otf = []
+tvg-threads = []
+tvg-lottie-expressions = []
+tvg-simd = []
+tracking_allocator = []
+audio = []
+c_api = []
+wasm-bindgen-api = []
+tvg-webp = []
+webgl = []
+webgpu = []
+
+[dependencies]
+rustc-hash = "2.1.1"
+thiserror = "2"
+oorandom = "11"
+miniz_oxide = { version = "0.9", default-features = false, features = ["with-alloc"], optional = true }
+
+[build-dependencies]
+bindgen = "0.72.1"
+cc = { version = "1.2", features = ["parallel"] }

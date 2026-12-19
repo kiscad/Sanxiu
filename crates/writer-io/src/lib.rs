@@ -9,6 +9,7 @@ pub mod publish;
 pub mod styles;
 
 pub mod document;
+pub mod dotlottie;
 mod math;
 
 use document::Block;

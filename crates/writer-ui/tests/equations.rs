@@ -171,7 +171,21 @@ fn slash_inline_math_and_object_click_open_the_correct_editor(cx: &mut TestAppCo
             c.notify();
         })
     });
-    v.simulate_keystrokes("ctrl-end / up enter x right");
+    v.update(|window, cx| {
+        s.update(cx, |sess, cx| {
+            sess.set_selection(writer_core::Selection::caret(ByteOffset(
+                sess.snapshot.len_bytes(),
+            )));
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(
+                sess.apply_slash_command(
+                    writer_ui::editor_session::SlashCommandKind::InlineEquation
+                )
+            );
+            sess.replace_text_in_range(None, "x", window, cx);
+        });
+    });
+    v.simulate_keystrokes("right");
     draw(v);
     assert_eq!(text(v, &s), "(eq)\n值 $x$");
     v.update(|_, c| assert_eq!(s.read(c).projection().blocks[1].display_text, "值 \u{fffc}"));

@@ -267,7 +267,7 @@ fn new_split_must_inherit_vault_preferences(cx: &mut TestAppContext) {
     WriterPreferences {
         font_size_px: 23.,
         continuous_mode: false,
-        show_markup_bar: false,
+        show_math_image_preview: false,
         ..Default::default()
     }
     .save_to_vault(&a)
@@ -281,8 +281,8 @@ fn new_split_must_inherit_vault_preferences(cx: &mut TestAppContext) {
             let p = s.editor_view.read(c);
             let q = s.secondary_view.as_ref().unwrap().read(c);
             assert_eq!(
-                (p.font_size_px, p.continuous_mode, p.show_markup_bar),
-                (q.font_size_px, q.continuous_mode, q.show_markup_bar)
+                (p.font_size_px, p.continuous_mode, p.show_math_image_preview),
+                (q.font_size_px, q.continuous_mode, q.show_math_image_preview)
             );
         })
     });

@@ -838,7 +838,8 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
     v.simulate_keystrokes("ctrl-enter enter");
     v.simulate_keystrokes("/");
     v.update(|_, cx| assert!(ws.read(cx).editor_session.read(cx).slash_menu.is_some()));
-    v.simulate_keystrokes("down down down down down enter");
+    // Table is the first entry in the intentionally compact slash picker.
+    v.simulate_keystrokes("enter");
     v.update(|_, cx| assert!(ws.read(cx).editor_session.read(cx).active_table.is_some()));
     v.simulate_input("第一格");
     v.simulate_keystrokes("tab");

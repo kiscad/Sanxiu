@@ -246,7 +246,6 @@ struct WriterWorkspace {
     nav_history: Vec<SheetId>,
     nav_history_index: usize,
     saved_hide_dashboard: bool,
-    saved_hide_markup_bar: bool,
     // Export dialog & custom ULSS style state
     export_format: ExportFormatKind,
     export_style_idx: usize,
@@ -299,6 +298,11 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        if !store.is_read_only() {
+            let cutoff = now_secs().saturating_sub(30 * 86_400);
+            let _ = store.purge_trashed_sheets(cutoff);
+            let _ = store.gc_orphan_assets();
+        }
         let (saved, extras) = repo.load_workspace_with_extras().unwrap_or_default();
         let mut groups = repo.list_groups().unwrap_or_default();
         let projects = repo.list_projects().unwrap_or_default();
@@ -365,6 +369,59 @@ impl WriterWorkspace {
         let editor_view = cx.new(|cx| {
             EditorView::new_observing(editor_session.clone(), metrics::EDITOR_BODY_WIDTH_PX, cx)
         });
+        {
+            let store_for_assets = store.clone();
+            let asset_root = store_for_assets.assets().root().to_path_buf();
+            editor_view.update(cx, |view, _| {
+                view.asset_root = Some(asset_root);
+                view.dotlottie_importer =
+                    Some(std::rc::Rc::new(move |paths, sheet_id, target, cx| {
+                        let store_for_task = store_for_assets.clone();
+                        let target_sheet = sheet_id.clone();
+                        let task = cx.background_spawn(async move {
+                            paths
+                                .into_iter()
+                                .map(|path| {
+                                    if writer_ui::preview::is_dotlottie_path(&path) {
+                                        writer_io::dotlottie::inspect_dotlottie_path(&path)
+                                            .map_err(|error| error.to_string())?;
+                                        let hash = store_for_task
+                                            .import_asset_for_sheet(
+                                                &sheet_id,
+                                                &path,
+                                                "application/zip+dotlottie",
+                                                "dotlottie",
+                                                now_secs(),
+                                            )
+                                            .map_err(|error| error.to_string())?;
+                                        Ok(std::path::PathBuf::from(format!(
+                                            "asset://{}.lottie",
+                                            hash.0
+                                        )))
+                                    } else {
+                                        Ok(path)
+                                    }
+                                })
+                                .collect::<Result<Vec<_>, String>>()
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(paths) = task.await {
+                                let _ = this.update(cx, |view, cx| {
+                                    if view.session.read(cx).snapshot.id == target_sheet {
+                                        view.session.update(cx, |session, cx| {
+                                            if session.insert_images_at_block(target, &paths) {
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }));
+            });
+        }
 
         let quick_open_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type title or text to Quick Open...")
@@ -485,7 +542,6 @@ impl WriterWorkspace {
             nav_history: active_sheet_id.clone().into_iter().collect(),
             nav_history_index: 0,
             saved_hide_dashboard: false,
-            saved_hide_markup_bar: true,
             export_format: ExportFormatKind::Markdown,
             export_style_idx: 0,
             export_show_ulss_editor: false,
@@ -971,6 +1027,59 @@ impl WriterWorkspace {
             v.dark_theme = dark;
             v
         });
+        {
+            let store_for_assets = self.store.clone();
+            let asset_root = store_for_assets.assets().root().to_path_buf();
+            sec_view.update(cx, |view, _| {
+                view.asset_root = Some(asset_root);
+                view.dotlottie_importer =
+                    Some(std::rc::Rc::new(move |paths, sheet_id, target, cx| {
+                        let store_for_task = store_for_assets.clone();
+                        let target_sheet = sheet_id.clone();
+                        let task = cx.background_spawn(async move {
+                            paths
+                                .into_iter()
+                                .map(|path| {
+                                    if writer_ui::preview::is_dotlottie_path(&path) {
+                                        writer_io::dotlottie::inspect_dotlottie_path(&path)
+                                            .map_err(|error| error.to_string())?;
+                                        let hash = store_for_task
+                                            .import_asset_for_sheet(
+                                                &sheet_id,
+                                                &path,
+                                                "application/zip+dotlottie",
+                                                "dotlottie",
+                                                now_secs(),
+                                            )
+                                            .map_err(|error| error.to_string())?;
+                                        Ok(std::path::PathBuf::from(format!(
+                                            "asset://{}.lottie",
+                                            hash.0
+                                        )))
+                                    } else {
+                                        Ok(path)
+                                    }
+                                })
+                                .collect::<Result<Vec<_>, String>>()
+                        });
+                        cx.spawn(async move |this, cx| {
+                            if let Ok(paths) = task.await {
+                                let _ = this.update(cx, |view, cx| {
+                                    if view.session.read(cx).snapshot.id == target_sheet {
+                                        view.session.update(cx, |session, cx| {
+                                            if session.insert_images_at_block(target, &paths) {
+                                                cx.notify();
+                                            }
+                                        });
+                                    }
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
+                    }));
+            });
+        }
         cx.observe(&sec_session, Self::observe_edits).detach();
         self.secondary_id = Some(sec_session.read(cx).snapshot.id.clone());
         self.secondary_session = Some(sec_session);
@@ -987,16 +1096,13 @@ impl WriterWorkspace {
             self.show_sheet_list = saved.show_sheet_list;
             self.show_toolbar = saved.show_toolbar;
             self.show_dashboard = self.saved_hide_dashboard;
-            let restore_markup = self.saved_hide_markup_bar;
             self.editor_view.update(cx, |v, cx| {
                 v.hide_chrome = false;
-                v.show_markup_bar = restore_markup;
                 cx.notify();
             });
             if let Some(sec) = &self.secondary_view {
                 sec.update(cx, |v, cx| {
                     v.hide_chrome = false;
-                    v.show_markup_bar = restore_markup;
                     cx.notify();
                 });
             }
@@ -1011,20 +1117,17 @@ impl WriterWorkspace {
                 split_open: self.secondary_session.is_some(),
             });
             self.saved_hide_dashboard = self.show_dashboard;
-            self.saved_hide_markup_bar = self.editor_view.read(cx).show_markup_bar;
             self.show_library = false;
             self.show_sheet_list = false;
             self.show_toolbar = false;
             self.show_dashboard = false;
             self.editor_view.update(cx, |v, cx| {
                 v.hide_chrome = true;
-                v.show_markup_bar = false;
                 cx.notify();
             });
             if let Some(sec) = &self.secondary_view {
                 sec.update(cx, |v, cx| {
                     v.hide_chrome = true;
-                    v.show_markup_bar = false;
                     cx.notify();
                 });
             }

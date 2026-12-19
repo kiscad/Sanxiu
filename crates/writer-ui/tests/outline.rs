@@ -402,7 +402,15 @@ fn list_code_is_one_foldable_item_with_individually_editable_lines(cx: &mut Test
 fn nested_code_slash_command_and_code_indentation_precede_list_shortcuts(cx: &mut TestAppContext) {
     let src = "- Root\n  12. ";
     let (s, _, v) = setup(cx, sheet(src));
-    v.simulate_keystrokes("ctrl-end / down down enter");
+    v.update(|window, cx| {
+        s.update(cx, |sess, cx| {
+            sess.set_selection(Selection::caret(ByteOffset(sess.snapshot.len_bytes())));
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(
+                sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::CodeBlock)
+            );
+        });
+    });
     let added = "- Root\n  12. ```rust\n      \n      ```";
     assert_eq!(text(v, &s), added);
     v.simulate_keystrokes("backspace delete shift-tab");
@@ -428,7 +436,15 @@ fn nested_code_slash_command_and_code_indentation_precede_list_shortcuts(cx: &mu
 fn listing_can_continue_text_or_be_started_by_a_handwritten_fence(cx: &mut TestAppContext) {
     let built = "- Root\n  - 说明\n    ```rust\n    \n    ```";
     let (s, _, v) = setup(cx, sheet("- Root\n  - 说明"));
-    v.simulate_keystrokes("ctrl-end / down down enter");
+    v.update(|window, cx| {
+        s.update(cx, |sess, cx| {
+            sess.set_selection(Selection::caret(ByteOffset(sess.snapshot.len_bytes())));
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(
+                sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::CodeBlock)
+            );
+        });
+    });
     assert_eq!(text(v, &s), built);
     v.simulate_keystrokes("ctrl-z ctrl-z");
     assert_eq!(text(v, &s), "- Root\n  - 说明");
@@ -517,9 +533,10 @@ fn mixed_list_markers_switch_by_typing_or_slash_without_duplication(cx: &mut Tes
     v.simulate_input("1. ");
     assert!(text(v, &s).contains("\n  1. a\n  - b"));
     jump(v, &s, "b");
-    v.simulate_keystrokes("ctrl-enter / up up up up enter");
+    v.simulate_keystrokes("ctrl-enter");
+    v.simulate_input("1. ");
     assert!(text(v, &s).contains("\n  1. a\n  2. [ ] b"));
-    v.simulate_keystrokes("/ up up up up up enter");
+    v.simulate_input("- ");
     assert!(text(v, &s).contains("\n  1. a\n  - [ ] b"));
     v.simulate_keystrokes("end");
     v.simulate_input(" - ");

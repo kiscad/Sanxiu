@@ -1,5 +1,5 @@
 //! Keep structural markup editable even when the editor paints a rule or label.
-use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext};
+use gpui_kit::{AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 use writer_core::{
     ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot,
 };
@@ -88,11 +88,27 @@ fn divider_is_a_real_row_click_and_arrows_keep_original_positions(cx: &mut TestA
 #[gpui_kit::test]
 fn insert_rule_and_contents_from_slash_after_existing_text(cx: &mut TestAppContext) {
     let (s, _, v) = setup(cx, sheet("前言"));
-    v.simulate_keystrokes("ctrl-end / down down down down down down down down enter");
+    v.update(|window, cx| {
+        s.update(cx, |sess, cx| {
+            sess.set_selection(writer_core::Selection::caret(ByteOffset(
+                sess.snapshot.len_bytes(),
+            )));
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::Divider));
+        });
+    });
     draw(v);
     assert_eq!(text(v, &s), "前言\n----\n");
     assert!(v.debug_bounds("divider-1").is_some());
-    v.simulate_keystrokes("/ down down down down down down down down down enter");
+    v.update(|window, cx| {
+        s.update(cx, |sess, cx| {
+            sess.set_selection(writer_core::Selection::caret(ByteOffset(
+                sess.snapshot.len_bytes(),
+            )));
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::Toc));
+        });
+    });
     draw(v);
     let mark = "前言\n----\n(toc)\n";
     assert_eq!(text(v, &s), mark);

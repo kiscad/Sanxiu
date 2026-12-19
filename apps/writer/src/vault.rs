@@ -15,7 +15,6 @@ fn configure_view(v: &mut EditorView, p: &WriterPreferences, prev: Option<&Write
     if prev.is_none_or(|old| old.continuous_mode != p.continuous_mode) {
         v.continuous_mode = p.continuous_mode;
     }
-    v.show_markup_bar = p.show_markup_bar && !v.hide_chrome;
     v.show_math_image_preview = p.show_math_image_preview;
 }
 
@@ -72,11 +71,6 @@ impl WriterWorkspace {
         self.ui.chinese = p.chinese.unwrap_or(self.ui.chinese);
         self.ui.contrast = p.high_contrast;
         self.dark_theme = p.theme == ThemeMode::Dark;
-        if self.hidden_restore_stack.is_some()
-            && old.is_none_or(|prefs| prefs.show_markup_bar != p.show_markup_bar)
-        {
-            self.saved_hide_markup_bar = p.show_markup_bar;
-        }
         if old.is_none_or(|before| before.default_export_format != p.default_export_format) {
             self.export_format = delivery::FORMATS
                 .into_iter()

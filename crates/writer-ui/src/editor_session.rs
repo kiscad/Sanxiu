@@ -198,22 +198,16 @@ pub enum SlashCommandKind {
 }
 
 impl SlashCommandKind {
-    pub const ALL: [Self; 15] = [
-        Self::Heading1,
-        Self::Heading2,
+    /// Commands exposed by the `/` picker. Other command variants remain
+    /// available to keyboard shortcuts and programmatic editor actions.
+    pub const ALL: [Self; 7] = [
+        Self::Table,
         Self::CodeBlock,
         Self::MathEquation,
         Self::Image,
-        Self::Table,
         Self::Footnote,
-        Self::BlockQuote,
-        Self::Divider,
-        Self::Toc,
-        Self::BulletList,
-        Self::OrderedList,
         Self::Annotation,
-        Self::Link,
-        Self::InlineEquation,
+        Self::Toc,
     ];
 
     pub fn label(self) -> &'static str {
@@ -244,7 +238,7 @@ impl SlashCommandKind {
             Self::MathEquation => "$$ LaTeX $$",
             Self::InlineEquation => "$LaTeX$",
             Self::Image => "![alt](path)",
-            Self::Table => "(tbl) 3×4",
+            Self::Table => "(tbl) 2×2",
             Self::Footnote => "(fn)",
             Self::BlockQuote => "> Quote",
             Self::Divider => "----",
@@ -573,7 +567,8 @@ impl EditorSession {
             SlashCommandKind::Table => {
                 let obj_id = ObjectId::generate();
                 let tbl_end = ByteOffset(slash_start + 5);
-                let obj = writer_core::InlineObject::default_table(obj_id.clone(), s, tbl_end);
+                let obj =
+                    writer_core::InlineObject::default_editor_table(obj_id.clone(), s, tbl_end);
                 let tx = EditTransaction {
                     id: writer_core::TransactionId::generate(),
                     base_rev: self.snapshot.rev,
@@ -898,8 +893,14 @@ impl EditorSession {
         }
         let md_lines: Vec<String> = paths
             .iter()
-            .filter(|p| crate::preview::is_image_path(p))
-            .map(|p| crate::preview::format_markdown_image_for_path(p))
+            .filter(|p| crate::preview::is_image_path(p) || crate::preview::is_dotlottie_path(p))
+            .map(|p| {
+                if crate::preview::is_dotlottie_path(p) {
+                    crate::preview::format_markdown_dotlottie_for_path(p)
+                } else {
+                    crate::preview::format_markdown_image_for_path(p)
+                }
+            })
             .collect();
         if md_lines.is_empty() {
             return false;

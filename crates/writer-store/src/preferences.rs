@@ -41,8 +41,6 @@ pub struct WriterPreferences {
     pub editor_width_px: f32,
     /// Seamless Ulysses-style continuous browsing across sheets in a group.
     pub continuous_mode: bool,
-    /// Show bottom Markdown markup toolbar in editor.
-    pub show_markup_bar: bool,
     /// Render standalone `$$...$$` math equations & images when caret is outside the block.
     pub show_math_image_preview: bool,
     /// Automatically continue bullet/numbered lists on Enter.
@@ -76,7 +74,6 @@ impl Default for WriterPreferences {
             line_height: 1.6,
             editor_width_px: 680.0,
             continuous_mode: true,
-            show_markup_bar: true,
             show_math_image_preview: true,
             smart_list_continuation: true,
             auto_pair_brackets: true,
@@ -314,7 +311,6 @@ mod tests {
             line_height: 1.75,
             editor_width_px: 760.0,
             continuous_mode: true,
-            show_markup_bar: false,
             show_math_image_preview: true,
             smart_list_continuation: true,
             auto_pair_brackets: false,

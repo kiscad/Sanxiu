@@ -63,6 +63,86 @@ pub fn is_image_path(path: &Path) -> bool {
     )
 }
 
+/// Supported dotLottie v2 animation asset extension.
+pub fn is_dotlottie_path(path: &Path) -> bool {
+    if path.to_string_lossy().starts_with("asset://") {
+        return path
+            .to_string_lossy()
+            .to_ascii_lowercase()
+            .ends_with(".lottie");
+    }
+    path.extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("lottie"))
+}
+
+/// Resolve a content-addressed vault asset URI into its immutable blob path.
+pub fn resolve_asset_path(src: &str, asset_root: Option<&Path>) -> Option<PathBuf> {
+    let value = src.strip_prefix("asset://")?;
+    let hash = value.strip_suffix(".lottie")?;
+    if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let root = asset_root?;
+    let path = root.join(&hash[..2]).join(hash);
+    path.is_file().then_some(path)
+}
+
+/// Lightweight metadata used by the editor's animation preview card.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DotLottiePreview {
+    pub path: PathBuf,
+    pub animated_preview: Option<PathBuf>,
+    pub poster: Option<PathBuf>,
+    pub frame_paths: Vec<PathBuf>,
+    pub animation_id: String,
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub total_frames: u32,
+}
+
+/// Inspect a local dotLottie v2 archive without executing animation code or
+/// fetching external resources. ThorVG emits a disposable display cache beside
+/// the archive, with a deterministic poster fallback while it is preparing.
+pub fn inspect_dotlottie(path: &Path) -> Option<DotLottiePreview> {
+    // Content-addressed Vault blobs intentionally have no filename extension.
+    // The editor has already classified the source URI as `.lottie` before
+    // resolving it, so inspection must accept the extensionless blob path.
+    if !path.is_file() {
+        return None;
+    }
+    let info = writer_io::dotlottie::inspect_dotlottie_path(path).ok()?;
+    let animation = info
+        .animations
+        .iter()
+        .find(|animation| animation.id == info.initial_animation)
+        .or_else(|| info.animations.first())?;
+    Some(DotLottiePreview {
+        path: path.to_path_buf(),
+        animated_preview: writer_io::dotlottie::dotlottie_preview_path(path),
+        poster: writer_io::dotlottie::dotlottie_poster_path(path),
+        frame_paths: writer_io::dotlottie::dotlottie_frame_paths(path),
+        animation_id: animation.id.clone(),
+        width: animation.width,
+        height: animation.height,
+        fps: animation.fps,
+        total_frames: animation.total_frames,
+    })
+}
+
+/// Format a local dotLottie asset as a standalone Markdown image-like line.
+/// The editor treats the `.lottie` extension specially and uses its poster.
+pub fn format_markdown_dotlottie_for_path(path: &Path) -> String {
+    let alt = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("animation")
+        .trim();
+    let alt = if alt.is_empty() { "animation" } else { alt };
+    format!("![{alt}]({})", path.display())
+}
+
 /// Format a local image path as a standalone Markdown image line `![alt](path)`.
 pub fn format_markdown_image_for_path(path: &Path) -> String {
     let alt = path
@@ -577,5 +657,34 @@ mod link_tests {
         let (text, labels) = link_labels("读[网页](a)\n见[文档](b)！");
         assert_eq!(text, "读网页\n见文档！");
         assert_eq!(&text[labels[1].clone()], "文档");
+    }
+
+    #[test]
+    fn dotlottie_paths_are_inserted_as_image_like_lines() {
+        let path = Path::new("assets/zb-h1-overlap.lottie");
+        assert!(is_dotlottie_path(path));
+        assert!(!is_dotlottie_path(Path::new("assets/diagram.json")));
+        assert_eq!(
+            format_markdown_dotlottie_for_path(path),
+            "![zb-h1-overlap](assets/zb-h1-overlap.lottie)"
+        );
+    }
+
+    #[test]
+    fn asset_dotlottie_uri_resolves_only_inside_the_vault_root() {
+        let dir =
+            std::env::temp_dir().join(format!("sanxiu-preview-asset-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let path = dir.join(&hash[..2]).join(hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"dotlottie").unwrap();
+        assert_eq!(
+            resolve_asset_path(&format!("asset://{hash}.lottie"), Some(&dir)),
+            Some(path)
+        );
+        assert!(resolve_asset_path("asset://../escape.lottie", Some(&dir)).is_none());
+        let _ = std::fs::remove_dir_all(dir);
     }
 }

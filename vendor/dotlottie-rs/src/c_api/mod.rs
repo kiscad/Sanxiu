@@ -1,0 +1,3361 @@
+#![allow(clippy::missing_safety_doc)]
+
+use std::ffi::{c_char, CStr};
+use std::slice;
+
+use crate::player::Error as PlayerError;
+use crate::renderer::{
+    BezierPath, BezierPathSlot, ColorSlot, ColorValue, GlContext, GlDisplay, GlSurface, ImageSlot,
+    PositionSlot, ScalarSlot, ScalarValue, TextDocument, TextSlot, VectorSlot, WgpuDevice,
+    WgpuInstance, WgpuTarget,
+};
+use crate::{Layout, Mode, Player, Rgba, Segment, Status};
+
+use crate::ColorSpace;
+
+use types::*;
+
+pub mod types;
+
+/// Wrapper for a raw GL display pointer (e.g. EGLDisplay, HDC). Pass null for platforms
+/// that do not require a display handle (e.g., macOS CGL).
+struct RawGlDisplay(*mut std::ffi::c_void);
+
+impl GlDisplay for RawGlDisplay {
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    unsafe fn from_ptr(ptr: *mut std::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+/// Wrapper for a raw GL surface pointer (e.g. EGLSurface). Pass null for platforms
+/// that do not require a surface handle (e.g., macOS CGL).
+struct RawGlSurface(*mut std::ffi::c_void);
+
+impl GlSurface for RawGlSurface {
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    unsafe fn from_ptr(ptr: *mut std::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+/// Wrapper for raw OpenGL context pointer that implements GlContext trait
+struct RawGlContext(*mut std::ffi::c_void);
+
+impl GlContext for RawGlContext {
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    unsafe fn from_ptr(ptr: *mut std::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+/// Wrapper for raw WebGPU device pointer that implements WgpuDevice trait
+struct RawWgpuDevice(*mut std::ffi::c_void);
+
+impl WgpuDevice for RawWgpuDevice {
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    unsafe fn from_ptr(ptr: *mut std::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+/// Wrapper for raw WebGPU instance pointer that implements WgpuInstance trait
+struct RawWgpuInstance(*mut std::ffi::c_void);
+
+impl WgpuInstance for RawWgpuInstance {
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    unsafe fn from_ptr(ptr: *mut std::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+/// Wrapper for raw WebGPU target pointer that implements WgpuTarget trait
+struct RawWgpuTarget(*mut std::ffi::c_void);
+
+impl WgpuTarget for RawWgpuTarget {
+    fn as_ptr(&self) -> *mut std::ffi::c_void {
+        self.0
+    }
+
+    unsafe fn from_ptr(ptr: *mut std::ffi::c_void) -> Self {
+        Self(ptr)
+    }
+}
+
+// Helper macro for Player operations - wraps every C API call to check
+// if the dotlottie player pointer is valid or not, and converts the body's
+// return value to DotLottieResult
+macro_rules! exec_dotlottie_player_op {
+    ($ptr:expr, |$player:ident| $body:expr) => {{
+        match $ptr.as_mut() {
+            Some($player) => DotLottieResult::from($body),
+            _ => DotLottieResult::InvalidParameter,
+        }
+    }};
+}
+
+// Helper macro for StateMachineEngine operations
+#[cfg(feature = "state-machines")]
+macro_rules! exec_state_machine_op {
+    ($ptr:expr, |$sm:ident| $body:expr) => {{
+        match $ptr.as_mut() {
+            Some(wrapper) => {
+                let $sm = &mut wrapper.inner;
+                DotLottieResult::from($body)
+            }
+            _ => DotLottieResult::InvalidParameter,
+        }
+    }};
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_new_player(threads: u32) -> *mut Player {
+    let dotlottie_player = Box::new(Player::with_threads(threads));
+    Box::into_raw(dotlottie_player)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_load_font(
+    name: *const c_char,
+    data: *const u8,
+    size: usize,
+) -> DotLottieResult {
+    if name.is_null() || data.is_null() || size == 0 {
+        return DotLottieResult::InvalidParameter;
+    }
+    let name = match CStr::from_ptr(name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DotLottieResult::InvalidParameter,
+    };
+    let data = slice::from_raw_parts(data, size);
+    Player::load_font(name, data).into()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_unload_font(name: *const c_char) -> DotLottieResult {
+    if name.is_null() {
+        return DotLottieResult::InvalidParameter;
+    }
+    let name = match CStr::from_ptr(name).to_str() {
+        Ok(s) => s,
+        Err(_) => return DotLottieResult::InvalidParameter,
+    };
+    Player::unload_font(name).into()
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_destroy(ptr: *mut Player) -> DotLottieResult {
+    if ptr.is_null() {
+        return DotLottieResult::InvalidParameter;
+    }
+
+    // Reconstruct the Box from raw pointer and drop it (frees memory)
+    let _ = Box::from_raw(ptr);
+    DotLottieResult::Success
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_load_animation_data(
+    ptr: *mut Player,
+    animation_data: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if animation_data.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let data = CStr::from_ptr(animation_data);
+        dotlottie_player.load_animation_data(data)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_load_animation_path(
+    ptr: *mut Player,
+    animation_path: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if animation_path.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let path = CStr::from_ptr(animation_path);
+        dotlottie_player.load_animation_path(path)
+    })
+}
+
+#[cfg_attr(not(feature = "dotlottie"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_load_animation(
+    ptr: *mut Player,
+    animation_id: *const c_char,
+) -> DotLottieResult {
+    #[cfg(not(feature = "dotlottie"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "dotlottie")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+            if animation_id.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let id = CStr::from_ptr(animation_id);
+            dotlottie_player.load_animation(id)
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "dotlottie"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_load_dotlottie_data(
+    ptr: *mut Player,
+    file_data: *const c_char,
+    file_size: usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "dotlottie"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "dotlottie")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+            if file_data.is_null() || file_size == 0 {
+                return DotLottieResult::InvalidParameter;
+            }
+            let file_slice = slice::from_raw_parts(file_data as *const u8, file_size);
+            dotlottie_player.load_dotlottie_data(file_slice)
+        })
+    }
+}
+
+/// Set a resolver for assets outside the dotLottie container (remote URLs,
+/// external paths). Called synchronously when ThorVG first needs the asset;
+/// takes effect on the next load. Pass a NULL `resolver` to clear. Pass a
+/// `finalizer` to free the resolver's buffer after it has been copied, or NULL
+/// if the buffer is static.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_asset_resolver(
+    ptr: *mut Player,
+    resolver: DotLottieAssetResolver,
+    finalizer: DotLottieAssetResolverFinalizer,
+    user_data: *mut std::ffi::c_void,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        let Some(resolver) = resolver else {
+            dotlottie_player.clear_asset_resolver();
+            return DotLottieResult::Success;
+        };
+        dotlottie_player.set_asset_resolver(move |src: &str| {
+            let csrc = std::ffi::CString::new(src).ok()?;
+            let mut data: *const u8 = std::ptr::null();
+            let mut size: usize = 0;
+            let ok = unsafe { resolver(csrc.as_ptr(), &mut data, &mut size, user_data) };
+            if !ok || data.is_null() || size == 0 {
+                return None;
+            }
+            let bytes = unsafe { slice::from_raw_parts(data, size) }.to_vec();
+            if let Some(finalizer) = finalizer {
+                unsafe { finalizer(data, size, user_data) };
+            }
+            Some(bytes)
+        });
+        DotLottieResult::Success
+    })
+}
+
+/// Get the manifest as a JSON string.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `buffer`: Buffer to store the JSON, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::ManifestNotAvailable` if no manifest is available
+/// - `DotLottieResult::InvalidParameter` if ptr is invalid
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `dotlottie` feature
+/// - `DotLottieResult::Error` if the manifest cannot be serialized to JSON
+#[cfg_attr(not(feature = "dotlottie"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_manifest(
+    ptr: *mut Player,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "dotlottie"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "dotlottie")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+            match dotlottie_player.manifest() {
+                Some(manifest) => {
+                    let json_str = manifest.to_json();
+                    let json_bytes = json_str.as_bytes();
+                    let size = json_bytes.len() + 1; // +1 for null terminator
+
+                    if !size_out.is_null() {
+                        *size_out = size;
+                    }
+
+                    if !buffer.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            json_bytes.as_ptr() as *const c_char,
+                            buffer,
+                            json_bytes.len(),
+                        );
+                        // Add null terminator
+                        *buffer.add(json_bytes.len()) = 0;
+                    }
+
+                    DotLottieResult::Success
+                }
+                None => DotLottieResult::ManifestNotAvailable,
+            }
+        })
+    }
+}
+
+// ============================================================================
+// INDIVIDUAL CONFIG SETTERS
+// ============================================================================
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_mode(ptr: *mut Player, mode: Mode) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_mode(mode);
+        DotLottieResult::Success
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_speed(ptr: *mut Player, speed: f32) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_speed(speed);
+        DotLottieResult::Success
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_loop(
+    ptr: *mut Player,
+    loop_animation: bool,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_loop(loop_animation);
+        DotLottieResult::Success
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_loop_count(
+    ptr: *mut Player,
+    loop_count: u32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_loop_count(loop_count);
+        DotLottieResult::Success
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_autoplay(
+    ptr: *mut Player,
+    autoplay: bool,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_autoplay(autoplay);
+        DotLottieResult::Success
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_use_frame_interpolation(
+    ptr: *mut Player,
+    enabled: bool,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_use_frame_interpolation(enabled);
+        DotLottieResult::Success
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_background(
+    ptr: *mut Player,
+    r: u8,
+    g: u8,
+    b: u8,
+    a: u8,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_background(Rgba::new(r, g, b, a))
+    })
+}
+
+/// Sets the playback segment for the animation.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `segment`: Pointer to an array of 2 floats [start_frame, end_frame], or NULL to clear
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::InvalidParameter` if the player pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_segment(
+    ptr: *mut Player,
+    segment: *const [f32; 2],
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        let segment_opt = if segment.is_null() {
+            None
+        } else {
+            let [start, end] = *segment;
+            Some(Segment { start, end })
+        };
+        dotlottie_player.set_segment(segment_opt)
+    })
+}
+
+/// Sets the active marker for the animation.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `marker`: Pointer to a null-terminated C string with the marker name, or NULL to clear
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::InvalidParameter` if the player pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_marker(
+    ptr: *mut Player,
+    marker: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        let marker_cstr = if marker.is_null() {
+            None
+        } else {
+            Some(CStr::from_ptr(marker))
+        };
+        dotlottie_player.set_marker(marker_cstr);
+        DotLottieResult::Success
+    })
+}
+
+/// Sets the layout configuration for the animation.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `layout`: Layout configuration (fit mode and alignment)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::InvalidParameter` if the player pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_layout(ptr: *mut Player, layout: Layout) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_layout(layout)
+    })
+}
+
+// ============================================================================
+// INDIVIDUAL CONFIG GETTERS
+// ============================================================================
+
+/// Returns the current playback mode.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+///
+/// # Returns
+/// The current Mode, or Mode::Forward if the pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_mode(ptr: *mut Player) -> Mode {
+    match ptr.as_mut() {
+        Some(p) => p.mode(),
+        _ => Mode::Forward,
+    }
+}
+
+/// Returns the current playback speed.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+///
+/// # Returns
+/// The current speed multiplier, or 1.0 if the pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_speed(ptr: *mut Player) -> f32 {
+    match ptr.as_mut() {
+        Some(p) => p.speed(),
+        _ => 1.0,
+    }
+}
+
+/// Returns whether looping is enabled.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+///
+/// # Returns
+/// true if looping is enabled, false otherwise or if the pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_loop(ptr: *mut Player) -> bool {
+    match ptr.as_mut() {
+        Some(p) => p.loop_animation(),
+        _ => false,
+    }
+}
+
+/// Returns the configured loop count (0 = infinite).
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+///
+/// # Returns
+/// The configured loop count, or 0 if the pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_loop_count(ptr: *mut Player) -> u32 {
+    match ptr.as_mut() {
+        Some(p) => p.loop_count(),
+        _ => 0,
+    }
+}
+
+/// Returns whether autoplay is enabled.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+///
+/// # Returns
+/// true if autoplay is enabled, false otherwise or if the pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_autoplay(ptr: *mut Player) -> bool {
+    match ptr.as_mut() {
+        Some(p) => p.autoplay(),
+        _ => false,
+    }
+}
+
+/// Returns whether frame interpolation is enabled.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+///
+/// # Returns
+/// true if frame interpolation is enabled, false otherwise or if the pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_use_frame_interpolation(ptr: *mut Player) -> bool {
+    match ptr.as_mut() {
+        Some(p) => p.use_frame_interpolation(),
+        _ => false,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_background(
+    ptr: *mut Player,
+    r: *mut u8,
+    g: *mut u8,
+    b: *mut u8,
+    a: *mut u8,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if r.is_null() || g.is_null() || b.is_null() || a.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let bg = dotlottie_player.background();
+        *r = bg.r;
+        *g = bg.g;
+        *b = bg.b;
+        *a = bg.a;
+        DotLottieResult::Success
+    })
+}
+
+/// Returns the current segment.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `result`: Pointer to a [f32; 2] array to store [start_frame, end_frame]
+///
+/// # Returns
+/// - `DotLottieResult::Success` if segment exists and was copied
+/// - `DotLottieResult::InvalidParameter` if pointers are invalid or no segment is set
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_segment(
+    ptr: *mut Player,
+    result: *mut [f32; 2],
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if result.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        match dotlottie_player.segment() {
+            Ok(Segment { start, end }) => {
+                *result = [start, end];
+                DotLottieResult::Success
+            }
+            Err(_) => DotLottieResult::InvalidParameter,
+        }
+    })
+}
+
+/// Returns the current marker name.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `buffer`: Buffer to store the marker name, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Usage
+/// ```c
+/// size_t size;
+/// dotlottie_get_active_marker(player, NULL, &size);  // get required size
+/// char* buf = malloc(size);
+/// dotlottie_get_active_marker(player, buf, NULL);    // get string
+/// ```
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::InvalidParameter` if no marker is set or player pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_active_marker(
+    ptr: *mut Player,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        match dotlottie_player.active_marker() {
+            Some(marker) => {
+                let marker_bytes = marker.to_bytes_with_nul();
+                let size = marker_bytes.len();
+
+                if !size_out.is_null() {
+                    *size_out = size;
+                }
+
+                if !buffer.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        marker_bytes.as_ptr() as *const c_char,
+                        buffer,
+                        size,
+                    );
+                }
+
+                DotLottieResult::Success
+            }
+            None => DotLottieResult::InvalidParameter,
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_layout(
+    ptr: *mut Player,
+    result: *mut Layout,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if result.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        *result = dotlottie_player.layout();
+        DotLottieResult::Success
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_total_frames(
+    ptr: *mut Player,
+    result: *mut f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if !result.is_null() {
+            *result = dotlottie_player.total_frames();
+            DotLottieResult::Success
+        } else {
+            DotLottieResult::InvalidParameter
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_duration(
+    ptr: *mut Player,
+    result: *mut f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if !result.is_null() {
+            *result = dotlottie_player.duration();
+            DotLottieResult::Success
+        } else {
+            DotLottieResult::InvalidParameter
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_current_frame(
+    ptr: *mut Player,
+    result: *mut f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if !result.is_null() {
+            *result = dotlottie_player.current_frame();
+            DotLottieResult::Success
+        } else {
+            DotLottieResult::InvalidParameter
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_current_loop_count(
+    ptr: *mut Player,
+    result: *mut u32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if !result.is_null() {
+            *result = dotlottie_player.current_loop_count();
+            DotLottieResult::Success
+        } else {
+            DotLottieResult::InvalidParameter
+        }
+    })
+}
+
+/// Returns the current status (Idle, Playing, Paused, Stopped, or Tweening).
+/// Returns Idle if the pointer is invalid.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_status(ptr: *mut Player) -> Status {
+    match ptr.as_mut() {
+        Some(p) => p.status(),
+        _ => Status::Idle,
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_play(ptr: *mut Player) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.play())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_pause(ptr: *mut Player) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.pause())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_stop(ptr: *mut Player) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.stop())
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_audio_volume(
+    ptr: *mut Player,
+    volume: f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        #[cfg(feature = "audio")]
+        {
+            dotlottie_player.set_audio_volume(volume);
+            DotLottieResult::Success
+        }
+        #[cfg(not(feature = "audio"))]
+        {
+            let _ = (dotlottie_player, volume);
+            DotLottieResult::FeatureNotEnabled
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_audio_volume(
+    ptr: *mut Player,
+    result: *mut f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if result.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        #[cfg(feature = "audio")]
+        {
+            *result = dotlottie_player.audio_volume();
+            DotLottieResult::Success
+        }
+        #[cfg(not(feature = "audio"))]
+        {
+            let _ = dotlottie_player;
+            DotLottieResult::FeatureNotEnabled
+        }
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_frame(ptr: *mut Player, no: f32) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.set_frame(no))
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_render(ptr: *mut Player) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.render())
+}
+
+/// Advance the animation by `dt` seconds and render if the frame changed.
+///
+/// If `rendered` is non-null, writes `true` when a new frame was rendered
+/// and `false` when the frame was unchanged.
+///
+/// Example of the usage
+/// ```c
+///     double last = get_time_ms();
+///     bool rendered;
+///     while(true) {
+///       double now = get_time_ms();
+///       float dt = (float)(now - last);
+///       last = now;
+///       dotlottie_tick(player, dt, &rendered);
+///       if (rendered) display(buffer, width, height);
+///     }
+/// ```
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_tick(
+    ptr: *mut Player,
+    dt: f32,
+    rendered: *mut bool,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.tick(dt).map(
+        |did_render| {
+            if !rendered.is_null() {
+                *rendered = did_render;
+            }
+        }
+    ))
+}
+
+/// Returns whether the animation has completed playback.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_is_complete(ptr: *mut Player) -> bool {
+    match ptr.as_mut() {
+        Some(p) => p.is_complete(),
+        _ => false,
+    }
+}
+
+/// Sets the software rendering target.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `buffer`: Pointer to the first pixel of the target (must hold at least
+///   stride * (height - 1) + width pixels)
+/// - `stride`: Number of pixels between the start of consecutive rows. Pass
+///   `width` unless the target is a region of a wider buffer
+/// - `width`: Width of the target in pixels
+/// - `height`: Height of the target in pixels
+/// - `color_space`: Color space for the buffer
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::InvalidParameter` if width exceeds stride or pointer is invalid
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_sw_target(
+    ptr: *mut Player,
+    buffer: *mut u32,
+    stride: u32,
+    width: u32,
+    height: u32,
+    color_space: ColorSpace,
+) -> DotLottieResult {
+    let Some(len) = crate::renderer::sw_target_len(stride, width, height) else {
+        return DotLottieResult::InvalidParameter;
+    };
+    if buffer.is_null() {
+        return DotLottieResult::InvalidParameter;
+    }
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        let buffer_slice = std::slice::from_raw_parts_mut(buffer, len);
+        dotlottie_player.set_sw_target(buffer_slice, stride, width, height, color_space)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_gl_target(
+    ptr: *mut Player,
+    display: *mut std::ffi::c_void,
+    surface: *mut std::ffi::c_void,
+    context: *mut std::ffi::c_void,
+    id: i32,
+    width: u32,
+    height: u32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        let gl_display = RawGlDisplay(display);
+        let gl_surface = RawGlSurface(surface);
+        let gl_context = RawGlContext(context);
+        dotlottie_player.set_gl_target(&gl_display, &gl_surface, &gl_context, id, width, height)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_wg_target(
+    ptr: *mut Player,
+    device: *mut std::ffi::c_void,
+    instance: *mut std::ffi::c_void,
+    target: *mut std::ffi::c_void,
+    width: u32,
+    height: u32,
+    target_type: DotLottieWgpuTargetType,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        let wgpu_device = RawWgpuDevice(device);
+        let wgpu_instance = RawWgpuInstance(instance);
+        let wgpu_target = RawWgpuTarget(target);
+        dotlottie_player.set_wg_target(
+            &wgpu_device,
+            &wgpu_instance,
+            &wgpu_target,
+            width,
+            height,
+            target_type.to_wgpu_target_type(),
+        )
+    })
+}
+
+#[cfg_attr(not(feature = "theming"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_theme(
+    ptr: *mut Player,
+    theme_id: *const c_char,
+) -> DotLottieResult {
+    #[cfg(not(feature = "theming"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "theming")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+            if theme_id.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let id = CStr::from_ptr(theme_id);
+            dotlottie_player.set_theme(id)
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "theming"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_reset_theme(ptr: *mut Player) -> DotLottieResult {
+    #[cfg(not(feature = "theming"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "theming")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.reset_theme())
+    }
+}
+
+/// Sets the theme using raw theme data.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `theme_data`: Null-terminated C string containing the theme JSON data
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `theming` feature
+/// - `DotLottieResult::InvalidParameter` if the data is invalid or pointer is invalid
+#[cfg_attr(not(feature = "theming"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_theme_data(
+    ptr: *mut Player,
+    theme_data: *const c_char,
+) -> DotLottieResult {
+    #[cfg(not(feature = "theming"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "theming")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+            if theme_data.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let data = CStr::from_ptr(theme_data);
+            dotlottie_player.set_theme_data(data)
+        })
+    }
+}
+
+// ============================================================================
+// SLOTS C API
+// Functions for manipulating animation slots
+// ============================================================================
+
+/// Set slots using a JSON string
+///
+/// This is the most flexible way to set slots, supporting all slot types
+/// including complex gradients and animated keyframes.
+///
+/// # Example JSON format
+/// ```json
+/// {
+///     "color_slot_id": {"p": {"a": 0, "k": [1.0, 0.0, 0.0]}},
+///     "text_slot_id": {"p": {"k": [{"t": 0, "s": {"t": "Hello"}}]}}
+/// }
+/// ```
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_slots_str(
+    ptr: *mut Player,
+    slots_json: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slots_json.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let json = CStr::from_ptr(slots_json);
+        match json.to_str() {
+            Ok(json_str) => dotlottie_player.set_slots_str(json_str),
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Clear all slots
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_clear_slots(ptr: *mut Player) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| dotlottie_player.clear_slots())
+}
+
+/// Clear a specific slot by ID
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_clear_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => dotlottie_player.clear_slot(id_str),
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Set a color slot with RGB values (0.0 to 1.0)
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_color_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    r: f32,
+    g: f32,
+    b: f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => {
+                let slot = ColorSlot::static_value(ColorValue([r, g, b]));
+                dotlottie_player.set_color_slot(id_str, slot)
+            }
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Set a scalar slot with a single float value
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_scalar_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    value: f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => {
+                let slot = ScalarSlot::static_value(ScalarValue(value));
+                dotlottie_player.set_scalar_slot(id_str, slot)
+            }
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Set a text slot with a text string
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_text_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    text: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() || text.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        let text_cstr = CStr::from_ptr(text);
+        match (id.to_str(), text_cstr.to_str()) {
+            (Ok(id_str), Ok(text_str)) => {
+                let slot = TextSlot::with_document(TextDocument::new(text_str.to_string()));
+                dotlottie_player.set_text_slot(id_str, slot)
+            }
+            _ => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Set a 2D vector slot
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_vector_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => {
+                let slot = VectorSlot::static_value([x, y]);
+                dotlottie_player.set_vector_slot(id_str, slot)
+            }
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Set a 2D position slot
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_position_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => {
+                let slot = PositionSlot::static_value([x, y]);
+                dotlottie_player.set_position_slot(id_str, slot)
+            }
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Set an image slot from a source string (a `data:` URI, an `http(s)://` URL,
+/// or a file in the package `i/` folder referenced by name).
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_image_slot_src(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    src: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() || src.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        let src_cstr = CStr::from_ptr(src);
+        match (id.to_str(), src_cstr.to_str()) {
+            (Ok(id_str), Ok(src_str)) => {
+                let slot = ImageSlot::from_src(src_str.to_string());
+                dotlottie_player.set_image_slot(id_str, slot)
+            }
+            _ => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+unsafe fn points_from_raw(data: *const f32, count: usize) -> Option<Vec<[f32; 2]>> {
+    let len = count.checked_mul(2)?;
+    let (points, _) = slice::from_raw_parts(data, len).as_chunks::<2>();
+    Some(points.to_vec())
+}
+
+/// Set a bezier path slot. `vertices`, `in_tangents` and
+/// `out_tangents` each hold `count` interleaved `x, y` pairs. Tangents are
+/// relative to their vertex; pass NULL for zero tangents.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_bezier_path_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    vertices: *const f32,
+    in_tangents: *const f32,
+    out_tangents: *const f32,
+    count: usize,
+    closed: bool,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() || vertices.is_null() || count == 0 {
+            return DotLottieResult::InvalidParameter;
+        }
+        let tangents = |data: *const f32| {
+            if data.is_null() {
+                Some(vec![[0.0, 0.0]; count])
+            } else {
+                points_from_raw(data, count)
+            }
+        };
+        let path = match (
+            points_from_raw(vertices, count),
+            tangents(in_tangents),
+            tangents(out_tangents),
+        ) {
+            (Some(vertices), Some(in_tangents), Some(out_tangents)) => BezierPath {
+                in_tangents,
+                out_tangents,
+                vertices,
+                closed,
+            },
+            _ => return DotLottieResult::InvalidParameter,
+        };
+        match CStr::from_ptr(slot_id).to_str() {
+            Ok(id_str) => dotlottie_player.set_bezier_path_slot(id_str, BezierPathSlot::new(path)),
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+// ============================================================================
+// SLOT GETTERS / RESET C API
+// ============================================================================
+
+/// Returns the number of slot IDs in the current animation.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_slot_ids_count(
+    ptr: *mut Player,
+    count: *mut u32,
+) -> DotLottieResult {
+    if ptr.is_null() || count.is_null() {
+        return DotLottieResult::InvalidParameter;
+    }
+    let player = &*ptr;
+    *count = player.get_slot_ids().len() as u32;
+    DotLottieResult::Success
+}
+
+/// Returns a slot ID by index.
+///
+/// Call `dotlottie_get_slot_ids_count` first to know how many IDs exist.
+/// Pass `buffer = NULL` to query the required size via `size_out`.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_slot_id(
+    ptr: *mut Player,
+    index: u32,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    if ptr.is_null() {
+        return DotLottieResult::InvalidParameter;
+    }
+    let player = &*ptr;
+    let ids = player.get_slot_ids();
+    let idx = index as usize;
+    if idx >= ids.len() {
+        return DotLottieResult::InvalidParameter;
+    }
+
+    let id_str = &ids[idx];
+    let bytes_with_nul = id_str.len() + 1;
+
+    if !size_out.is_null() {
+        *size_out = bytes_with_nul;
+    }
+
+    if !buffer.is_null() {
+        std::ptr::copy_nonoverlapping(id_str.as_ptr() as *const c_char, buffer, id_str.len());
+        *buffer.add(id_str.len()) = 0; // null terminator
+    }
+
+    DotLottieResult::Success
+}
+
+/// Returns the type name of a slot (e.g., "color", "scalar", "text").
+///
+/// Pass `buffer = NULL` to query the required size via `size_out`.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_slot_type(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => {
+                let type_name = dotlottie_player.get_slot_type(id_str);
+                let bytes_with_nul = type_name.len() + 1;
+
+                if !size_out.is_null() {
+                    *size_out = bytes_with_nul;
+                }
+
+                if !buffer.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        type_name.as_ptr() as *const c_char,
+                        buffer,
+                        type_name.len(),
+                    );
+                    *buffer.add(type_name.len()) = 0;
+                }
+
+                DotLottieResult::Success
+            }
+            Err(_) => DotLottieResult::InvalidParameter,
+        }
+    })
+}
+
+/// Returns a slot value as a JSON string.
+///
+/// Pass `buffer = NULL` to query the required size via `size_out`.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_slot_str(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => {
+                let json = dotlottie_player.get_slot_str(id_str);
+                let bytes_with_nul = json.len() + 1;
+
+                if !size_out.is_null() {
+                    *size_out = bytes_with_nul;
+                }
+
+                if !buffer.is_null() {
+                    std::ptr::copy_nonoverlapping(
+                        json.as_ptr() as *const c_char,
+                        buffer,
+                        json.len(),
+                    );
+                    *buffer.add(json.len()) = 0;
+                }
+
+                DotLottieResult::Success
+            }
+            Err(_) => DotLottieResult::InvalidParameter,
+        }
+    })
+}
+
+/// Returns all slots as a JSON string.
+///
+/// Pass `buffer = NULL` to query the required size via `size_out`.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_slots_str(
+    ptr: *mut Player,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        let json = dotlottie_player.get_slots_str();
+        let bytes_with_nul = json.len() + 1;
+
+        if !size_out.is_null() {
+            *size_out = bytes_with_nul;
+        }
+
+        if !buffer.is_null() {
+            std::ptr::copy_nonoverlapping(json.as_ptr() as *const c_char, buffer, json.len());
+            *buffer.add(json.len()) = 0;
+        }
+
+        DotLottieResult::Success
+    })
+}
+
+/// Set a slot value from a JSON string.
+///
+/// The slot must already exist (i.e., its ID must be in the current slot values).
+/// The JSON should match the format for the slot's type.
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_slot_str(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+    json: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() || json.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        let json_cstr = CStr::from_ptr(json);
+        match (id.to_str(), json_cstr.to_str()) {
+            (Ok(id_str), Ok(json_str)) => dotlottie_player.set_slot_str(id_str, json_str),
+            _ => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Reset a single slot to its default value (from the animation).
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_reset_slot(
+    ptr: *mut Player,
+    slot_id: *const c_char,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if slot_id.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+        let id = CStr::from_ptr(slot_id);
+        match id.to_str() {
+            Ok(id_str) => dotlottie_player.reset_slot(id_str),
+            Err(_) => Err(PlayerError::InvalidParameter),
+        }
+    })
+}
+
+/// Reset all slots to their default values (from the animation).
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_reset_slots(ptr: *mut Player) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if dotlottie_player.reset_slots() {
+            Ok(())
+        } else {
+            Err(PlayerError::Unknown)
+        }
+    })
+}
+
+/// Gets the number of markers in the current animation.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `count`: Pointer to receive the marker count
+///
+/// # Returns
+/// - `DOTLOTTIE_SUCCESS` on success
+/// - `DOTLOTTIE_INVALID_PARAMETER` if pointers are null
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_markers_count(
+    ptr: *mut Player,
+    count: *mut u32,
+) -> DotLottieResult {
+    if ptr.is_null() || count.is_null() {
+        return DotLottieResult::InvalidParameter;
+    }
+    let player = &*ptr;
+    *count = player.markers().len() as u32;
+    DotLottieResult::Success
+}
+
+/// Gets a marker by index.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `idx`: Index of the marker (0-based)
+/// - `name`: Pointer to receive the marker name (library-owned, do not free)
+/// - `start`: Pointer to receive the marker start frame, or NULL to skip
+/// - `end`: Pointer to receive the marker end frame, or NULL to skip
+///
+/// # Returns
+/// - `DOTLOTTIE_SUCCESS` on success
+/// - `DOTLOTTIE_INVALID_PARAMETER` if ptr/name is null or index is out of bounds
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_marker(
+    ptr: *mut Player,
+    idx: u32,
+    name: *mut *const c_char,
+    start: *mut f32,
+    end: *mut f32,
+) -> DotLottieResult {
+    if ptr.is_null() || name.is_null() {
+        return DotLottieResult::InvalidParameter;
+    }
+    let player = &*ptr;
+    let markers = player.markers();
+    let idx = idx as usize;
+
+    if idx >= markers.len() {
+        return DotLottieResult::InvalidParameter;
+    }
+
+    let marker = &markers[idx];
+    *name = marker.name.as_ptr();
+    if !start.is_null() {
+        *start = marker.segment.start;
+    }
+    if !end.is_null() {
+        *end = marker.segment.end;
+    }
+
+    DotLottieResult::Success
+}
+
+/// Returns the active animation ID.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `buffer`: Buffer to store the ID, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `dotlottie` feature
+/// - `DotLottieResult::InvalidParameter` if no animation is active or player pointer is invalid
+#[cfg_attr(not(feature = "dotlottie"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_animation_id(
+    ptr: *mut Player,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "dotlottie"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "dotlottie")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+            match dotlottie_player.animation_id() {
+                Some(id) => {
+                    let id_bytes = id.to_bytes_with_nul();
+
+                    if !size_out.is_null() {
+                        *size_out = id_bytes.len();
+                    }
+
+                    if !buffer.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            id_bytes.as_ptr() as *const c_char,
+                            buffer,
+                            id_bytes.len(),
+                        );
+                    }
+
+                    DotLottieResult::Success
+                }
+                None => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Returns the active theme ID.
+///
+/// # Parameters
+/// - `ptr`: Pointer to the Player instance
+/// - `buffer`: Buffer to store the ID, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `theming` feature
+/// - `DotLottieResult::InvalidParameter` if no theme is active or player pointer is invalid
+#[cfg_attr(not(feature = "theming"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_theme_id(
+    ptr: *mut Player,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "theming"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "theming")]
+    {
+        exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+            match dotlottie_player.theme_id() {
+                Some(id) => {
+                    let id_bytes = id.to_bytes_with_nul();
+
+                    if !size_out.is_null() {
+                        *size_out = id_bytes.len();
+                    }
+
+                    if !buffer.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            id_bytes.as_ptr() as *const c_char,
+                            buffer,
+                            id_bytes.len(),
+                        );
+                    }
+
+                    DotLottieResult::Success
+                }
+                None => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_set_viewport(
+    ptr: *mut Player,
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        dotlottie_player.set_viewport(x, y, w, h)
+    })
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_animation_size(
+    ptr: *mut Player,
+    picture_width: *mut f32,
+    picture_height: *mut f32,
+) -> DotLottieResult {
+    exec_dotlottie_player_op!(ptr, |dotlottie_player| {
+        if picture_width.is_null() || picture_height.is_null() {
+            return DotLottieResult::InvalidParameter;
+        }
+
+        if let [w, h] = dotlottie_player.animation_size().as_slice() {
+            *picture_width = *w;
+            *picture_height = *h;
+            return DotLottieResult::Success;
+        }
+
+        DotLottieResult::Error
+    })
+}
+
+/// Poll for the next player event from the event queue
+///
+/// Returns 1 if an event was retrieved, 0 if no events are available, or -1 on error.
+/// The event data is written to the event pointer.
+///
+/// # Example
+/// ```c
+/// DotLottiePlayerEvent event;
+/// while (dotlottie_poll_event(player, &event) == 1) {
+///     switch (event.event_type) {
+///         case DotLottiePlayerEventType_Load:
+///             printf("Animation loaded\n");
+///             break;
+///         case DotLottiePlayerEventType_Frame:
+///             printf("Frame: %f\n", event.data.frame_no);
+///             break;
+///     }
+/// }
+/// ```
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_poll_event(
+    player: *mut Player,
+    event: *mut types::DotLottiePlayerEvent,
+) -> i32 {
+    if player.is_null() || event.is_null() {
+        return -1;
+    }
+
+    let player = &mut *player;
+
+    match player.poll_event() {
+        Some(rust_event) => {
+            let c_event = types::DotLottiePlayerEvent::from(rust_event);
+            std::ptr::write(event, c_event);
+            1 // Event retrieved
+        }
+        None => 0, // No events available
+    }
+}
+
+// ============================================================================
+// STATE MACHINE C API
+// Separate StateMachineEngine object with lifetime to Player
+// ============================================================================
+
+/// Load a state machine by ID from the loaded .lottie file
+///
+/// Returns a pointer to the StateMachineEngine or NULL on error.
+/// The returned state machine borrows the runtime - runtime cannot be destroyed
+/// while the state machine exists.
+///
+/// # Safety
+/// - Runtime pointer must be valid
+/// - Returned state machine must be destroyed with dotlottie_state_machine_release()
+///   BEFORE destroying the runtime
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_load(
+    runtime: *mut Player,
+    state_machine_id: *const c_char,
+) -> *mut DotLottieStateMachine {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return std::ptr::null_mut();
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::StateMachineEngine;
+
+        if runtime.is_null() || state_machine_id.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        let runtime_ref = &mut *runtime;
+        let sm_id = CStr::from_ptr(state_machine_id);
+
+        match runtime_ref.state_machine_load(sm_id) {
+            Ok(sm) => {
+                // Transmute lifetime to 'static for FFI boundary
+                // Safety: The C caller must ensure SM is destroyed before Runtime
+                let sm_static: StateMachineEngine<'static> = std::mem::transmute(sm);
+                Box::into_raw(Box::new(DotLottieStateMachine { inner: sm_static }))
+            }
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Load a state machine from a JSON definition string
+///
+/// Returns a pointer to the StateMachineEngine or NULL on error.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_load_data(
+    runtime: *mut Player,
+    state_machine_definition: *const c_char,
+) -> *mut DotLottieStateMachine {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return std::ptr::null_mut();
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::StateMachineEngine;
+
+        if runtime.is_null() || state_machine_definition.is_null() {
+            return std::ptr::null_mut();
+        }
+
+        let runtime_ref = &mut *runtime;
+        let sm_def = CStr::from_ptr(state_machine_definition);
+
+        match sm_def.to_str() {
+            Ok(def_str) => match runtime_ref.state_machine_load_data(def_str) {
+                Ok(sm) => {
+                    // Transmute lifetime to 'static for FFI boundary
+                    let sm_static: StateMachineEngine<'static> = std::mem::transmute(sm);
+                    Box::into_raw(Box::new(DotLottieStateMachine { inner: sm_static }))
+                }
+                Err(_) => std::ptr::null_mut(),
+            },
+            Err(_) => std::ptr::null_mut(),
+        }
+    }
+}
+
+/// Start the state machine with the specified URL policy.
+///
+/// # Parameters
+/// - `sm`: Pointer to the StateMachineEngine instance
+/// - `whitelist`: Comma-separated list of allowed URL patterns (or NULL for empty)
+/// - `require_user_interaction`: Whether user interaction is required before opening URLs
+///
+/// # Returns
+/// DotLottieResult::Success if started, error variant if failed
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `state-machines` feature
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_start(
+    sm: *mut DotLottieStateMachine,
+    whitelist: *const c_char,
+    require_user_interaction: bool,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::state_machine::actions::OpenUrlPolicy;
+        exec_state_machine_op!(sm, |state_machine| {
+            let whitelist_vec = if whitelist.is_null() {
+                vec![]
+            } else {
+                let whitelist_cstr = CStr::from_ptr(whitelist);
+                match whitelist_cstr.to_str() {
+                    Ok("") => vec![],
+                    Ok(s) => s.split(',').map(|p| p.trim().to_string()).collect(),
+                    Err(_) => return DotLottieResult::InvalidParameter,
+                }
+            };
+
+            let policy = OpenUrlPolicy::new(whitelist_vec, require_user_interaction);
+            state_machine.start(&policy)
+        })
+    }
+}
+
+/// Stop the state machine (does not release the borrow)
+///
+/// Call dotlottie_state_machine_release() to actually destroy the state machine
+/// and release the runtime borrow.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_stop(
+    sm: *mut DotLottieStateMachine,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            state_machine.stop();
+            DotLottieResult::Success
+        })
+    }
+}
+
+/// Destroy the state machine and release the runtime borrow
+///
+/// After calling this, the state machine pointer is invalid and the runtime
+/// can be used again.
+///
+/// # Safety
+/// - State machine pointer must be valid
+/// - Must not use state machine pointer after this call
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_release(sm: *mut DotLottieStateMachine) {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        if !sm.is_null() {
+            let boxed = Box::from_raw(sm);
+            boxed.inner.release(); // Calls consuming release()
+        }
+    }
+}
+
+/// Tick the state machine (advances animation by `dt` milliseconds and processes state logic).
+///
+/// If `rendered` is non-null, writes `true` when a new frame was rendered
+/// and `false` when the frame was unchanged.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_tick(
+    sm: *mut DotLottieStateMachine,
+    dt: f32,
+    rendered: *mut bool,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| state_machine.tick(dt).map(
+            |did_render| {
+                if !rendered.is_null() {
+                    *rendered = did_render;
+                }
+            }
+        ))
+    }
+}
+
+/// Post a pointer/click event to the state machine
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_post_event(
+    sm: *mut DotLottieStateMachine,
+    event: *const PlayerEvent,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if let Some(event) = event.as_ref() {
+                state_machine.post_event(&event.to_event());
+                DotLottieResult::Success
+            } else {
+                DotLottieResult::Error
+            }
+        })
+    }
+}
+
+/// Helper functions for posting specific event types
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_post_click(
+    sm: *mut DotLottieStateMachine,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::state_machine::events::Event;
+        exec_state_machine_op!(sm, |state_machine| {
+            let event = Event::Click { x, y };
+            state_machine.post_event(&event);
+            DotLottieResult::Success
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_post_pointer_down(
+    sm: *mut DotLottieStateMachine,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::state_machine::events::Event;
+        exec_state_machine_op!(sm, |state_machine| {
+            let event = Event::PointerDown { x, y };
+            state_machine.post_event(&event);
+            DotLottieResult::Success
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_post_pointer_up(
+    sm: *mut DotLottieStateMachine,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::state_machine::events::Event;
+        exec_state_machine_op!(sm, |state_machine| {
+            let event = Event::PointerUp { x, y };
+            state_machine.post_event(&event);
+            DotLottieResult::Success
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_post_pointer_move(
+    sm: *mut DotLottieStateMachine,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::state_machine::events::Event;
+        exec_state_machine_op!(sm, |state_machine| {
+            let event = Event::PointerMove { x, y };
+            state_machine.post_event(&event);
+            DotLottieResult::Success
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_post_pointer_enter(
+    sm: *mut DotLottieStateMachine,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::state_machine::events::Event;
+        exec_state_machine_op!(sm, |state_machine| {
+            let event = Event::PointerEnter { x, y };
+            state_machine.post_event(&event);
+            DotLottieResult::Success
+        })
+    }
+}
+
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_post_pointer_exit(
+    sm: *mut DotLottieStateMachine,
+    x: f32,
+    y: f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::state_machine::events::Event;
+        exec_state_machine_op!(sm, |state_machine| {
+            let event = Event::PointerExit { x, y };
+            state_machine.post_event(&event);
+            DotLottieResult::Success
+        })
+    }
+}
+
+/// Fire a named event input
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_fire_event(
+    sm: *mut DotLottieStateMachine,
+    event_name: *const c_char,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if event_name.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let event = CStr::from_ptr(event_name);
+            match event.to_str() {
+                Ok(event_str) => match state_machine.fire(event_str, true) {
+                    Ok(_) => {
+                        let _ = state_machine.run_current_state_pipeline();
+                        DotLottieResult::Success
+                    }
+                    Err(_) => DotLottieResult::Error,
+                },
+                Err(_) => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Set a numeric input
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_set_numeric_input(
+    sm: *mut DotLottieStateMachine,
+    key: *const c_char,
+    value: f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if key.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let key_cstr = CStr::from_ptr(key);
+            match key_cstr.to_str() {
+                Ok(key_str) => {
+                    let result = state_machine.set_numeric_input(key_str, value, true, false);
+                    if result.is_some() {
+                        let _ = state_machine.run_current_state_pipeline();
+                        DotLottieResult::Success
+                    } else {
+                        DotLottieResult::Error
+                    }
+                }
+                Err(_) => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Seed the state machine's PRNG (used by the SetRandom action).
+///
+/// Pass fresh entropy per instance for desynchronized randomness, or a fixed
+/// value for reproducible runs. Takes effect immediately and is re-applied on
+/// every `start()`.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_set_seed(
+    sm: *mut DotLottieStateMachine,
+    seed: u64,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            state_machine.set_seed(seed);
+            DotLottieResult::Success
+        })
+    }
+}
+
+/// Set a string input
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_set_string_input(
+    sm: *mut DotLottieStateMachine,
+    key: *const c_char,
+    value: *const c_char,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if key.is_null() || value.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let key_cstr = CStr::from_ptr(key);
+            let value_cstr = CStr::from_ptr(value);
+            match (key_cstr.to_str(), value_cstr.to_str()) {
+                (Ok(key_str), Ok(value_str)) => {
+                    let result = state_machine.set_string_input(key_str, value_str, true, false);
+                    if result.is_some() {
+                        let _ = state_machine.run_current_state_pipeline();
+                        DotLottieResult::Success
+                    } else {
+                        DotLottieResult::Error
+                    }
+                }
+                _ => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Set a boolean input
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_set_boolean_input(
+    sm: *mut DotLottieStateMachine,
+    key: *const c_char,
+    value: bool,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if key.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let key_cstr = CStr::from_ptr(key);
+            match key_cstr.to_str() {
+                Ok(key_str) => {
+                    let result = state_machine.set_boolean_input(key_str, value, true, false);
+                    if result.is_some() {
+                        let _ = state_machine.run_current_state_pipeline();
+                        DotLottieResult::Success
+                    } else {
+                        DotLottieResult::Error
+                    }
+                }
+                Err(_) => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Get a numeric input value
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_numeric_input(
+    sm: *mut DotLottieStateMachine,
+    key: *const c_char,
+    result: *mut f32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if key.is_null() || result.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let key_cstr = CStr::from_ptr(key);
+            match key_cstr.to_str() {
+                Ok(key_str) => {
+                    if let Some(value) = state_machine.get_numeric_input(key_str) {
+                        *result = value;
+                        DotLottieResult::Success
+                    } else {
+                        DotLottieResult::Error
+                    }
+                }
+                Err(_) => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Get a string input value.
+///
+/// # Parameters
+/// - `sm`: Pointer to the StateMachineEngine instance
+/// - `key`: Null-terminated C string with the input key
+/// - `buffer`: Buffer to store the value, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `state-machines` feature
+/// - `DotLottieResult::InvalidParameter` if the input doesn't exist or pointers are invalid
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_string_input(
+    sm: *mut DotLottieStateMachine,
+    key: *const c_char,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if key.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let key_cstr = CStr::from_ptr(key);
+            match key_cstr.to_str() {
+                Ok(key_str) => {
+                    if let Some(value) = state_machine.get_string_input(key_str) {
+                        let value_bytes = value.as_bytes();
+                        let size = value_bytes.len() + 1;
+
+                        if !size_out.is_null() {
+                            *size_out = size;
+                        }
+
+                        if !buffer.is_null() {
+                            std::ptr::copy_nonoverlapping(
+                                value_bytes.as_ptr() as *const c_char,
+                                buffer,
+                                value_bytes.len(),
+                            );
+                            *buffer.add(value_bytes.len()) = 0;
+                        }
+
+                        DotLottieResult::Success
+                    } else {
+                        DotLottieResult::InvalidParameter
+                    }
+                }
+                Err(_) => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Get a boolean input value
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_boolean_input(
+    sm: *mut DotLottieStateMachine,
+    key: *const c_char,
+    result: *mut bool,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if key.is_null() || result.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let key_cstr = CStr::from_ptr(key);
+            match key_cstr.to_str() {
+                Ok(key_str) => {
+                    if let Some(value) = state_machine.get_boolean_input(key_str) {
+                        *result = value;
+                        DotLottieResult::Success
+                    } else {
+                        DotLottieResult::Error
+                    }
+                }
+                Err(_) => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Get current state name.
+///
+/// # Parameters
+/// - `sm`: Pointer to the StateMachineEngine instance
+/// - `buffer`: Buffer to store the state name, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `state-machines` feature
+/// - `DotLottieResult::InvalidParameter` if pointer is invalid
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_current_state(
+    sm: *mut DotLottieStateMachine,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            let current_state = state_machine.get_current_state_name();
+            let state_bytes = current_state.as_bytes();
+            let size = state_bytes.len() + 1;
+
+            if !size_out.is_null() {
+                *size_out = size;
+            }
+
+            if !buffer.is_null() {
+                std::ptr::copy_nonoverlapping(
+                    state_bytes.as_ptr() as *const c_char,
+                    buffer,
+                    state_bytes.len(),
+                );
+                *buffer.add(state_bytes.len()) = 0;
+            }
+
+            DotLottieResult::Success
+        })
+    }
+}
+
+/// Force the state machine into `state_name`, skipping transitions and guards.
+///
+/// With `immediate` set, the new state's pipeline runs right away; otherwise it
+/// runs on the next tick or input change.
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::Error` if the state does not exist
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `state-machines` feature
+/// - `DotLottieResult::InvalidParameter` if a pointer is invalid
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_override_current_state(
+    sm: *mut DotLottieStateMachine,
+    state_name: *const c_char,
+    immediate: bool,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if state_name.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            match CStr::from_ptr(state_name).to_str() {
+                Ok(name) => state_machine.override_current_state(name, immediate),
+                Err(_) => Err(PlayerError::InvalidParameter),
+            }
+        })
+    }
+}
+
+/// Reset an input to the initial value from the state machine definition.
+///
+/// Does nothing while the state machine is stopped or when the input does not exist.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_reset_input(
+    sm: *mut DotLottieStateMachine,
+    key: *const c_char,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if key.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            match CStr::from_ptr(key).to_str() {
+                Ok(key_str) => {
+                    state_machine.reset_input(key_str, true, false);
+                    DotLottieResult::Success
+                }
+                Err(_) => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+/// Get the number of inputs the state machine has, including the built-in ones.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_inputs_count(
+    sm: *mut DotLottieStateMachine,
+    count: *mut u32,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if count.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            *count = (state_machine.get_inputs().len() / 2) as u32;
+            DotLottieResult::Success
+        })
+    }
+}
+
+/// `get_inputs()` is a flat `[name, type, name, type, ...]` list; copy one entry out.
+#[cfg(feature = "state-machines")]
+unsafe fn state_machine_input_field(
+    sm: *mut DotLottieStateMachine,
+    index: u32,
+    field: usize,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    exec_state_machine_op!(sm, |state_machine| {
+        let inputs = state_machine.get_inputs();
+        let Some(value) = inputs.get(index as usize * 2 + field) else {
+            return DotLottieResult::InvalidParameter;
+        };
+
+        if !size_out.is_null() {
+            *size_out = value.len() + 1;
+        }
+
+        if !buffer.is_null() {
+            std::ptr::copy_nonoverlapping(value.as_ptr() as *const c_char, buffer, value.len());
+            *buffer.add(value.len()) = 0;
+        }
+
+        DotLottieResult::Success
+    })
+}
+
+/// Get the name of the input at `index`.
+///
+/// Call `dotlottie_state_machine_get_inputs_count` first to know how many exist.
+/// Pass `buffer = NULL` to query the required size via `size_out`.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_input_name(
+    sm: *mut DotLottieStateMachine,
+    index: u32,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        state_machine_input_field(sm, index, 0, buffer, size_out)
+    }
+}
+
+/// Get the type of the input at `index`: "Numeric", "Boolean", "String" or "Event".
+///
+/// Pass `buffer = NULL` to query the required size via `size_out`.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_input_type(
+    sm: *mut DotLottieStateMachine,
+    index: u32,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        state_machine_input_field(sm, index, 1, buffer, size_out)
+    }
+}
+
+/// Get state machine status.
+///
+/// # Parameters
+/// - `sm`: Pointer to the StateMachineEngine instance
+/// - `buffer`: Buffer to store the status, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `state-machines` feature
+/// - `DotLottieResult::InvalidParameter` if pointer is invalid
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_status(
+    sm: *mut DotLottieStateMachine,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            let status = state_machine.status();
+            let status_bytes = status.as_bytes();
+            let size = status_bytes.len() + 1;
+
+            if !size_out.is_null() {
+                *size_out = size;
+            }
+
+            if !buffer.is_null() {
+                std::ptr::copy_nonoverlapping(
+                    status_bytes.as_ptr() as *const c_char,
+                    buffer,
+                    status_bytes.len(),
+                );
+                *buffer.add(status_bytes.len()) = 0;
+            }
+
+            DotLottieResult::Success
+        })
+    }
+}
+
+/// Get interaction types for framework setup
+///
+/// Returns bit flags indicating which interaction types are needed.
+/// Frameworks should register listeners for the returned interaction types.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_get_framework_setup(
+    sm: *mut DotLottieStateMachine,
+    result: *mut u16,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_state_machine_op!(sm, |state_machine| {
+            if result.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+
+            let interaction_types = state_machine.framework_setup();
+
+            // Convert Vec<String> to bit flags using InteractionType
+            if let Ok(interaction_type) = InteractionType::new(&interaction_types) {
+                *result = interaction_type.bits();
+                DotLottieResult::Success
+            } else {
+                DotLottieResult::Error
+            }
+        })
+    }
+}
+
+/// Poll for the next state machine event
+///
+/// Returns 1 if an event was retrieved, 0 if no events are available, or -1 on error.
+/// String pointers in the event struct are valid until the next poll call.
+///
+/// # Example
+/// ```c
+/// StateMachineEvent event;
+/// while (dotlottie_state_machine_poll_event(sm, &event) == 1) {
+///     switch (event.event_type) {
+///         case StateMachineEventType_StateMachineTransition:
+///             // Pointers valid until next poll
+///             printf("Transition: %s -> %s\n",
+///                    event.data.transition.previous_state,
+///                    event.data.transition.new_state);
+///             break;
+///         case StateMachineEventType_StateMachineStateEntered:
+///             printf("Entered: %s\n", event.data.state.state);
+///             break;
+///     }
+/// }
+/// ```
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_poll_event(
+    sm: *mut DotLottieStateMachine,
+    event: *mut types::StateMachineEvent,
+) -> i32 {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return -1;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::StateMachineEvent;
+
+        if sm.is_null() || event.is_null() {
+            return -1;
+        }
+
+        let state_machine = &mut (*sm).inner;
+
+        // Poll from queue and store in current_event (keeps CStrings alive)
+        match state_machine.event_queue.poll() {
+            Some(rust_event) => {
+                state_machine.current_event = Some(rust_event);
+            }
+            None => return 0, // No events available
+        }
+
+        // Get reference to stored event
+        let e = state_machine.current_event.as_ref().unwrap();
+
+        // Build C event struct with pointers into the stored event
+        let c_event = match e {
+            StateMachineEvent::Start => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineStart,
+                data: types::StateMachineEventData {
+                    message: types::StateMachineMessageData {
+                        message: std::ptr::null(),
+                    },
+                },
+            },
+            StateMachineEvent::Stop => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineStop,
+                data: types::StateMachineEventData {
+                    message: types::StateMachineMessageData {
+                        message: std::ptr::null(),
+                    },
+                },
+            },
+            StateMachineEvent::Transition {
+                previous_state,
+                new_state,
+            } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineTransition,
+                data: types::StateMachineEventData {
+                    transition: types::StateMachineTransitionData {
+                        previous_state: previous_state.as_ptr(),
+                        new_state: new_state.as_ptr(),
+                    },
+                },
+            },
+            StateMachineEvent::StateEntered { state } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineStateEntered,
+                data: types::StateMachineEventData {
+                    state: types::StateMachineStateData {
+                        state: state.as_ptr(),
+                    },
+                },
+            },
+            StateMachineEvent::StateExit { state } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineStateExit,
+                data: types::StateMachineEventData {
+                    state: types::StateMachineStateData {
+                        state: state.as_ptr(),
+                    },
+                },
+            },
+            StateMachineEvent::CustomEvent { message } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineCustomEvent,
+                data: types::StateMachineEventData {
+                    message: types::StateMachineMessageData {
+                        message: message.as_ptr(),
+                    },
+                },
+            },
+            StateMachineEvent::Error { message } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineError,
+                data: types::StateMachineEventData {
+                    message: types::StateMachineMessageData {
+                        message: message.as_ptr(),
+                    },
+                },
+            },
+            StateMachineEvent::StringInputChange {
+                name,
+                old_value,
+                new_value,
+            } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineStringInputChange,
+                data: types::StateMachineEventData {
+                    string_input: types::StateMachineStringInputData {
+                        name: name.as_ptr(),
+                        old_value: old_value.as_ptr(),
+                        new_value: new_value.as_ptr(),
+                    },
+                },
+            },
+            StateMachineEvent::NumericInputChange {
+                name,
+                old_value,
+                new_value,
+            } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineNumericInputChange,
+                data: types::StateMachineEventData {
+                    numeric_input: types::StateMachineNumericInputData {
+                        name: name.as_ptr(),
+                        old_value: *old_value,
+                        new_value: *new_value,
+                    },
+                },
+            },
+            StateMachineEvent::BooleanInputChange {
+                name,
+                old_value,
+                new_value,
+            } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineBooleanInputChange,
+                data: types::StateMachineEventData {
+                    boolean_input: types::StateMachineBooleanInputData {
+                        name: name.as_ptr(),
+                        old_value: *old_value,
+                        new_value: *new_value,
+                    },
+                },
+            },
+            StateMachineEvent::InputFired { name } => types::StateMachineEvent {
+                event_type: types::StateMachineEventType::StateMachineInputFired,
+                data: types::StateMachineEventData {
+                    input_fired: types::StateMachineInputFiredData {
+                        name: name.as_ptr(),
+                    },
+                },
+            },
+        };
+
+        std::ptr::write(event, c_event);
+        1 // Event retrieved
+    } // end #[cfg(feature = "state-machines")]
+}
+
+/// Poll for the next internal state machine event
+///
+/// Returns 1 if an event was retrieved, 0 if no events are available, or -1 on error.
+/// The message pointer is valid until the next poll call.
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_state_machine_poll_internal_event(
+    sm: *mut DotLottieStateMachine,
+    event: *mut types::StateMachineInternalEvent,
+) -> i32 {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return -1;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        use crate::StateMachineInternalEvent;
+
+        if sm.is_null() || event.is_null() {
+            return -1;
+        }
+
+        let state_machine = &mut (*sm).inner;
+
+        // Poll from queue and store (keeps CStrings alive)
+        match state_machine.internal_event_queue.poll() {
+            Some(rust_event) => {
+                state_machine.current_internal_event = Some(rust_event);
+            }
+            None => return 0, // No events available
+        }
+
+        // Get reference to stored event
+        let e = state_machine.current_internal_event.as_ref().unwrap();
+
+        let c_event = match e {
+            StateMachineInternalEvent::Message { message } => types::StateMachineInternalEvent {
+                message: message.as_ptr(),
+            },
+        };
+
+        std::ptr::write(event, c_event);
+        1 // Event retrieved
+    } // end #[cfg(feature = "state-machines")]
+}
+
+/// Get the state machine definition as JSON string.
+///
+/// # Parameters
+/// - `runtime`: Pointer to the Player instance
+/// - `state_machine_id`: Null-terminated C string with the state machine ID
+/// - `buffer`: Buffer to store the JSON, or NULL to query required size
+/// - `size_out`: Pointer to receive the required buffer size (including null terminator)
+///
+/// # Returns
+/// - `DotLottieResult::Success` on success
+/// - `DotLottieResult::FeatureNotEnabled` if built without the `state-machines` feature
+/// - `DotLottieResult::InvalidParameter` if state machine not found or pointers are invalid
+#[cfg_attr(not(feature = "state-machines"), allow(unused_variables))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_get_state_machine(
+    runtime: *mut Player,
+    state_machine_id: *const c_char,
+    buffer: *mut c_char,
+    size_out: *mut usize,
+) -> DotLottieResult {
+    #[cfg(not(feature = "state-machines"))]
+    {
+        return DotLottieResult::FeatureNotEnabled;
+    }
+    #[cfg(feature = "state-machines")]
+    {
+        exec_dotlottie_player_op!(runtime, |dotlottie_player| {
+            if state_machine_id.is_null() {
+                return DotLottieResult::InvalidParameter;
+            }
+            let sm_id = CStr::from_ptr(state_machine_id);
+
+            match dotlottie_player.get_state_machine(sm_id) {
+                Some(sm_json) => {
+                    let json_bytes = sm_json.as_bytes();
+                    let size = json_bytes.len() + 1; // +1 for null terminator
+
+                    if !size_out.is_null() {
+                        *size_out = size;
+                    }
+
+                    if !buffer.is_null() {
+                        std::ptr::copy_nonoverlapping(
+                            json_bytes.as_ptr() as *const c_char,
+                            buffer,
+                            json_bytes.len(),
+                        );
+                        // Add null terminator
+                        *buffer.add(json_bytes.len()) = 0;
+                    }
+
+                    DotLottieResult::Success
+                }
+                None => DotLottieResult::InvalidParameter,
+            }
+        })
+    }
+}
+
+// ============================================================================
+// Android context initialisation (audio support)
+// ============================================================================
+
+/// Initialise the Android JVM context required by cpal/rodio for audio output.
+///
+/// Must be called once before loading any animation that contains audio.
+/// Safe to call multiple times — subsequent calls are ignored by ndk-context.
+///
+/// # Arguments
+/// * `vm`  - pointer to the `JavaVM` struct (cast from `JavaVM*`)
+/// * `ctx` - JNI global reference to an `android.content.Context` object
+#[cfg(all(feature = "audio", target_os = "android"))]
+#[no_mangle]
+pub unsafe extern "C" fn dotlottie_init_android(
+    vm: *mut std::ffi::c_void,
+    ctx: *mut std::ffi::c_void,
+) {
+    ndk_context::initialize_android_context(vm, ctx);
+}
+
+#[cfg(test)]
+#[cfg(feature = "tvg")]
+mod sw_target_tests {
+    use super::*;
+    use std::ffi::CString;
+
+    const TEST_JSON: &str = include_str!("../../assets/animations/lottie/test.json");
+
+    #[test]
+    fn c_set_sw_target_rejects_invalid_buffer() {
+        unsafe {
+            let player = dotlottie_new_player(0);
+            let mut buffer = vec![0u32; 64 * 64];
+
+            assert_eq!(
+                dotlottie_set_sw_target(
+                    player,
+                    std::ptr::null_mut(),
+                    64,
+                    64,
+                    64,
+                    ColorSpace::ABGR8888
+                ),
+                DotLottieResult::InvalidParameter
+            );
+            assert_eq!(
+                dotlottie_set_sw_target(
+                    player,
+                    buffer.as_mut_ptr(),
+                    u32::MAX,
+                    u32::MAX,
+                    u32::MAX,
+                    ColorSpace::ABGR8888
+                ),
+                DotLottieResult::InvalidParameter
+            );
+            assert_eq!(dotlottie_destroy(player), DotLottieResult::Success);
+        }
+    }
+
+    #[test]
+    fn c_set_sw_target_draws_only_inside_region() {
+        const STRIDE: usize = 64;
+        const SIZE: usize = 32;
+        unsafe {
+            let player = dotlottie_new_player(0);
+            let mut buffer = vec![0u32; STRIDE * STRIDE];
+            let region = buffer.as_mut_ptr().add(16 * STRIDE + 16);
+
+            assert_eq!(
+                dotlottie_set_sw_target(
+                    player,
+                    region,
+                    (SIZE - 1) as u32,
+                    SIZE as u32,
+                    SIZE as u32,
+                    ColorSpace::ABGR8888
+                ),
+                DotLottieResult::InvalidParameter
+            );
+            assert_eq!(
+                dotlottie_set_sw_target(
+                    player,
+                    region,
+                    STRIDE as u32,
+                    SIZE as u32,
+                    SIZE as u32,
+                    ColorSpace::ABGR8888
+                ),
+                DotLottieResult::Success
+            );
+            assert_eq!(
+                dotlottie_set_background(player, 255, 0, 0, 255),
+                DotLottieResult::Success
+            );
+            let data = CString::new(TEST_JSON).unwrap();
+            assert_eq!(
+                dotlottie_load_animation_data(player, data.as_ptr()),
+                DotLottieResult::Success
+            );
+            let _ = dotlottie_set_frame(player, 1.0);
+            assert_eq!(dotlottie_render(player), DotLottieResult::Success);
+
+            for (i, pixel) in buffer.iter().enumerate() {
+                let (x, y) = (i % STRIDE, i / STRIDE);
+                let inside = (16..48).contains(&x) && (16..48).contains(&y);
+                assert_eq!(*pixel != 0, inside, "pixel ({x}, {y})");
+            }
+            assert_eq!(dotlottie_destroy(player), DotLottieResult::Success);
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "tvg")]
+mod asset_resolver_tests {
+    use super::*;
+    use std::ffi::{c_void, CString};
+
+    static RED_PNG: &[u8] = include_bytes!("../../assets/images/red.png");
+    const EXTERNAL_ASSETS_JSON: &str =
+        include_str!("../../assets/animations/lottie/external_assets.json");
+
+    unsafe extern "C" fn resolver(
+        _src: *const c_char,
+        out_data: *mut *const u8,
+        out_size: *mut usize,
+        user_data: *mut c_void,
+    ) -> bool {
+        *(user_data as *mut u32) += 1;
+        *out_data = RED_PNG.as_ptr();
+        *out_size = RED_PNG.len();
+        true
+    }
+
+    unsafe extern "C" fn finalizer(_data: *const u8, _size: usize, user_data: *mut c_void) {
+        *(user_data as *mut u32) += 100;
+    }
+
+    #[test]
+    fn c_asset_resolver_serves_bytes_and_finalizes() {
+        unsafe {
+            let player = dotlottie_new_player(0);
+            let mut buffer = vec![0u32; 128 * 128];
+            assert_eq!(
+                dotlottie_set_sw_target(
+                    player,
+                    buffer.as_mut_ptr(),
+                    128,
+                    128,
+                    128,
+                    ColorSpace::ABGR8888
+                ),
+                DotLottieResult::Success
+            );
+
+            let mut calls: u32 = 0;
+            assert_eq!(
+                dotlottie_set_asset_resolver(
+                    player,
+                    Some(resolver),
+                    Some(finalizer),
+                    &mut calls as *mut u32 as *mut c_void,
+                ),
+                DotLottieResult::Success
+            );
+
+            let data = CString::new(EXTERNAL_ASSETS_JSON).unwrap();
+            assert_eq!(
+                dotlottie_load_animation_data(player, data.as_ptr()),
+                DotLottieResult::Success
+            );
+            let _ = dotlottie_set_frame(player, 0.0);
+            let _ = dotlottie_render(player);
+
+            // both image assets served, each followed by one finalizer call
+            assert_eq!(calls, 2 + 2 * 100);
+            assert!(buffer.iter().any(|&px| px != 0));
+
+            // NULL resolver clears
+            assert_eq!(
+                dotlottie_set_asset_resolver(player, None, None, std::ptr::null_mut()),
+                DotLottieResult::Success
+            );
+            assert_eq!(dotlottie_destroy(player), DotLottieResult::Success);
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(feature = "tvg")]
+mod bezier_path_slot_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::ptr::null;
+
+    const BEZIER_PATH_JSON: &str = include_str!("../../assets/animations/lottie/bezier_path.json");
+
+    #[test]
+    fn c_set_bezier_path_slot() {
+        unsafe {
+            let player = dotlottie_new_player(0);
+            let mut buffer = vec![0u32; 64 * 64];
+            let _ = dotlottie_set_sw_target(
+                player,
+                buffer.as_mut_ptr(),
+                64,
+                64,
+                64,
+                ColorSpace::ABGR8888,
+            );
+            let data = CString::new(BEZIER_PATH_JSON).unwrap();
+            assert_eq!(
+                dotlottie_load_animation_data(player, data.as_ptr()),
+                DotLottieResult::Success
+            );
+            let id = CString::new("shape_path").unwrap();
+            let verts = [-80.0f32, -80.0, 80.0, -80.0, 80.0, 80.0];
+            let tangents = [0.0f32, 0.0, 10.0, 10.0, 0.0, 0.0];
+
+            assert_eq!(
+                dotlottie_set_bezier_path_slot(
+                    player,
+                    id.as_ptr(),
+                    verts.as_ptr(),
+                    null(),
+                    null(),
+                    3,
+                    true
+                ),
+                DotLottieResult::Success
+            );
+            let json = (*player).get_slot_str("shape_path");
+            assert!(
+                json.contains("[-80,-80]") && json.contains("\"c\":true"),
+                "{json}"
+            );
+
+            assert_eq!(
+                dotlottie_set_bezier_path_slot(
+                    player,
+                    id.as_ptr(),
+                    verts.as_ptr(),
+                    tangents.as_ptr(),
+                    tangents.as_ptr(),
+                    3,
+                    false
+                ),
+                DotLottieResult::Success
+            );
+            let json = (*player).get_slot_str("shape_path");
+            assert!(
+                json.contains("[10,10]") && json.contains("\"c\":false"),
+                "{json}"
+            );
+
+            assert_eq!(
+                dotlottie_set_bezier_path_slot(
+                    player,
+                    id.as_ptr(),
+                    null(),
+                    null(),
+                    null(),
+                    3,
+                    true
+                ),
+                DotLottieResult::InvalidParameter
+            );
+            assert_eq!(
+                dotlottie_set_bezier_path_slot(
+                    player,
+                    id.as_ptr(),
+                    verts.as_ptr(),
+                    null(),
+                    null(),
+                    0,
+                    true
+                ),
+                DotLottieResult::InvalidParameter
+            );
+            assert_eq!(dotlottie_destroy(player), DotLottieResult::Success);
+        }
+    }
+}
+
+#[cfg(test)]
+#[cfg(all(feature = "tvg", feature = "state-machines"))]
+mod state_machine_parity_tests {
+    use super::*;
+    use std::collections::HashMap;
+    use std::ffi::CString;
+    use std::ptr::null_mut;
+
+    const ANIMATION_JSON: &str = include_str!("../../assets/animations/lottie/bezier_path.json");
+    const STATE_MACHINE_JSON: &str = r#"{
+        "initial": "first",
+        "states": [
+            {"name": "first", "type": "PlaybackState", "animation": "", "transitions": []},
+            {"name": "second", "type": "PlaybackState", "animation": "", "transitions": []}
+        ],
+        "inputs": [
+            {"type": "Numeric", "name": "rating", "value": 3.0},
+            {"type": "Boolean", "name": "on", "value": false},
+            {"type": "String", "name": "label", "value": "hello"},
+            {"type": "Event", "name": "tap"}
+        ],
+        "interactions": []
+    }"#;
+
+    unsafe fn read(call: impl Fn(*mut c_char, *mut usize) -> DotLottieResult) -> String {
+        let mut size = 0usize;
+        assert_eq!(call(null_mut(), &mut size), DotLottieResult::Success);
+        let mut buffer = vec![0 as c_char; size];
+        assert_eq!(
+            call(buffer.as_mut_ptr(), null_mut()),
+            DotLottieResult::Success
+        );
+        CStr::from_ptr(buffer.as_ptr()).to_str().unwrap().to_owned()
+    }
+
+    unsafe fn started_state_machine() -> (*mut Player, *mut DotLottieStateMachine) {
+        let player = dotlottie_new_player(0);
+        // The player keeps this pointer as its render target, so it must outlive the test.
+        let buffer = Box::leak(vec![0u32; 64 * 64].into_boxed_slice());
+        let _ = dotlottie_set_sw_target(
+            player,
+            buffer.as_mut_ptr(),
+            64,
+            64,
+            64,
+            ColorSpace::ABGR8888,
+        );
+        let data = CString::new(ANIMATION_JSON).unwrap();
+        assert_eq!(
+            dotlottie_load_animation_data(player, data.as_ptr()),
+            DotLottieResult::Success
+        );
+        let definition = CString::new(STATE_MACHINE_JSON).unwrap();
+        let sm = dotlottie_state_machine_load_data(player, definition.as_ptr());
+        assert!(!sm.is_null());
+        assert_eq!(
+            dotlottie_state_machine_start(sm, std::ptr::null(), false),
+            DotLottieResult::Success
+        );
+        (player, sm)
+    }
+
+    #[test]
+    fn c_state_machine_override_current_state() {
+        unsafe {
+            let (player, sm) = started_state_machine();
+            let current = || read(|b, s| dotlottie_state_machine_get_current_state(sm, b, s));
+            assert_eq!(current(), "first");
+
+            let second = CString::new("second").unwrap();
+            assert_eq!(
+                dotlottie_state_machine_override_current_state(sm, second.as_ptr(), true),
+                DotLottieResult::Success
+            );
+            assert_eq!(current(), "second");
+
+            let missing = CString::new("missing").unwrap();
+            assert_ne!(
+                dotlottie_state_machine_override_current_state(sm, missing.as_ptr(), true),
+                DotLottieResult::Success
+            );
+            assert_eq!(
+                dotlottie_state_machine_override_current_state(sm, std::ptr::null(), true),
+                DotLottieResult::InvalidParameter
+            );
+
+            dotlottie_state_machine_release(sm);
+            assert_eq!(dotlottie_destroy(player), DotLottieResult::Success);
+        }
+    }
+
+    #[test]
+    fn c_state_machine_reset_input() {
+        unsafe {
+            let (player, sm) = started_state_machine();
+            let key = CString::new("rating").unwrap();
+            let rating = || {
+                let mut value = 0.0f32;
+                assert_eq!(
+                    dotlottie_state_machine_get_numeric_input(sm, key.as_ptr(), &mut value),
+                    DotLottieResult::Success
+                );
+                value
+            };
+
+            assert_eq!(
+                dotlottie_state_machine_set_numeric_input(sm, key.as_ptr(), 5.0),
+                DotLottieResult::Success
+            );
+            assert_eq!(rating(), 5.0);
+
+            assert_eq!(
+                dotlottie_state_machine_reset_input(sm, key.as_ptr()),
+                DotLottieResult::Success
+            );
+            assert_eq!(rating(), 3.0);
+
+            dotlottie_state_machine_release(sm);
+            assert_eq!(dotlottie_destroy(player), DotLottieResult::Success);
+        }
+    }
+
+    #[test]
+    fn c_state_machine_lists_inputs() {
+        unsafe {
+            let (player, sm) = started_state_machine();
+
+            let mut count = 0u32;
+            assert_eq!(
+                dotlottie_state_machine_get_inputs_count(sm, &mut count),
+                DotLottieResult::Success
+            );
+
+            let inputs: HashMap<String, String> = (0..count)
+                .map(|i| {
+                    (
+                        read(|b, s| dotlottie_state_machine_get_input_name(sm, i, b, s)),
+                        read(|b, s| dotlottie_state_machine_get_input_type(sm, i, b, s)),
+                    )
+                })
+                .collect();
+
+            assert_eq!(inputs.len(), count as usize);
+            assert_eq!(inputs["rating"], "Numeric");
+            assert_eq!(inputs["on"], "Boolean");
+            assert_eq!(inputs["label"], "String");
+            assert_eq!(inputs["tap"], "Event");
+
+            let mut size = 0usize;
+            assert_eq!(
+                dotlottie_state_machine_get_input_name(sm, count, null_mut(), &mut size),
+                DotLottieResult::InvalidParameter
+            );
+
+            dotlottie_state_machine_release(sm);
+            assert_eq!(dotlottie_destroy(player), DotLottieResult::Success);
+        }
+    }
+}

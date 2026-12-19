@@ -1,4 +1,7 @@
-use gpui_kit::{AppContext, EntityInputHandler, TestAppContext};
+use gpui_kit::{
+    AppContext, EntityInputHandler, ExternalPaths, FileDropEvent, InputEvent, TestAppContext,
+    point, px,
+};
 use writer_core::{
     ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection, SheetId,
     SheetSnapshot, SubDocument,
@@ -268,10 +271,22 @@ fn selection_collapse_visual_vertical_and_heading_folding(cx: &mut TestAppContex
 /// Regression test for `/` slash command picker:
 /// 1. Typing `/` opens the picker; typing another character auto-dismisses it leaving `/a` intact.
 /// 2. Typing `/` then selecting `MathEquation` replaces `/` with `$$$$` and places caret inside.
-/// 3. Typing `/` then selecting `Table` replaces `/` with `(tbl)` + default 3x4 Table inline object.
+/// 3. Typing `/` then selecting `Table` replaces `/` with `(tbl)` + a compact 2x2 table.
 #[gpui_kit::test]
 fn slash_command_picker_open_dismiss_and_insert_elements(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
+    assert_eq!(
+        writer_ui::editor_session::SlashCommandKind::ALL,
+        [
+            writer_ui::editor_session::SlashCommandKind::Table,
+            writer_ui::editor_session::SlashCommandKind::CodeBlock,
+            writer_ui::editor_session::SlashCommandKind::MathEquation,
+            writer_ui::editor_session::SlashCommandKind::Image,
+            writer_ui::editor_session::SlashCommandKind::Footnote,
+            writer_ui::editor_session::SlashCommandKind::Annotation,
+            writer_ui::editor_session::SlashCommandKind::Toc,
+        ]
+    );
     let snap = SheetSnapshot::new(SheetId("slash-test".into()), GroupId("g1".into()), "Hello ");
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
@@ -313,6 +328,9 @@ fn slash_command_picker_open_dismiss_and_insert_elements(cx: &mut TestAppContext
                 sess.snapshot.objects[0].kind,
                 ObjectKind::Table { .. }
             ));
+            if let ObjectKind::Table { rows, .. } = &sess.snapshot.objects[0].kind {
+                assert_eq!((rows.len(), rows[0].len()), (2, 2));
+            }
         });
     });
 }
@@ -769,6 +787,9 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
     assert!(!writer_ui::preview::is_image_path(std::path::Path::new(
         "/tmp/readme.txt"
     )));
+    assert!(writer_ui::preview::is_dotlottie_path(std::path::Path::new(
+        "/tmp/diagram.lottie"
+    )));
 
     let snap = SheetSnapshot::new(
         SheetId("drop-img".into()),
@@ -798,18 +819,20 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
             );
             assert_eq!(sess.drop_target_block_for_point(below_mid), 2);
 
-            // Drop one image + one ignored non-image at block 1 (between Line 0 and Line 1)
+            // Drop one image, one dotLottie asset, and one ignored non-image at block 1
+            // (between Line 0 and Line 1).
             let ok = sess.insert_images_at_block(
                 1,
                 &[
                     std::path::PathBuf::from("/tmp/diagram.png"),
+                    std::path::PathBuf::from("/tmp/animation.lottie"),
                     std::path::PathBuf::from("/tmp/notes.txt"),
                 ],
             );
             assert!(ok);
             assert_eq!(
                 sess.snapshot.text_string(),
-                "Line 0\n![diagram](/tmp/diagram.png)\nLine 1\nLine 2"
+                "Line 0\n![diagram](/tmp/diagram.png)\n![animation](/tmp/animation.lottie)\nLine 1\nLine 2"
             );
 
             // Caret is placed on `Line 1`, so the newly dropped image line is NOT being edited
@@ -817,6 +840,44 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
             let line1_start = sess.snapshot.text_string().find("Line 1").unwrap();
             assert_eq!(sess.selection.head, ByteOffset(line1_start));
         });
+    });
+}
+
+/// Exercise the platform file-drop path itself, rather than only the session helper.
+/// A `.lottie` archive must arrive as `ExternalPaths`, be accepted by the editor root,
+/// and become a Markdown image-like source line.
+#[gpui_kit::test]
+fn platform_drop_accepts_dotlottie_archive(cx: &mut TestAppContext) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+    });
+    let snap = SheetSnapshot::new(SheetId("drop-lottie".into()), GroupId("g1".into()), "Intro");
+    let session = cx.new(|cx| EditorSession::new(snap, cx));
+    let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 460.0));
+    vcx.run_until_parked();
+    vcx.update(|w, c| w.draw(c).clear(c));
+    vcx.run_until_parked();
+
+    let position = point(px(24.0), px(24.0));
+    vcx.update(|window, cx| {
+        window.dispatch_event(
+            FileDropEvent::Entered {
+                position,
+                paths: ExternalPaths(
+                    [std::path::PathBuf::from("/tmp/animation.lottie")]
+                        .into_iter()
+                        .collect(),
+                ),
+            }
+            .to_platform_input(),
+            cx,
+        );
+        window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
+        assert_eq!(
+            session.read(cx).snapshot.text_string(),
+            "![animation](/tmp/animation.lottie)\nIntro"
+        );
     });
 }
 

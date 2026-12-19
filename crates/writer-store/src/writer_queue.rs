@@ -185,6 +185,56 @@ impl WriterStore {
         &self.assets
     }
 
+    /// Reclaim unreferenced blobs and their metadata after the application has
+    /// finished opening a vault. This is deliberately explicit instead of
+    /// running inside `open`, because restore staging may create the database
+    /// before all asset blobs have been copied.
+    pub fn gc_orphan_assets(&self) -> Result<usize, StoreError> {
+        let conn = Connection::open(&self.db_path)?;
+        self.assets.gc_orphans(&conn)
+    }
+
+    /// Import a local binary attachment into the vault and register it for a
+    /// sheet in one durable operation. The returned hash is stable across
+    /// repeated imports of identical bytes.
+    pub fn import_asset_for_sheet(
+        &self,
+        sheet_id: &SheetId,
+        source: impl AsRef<Path>,
+        mime: &str,
+        role: &str,
+        now_secs: i64,
+    ) -> Result<writer_core::AssetHash, StoreError> {
+        let source = source.as_ref();
+        let bytes = std::fs::read(source)?;
+        let hash = self.assets.write_blob(&bytes)?;
+        let hash_for_db = hash.clone();
+        let original_name = source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("attachment")
+            .to_owned();
+        let mime = mime.to_owned();
+        let role = role.to_owned();
+        let owner = sheet_id.clone();
+        self.write(move |conn| {
+            crate::writer_queue::ensure_sheet_writable(conn, &owner)?;
+            AssetStore::register_asset_ref(
+                conn,
+                &hash_for_db,
+                &mime,
+                bytes.len(),
+                &original_name,
+                "sheet",
+                &owner.0,
+                &role,
+                now_secs,
+            )?;
+            Ok(())
+        })?;
+        Ok(hash)
+    }
+
     /// True only for the handle that created the schema. An intentionally
     /// emptied vault must stay empty after restarting.
     pub fn is_new_library(&self) -> bool {
@@ -524,6 +574,35 @@ impl WriterStore {
         })
     }
 
+    /// Permanently remove trashed sheets older than `cutoff_secs` and their
+    /// sheet-scoped asset references. The caller can run this periodically
+    /// after the UI's trash retention window has elapsed.
+    pub fn purge_trashed_sheets(&self, cutoff_secs: i64) -> Result<usize, StoreError> {
+        let removed = self.write(move |conn| {
+            let mut stmt = conn.prepare(
+                "SELECT entity_id FROM trash
+                 WHERE entity_kind='sheet' AND deleted_at <= ?1",
+            )?;
+            let ids = stmt
+                .query_map([cutoff_secs], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?;
+            for id in &ids {
+                conn.execute(
+                    "DELETE FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1",
+                    [id],
+                )?;
+                conn.execute("DELETE FROM trash WHERE entity_id=?1", [id])?;
+                conn.execute("DELETE FROM sheets WHERE id=?1", [id])?;
+            }
+            Ok(ids.len())
+        })?;
+        if removed > 0 {
+            let conn = Connection::open(&self.db_path)?;
+            let _ = self.assets.gc_orphans(&conn)?;
+        }
+        Ok(removed)
+    }
+
     pub fn restore_if_current(
         &self,
         id: &SheetId,
@@ -827,6 +906,8 @@ pub(crate) fn save_revision(
     now_secs: i64,
 ) -> Result<(), StoreError> {
     write_checkpoint(conn, sheet)?;
+    let source = sheet.text_string();
+    crate::assets::AssetStore::reconcile_sheet_refs(conn, &sheet.id.0, &source)?;
     conn.execute(
         "UPDATE sheets SET head_rev=?1,checkpoint_rev=?1,updated_at=?2 WHERE id=?3",
         params![sheet.rev.0 as i64, now_secs, sheet.id.0],

@@ -151,9 +151,24 @@ impl InlineObject {
 
     /// X20: Construct a default 3-column x 4-row table filled with non-exporting placeholder cells.
     pub fn default_table(id: ObjectId, start: ByteOffset, end: ByteOffset) -> Self {
-        let rows = (0..4)
+        Self::table_with_size(id, start, end, 4, 3)
+    }
+
+    /// Construct the compact table used by the editor's new-table command.
+    pub fn default_editor_table(id: ObjectId, start: ByteOffset, end: ByteOffset) -> Self {
+        Self::table_with_size(id, start, end, 2, 2)
+    }
+
+    fn table_with_size(
+        id: ObjectId,
+        start: ByteOffset,
+        end: ByteOffset,
+        row_count: usize,
+        column_count: usize,
+    ) -> Self {
+        let rows = (0..row_count)
             .map(|r| {
-                (0..3)
+                (0..column_count)
                     .map(|c| TableCell::placeholder(format!("示例{}-{}", r + 1, c + 1)))
                     .collect()
             })

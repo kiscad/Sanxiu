@@ -5,6 +5,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+async-io.workspace = true
 gpui-kit.workspace = true
 latex-rust.workspace = true
 mermaid-rs-renderer = { version = "=0.3.1", default-features = false }
@@ -13,6 +14,7 @@ image = { version = "0.25", default-features = false }
 syntect.workspace = true
 two-face.workspace = true
 writer-core.workspace = true
+writer-io.workspace = true
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }

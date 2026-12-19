@@ -3,19 +3,21 @@ use crate::code_highlight::{
     highlight_code_lines_styled, resolve_code_font_family, resolve_installed_font_family,
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
-use crate::preview::{parse_markdown_image_line, resolve_image_path};
+use crate::preview::{
+    is_dotlottie_path, parse_markdown_image_line, resolve_asset_path, resolve_image_path,
+};
 use crate::projection::{DocumentProjection, ProjectedSegment};
 use gpui_kit::{
     AccessibleAction, AnyElement, App, Bounds, Context, DragMoveEvent, Element, ElementId,
-    ElementInputHandler, Entity, ExternalPaths, GlobalElementId, Hsla, InspectorElementId,
-    KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Render, Role, Window, actions,
+    ElementInputHandler, Entity, ExternalPaths, FocusHandle, GlobalElementId, Hsla,
+    InspectorElementId, KeyBinding, KeyDownEvent, LayoutId, MouseButton, MouseDownEvent,
+    MouseMoveEvent, MouseUpEvent, ObjectFit, Pixels, Render, Role, Window, actions, anchored,
     base::text::editor_host::{
         BlockNode, FlowPosition, InlineNode, Paragraph, RenderContext, TextMark,
         collect_leaf_geometry,
     },
     component::scroll::{ScrollableElement, Scrollbar, ScrollbarMode},
-    div, fill, img,
+    deferred, div, fill, img, point,
     prelude::*,
     px, rgb, rgba, size,
 };
@@ -29,6 +31,7 @@ use writer_core::{
 };
 
 mod decoration;
+mod dotlottie;
 mod equations;
 mod mermaid;
 mod outline;
@@ -482,6 +485,23 @@ struct CachedRenderAnalysis {
     block_ids: Vec<u64>,
 }
 
+#[derive(Clone, Copy)]
+struct DotLottiePlayerState {
+    playing: bool,
+    frame: usize,
+    last_tick: Option<std::time::Instant>,
+}
+
+impl Default for DotLottiePlayerState {
+    fn default() -> Self {
+        Self {
+            playing: true,
+            frame: 0,
+            last_tick: None,
+        }
+    }
+}
+
 /// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard,
 /// heading folding, visible scrollbar, continuous group sheet stream, and Ulysses XL styling.
 pub struct EditorView {
@@ -499,7 +519,6 @@ pub struct EditorView {
     pub code_ligatures: bool,
     pub dark_theme: bool,
     pub hide_chrome: bool,
-    pub show_markup_bar: bool,
     /// Show live equation, image and Mermaid previews outside the edit range.
     pub show_math_image_preview: bool,
     /// Seamless Ulysses-style continuous sheet browsing within the active group.
@@ -508,6 +527,13 @@ pub struct EditorView {
     pub stream_available: bool,
     pub chinese: bool,
     pub high_contrast: bool,
+    /// Vault asset root used to resolve `asset://<sha256>.lottie` references.
+    pub asset_root: Option<std::path::PathBuf>,
+    /// Optional asynchronous importer installed by the workspace. The callback owns the
+    /// paths and inserts stable asset URIs after Vault I/O finishes off the render thread.
+    pub dotlottie_importer: Option<
+        Rc<dyn Fn(Vec<std::path::PathBuf>, SheetId, usize, &mut Context<EditorView>) + 'static>,
+    >,
     /// Ordered list of sheets in the current group/view for continuous stream rendering.
     pub stream_sheets: Vec<ContinuousSheetItem>,
     neighbors: HashMap<SheetId, Neighbor>,
@@ -536,6 +562,11 @@ pub struct EditorView {
     cached_analysis: Option<CachedRenderAnalysis>,
     math_cache: RefCell<equations::Cache>,
     diagrams: RefCell<mermaid::Cache>,
+    dotlottie_cache: RefCell<dotlottie::Cache>,
+    dotlottie_players: RefCell<HashMap<std::path::PathBuf, DotLottiePlayerState>>,
+    dotlottie_viewer: Option<std::path::PathBuf>,
+    dotlottie_viewer_previous: Option<FocusHandle>,
+    dotlottie_viewer_focus: Option<FocusHandle>,
     viewer: Option<mermaid::Viewer>,
 }
 
@@ -552,13 +583,14 @@ impl EditorView {
             code_ligatures: true,
             dark_theme: false,
             hide_chrome: false,
-            show_markup_bar: true,
             show_math_image_preview: true,
             continuous_mode: true,
             linked_stream: false,
             stream_available: false,
             chinese: false,
             high_contrast: false,
+            asset_root: None,
+            dotlottie_importer: None,
             stream_sheets: Vec::new(),
             neighbors: HashMap::new(),
             scroll: gpui_kit::ScrollHandle::new(),
@@ -582,6 +614,11 @@ impl EditorView {
             cached_analysis: None,
             math_cache: RefCell::default(),
             diagrams: RefCell::default(),
+            dotlottie_cache: RefCell::default(),
+            dotlottie_players: RefCell::default(),
+            dotlottie_viewer: None,
+            dotlottie_viewer_previous: None,
+            dotlottie_viewer_focus: None,
             viewer: None,
         }
     }
@@ -2250,7 +2287,10 @@ impl EditorView {
                         parse_markdown_image_line(&proj.blocks[idx].display_text)
                 {
                     let edit_offset = ByteOffset(blk_range.start);
-                    let resolved_path = resolve_image_path(&parsed_img.src);
+                    let resolved_path = resolve_image_path(&parsed_img.src).or_else(|| {
+                        resolve_asset_path(&parsed_img.src, self.asset_root.as_deref())
+                    });
+                    let is_dotlottie = is_dotlottie_path(std::path::Path::new(&parsed_img.src));
                     let is_remote = parsed_img.src.starts_with("http://")
                         || parsed_img.src.starts_with("https://");
 
@@ -2281,13 +2321,267 @@ impl EditorView {
                         }));
 
                     if let Some(path) = resolved_path {
-                        card = card.child(
-                            img(path)
-                                .max_w_full()
-                                .max_h(px(360.0))
-                                .object_fit(ObjectFit::Contain)
-                                .rounded(px(4.0)),
-                        );
+                        if is_dotlottie {
+                            match self.dotlottie_cache.borrow_mut().lookup_metadata(
+                                &path,
+                                cx.entity(),
+                                cx,
+                            ) {
+                                dotlottie::MetadataState::Ready(animation) => {
+                                    let mut players = self.dotlottie_players.borrow_mut();
+                                    let player = players.entry(path.clone()).or_default();
+                                    let frame_count = animation.frame_paths.len();
+                                    if frame_count > 0 && player.playing {
+                                        let now = std::time::Instant::now();
+                                        let frame_interval = std::time::Duration::from_secs_f32(
+                                            (animation.total_frames.max(1) as f32
+                                                / frame_count as f32)
+                                                / animation.fps.max(1) as f32,
+                                        );
+                                        if player.last_tick.is_none_or(|last| {
+                                            now.duration_since(last) >= frame_interval
+                                        }) {
+                                            player.frame = (player.frame + 1) % frame_count;
+                                            player.last_tick = Some(now);
+                                        }
+                                        window.request_animation_frame();
+                                    }
+                                    if frame_count > 0 {
+                                        player.frame %= frame_count;
+                                    } else {
+                                        player.frame = 0;
+                                    }
+                                    let current_frame = player.frame;
+                                    let playing = player.playing;
+                                    drop(players);
+
+                                    let generating_path = animation.frame_paths.is_empty();
+                                    let generated_preview = if generating_path {
+                                        self.dotlottie_cache.borrow_mut().lookup(
+                                            &path,
+                                            cx.entity(),
+                                            cx,
+                                        )
+                                    } else {
+                                        None
+                                    };
+                                    let generation_failed = generating_path
+                                        && self.dotlottie_cache.borrow().failed(&path);
+                                    let preview = animation
+                                        .frame_paths
+                                        .get(current_frame)
+                                        .cloned()
+                                        .or(generated_preview)
+                                        .or_else(|| animation.animated_preview.clone())
+                                        .or_else(|| animation.poster.clone())
+                                        .or_else(|| {
+                                            writer_io::dotlottie::dotlottie_poster_path(&path)
+                                        });
+                                    if let Some(preview) = preview {
+                                        // Stretch the image wrapper to the complete reading
+                                        // column. The image itself retains the animation ratio.
+                                        card = card.child(
+                                            div()
+                                                .w_full()
+                                                .self_stretch()
+                                                .flex()
+                                                .justify_center()
+                                                .child(
+                                                    img(preview)
+                                                        .id(ElementId::Name(
+                                                            format!(
+                                                                "dotlottie-preview-image-{idx}"
+                                                            )
+                                                            .into(),
+                                                        ))
+                                                        .w_full()
+                                                        .self_stretch()
+                                                        .aspect_ratio(
+                                                            animation.width as f32
+                                                                / animation.height.max(1) as f32,
+                                                        )
+                                                        .max_h(px(720.0))
+                                                        .object_fit(ObjectFit::Contain)
+                                                        .rounded(px(4.0)),
+                                                ),
+                                        );
+                                    } else {
+                                        card = card.child(
+                                            div()
+                                                .px(px(12.0))
+                                                .py(px(18.0))
+                                                .text_xs()
+                                                .text_color(preview_muted)
+                                                .child(if generation_failed {
+                                                    self.tr(
+                                                        "dotLottie preview unavailable",
+                                                        "dotLottie 预览不可用",
+                                                    )
+                                                } else {
+                                                    self.tr(
+                                                        "Generating dotLottie preview…",
+                                                        "正在生成 dotLottie 预览…",
+                                                    )
+                                                }),
+                                        );
+                                    }
+
+                                    let player_path = path.clone();
+                                    let play_label = if playing { "Pause" } else { "Play" };
+                                    let play_label_zh = if playing { "暂停" } else { "播放" };
+                                    let frame_status = if animation.frame_paths.is_empty() {
+                                        if generation_failed {
+                                            self.tr("Frames unavailable", "帧不可用").to_owned()
+                                        } else {
+                                            self.tr("Preparing frames…", "正在准备帧…").to_owned()
+                                        }
+                                    } else {
+                                        format!(
+                                            "Frame {}/{}",
+                                            current_frame + 1,
+                                            animation.frame_paths.len()
+                                        )
+                                    };
+                                    let mut controls = div()
+                                        .id(ElementId::Name(
+                                            format!("dotlottie-controls-{idx}").into(),
+                                        ))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .child(div().text_color(preview_muted).child(frame_status));
+                                    for (label, label_zh, delta) in [
+                                        ("◀", "上一帧", -1isize),
+                                        (play_label, play_label_zh, 0isize),
+                                        ("▶", "下一帧", 1isize),
+                                    ] {
+                                        let key = player_path.clone();
+                                        let available = !animation.frame_paths.is_empty();
+                                        controls = controls.child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("dotlottie-control-{idx}-{label}")
+                                                        .into(),
+                                                ))
+                                                .role(Role::Button)
+                                                .aria_label(self.tr(label, label_zh))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(preview_border)
+                                                .opacity(if delta == 0 || available {
+                                                    1.0
+                                                } else {
+                                                    0.45
+                                                })
+                                                .cursor_pointer()
+                                                .on_editor_action(cx.listener(
+                                                    move |this, _, _, cx| {
+                                                        cx.stop_propagation();
+                                                        let mut players =
+                                                            this.dotlottie_players.borrow_mut();
+                                                        let state =
+                                                            players.entry(key.clone()).or_default();
+                                                        if delta == 0 {
+                                                            state.playing = !state.playing;
+                                                            state.last_tick =
+                                                                Some(std::time::Instant::now());
+                                                        } else {
+                                                            let len = writer_io::dotlottie::dotlottie_frame_paths(
+                                                                &key,
+                                                            )
+                                                            .len();
+                                                            if len > 0 {
+                                                                state.frame = if delta < 0 {
+                                                                    state.frame.saturating_sub(1)
+                                                                } else {
+                                                                    (state.frame + 1).min(len - 1)
+                                                                };
+                                                                state.playing = false;
+                                                            }
+                                                        }
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(self.tr(label, label_zh)),
+                                        );
+                                    }
+                                    let key = player_path.clone();
+                                    controls = controls.child(
+                                        div()
+                                            .id(ElementId::Name(
+                                                format!("dotlottie-expand-{idx}").into(),
+                                            ))
+                                            .role(Role::Button)
+                                            .aria_label(self.tr("Maximize", "最大化"))
+                                            .px(px(8.0))
+                                            .py(px(3.0))
+                                            .rounded(px(4.0))
+                                            .bg(preview_border)
+                                            .cursor_pointer()
+                                            .on_editor_action(cx.listener(
+                                                move |this, _, window, cx| {
+                                                    cx.stop_propagation();
+                                                    this.dotlottie_viewer = Some(key.clone());
+                                                    this.dotlottie_viewer_previous =
+                                                        Some(cx.focus_handle());
+                                                    let focus = cx.focus_handle();
+                                                    window.focus(&focus, cx);
+                                                    this.dotlottie_viewer_focus = Some(focus);
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .child(self.tr("Open", "打开")),
+                                    );
+                                    card = card.child(controls);
+                                    card = card.child(
+                                        div().text_xs().text_color(preview_muted).child(format!(
+                                            "dotLottie v2 · {} × {} · {} fps · {} frames",
+                                            animation.width,
+                                            animation.height,
+                                            animation.fps,
+                                            animation.total_frames
+                                        )),
+                                    );
+                                }
+                                dotlottie::MetadataState::Pending => {
+                                    card = card.child(
+                                        div()
+                                            .px(px(12.0))
+                                            .py(px(18.0))
+                                            .text_xs()
+                                            .text_color(preview_muted)
+                                            .child(self.tr(
+                                                "Preparing dotLottie metadata…",
+                                                "正在准备 dotLottie 元数据…",
+                                            )),
+                                    );
+                                }
+                                dotlottie::MetadataState::Failed => {
+                                    card = card.child(
+                                        div()
+                                            .px(px(12.0))
+                                            .py(px(18.0))
+                                            .text_xs()
+                                            .text_color(preview_muted)
+                                            .child(self.tr(
+                                                "Invalid dotLottie v2 asset",
+                                                "dotLottie v2 资源无效",
+                                            )),
+                                    );
+                                }
+                            }
+                        } else {
+                            card = card.child(
+                                img(path)
+                                    .max_w_full()
+                                    .max_h(px(360.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .rounded(px(4.0)),
+                            );
+                        }
                     } else if is_remote {
                         card = card.child(
                             img(parsed_img.src.clone())
@@ -2756,6 +3050,245 @@ impl EditorView {
             wrap.child(divider).child(section)
         }
     }
+
+    fn dotlottie_viewer_element(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let path = self.dotlottie_viewer.clone()?;
+        let preview = self.dotlottie_cache.borrow().ready(&path)?;
+        let frames = preview.frame_paths.clone();
+        let frame_count = frames.len();
+        let player = self
+            .dotlottie_players
+            .get_mut()
+            .entry(path.clone())
+            .or_default();
+        if frame_count > 0 {
+            player.frame %= frame_count;
+            if player.playing {
+                let now = std::time::Instant::now();
+                let interval = std::time::Duration::from_secs_f32(
+                    (preview.total_frames.max(1) as f32 / frame_count as f32)
+                        / preview.fps.max(1) as f32,
+                );
+                if player
+                    .last_tick
+                    .is_none_or(|last| now.duration_since(last) >= interval)
+                {
+                    player.frame = (player.frame + 1) % frame_count;
+                    player.last_tick = Some(now);
+                }
+                window.request_animation_frame();
+            }
+        }
+        let current = player.frame;
+        let playing = player.playing;
+        let source = frames
+            .get(current)
+            .cloned()
+            .or(preview.animated_preview.clone())
+            .or(preview.poster.clone())
+            .or_else(|| writer_io::dotlottie::dotlottie_poster_path(&path));
+        let focus = self.dotlottie_viewer_focus.clone()?;
+        let theme =
+            crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
+        let viewport = window.viewport_size();
+        let close = |this: &mut EditorView, w: &mut Window, cx: &mut Context<EditorView>| {
+            this.dotlottie_viewer = None;
+            this.dotlottie_viewer_focus = None;
+            if let Some(previous) = this.dotlottie_viewer_previous.take() {
+                w.focus(&previous, cx);
+            }
+            cx.notify();
+        };
+        let button = |id: &'static str, label: &'static str, action: &'static str| {
+            let key = path.clone();
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .px(px(10.))
+                .py(px(5.))
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.bg_button_hover))
+                .on_editor_action(cx.listener(move |this, _, _, cx| {
+                    cx.stop_propagation();
+                    let mut players = this.dotlottie_players.borrow_mut();
+                    let state = players.entry(key.clone()).or_default();
+                    let len = writer_io::dotlottie::dotlottie_frame_paths(&key).len();
+                    match action {
+                        "first" if len > 0 => {
+                            state.frame = 0;
+                            state.playing = false;
+                        }
+                        "previous" if len > 0 => {
+                            state.frame = state.frame.saturating_sub(1);
+                            state.playing = false;
+                        }
+                        "next" if len > 0 => {
+                            state.frame = (state.frame + 1) % len;
+                            state.playing = false;
+                        }
+                        "last" if len > 0 => {
+                            state.frame = len - 1;
+                            state.playing = false;
+                        }
+                        "play" => {
+                            state.playing = !state.playing;
+                            state.last_tick = Some(std::time::Instant::now());
+                        }
+                        _ => {}
+                    }
+                    cx.notify();
+                }))
+                .child(label)
+        };
+        let close_path = path.clone();
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(8.))
+            .h(px(48.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme.hairline)
+            .child(button("dotlottie-viewer-first", "首帧", "first"))
+            .child(button("dotlottie-viewer-prev", "上一帧", "previous"))
+            .child(button(
+                "dotlottie-viewer-play",
+                if playing { "暂停" } else { "播放" },
+                "play",
+            ))
+            .child(button("dotlottie-viewer-next", "下一帧", "next"))
+            .child(button("dotlottie-viewer-last", "末帧", "last"))
+            .child(div().text_xs().text_color(theme.fg_muted).child(format!(
+                "Frame {}/{} · {} × {}",
+                current.saturating_add(1),
+                frame_count.max(1),
+                preview.width,
+                preview.height
+            )))
+            .child(
+                div()
+                    .id("dotlottie-viewer-close")
+                    .role(Role::Button)
+                    .aria_label(self.tr("Close", "关闭"))
+                    .px(px(10.))
+                    .py(px(5.))
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme.bg_button_hover))
+                    .on_editor_action(cx.listener(move |this, _, w, cx| {
+                        cx.stop_propagation();
+                        if this.dotlottie_viewer.as_ref() == Some(&close_path) {
+                            close(this, w, cx);
+                        }
+                    }))
+                    .child(self.tr("Close", "关闭")),
+            );
+        let image = source.map(|source| {
+            img(source)
+                .max_w_full()
+                .max_h_full()
+                .object_fit(ObjectFit::Contain)
+                .rounded(px(4.))
+        });
+        let content: AnyElement = match image {
+            Some(image) => image.into_any_element(),
+            None => div()
+                .text_sm()
+                .text_color(theme.fg_muted)
+                .child(self.tr("Preparing frames…", "正在准备帧…"))
+                .into_any_element(),
+        };
+        let panel = div()
+            .id("dotlottie-viewer")
+            .role(Role::Dialog)
+            .aria_label(self.tr("dotLottie animation", "dotLottie 动画"))
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(viewport.width)
+            .h(viewport.height)
+            .track_focus(&focus)
+            .bg(theme.bg_editor)
+            .text_color(theme.fg_primary)
+            .flex()
+            .flex_col()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
+                cx.stop_propagation();
+                match event.keystroke.key.as_str() {
+                    "escape" => close(this, w, cx),
+                    "left" | "arrowleft" => {
+                        let mut players = this.dotlottie_players.borrow_mut();
+                        let state = players.entry(path.clone()).or_default();
+                        state.frame = state.frame.saturating_sub(1);
+                        state.playing = false;
+                        cx.notify();
+                    }
+                    "home" => {
+                        let len = writer_io::dotlottie::dotlottie_frame_paths(&path).len();
+                        if len > 0 {
+                            let mut players = this.dotlottie_players.borrow_mut();
+                            let state = players.entry(path.clone()).or_default();
+                            state.frame = 0;
+                            state.playing = false;
+                            cx.notify();
+                        }
+                    }
+                    "right" | "arrowright" => {
+                        let len = writer_io::dotlottie::dotlottie_frame_paths(&path).len();
+                        if len > 0 {
+                            let mut players = this.dotlottie_players.borrow_mut();
+                            let state = players.entry(path.clone()).or_default();
+                            state.frame = (state.frame + 1) % len;
+                            state.playing = false;
+                            cx.notify();
+                        }
+                    }
+                    "end" => {
+                        let len = writer_io::dotlottie::dotlottie_frame_paths(&path).len();
+                        if len > 0 {
+                            let mut players = this.dotlottie_players.borrow_mut();
+                            let state = players.entry(path.clone()).or_default();
+                            state.frame = len - 1;
+                            state.playing = false;
+                            cx.notify();
+                        }
+                    }
+                    "space" => {
+                        let mut players = this.dotlottie_players.borrow_mut();
+                        let state = players.entry(path.clone()).or_default();
+                        state.playing = !state.playing;
+                        state.last_tick = Some(std::time::Instant::now());
+                        cx.notify();
+                    }
+                    _ => {}
+                }
+            }))
+            .child(toolbar)
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .p(px(20.))
+                    .child(content),
+            );
+        Some(
+            deferred(anchored().position(point(px(0.), px(0.))).child(panel))
+                .with_priority(20)
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for EditorView {
@@ -2789,6 +3322,8 @@ impl Render for EditorView {
             self.folded_keys.clear();
             self.rail_folds.clear();
             self.viewer = None;
+            self.dotlottie_viewer = None;
+            self.dotlottie_viewer_previous = None;
             self.folded_sheet_id = Some(current_sheet_id);
         }
 
@@ -3099,11 +3634,26 @@ impl Render for EditorView {
                     .unwrap_or_else(|| this.session.read(cx).projection().blocks.len());
                 let focus = this.session.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
-                this.session.update(cx, |sess, cx| {
-                    if sess.insert_images_at_block(target, paths.paths()) {
-                        cx.notify();
+                let sheet_id = this.session.read(cx).snapshot.id.clone();
+                let dropped = paths.paths().to_vec();
+                let has_dotlottie = dropped.iter().any(|path| is_dotlottie_path(path));
+                if has_dotlottie {
+                    if let Some(importer) = this.dotlottie_importer.clone() {
+                        importer(dropped, sheet_id, target, cx);
+                    } else {
+                        this.session.update(cx, |sess, cx| {
+                            if sess.insert_images_at_block(target, &dropped) {
+                                cx.notify();
+                            }
+                        });
                     }
-                });
+                } else {
+                    this.session.update(cx, |sess, cx| {
+                        if sess.insert_images_at_block(target, &dropped) {
+                            cx.notify();
+                        }
+                    });
+                }
                 cx.notify();
             }))
             .flex()
@@ -3177,146 +3727,6 @@ impl Render for EditorView {
                     }),
             );
 
-        // Keep formatting tools quiet until the pointer reaches them.
-        if !self.hide_chrome && self.show_markup_bar {
-            root = root.child(
-                div()
-                    .id("markup-tools")
-                    .role(Role::Toolbar)
-                    .aria_label(self.tr("Markup", "标记工具栏"))
-                    .h(px(30.0))
-                    .px(px(16.0))
-                    .border_t_1()
-                    .border_color(ui_theme.hairline)
-                    .bg(ui_theme.bg_toolbar)
-                    .text_color(ui_theme.fg_secondary)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .gap(px(8.0))
-                    .text_xs()
-                    .child(
-                        div()
-                            .id("mb-h2")
-                            .role(Role::Button)
-                            .aria_label(self.tr("Toggle heading level 2", "切换二级标题"))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(chip_bg)
-                            .hover(|s| s.bg(ui_theme.bg_button_hover))
-                            .cursor_pointer()
-                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |s, cx| {
-                                    s.toggle_line_prefix("## ", "toggle heading");
-                                    cx.notify();
-                                });
-                            }))
-                            .child(if self.chinese {
-                                "## 标题"
-                            } else {
-                                "## Heading"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("mb-bold")
-                            .role(Role::Button)
-                            .aria_label(self.tr("Bold", "加粗"))
-                            .aria_keyshortcuts("Ctrl+B")
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(chip_bg)
-                            .hover(|s| s.bg(ui_theme.bg_button_hover))
-                            .cursor_pointer()
-                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |s, cx| {
-                                    s.toggle_inline_wrapper("**", "**", "toggle bold");
-                                    cx.notify();
-                                });
-                            }))
-                            .child(if self.chinese {
-                                "**加粗**"
-                            } else {
-                                "**Strong**"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("mb-em")
-                            .role(Role::Button)
-                            .aria_label(self.tr("Emphasis", "强调"))
-                            .aria_keyshortcuts("Ctrl+I")
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(chip_bg)
-                            .hover(|s| s.bg(ui_theme.bg_button_hover))
-                            .cursor_pointer()
-                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |s, cx| {
-                                    s.toggle_inline_wrapper("_", "_", "toggle emphasis");
-                                    cx.notify();
-                                });
-                            }))
-                            .child(if self.chinese {
-                                "_强调_"
-                            } else {
-                                "_Emphasis_"
-                            }),
-                    )
-                    .child(
-                        div()
-                            .id("mb-link")
-                            .role(Role::Button)
-                            .aria_label(self.tr("Insert link", "插入链接"))
-                            .aria_keyshortcuts("Ctrl+K")
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(chip_bg)
-                            .hover(|s| s.bg(ui_theme.bg_button_hover))
-                            .cursor_pointer()
-                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |s, cx| {
-                                    s.insert_link();
-                                    cx.notify();
-                                });
-                            }))
-                            .child(if self.chinese { "[链接]" } else { "[Link]" }),
-                    )
-                    .child(
-                        div()
-                            .id("mb-fn")
-                            .role(Role::Button)
-                            .aria_label(self.tr("Insert footnote", "插入脚注"))
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(chip_bg)
-                            .hover(|s| s.bg(ui_theme.bg_button_hover))
-                            .cursor_pointer()
-                            .on_editor_action(cx.listener(|this, _, _, cx| {
-                                cx.stop_propagation();
-                                this.session.update(cx, |s, cx| {
-                                    s.insert_footnote();
-                                    cx.notify();
-                                });
-                            }))
-                            .child(if self.chinese {
-                                "(fn) 脚注"
-                            } else {
-                                "(fn) Footnote"
-                            }),
-                    ),
-            );
-        }
-
         if self.session.read(cx).interrupted_draft.is_some() {
             root = root.child(
                 div()
@@ -3364,7 +3774,6 @@ impl Render for EditorView {
                     ),
             );
         }
-
         // O01: Floating Footnote popover (no internal UUID exposed; Save/Cancel buttons + shortcuts)
         if footnote_popover.is_some() {
             root = root.child(
@@ -3634,6 +4043,7 @@ impl Render for EditorView {
         }
 
         root.children(self.diagram_viewer(window, cx))
+            .children(self.dotlottie_viewer_element(window, cx))
     }
 }
 
@@ -3661,7 +4071,9 @@ mod accessibility {
             w.draw(c).clear(c);
             let tree = w.debug_a11y_tree_json().unwrap();
             assert!(
-                tree.contains("Note text") && tree.contains("sample text") && tree.contains("Bold"),
+                tree.contains("Note text")
+                    && tree.contains("sample text")
+                    && !tree.contains("Bold"),
                 "{tree}"
             );
             editor.update(c, |v, c| {
@@ -3678,7 +4090,7 @@ mod accessibility {
             w.draw(c).clear(c);
             let tree = w.debug_a11y_tree_json().unwrap();
             assert!(
-                tree.contains("脚注") && tree.contains("标记工具栏") && tree.contains("保存修改"),
+                tree.contains("脚注") && !tree.contains("标记工具栏") && tree.contains("保存修改"),
                 "{tree}"
             );
         });

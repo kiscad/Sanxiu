@@ -8,6 +8,7 @@ members = [
     "crates/writer-ui",
     "xtask",
 ]
+exclude = ["vendor/dotlottie-rs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -15,6 +16,7 @@ edition = "2024"
 license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
+async-io = "2.6"
 gpui-kit = { version = "=0.13.0", features = [
     "tree-sitter",
     "tree-sitter-rust",
