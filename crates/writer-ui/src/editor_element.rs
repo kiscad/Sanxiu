@@ -502,6 +502,20 @@ impl Default for DotLottiePlayerState {
     }
 }
 
+/// Convert a sampled cache index back to the source animation frame number.
+/// The renderer stores at most 24 images, while the source can contain hundreds
+/// of frames. Keeping this conversion in one place avoids showing `2/24` for a
+/// `150`-frame animation.
+fn dotlottie_source_frame(current: usize, sampled_count: usize, total_frames: u32) -> u32 {
+    let total = total_frames.max(1) as u64;
+    if sampled_count <= 1 || total <= 1 {
+        return 1;
+    }
+    let last_sample = (sampled_count - 1) as u64;
+    let sample = (current as u64).min(last_sample);
+    ((sample.saturating_mul(total - 1) / last_sample) + 1).min(total) as u32
+}
+
 /// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard,
 /// heading folding, visible scrollbar, continuous group sheet stream, and Ulysses XL styling.
 pub struct EditorView {
@@ -2322,11 +2336,15 @@ impl EditorView {
 
                     if let Some(path) = resolved_path {
                         if is_dotlottie {
-                            match self.dotlottie_cache.borrow_mut().lookup_metadata(
-                                &path,
-                                cx.entity(),
-                                cx,
-                            ) {
+                            // Keep the `RefMut` alive only for the metadata lookup. A `match`
+                            // scrutinee extends temporaries through its arm, so calling
+                            // `borrow_mut` again below would otherwise panic when a preview
+                            // needs its generated fallback image.
+                            let metadata_state = {
+                                let mut cache = self.dotlottie_cache.borrow_mut();
+                                cache.lookup_metadata(&path, cx.entity(), cx)
+                            };
+                            match metadata_state {
                                 dotlottie::MetadataState::Ready(animation) => {
                                     let mut players = self.dotlottie_players.borrow_mut();
                                     let player = players.entry(path.clone()).or_default();
@@ -2367,23 +2385,41 @@ impl EditorView {
                                     };
                                     let generation_failed = generating_path
                                         && self.dotlottie_cache.borrow().failed(&path);
-                                    let preview = animation
-                                        .frame_paths
-                                        .get(current_frame)
-                                        .cloned()
-                                        .or(generated_preview)
-                                        .or_else(|| animation.animated_preview.clone())
-                                        .or_else(|| animation.poster.clone())
-                                        .or_else(|| {
-                                            writer_io::dotlottie::dotlottie_poster_path(&path)
-                                        });
+                                    // Keep the image box deterministic. Without an explicit
+                                    // height GPUI first lays out the intrinsic poster/GIF size,
+                                    // then relays out again for every decoded frame, which makes
+                                    // the whole editor visibly jump while a cache is warming.
+                                    let frame_width = (max_width - 22.0).max(1.0);
+                                    let frame_height = frame_width * animation.height.max(1) as f32
+                                        / animation.width.max(1) as f32;
+                                    // The GIF is decoded and animated as one stable resource.
+                                    // Switching the `img` source for every sampled PNG causes a
+                                    // decode flash on each frame. Use sampled PNGs only when
+                                    // paused or stepping, while playback uses the GIF cache.
+                                    let preview = if playing {
+                                        generated_preview
+                                            .or_else(|| animation.animated_preview.clone())
+                                            .or_else(|| animation.poster.clone())
+                                            .or_else(|| {
+                                                writer_io::dotlottie::dotlottie_poster_path(&path)
+                                            })
+                                    } else {
+                                        animation
+                                            .frame_paths
+                                            .get(current_frame)
+                                            .cloned()
+                                            .or(generated_preview)
+                                            .or_else(|| animation.poster.clone())
+                                            .or_else(|| {
+                                                writer_io::dotlottie::dotlottie_poster_path(&path)
+                                            })
+                                    };
                                     if let Some(preview) = preview {
-                                        // Stretch the image wrapper to the complete reading
-                                        // column. The image itself retains the animation ratio.
                                         card = card.child(
                                             div()
                                                 .w_full()
-                                                .self_stretch()
+                                                .h(px(frame_height))
+                                                .flex_shrink_0()
                                                 .flex()
                                                 .justify_center()
                                                 .child(
@@ -2395,12 +2431,7 @@ impl EditorView {
                                                             .into(),
                                                         ))
                                                         .w_full()
-                                                        .self_stretch()
-                                                        .aspect_ratio(
-                                                            animation.width as f32
-                                                                / animation.height.max(1) as f32,
-                                                        )
-                                                        .max_h(px(720.0))
+                                                        .h(px(frame_height))
                                                         .object_fit(ObjectFit::Contain)
                                                         .rounded(px(4.0)),
                                                 ),
@@ -2436,10 +2467,17 @@ impl EditorView {
                                             self.tr("Preparing frames…", "正在准备帧…").to_owned()
                                         }
                                     } else {
+                                        // The cache stores at most 24 sampled images. Report
+                                        // the corresponding source frame so the counter remains
+                                        // meaningful for a 150-frame animation.
+                                        let source_frame = dotlottie_source_frame(
+                                            current_frame,
+                                            animation.frame_paths.len(),
+                                            animation.total_frames,
+                                        );
                                         format!(
-                                            "Frame {}/{}",
-                                            current_frame + 1,
-                                            animation.frame_paths.len()
+                                            "Frame {source_frame}/{}",
+                                            animation.total_frames.max(1)
                                         )
                                     };
                                     let mut controls = div()
@@ -2536,15 +2574,6 @@ impl EditorView {
                                             .child(self.tr("Open", "打开")),
                                     );
                                     card = card.child(controls);
-                                    card = card.child(
-                                        div().text_xs().text_color(preview_muted).child(format!(
-                                            "dotLottie v2 · {} × {} · {} fps · {} frames",
-                                            animation.width,
-                                            animation.height,
-                                            animation.fps,
-                                            animation.total_frames
-                                        )),
-                                    );
                                 }
                                 dotlottie::MetadataState::Pending => {
                                     card = card.child(
@@ -3085,12 +3114,22 @@ impl EditorView {
         }
         let current = player.frame;
         let playing = player.playing;
-        let source = frames
-            .get(current)
-            .cloned()
-            .or(preview.animated_preview.clone())
-            .or(preview.poster.clone())
-            .or_else(|| writer_io::dotlottie::dotlottie_poster_path(&path));
+        // Keep playback on the single animated GIF resource. Replacing an image
+        // source with a newly decoded PNG on every tick causes visible flashing.
+        let source = if playing {
+            preview
+                .animated_preview
+                .clone()
+                .or_else(|| frames.get(current).cloned())
+                .or(preview.poster.clone())
+                .or_else(|| writer_io::dotlottie::dotlottie_poster_path(&path))
+        } else {
+            frames
+                .get(current)
+                .cloned()
+                .or(preview.poster.clone())
+                .or_else(|| writer_io::dotlottie::dotlottie_poster_path(&path))
+        };
         let focus = self.dotlottie_viewer_focus.clone()?;
         let theme =
             crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
@@ -3166,11 +3205,9 @@ impl EditorView {
             .child(button("dotlottie-viewer-next", "下一帧", "next"))
             .child(button("dotlottie-viewer-last", "末帧", "last"))
             .child(div().text_xs().text_color(theme.fg_muted).child(format!(
-                "Frame {}/{} · {} × {}",
-                current.saturating_add(1),
-                frame_count.max(1),
-                preview.width,
-                preview.height
+                "Frame {}/{}",
+                dotlottie_source_frame(current, frame_count, preview.total_frames),
+                preview.total_frames.max(1)
             )))
             .child(
                 div()
@@ -4044,6 +4081,21 @@ impl Render for EditorView {
 
         root.children(self.diagram_viewer(window, cx))
             .children(self.dotlottie_viewer_element(window, cx))
+    }
+}
+
+#[cfg(test)]
+mod dotlottie_tests {
+    use super::dotlottie_source_frame;
+
+    #[test]
+    fn sampled_frame_maps_to_source_endpoints() {
+        assert_eq!(dotlottie_source_frame(0, 24, 150), 1);
+        assert_eq!(dotlottie_source_frame(1, 24, 150), 7);
+        assert_eq!(dotlottie_source_frame(23, 24, 150), 150);
+        assert_eq!(dotlottie_source_frame(99, 24, 150), 150);
+        assert_eq!(dotlottie_source_frame(0, 0, 150), 1);
+        assert_eq!(dotlottie_source_frame(0, 1, 1), 1);
     }
 }
 

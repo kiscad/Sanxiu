@@ -791,7 +791,13 @@ pub fn ensure_dotlottie_preview(path: impl AsRef<Path>) -> Result<PathBuf, DotLo
     let target_height = ((source_height as f32 * scale).round() as u32).max(1);
     let frame_count = animation_info.total_frames.max(1) as usize;
     let sample_count = frame_count.min(24);
-    let step = (frame_count as f32 / sample_count as f32).max(1.0);
+    // Include both endpoints of the source animation. The previous
+    // `frame_count / sample_count` step skipped the final source frame, which
+    // made the reader-facing frame counter disagree with the sampled images.
+    let sample_denominator = sample_count.saturating_sub(1).max(1) as f32;
+    let sample_span = frame_count.saturating_sub(1) as f32;
+    let sample_position =
+        |index: usize| (index as f32 * sample_span / sample_denominator).max(0.001);
     let mut player = Player::with_threads(thorvg_worker_count());
     let mut scratch = vec![0u32; target_width as usize * target_height as usize];
     player
@@ -831,13 +837,9 @@ pub fn ensure_dotlottie_preview(path: impl AsRef<Path>) -> Result<PathBuf, DotLo
             // ThorVG treats an exact zero playhead as the pre-load boundary for
             // some Lottie documents. A tiny positive offset renders the visual
             // first frame while keeping the sampling deterministic.
-            let source_frame = (index as f32 * step)
-                .max(0.001)
-                .min((frame_count.saturating_sub(1)) as f32);
+            let source_frame = sample_position(index).min((frame_count.saturating_sub(1)) as f32);
             let next_source_frame = if index + 1 < sample_count {
-                ((index + 1) as f32 * step)
-                    .max(0.001)
-                    .min((frame_count.saturating_sub(1)) as f32)
+                sample_position(index + 1).min((frame_count.saturating_sub(1)) as f32)
             } else {
                 frame_count as f32 + 0.001
             };
