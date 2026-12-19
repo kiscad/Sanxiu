@@ -4,7 +4,8 @@ use crate::code_highlight::{
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::preview::{
-    is_dotlottie_path, parse_markdown_image_line, resolve_asset_path, resolve_image_path,
+    image_dimensions, is_dotlottie_path, is_image_path, parse_markdown_image_line,
+    resolve_asset_path, resolve_image_path,
 };
 use crate::projection::{DocumentProjection, ProjectedSegment};
 use gpui_kit::{
@@ -581,6 +582,14 @@ pub struct EditorView {
     dotlottie_viewer: Option<std::path::PathBuf>,
     dotlottie_viewer_previous: Option<FocusHandle>,
     dotlottie_viewer_focus: Option<FocusHandle>,
+    /// Full-window viewer for raster/SVG images inserted in a note.
+    image_viewer: Option<std::path::PathBuf>,
+    image_viewer_previous: Option<FocusHandle>,
+    image_viewer_focus: Option<FocusHandle>,
+    image_viewer_scroll: gpui_kit::ScrollHandle,
+    image_viewer_zoom: Option<f32>,
+    image_viewer_drag: Option<(gpui_kit::Point<Pixels>, gpui_kit::Point<Pixels>)>,
+    image_dimensions_cache: RefCell<HashMap<std::path::PathBuf, Option<(u32, u32)>>>,
     viewer: Option<mermaid::Viewer>,
 }
 
@@ -633,6 +642,13 @@ impl EditorView {
             dotlottie_viewer: None,
             dotlottie_viewer_previous: None,
             dotlottie_viewer_focus: None,
+            image_viewer: None,
+            image_viewer_previous: None,
+            image_viewer_focus: None,
+            image_viewer_scroll: gpui_kit::ScrollHandle::new(),
+            image_viewer_zoom: None,
+            image_viewer_drag: None,
+            image_dimensions_cache: RefCell::default(),
             viewer: None,
         }
     }
@@ -2602,7 +2618,84 @@ impl EditorView {
                                     );
                                 }
                             }
+                        } else if let Some((natural_width, natural_height)) =
+                            self.cached_image_dimensions(&path)
+                        {
+                            let image_width = natural_width.max(1) as f32;
+                            let image_height = natural_height.max(1) as f32;
+                            let available_width = (max_width - 22.0).max(1.0);
+                            let rendered_width = image_width.min(available_width);
+                            let rendered_height = rendered_width * image_height / image_width;
+                            card = card.child(
+                                div()
+                                    .w_full()
+                                    .h(px(rendered_height))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(
+                                        img(path.clone())
+                                            .id(ElementId::Name(
+                                                format!("image-preview-image-{idx}").into(),
+                                            ))
+                                            .w(px(rendered_width))
+                                            .h(px(rendered_height))
+                                            .object_fit(ObjectFit::Fill)
+                                            .rounded(px(4.0)),
+                                    ),
+                            );
+
+                            // Native-size images are already fully visible in the note. The
+                            // full-window viewer is useful for oversized images where details
+                            // are necessarily reduced by the page-width fit.
+                            if image_width > available_width {
+                                let expand_path = path.clone();
+                                let image_focus = cx.focus_handle();
+                                card = card.child(
+                                    div()
+                                        .id(ElementId::Name(format!("image-controls-{idx}").into()))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .gap(px(6.0))
+                                        .text_xs()
+                                        .child(
+                                            div()
+                                                .id(ElementId::Name(
+                                                    format!("image-expand-{idx}").into(),
+                                                ))
+                                                .role(Role::Button)
+                                                .aria_label(self.tr("Open image", "展开图片"))
+                                                .px(px(8.0))
+                                                .py(px(3.0))
+                                                .rounded(px(4.0))
+                                                .bg(preview_border)
+                                                .cursor_pointer()
+                                                .on_editor_action(cx.listener(
+                                                    move |this, _, window, cx| {
+                                                        cx.stop_propagation();
+                                                        this.image_viewer =
+                                                            Some(expand_path.clone());
+                                                        this.image_viewer_previous =
+                                                            Some(image_focus.clone());
+                                                        let focus = cx.focus_handle();
+                                                        window.focus(&focus, cx);
+                                                        this.image_viewer_focus = Some(focus);
+                                                        this.image_viewer_zoom = None;
+                                                        this.image_viewer_scroll
+                                                            .set_offset(Default::default());
+                                                        cx.notify();
+                                                    },
+                                                ))
+                                                .child(self.tr("Expand", "展开")),
+                                        ),
+                                );
+                            }
                         } else {
+                            // Keep a useful fallback for a remote or partially-written asset.
+                            // Once the decoder can inspect its header, the branch above takes
+                            // over and gives the image an aspect-ratio-stable frame.
                             card = card.child(
                                 img(path)
                                     .max_w_full()
@@ -3326,6 +3419,207 @@ impl EditorView {
                 .into_any_element(),
         )
     }
+    fn image_viewer_action(
+        &mut self,
+        key: &str,
+        scale: f32,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.image_viewer.is_none() {
+            return;
+        }
+        match key {
+            "escape" => {
+                if let Some(previous) = self.image_viewer_previous.take() {
+                    window.focus(&previous, cx);
+                }
+                self.image_viewer = None;
+                self.image_viewer_focus = None;
+                self.image_viewer_zoom = None;
+                self.image_viewer_drag = None;
+                self.image_viewer_scroll.set_offset(Default::default());
+            }
+            "0" => {
+                self.image_viewer_zoom = None;
+                self.image_viewer_scroll.set_offset(Default::default());
+            }
+            "=" | "+" | "-" => {
+                self.image_viewer_zoom =
+                    Some((scale * if key == "-" { 0.8 } else { 1.25 }).clamp(0.05, 8.));
+            }
+            _ => return,
+        }
+        cx.notify();
+    }
+
+    fn cached_image_dimensions(&self, path: &std::path::Path) -> Option<(u32, u32)> {
+        if let Some(size) = self.image_dimensions_cache.borrow().get(path) {
+            return *size;
+        }
+        let size = image_dimensions(path);
+        self.image_dimensions_cache
+            .borrow_mut()
+            .insert(path.to_path_buf(), size);
+        size
+    }
+
+    fn image_viewer_element(
+        &mut self,
+        window: &Window,
+        cx: &mut Context<EditorView>,
+    ) -> Option<AnyElement> {
+        let path = self.image_viewer.clone()?;
+        let focus = self.image_viewer_focus.clone()?;
+        let theme =
+            crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
+        let viewport = window.viewport_size();
+        let viewport_width = f32::from(viewport.width);
+        let viewport_height = f32::from(viewport.height);
+        let (natural_width, natural_height) = self.cached_image_dimensions(&path).unwrap_or((
+            viewport_width.max(1.) as u32,
+            viewport_height.max(1.) as u32,
+        ));
+        let available_width = (viewport_width - 40.).max(1.);
+        let available_height = (viewport_height - 84.).max(1.);
+        let fit = (available_width / natural_width.max(1) as f32)
+            .min(available_height / natural_height.max(1) as f32)
+            .min(1.0)
+            .max(0.05);
+        let scale = self.image_viewer_zoom.unwrap_or(fit);
+        let width = natural_width.max(1) as f32 * scale;
+        let height = natural_height.max(1) as f32 * scale;
+        let button = |id: &'static str, label: &'static str, action: &'static str| {
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .px(px(10.))
+                .py(px(4.))
+                .text_sm()
+                .rounded(px(5.))
+                .cursor_pointer()
+                .hover(|d| d.bg(theme.bg_button_hover))
+                .on_editor_action(cx.listener(move |this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.image_viewer_action(action, scale, window, cx);
+                }))
+                .child(label)
+        };
+        let close_path = path.clone();
+        let toolbar = div()
+            .flex()
+            .items_center()
+            .justify_center()
+            .h(px(44.))
+            .gap(px(6.))
+            .flex_shrink_0()
+            .border_b_1()
+            .border_color(theme.hairline)
+            .child(button("image-viewer-minus", "−", "-"))
+            .child(
+                div()
+                    .w(px(54.))
+                    .text_center()
+                    .text_sm()
+                    .child(format!("{:.0}%", scale * 100.)),
+            )
+            .child(button("image-viewer-plus", "+", "+"))
+            .child(button("image-viewer-fit", self.tr("Fit", "适应窗口"), "0"))
+            .child(
+                div()
+                    .id("image-viewer-close")
+                    .role(Role::Button)
+                    .aria_label(self.tr("Close", "关闭"))
+                    .px(px(10.))
+                    .py(px(4.))
+                    .text_sm()
+                    .rounded(px(5.))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(theme.bg_button_hover))
+                    .on_editor_action(cx.listener(move |this, _, window, cx| {
+                        cx.stop_propagation();
+                        if this.image_viewer.as_ref() == Some(&close_path) {
+                            this.image_viewer_action("escape", scale, window, cx);
+                        }
+                    }))
+                    .child(self.tr("Close", "关闭")),
+            );
+        let scroll = self.image_viewer_scroll.clone();
+        let scroll_move = scroll.clone();
+        let scroll_down = scroll.clone();
+        let image = img(path)
+            .id("image-viewer-image")
+            .w(px(width))
+            .h(px(height))
+            .object_fit(ObjectFit::Fill)
+            .flex_shrink_0();
+        let scroll_area = div()
+            .id("image-viewer-scroll")
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_scroll()
+            .track_scroll(&scroll)
+            .on_mouse_down(
+                MouseButton::Left,
+                cx.listener(move |this, event: &MouseDownEvent, _, cx| {
+                    cx.stop_propagation();
+                    this.image_viewer_drag = Some((event.position, scroll_down.offset()));
+                }),
+            )
+            .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
+                if let Some((start, offset)) = this.image_viewer_drag {
+                    if event.pressed_button == Some(MouseButton::Left) {
+                        let delta = event.position - start;
+                        scroll_move.set_offset(point(offset.x - delta.x, offset.y - delta.y));
+                        cx.notify();
+                    }
+                }
+            }))
+            .on_mouse_up(
+                MouseButton::Left,
+                cx.listener(|this, _, _, _| {
+                    this.image_viewer_drag = None;
+                }),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .w(px((width + available_width).max(available_width) + 40.))
+                    .h(px((height + available_height).max(available_height) + 40.))
+                    .child(image),
+            );
+        let panel = div()
+            .id("image-viewer")
+            .role(Role::Dialog)
+            .aria_label(self.tr("Image", "图片"))
+            .absolute()
+            .top_0()
+            .left_0()
+            .w(viewport.width)
+            .h(viewport.height)
+            .track_focus(&focus)
+            .occlude()
+            .bg(theme.bg_editor)
+            .text_color(theme.fg_primary)
+            .flex()
+            .flex_col()
+            .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
+            .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                cx.stop_propagation();
+                this.image_viewer_action(&event.keystroke.key, scale, window, cx);
+            }))
+            .child(toolbar)
+            .child(scroll_area);
+        Some(
+            deferred(anchored().position(point(px(0.), px(0.))).child(panel))
+                .with_priority(21)
+                .into_any_element(),
+        )
+    }
 }
 
 impl Render for EditorView {
@@ -3361,6 +3655,13 @@ impl Render for EditorView {
             self.viewer = None;
             self.dotlottie_viewer = None;
             self.dotlottie_viewer_previous = None;
+            self.image_viewer = None;
+            self.image_viewer_previous = None;
+            self.image_viewer_focus = None;
+            self.image_viewer_drag = None;
+            self.image_viewer_zoom = None;
+            self.image_viewer_scroll.set_offset(Default::default());
+            self.image_dimensions_cache.borrow_mut().clear();
             self.folded_sheet_id = Some(current_sheet_id);
         }
 
@@ -3673,8 +3974,10 @@ impl Render for EditorView {
                 window.focus(&focus, cx);
                 let sheet_id = this.session.read(cx).snapshot.id.clone();
                 let dropped = paths.paths().to_vec();
-                let has_dotlottie = dropped.iter().any(|path| is_dotlottie_path(path));
-                if has_dotlottie {
+                let has_supported_asset = dropped
+                    .iter()
+                    .any(|path| is_dotlottie_path(path) || is_image_path(path));
+                if has_supported_asset {
                     if let Some(importer) = this.dotlottie_importer.clone() {
                         importer(dropped, sheet_id, target, cx);
                     } else {
@@ -4081,6 +4384,7 @@ impl Render for EditorView {
 
         root.children(self.diagram_viewer(window, cx))
             .children(self.dotlottie_viewer_element(window, cx))
+            .children(self.image_viewer_element(window, cx))
     }
 }
 

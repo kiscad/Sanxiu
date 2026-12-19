@@ -33,6 +33,43 @@ fn orphan_asset_gc_removes_blob_and_metadata_on_reopen() {
 }
 
 #[test]
+fn removed_image_reference_is_reconciled_and_gc_removes_blob() {
+    let dir = TempDir::new().unwrap();
+    let store = WriterStore::open(dir.path()).unwrap();
+    let sheet_id = SheetId("sheet-image-reconcile".into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(
+                sheet_id.clone(),
+                GroupId("inbox".into()),
+                "![image](asset://hash.png)",
+            ),
+            10,
+        )
+        .unwrap();
+    let blob = store.assets().write_blob(b"image-bytes").unwrap();
+    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+    AssetStore::register_asset_ref(
+        &conn,
+        &blob,
+        "image/png",
+        11,
+        "image.png",
+        "sheet",
+        &sheet_id.0,
+        "image",
+        10,
+    )
+    .unwrap();
+    assert_eq!(
+        AssetStore::reconcile_sheet_refs(&conn, &sheet_id.0, "").unwrap(),
+        1
+    );
+    assert_eq!(store.assets().gc_orphans(&conn).unwrap(), 1);
+    assert!(!store.assets().path_for(&blob.0).exists());
+}
+
+#[test]
 fn referenced_dotlottie_preview_sidecars_survive_gc() {
     let dir = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();

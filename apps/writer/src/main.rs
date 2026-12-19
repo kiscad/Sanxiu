@@ -381,27 +381,11 @@ impl WriterWorkspace {
                         let task = cx.background_spawn(async move {
                             paths
                                 .into_iter()
-                                .map(|path| {
-                                    if writer_ui::preview::is_dotlottie_path(&path) {
-                                        writer_io::dotlottie::inspect_dotlottie_path(&path)
-                                            .map_err(|error| error.to_string())?;
-                                        let hash = store_for_task
-                                            .import_asset_for_sheet(
-                                                &sheet_id,
-                                                &path,
-                                                "application/zip+dotlottie",
-                                                "dotlottie",
-                                                now_secs(),
-                                            )
-                                            .map_err(|error| error.to_string())?;
-                                        Ok(std::path::PathBuf::from(format!(
-                                            "asset://{}.lottie",
-                                            hash.0
-                                        )))
-                                    } else {
-                                        Ok(path)
-                                    }
+                                .filter(|path| {
+                                    writer_ui::preview::is_image_path(path)
+                                        || writer_ui::preview::is_dotlottie_path(path)
                                 })
+                                .map(|path| import_editor_asset(&store_for_task, &sheet_id, &path))
                                 .collect::<Result<Vec<_>, String>>()
                         });
                         cx.spawn(async move |this, cx| {
@@ -1039,27 +1023,11 @@ impl WriterWorkspace {
                         let task = cx.background_spawn(async move {
                             paths
                                 .into_iter()
-                                .map(|path| {
-                                    if writer_ui::preview::is_dotlottie_path(&path) {
-                                        writer_io::dotlottie::inspect_dotlottie_path(&path)
-                                            .map_err(|error| error.to_string())?;
-                                        let hash = store_for_task
-                                            .import_asset_for_sheet(
-                                                &sheet_id,
-                                                &path,
-                                                "application/zip+dotlottie",
-                                                "dotlottie",
-                                                now_secs(),
-                                            )
-                                            .map_err(|error| error.to_string())?;
-                                        Ok(std::path::PathBuf::from(format!(
-                                            "asset://{}.lottie",
-                                            hash.0
-                                        )))
-                                    } else {
-                                        Ok(path)
-                                    }
+                                .filter(|path| {
+                                    writer_ui::preview::is_image_path(path)
+                                        || writer_ui::preview::is_dotlottie_path(path)
                                 })
+                                .map(|path| import_editor_asset(&store_for_task, &sheet_id, &path))
                                 .collect::<Result<Vec<_>, String>>()
                         });
                         cx.spawn(async move |this, cx| {
@@ -2975,6 +2943,36 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
+}
+
+/// Copy a supported editor attachment into the content-addressed Vault and
+/// return the stable URI that is stored in the note source. Keeping the
+/// original extension in the URI lets the reader choose the correct image or
+/// dotLottie decoder while the on-disk blob remains extensionless.
+fn import_editor_asset(
+    store: &WriterStore,
+    sheet_id: &SheetId,
+    path: &std::path::Path,
+) -> Result<PathBuf, String> {
+    let mime = writer_ui::preview::asset_mime_for_path(path)
+        .ok_or_else(|| format!("unsupported editor attachment: {}", path.display()))?;
+    if writer_ui::preview::is_dotlottie_path(path) {
+        writer_io::dotlottie::inspect_dotlottie_path(path).map_err(|error| error.to_string())?;
+    }
+    let extension = path
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(|extension| extension.to_ascii_lowercase())
+        .ok_or_else(|| format!("attachment has no usable extension: {}", path.display()))?;
+    let role = if writer_ui::preview::is_dotlottie_path(path) {
+        "dotlottie"
+    } else {
+        "image"
+    };
+    let hash = store
+        .import_asset_for_sheet(sheet_id, path, mime, role, now_secs())
+        .map_err(|error| error.to_string())?;
+    Ok(PathBuf::from(format!("asset://{}.{}", hash.0, extension)))
 }
 
 fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot {

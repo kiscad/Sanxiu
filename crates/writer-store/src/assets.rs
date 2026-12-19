@@ -127,7 +127,8 @@ impl AssetStore {
     ) -> Result<usize, StoreError> {
         let mut stmt = conn.prepare(
             "SELECT sha256 FROM asset_refs
-             WHERE owner_kind='sheet' AND owner_id=?1 AND role='dotlottie'",
+             WHERE owner_kind='sheet' AND owner_id=?1
+               AND role IN ('dotlottie', 'image')",
         )?;
         let hashes = stmt
             .query_map([sheet_id], |row| row.get::<_, String>(0))?

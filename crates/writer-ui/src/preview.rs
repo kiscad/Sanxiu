@@ -5,6 +5,33 @@
 
 use std::path::{Path, PathBuf};
 
+/// Read the intrinsic display size of a local image without decoding its full
+/// pixel buffer. SVG uses its declared view box or width/height through usvg,
+/// while raster formats use the `imagesize` header parser. Vault blobs are
+/// extensionless, so SVG is attempted as a fallback when raster sniffing fails.
+pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
+    let is_svg = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .is_some_and(|value| value.eq_ignore_ascii_case("svg"));
+    if !is_svg && let Ok(size) = imagesize::size(path) {
+        return Some((
+            size.width.max(1).min(u32::MAX as usize) as u32,
+            size.height.max(1).min(u32::MAX as usize) as u32,
+        ));
+    }
+
+    // SVG has no cheap raster header. A Vault blob may also be extensionless,
+    // so parse the bytes only after the header probe could not identify it.
+    let bytes = std::fs::read(path).ok()?;
+    let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
+    let size = tree.size();
+    Some((
+        size.width().round().max(1.0) as u32,
+        size.height().round().max(1.0) as u32,
+    ))
+}
+
 /// Compact labels and their byte ranges in a non-editable text field.
 /// No URL lookup or path resolution is needed to show a link.
 pub fn link_labels(text: &str) -> (String, Vec<std::ops::Range<usize>>) {
@@ -76,11 +103,57 @@ pub fn is_dotlottie_path(path: &Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("lottie"))
 }
 
+/// Return the MIME type used when importing a supported editor asset.
+///
+/// The vault stores bytes without an extension, so the URI preserves the
+/// original extension and this metadata lets backup/export consumers identify
+/// the payload without guessing from its content.
+pub fn asset_mime_for_path(path: &Path) -> Option<&'static str> {
+    if is_dotlottie_path(path) {
+        return Some("application/zip+dotlottie");
+    }
+    let ext = path.extension()?.to_str()?.to_ascii_lowercase();
+    Some(match ext.as_str() {
+        "png" => "image/png",
+        "jpg" | "jpeg" => "image/jpeg",
+        "gif" => "image/gif",
+        "webp" => "image/webp",
+        "bmp" => "image/bmp",
+        "svg" => "image/svg+xml",
+        "avif" => "image/avif",
+        "tif" | "tiff" => "image/tiff",
+        "ico" => "image/x-icon",
+        "qoi" => "image/qoi",
+        _ => return None,
+    })
+}
+
 /// Resolve a content-addressed vault asset URI into its immutable blob path.
+/// The hash is the on-disk filename, while the extension is retained only in
+/// the URI so normal image and dotLottie readers can classify the bytes.
 pub fn resolve_asset_path(src: &str, asset_root: Option<&Path>) -> Option<PathBuf> {
     let value = src.strip_prefix("asset://")?;
-    let hash = value.strip_suffix(".lottie")?;
+    let (hash, extension) = value.rsplit_once('.')?;
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return None;
+    }
+    let extension = extension.to_ascii_lowercase();
+    if !matches!(
+        extension.as_str(),
+        "png"
+            | "jpg"
+            | "jpeg"
+            | "gif"
+            | "webp"
+            | "bmp"
+            | "svg"
+            | "avif"
+            | "tif"
+            | "tiff"
+            | "ico"
+            | "qoi"
+            | "lottie"
+    ) {
         return None;
     }
     let root = asset_root?;
@@ -686,5 +759,48 @@ mod link_tests {
         );
         assert!(resolve_asset_path("asset://../escape.lottie", Some(&dir)).is_none());
         let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn asset_image_uri_resolves_and_mime_is_classified() {
+        let dir = std::env::temp_dir().join(format!(
+            "sanxiu-preview-image-asset-test-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
+        let path = dir.join(&hash[..2]).join(hash);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, b"png").unwrap();
+        assert_eq!(
+            resolve_asset_path(&format!("asset://{hash}.png"), Some(&dir)),
+            Some(path)
+        );
+        assert_eq!(
+            asset_mime_for_path(Path::new("figure.JPEG")),
+            Some("image/jpeg")
+        );
+        assert_eq!(
+            asset_mime_for_path(Path::new("diagram.svg")),
+            Some("image/svg+xml")
+        );
+        assert!(asset_mime_for_path(Path::new("notes.txt")).is_none());
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn image_dimensions_reads_svg_intrinsic_size() {
+        let path = std::env::temp_dir().join(format!(
+            "sanxiu-preview-svg-size-test-{}.svg",
+            std::process::id()
+        ));
+        std::fs::write(
+            &path,
+            br#"<svg xmlns="http://www.w3.org/2000/svg" width="640" height="360" viewBox="0 0 640 360"></svg>"#,
+        )
+        .unwrap();
+        assert_eq!(image_dimensions(&path), Some((640, 360)));
+        let _ = std::fs::remove_file(path);
     }
 }

@@ -9327,6 +9327,7 @@ dependencies = [
  "async-io",
  "gpui-kit",
  "image",
+ "imagesize",
  "latex-rust",
  "mermaid-rs-renderer",
  "resvg",
