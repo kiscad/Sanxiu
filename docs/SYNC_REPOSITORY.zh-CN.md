@@ -2,7 +2,7 @@
 
 迁移到另一台主机时，停止写入后复制**整个目录**，保留所有文件名，在副本上运行 `writer verify-repository 目录 同步名称`。单独保存某一天的稿件时，使用 `writer export-bundle` 将选定版本导出为自包含文件。具体步骤见[接入、备份与恢复](VAULT_SYNC.zh-CN.md#离线恢复和迁移)。
 
-## 如何读目录
+## 如何读普通仓库目录
 
 每个同步目标使用一个扁平目录。多个同步名可以共享目录。各名称有独立历史，内容块只在同一名称内复用。没有额外的指针文件或服务端数据库。
 
@@ -12,6 +12,8 @@
 | v2 清单 | `01-{ns}-02-{parents}-{digest}-{sha}-{time}-{count}.bundle` |
 | 内容块 | `02-{ns}-{sha256}.object` |
 | 可选设备标识 | `03-{ns}-{版本 ID}-{12 位标识}.origin` |
+
+[手动发送的偏好](acceptance/preferences.zh-CN.md)也使用内容块格式，使用独立的前缀和时间分桶，不属于笔记版本图。归档、迁移和备份要保留这些文件。不能仅按笔记清单引用来删除块。
 
 设备标识文件的内容是它的文件名，不含路径。标识由本地文库绑定信息和同步名称派生，不上传主机名、用户名或绝对路径。它可以随文库迁移或重建而变化。旧版可以忽略该文件。缺失或多个来源相互矛盾时显示来源未知。它只帮助识别设备，不参与版本 ID、父子关系或批准比较。归档会保留并核验这些文件。
 
@@ -65,7 +67,9 @@
 
 实际可用容量取决于最先达到的限制。目录过大时，应完整归档、验证和试恢复，再在**新目录**建立同步。仅更换同一目录下的同步名称无法缩小目录列表。增量传输仍会用到完整的本地临时包、重建空间和锁定备份。缓存中可能有私密数据。
 
-SHA-256 有助于发现损坏。能改写整个仓库的人也可能替换历史。仓库没有端到端加密或独立作者签名，需限制读写权限并保留仓库之外的可恢复副本。
+SHA-256 有助于发现损坏。能改写整个仓库的人也可能替换历史。上述普通仓库没有端到端加密或独立作者签名，需限制读写权限并保留仓库之外的可恢复副本。
+
+使用实验性的[加密 SSH 仓库](ENCRYPTED_REPOSITORY.zh-CN.md)时，远端使用另一种文件封装。仅在解密后的可信临时目录使用本页的检查和恢复命令。不要把普通文件与加密文件混放。
 
 ## 复现实验
 
@@ -89,7 +93,7 @@ cp docs/research/probes/{product_repository,sync_probe}.rs "$work/crates/writer-
 (cd "$work" && cargo run --release --locked -p writer-store --example product_repository)
 ```
 
-以下命令分别运行工作区测试、一万篇笔记的发布模式测试和五套 Linux 桌面测试。桌面测试使用隔离文库与模拟的 SSH 或 rclone 命令，需要 Xvfb、xdotool、Pillow、D-Bus 和可用的图形驱动。可传入 `--xvfb` 和 `--icd` 指定 Xvfb 程序与 Vulkan 驱动清单。最后一项实际等待 5 分钟。多分支测试还需要 Python 的 dbus 与 gi 模块来模拟私有文件选择器。真实主机的登录、休眠、网络与 OAuth 授权需在接入时另测。
+以下命令分别运行工作区测试、一万篇笔记的发布模式测试和Linux 桌面测试。桌面测试使用隔离文库与模拟的 SSH 或 rclone 命令，需要 Xvfb、xdotool、Pillow、D-Bus 和可用的图形驱动。可传入 `--xvfb` 和 `--icd` 指定 Xvfb 程序与 Vulkan 驱动清单。最后一项为模拟 rclone 和 SSH 各实际等待 5 分钟。多分支测试还需要 Python 的 dbus 与 gi 模块来模拟私有文件选择器。真实主机的登录、休眠、网络与 OAuth 授权需在接入时另测。
 
 ```bash
 cargo test --locked --workspace
@@ -99,5 +103,8 @@ python3 -B tests/desktop/drive.py target/release/writer
 python3 -B tests/desktop/sync_conflicts.py target/release/writer
 python3 -B tests/desktop/sync_branches.py target/release/writer
 python3 -B tests/desktop/ssh_sync.py target/release/writer
+python3 -B tests/desktop/tiles.py target/release/writer
+python3 -B tests/desktop/sync_after_save.py target/release/writer
+python3 -B tests/desktop/sync_leave.py target/release/writer
 python3 -B tests/desktop/sync_resume.py target/release/writer
 ```

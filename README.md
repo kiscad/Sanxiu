@@ -12,7 +12,7 @@
 
 按 `Ctrl+N` 新建笔记，`Ctrl+O` 搜索文库，`Ctrl+4` 查看大纲，`Ctrl+.` 进入沉浸模式。笔记自动保存。文库备份、导出和偏好设置都在「更多操作」里，按 `F10` 即可打开。`Ctrl+6` 可直接导出 Markdown、纯文本、HTML、RTF 或 EPUB 3。
 
-按 **Ctrl+Shift+S** 打开[文库同步](docs/VAULT_SYNC.zh-CN.md)。用 Google Drive，或让一台能通过 SSH 访问的 Mac mini、Linux 主机保存仓库。首次手动绑定后，启动和闲置 5 分钟再回来时会自动同步。不同笔记上的独立编辑可以合并，同篇有分歧时能预览并保留两份。换机时请复制完整仓库，或[导出可单独恢复的快照](docs/VAULT_SYNC.zh-CN.md#离线恢复和迁移)。
+按 **Ctrl+Shift+S**（macOS 上为 **⇧⌘S**）打开[文库同步](docs/VAULT_SYNC.zh-CN.md)。用 Google Drive，或让一台能通过 SSH 访问的 Mac mini、Linux 主机保存仓库。首次手动绑定后，默认在保存并停笔约 5 秒后尝试发布，启动和闲置 5 分钟再回来时会检查新稿。换机前请核对「远端已确认」。不同笔记上的独立编辑可以合并，同篇有分歧时能预览并保留两份。换机时请复制完整仓库，或[导出可单独恢复的快照](docs/VAULT_SYNC.zh-CN.md#离线恢复和迁移)。
 
 ![散修浅色工作区，产品设计课题下的笔记与右侧大纲、标签](docs/learning/figures/workspace-light.png)
 
