@@ -4,7 +4,7 @@ use super::*;
 use gpui_kit::Role;
 
 pub(super) enum Destination {
-    Close,
+    Close(saving::CloseAction),
     Switch(PathBuf),
 }
 
@@ -32,16 +32,21 @@ impl Panel {
     }
 
     pub(crate) fn waiting_to_leave(&self) -> bool {
-        self.leave.is_some() || self.close_after_job
+        self.leave.is_some() || self.close_after_job.is_some()
     }
 
-    pub(crate) fn queue_background_close(&mut self) -> bool {
+    pub(crate) fn queue_background_close(
+        &mut self,
+        action: saving::CloseAction,
+        focus: Option<FocusHandle>,
+    ) -> bool {
         if self
             .task
             .as_ref()
             .is_some_and(|task| task.auto && !task.closing)
         {
-            self.close_after_job = true;
+            self.close_after_job = Some(action);
+            self.leave_focus = focus;
             true
         } else {
             false
@@ -54,8 +59,21 @@ impl Panel {
 }
 
 impl WriterWorkspace {
-    pub(crate) fn finish_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.prepare_leave(Destination::Close, w, cx);
+    pub(super) fn restore_leave_focus(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(focus) = self.sync.leave_focus.take() {
+            w.focus(&focus, cx);
+        } else if self.overlay == OverlayMode::None {
+            self.focus_editor(w, cx);
+        }
+    }
+
+    pub(crate) fn finish_close(
+        &mut self,
+        action: saving::CloseAction,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.prepare_leave(Destination::Close(action), w, cx);
     }
 
     pub(crate) fn finish_switch(&mut self, path: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
@@ -79,6 +97,7 @@ impl WriterWorkspace {
             return;
         }
         self.sync.leave = Some(destination);
+        self.sync.leave_focus = w.focused(cx);
         if self.store.is_read_only() || !self.sync.settings.background_allowed(self.sync.connected)
         {
             self.continue_leave(w, cx);
@@ -111,8 +130,14 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
+        self.sync.leave_focus = None;
         match destination {
-            Destination::Close => w.remove_window(),
+            Destination::Close(action) => {
+                w.remove_window();
+                if action == saving::CloseAction::Quit {
+                    cx.quit();
+                }
+            }
             Destination::Switch(path) => self.open_destination(path, w, cx),
         }
     }
@@ -129,9 +154,7 @@ impl WriterWorkspace {
             Decision::Local => self.continue_leave(w, cx),
             Decision::Cancel => {
                 self.sync.leave = None;
-                if self.overlay == OverlayMode::None {
-                    self.focus_editor(w, cx);
-                }
+                self.restore_leave_focus(w, cx);
                 self.status_banner = self
                     .ui
                     .text("Saved locally · handoff pending", "已存本机 · 仍待交接")
@@ -150,9 +173,10 @@ impl WriterWorkspace {
                 _ => {}
             }
             true
-        } else if self.sync.close_after_job {
+        } else if self.sync.close_after_job.is_some() {
             if key == "escape" {
-                self.sync.close_after_job = false;
+                self.sync.close_after_job = None;
+                self.restore_leave_focus(w, cx);
                 cx.notify();
             }
             true
@@ -229,7 +253,7 @@ impl WriterWorkspace {
                             Decision::Cancel,
                         )),
                 );
-        } else if self.sync.close_after_job {
+        } else if self.sync.close_after_job.is_some() {
             card = card.child(tr(
                 "Waiting for sync · Esc to stay",
                 "正在等待同步完成 · Esc 取消关闭",

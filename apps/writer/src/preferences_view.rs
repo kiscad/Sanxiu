@@ -4,6 +4,7 @@ type Root = gpui_kit::Stateful<gpui_kit::Div>;
 impl WriterWorkspace {
     pub(super) fn localize_window(&self, w: &mut Window, cx: &mut Context<Self>) {
         w.set_window_title(brand::window_name(self.ui.chinese));
+        mac::refresh(self.ui.chinese, cx);
         for (input, en, zh) in [
             (
                 &self.quick_open_input,

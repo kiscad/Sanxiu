@@ -4,6 +4,14 @@ use super::*;
 use std::collections::{BTreeMap, VecDeque};
 use writer_store::writer_queue::PendingCommit;
 
+/// Keep the user's intent attached to this one close request. Cancelling the
+/// save barrier or the final exchange drops it along with the continuation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CloseAction {
+    Window,
+    Quit,
+}
+
 struct Write {
     tx: EditTransaction,
     pane: EditorPaneSide,
@@ -506,6 +514,15 @@ impl WriterWorkspace {
     }
 
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.close_when_safe(CloseAction::Window, window, cx)
+    }
+
+    pub(super) fn close_when_safe(
+        &mut self,
+        action: CloseAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.waiting_for_save {
             return;
         }
@@ -539,7 +556,7 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        if self.sync.queue_background_close() {
+        if self.sync.queue_background_close(action, window.focused(cx)) {
             window.focus(&self.shell_focus, cx);
             cx.notify();
             return;
@@ -559,6 +576,8 @@ impl WriterWorkspace {
         self.save_state(cx);
         // Wait for the queued layout as well, even when the last action was
         // only a selection change. This keeps shutdown off the UI thread.
-        self.after_barrier(true, window, cx, Self::finish_close);
+        self.after_barrier(true, window, cx, move |s, w, cx| {
+            s.finish_close(action, w, cx)
+        });
     }
 }

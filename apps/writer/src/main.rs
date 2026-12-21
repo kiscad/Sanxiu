@@ -17,6 +17,7 @@ mod drive;
 mod fonts;
 mod history;
 mod library_view;
+mod mac;
 mod markdown;
 #[cfg(feature = "frame-metrics")]
 mod metrics_probe;
@@ -1090,9 +1091,7 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.prefer_character_input
-            || (self.overlay == OverlayMode::Palette && !self.sync.blocking())
-        {
+        if event.prefer_character_input {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -1136,7 +1135,9 @@ impl WriterWorkspace {
             }
             return;
         }
-        if self.overlay == OverlayMode::None && self.has_child(cx) {
+        if self.overlay == OverlayMode::Palette
+            || (self.overlay == OverlayMode::None && self.has_child(cx))
+        {
             return;
         }
         if self.ui.diagnostics {
@@ -2090,10 +2091,27 @@ impl Render for WriterWorkspace {
         let mut root = div()
             .id("writer-workspace-shell")
             .track_focus(&self.shell_focus)
+            .on_action(cx.listener(Self::menu_command))
+            .on_action(cx.listener(|s, _: &mac::RequestQuit, w, cx| {
+                s.close_when_safe(saving::CloseAction::Quit, w, cx);
+            }))
+            .on_action(cx.listener(|s, _: &mac::Diagnostics, w, cx| {
+                if !s.waiting_for_save
+                    && !s.has_child(cx)
+                    && !s.sync.blocking()
+                    && s.overlay == OverlayMode::None
+                {
+                    s.toggle_diagnostics(w, cx);
+                }
+            }))
             .capture_key_down(cx.listener(|s, e, window, cx| {
                 s.sync.schedule.activity();
+                if s.waiting_for_save || s.sync.blocking() || s.sync.waiting_to_leave() {
+                    return;
+                }
                 if s.attachment_key(e, window, cx)
                     || s.shortcut_key(e, window, cx)
+                    || s.mac_close_key(e, window, cx)
                     || s.palette_key(e, window, cx)
                 {
                     cx.stop_propagation();
@@ -2829,33 +2847,20 @@ fn main() {
         )
         .init();
 
-    let choice = writer_store::preferences::ambiguous_vaults();
-    let paths = choice.map_or_else(|| vec![data_dir()], |(a, b)| vec![a, b]);
-
     tracing::info!("starting {}", brand::NAME);
-
-    gpui_kit::application()
-        .with_assets(gpui_kit::assets::Assets)
-        .run(move |cx| {
-            cx.set_app_identity(brand::app_id(), brand::window_name(false));
-            gpui_kit::init(cx);
-            fonts::init(cx);
-            shortcuts::init(cx);
-            writer_ui::editor_element::init_editor_keybindings(cx);
-            let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
-            let window_opts = WindowOptions {
-                app_id: Some(brand::app_id().into()),
-                icon: Some(brand::window_icon()),
-                window_bounds: Some(WindowBounds::Windowed(bounds)),
-                ..Default::default()
-            };
-
-            gpui_kit::open_window(window_opts, cx, move |window, cx| {
-                window.set_window_title(brand::window_name(true));
-                cx.new(|cx| startup::Startup::new(paths, window, cx))
-            })
-            .detach();
-        });
+    let app = gpui_kit::application().with_assets(gpui_kit::assets::Assets);
+    if cfg!(target_os = "macos") {
+        app.on_reopen(startup::reopen);
+    }
+    app.run(move |cx| {
+        cx.set_app_identity(brand::app_id(), brand::window_name(false));
+        gpui_kit::init(cx);
+        fonts::init(cx);
+        shortcuts::init(cx);
+        writer_ui::editor_element::init_editor_keybindings(cx);
+        mac::init(cx);
+        startup::reopen(cx);
+    });
 }
 
 #[cfg(test)]

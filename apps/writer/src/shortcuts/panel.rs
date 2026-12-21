@@ -109,6 +109,7 @@ impl WriterWorkspace {
             Ok(()) => {
                 cx.global_mut::<Location>().problem = None;
                 cx.set_global(keys::Keymap(map));
+                mac::refresh(self.ui.chinese, cx);
                 self.shortcuts.cancel();
                 self.shortcuts.notice = self
                     .ui

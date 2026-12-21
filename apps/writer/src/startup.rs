@@ -2,6 +2,57 @@
 //! target is handled separately. Inspect old libraries via read-only connections.
 use super::*;
 
+#[derive(Default)]
+struct Opening(bool);
+impl gpui_kit::Global for Opening {}
+
+/// One window owns a vault at a time. Re-read the active vault after the
+/// previous window closed, since the user may have switched libraries.
+pub(super) fn reopen(cx: &mut gpui_kit::App) {
+    open_or_activate(cx, || {
+        writer_store::preferences::ambiguous_vaults()
+            .map_or_else(|| vec![data_dir()], |(a, b)| vec![a, b])
+    })
+}
+
+pub(crate) fn opening(cx: &mut gpui_kit::App) -> bool {
+    cx.default_global::<Opening>().0
+}
+
+pub(crate) fn open_or_activate(cx: &mut gpui_kit::App, vaults: impl FnOnce() -> Vec<PathBuf>) {
+    if let Some(window) = cx.windows().first() {
+        let _ = window.update(cx, |_, w, cx| {
+            cx.activate(true);
+            w.activate_window();
+        });
+        return;
+    }
+    if cx.default_global::<Opening>().0 {
+        return;
+    }
+    cx.global_mut::<Opening>().0 = true;
+    let paths = vaults();
+    let bounds = Bounds::centered(None, size(px(1360.), px(840.)), cx);
+    let options = WindowOptions {
+        app_id: Some(brand::app_id().into()),
+        icon: Some(brand::window_icon()),
+        window_bounds: Some(WindowBounds::Windowed(bounds)),
+        ..Default::default()
+    };
+    let opened = gpui_kit::open_window(options, cx, move |window, cx| {
+        window.set_window_title(brand::window_name(true));
+        cx.new(|cx| startup::Startup::new(paths, window, cx))
+    });
+    cx.spawn(async move |cx| {
+        let result = opened.await;
+        cx.update(|cx| cx.global_mut::<Opening>().0 = false);
+        if let Err(error) = result {
+            tracing::error!("could not open the workspace: {error}");
+        }
+    })
+    .detach();
+}
+
 struct Candidate {
     path: PathBuf,
     details: String,
@@ -124,6 +175,15 @@ impl Render for Startup {
             return div()
                 .id("busy-preview")
                 .track_focus(&self.focus)
+                .on_action(|_: &mac::RequestQuit, w, cx| {
+                    w.remove_window();
+                    cx.quit();
+                })
+                .on_action(|action: &mac::Invoke, w, _| {
+                    if action.0 == Cmd::Close {
+                        w.remove_window();
+                    }
+                })
                 .size_full()
                 .flex()
                 .flex_col()
@@ -262,6 +322,15 @@ impl Render for Startup {
         div()
             .id("choose-vault")
             .track_focus(&self.focus)
+            .on_action(|_: &mac::RequestQuit, w, cx| {
+                w.remove_window();
+                cx.quit();
+            })
+            .on_action(|action: &mac::Invoke, w, _| {
+                if action.0 == Cmd::Close {
+                    w.remove_window();
+                }
+            })
             .size_full()
             .bg(theme.bg_library)
             .text_color(theme.fg_primary)
@@ -273,6 +342,7 @@ impl Render for Startup {
                     "1" => s.choose(0, w, cx),
                     "2" => s.choose(1, w, cx),
                     "escape" => w.remove_window(),
+                    _ if keys::command(ev, cx) == Some(Cmd::Close) => w.remove_window(),
                     _ => {}
                 },
             ))

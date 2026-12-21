@@ -87,7 +87,8 @@ pub(super) struct Panel {
     connected: bool,
     task: Option<Running>,
     leave: Option<leave::Destination>,
-    close_after_job: bool,
+    leave_focus: Option<FocusHandle>,
+    close_after_job: Option<saving::CloseAction>,
     timer: Option<gpui_kit::Task<()>>,
     review: Option<Review>,
     details: Option<Details>,
@@ -127,7 +128,8 @@ impl Panel {
             appearance: Default::default(),
             task: None,
             leave: None,
-            close_after_job: false,
+            leave_focus: None,
+            close_after_job: None,
             timer: None,
             review: None,
             details: None,
@@ -553,9 +555,12 @@ impl WriterWorkspace {
     fn finish_job(&mut self, reply: Result<Reply>, w: &mut Window, cx: &mut Context<Self>) {
         let queued = self.sync.close_after_job;
         self.finish_reply(reply, w, cx);
-        if queued && !self.sync.busy() {
-            self.sync.close_after_job = false;
-            self.close_window(w, cx);
+        if let Some(action) = queued
+            && !self.sync.busy()
+        {
+            self.sync.close_after_job = None;
+            self.restore_leave_focus(w, cx);
+            self.close_when_safe(action, w, cx);
         }
     }
 
@@ -566,7 +571,7 @@ impl WriterWorkspace {
         let auto = run.auto;
         if run.closing && run.cancel.load(Ordering::Acquire) {
             self.sync.leave = None;
-            self.focus_editor(w, cx);
+            self.restore_leave_focus(w, cx);
             self.sync.schedule.request();
             self.sync_error(
                 self.ui
@@ -689,6 +694,7 @@ impl WriterWorkspace {
                 );
                 if run.closing {
                     self.sync.leave = None;
+                    self.sync.leave_focus = None;
                     self.focus_editor(w, cx);
                     self.open_sync(w, cx);
                 }
@@ -708,6 +714,7 @@ impl WriterWorkspace {
                     }
                     if run.closing {
                         self.sync.leave = None;
+                        self.restore_leave_focus(w, cx);
                     }
                     self.sync.message = self
                         .ui

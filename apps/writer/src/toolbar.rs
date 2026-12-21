@@ -688,11 +688,12 @@ impl WriterWorkspace {
         if width >= 530. {
             actions = actions.child(self.tool(Dashboard, false, cx));
         }
-        actions = actions
-            .child(self.tool(More, false, cx))
-            .child(div().h(px(18.)).w(px(1.)).mx(px(5.)).bg(theme.hairline));
-        for t in [Min, Max, Close] {
-            actions = actions.child(self.tool(t, false, cx));
+        actions = actions.child(self.tool(More, false, cx));
+        if !cx.platform_info().is_mac() {
+            actions = actions.child(div().h(px(18.)).w(px(1.)).mx(px(5.)).bg(theme.hairline));
+            for t in [Min, Max, Close] {
+                actions = actions.child(self.tool(t, false, cx));
+            }
         }
         let title = self
             .command_target()

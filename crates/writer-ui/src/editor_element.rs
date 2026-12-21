@@ -848,6 +848,22 @@ impl EditorView {
         });
     }
 
+    // Native menu clicks must preserve the focused editor’s IME, table, child
+    // document, paste and read-only handling exactly as a keyboard event does.
+    fn native_edit(&mut self, chord: &'static str, w: &mut Window, cx: &mut Context<Self>) {
+        if self.session.read(cx).focus_handle.is_focused(w) {
+            self.handle_key_down(
+                &KeyDownEvent {
+                    keystroke: gpui_kit::Keystroke::parse(chord).expect("fixed native command"),
+                    is_held: false,
+                    prefer_character_input: false,
+                },
+                w,
+                cx,
+            );
+        }
+    }
+
     fn handle_key_down(
         &mut self,
         event: &KeyDownEvent,
@@ -3971,6 +3987,19 @@ impl Render for EditorView {
             .on_action(cx.listener(|this, _: &EditorOutdent, _, cx| {
                 this.handle_tab_action(true, cx);
             }))
+            .when(cx.platform_info().is_mac(), |el| {
+                use gpui_kit::component::input;
+                el.on_action(cx.listener(|s, _: &input::Cut, w, cx| s.native_edit("cmd-x", w, cx)))
+                    .on_action(
+                        cx.listener(|s, _: &input::Copy, w, cx| s.native_edit("cmd-c", w, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|s, _: &input::Paste, w, cx| s.native_edit("cmd-v", w, cx)),
+                    )
+                    .on_action(
+                        cx.listener(|s, _: &input::SelectAll, w, cx| s.native_edit("cmd-a", w, cx)),
+                    )
+            })
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_mouse_down))
             .on_mouse_move(cx.listener(Self::handle_mouse_move))
