@@ -7,6 +7,7 @@ pub mod documents;
 pub mod drive;
 pub mod library;
 pub mod m04_ops;
+pub mod markdown;
 pub mod note_links;
 pub mod preferences;
 pub mod profile;
