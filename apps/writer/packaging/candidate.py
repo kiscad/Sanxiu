@@ -18,6 +18,17 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
 SOURCES = ("Cargo.toml", "Cargo.lock", "apps", "crates", "vendor", "xtask", "tests")
+# Same root order and depth-first component order as apps/writer/build.rs.
+BUILD_INPUTS = (
+    "Cargo.toml",
+    "Cargo.lock",
+    "apps/writer/Cargo.toml",
+    "apps/writer/build.rs",
+    "apps/writer/src",
+    "apps/writer/assets",
+    "crates",
+    "vendor",
+)
 ICONS = ("sanxiu.svg", "sanxiu-128.png", "sanxiu-512.png", "sanxiu.png")
 LAUNCHERS = ("io.github.kiscad.Sanxiu.desktop", "io.github.kiscad.Sanxiu.Dev.desktop")
 PAYLOAD = ("writer", "source.tar", "source.SHA256SUMS", *ICONS, *LAUNCHERS)
@@ -55,6 +66,62 @@ def digest(path):
 
 def sums(files):
     return "".join(f"{sha}  {name}\n" for name, sha in sorted(files.items()))
+
+
+def source_order(name):
+    for i, root in enumerate(BUILD_INPUTS):
+        if name == root or name.startswith(root + "/"):
+            return (i, name.split("/"))
+    return (len(BUILD_INPUTS), name.split("/"))
+
+
+def inspect_source(archive, commit):
+    """Read Git's regular files in build.rs order, without extracting or running code."""
+    inventory = {}
+    source = hashlib.sha256()
+    try:
+        with tarfile.open(archive, "r:") as tar:
+            require(tar.pax_headers.get("comment") == commit, "Wrong source commit")
+            for member in sorted(tar, key=lambda item: source_order(item.name)):
+                name = member.name
+                parts = name.split("/")
+                require(
+                    parts[0] in SOURCES
+                    and all(p not in ("", ".", "..") for p in parts)
+                    and "\n" not in name
+                    and "\r" not in name,
+                    "Invalid source path",
+                )
+                if member.isdir():
+                    continue
+                require(
+                    member.isreg()
+                    and not member.issparse()
+                    and member.size >= 0
+                    and name not in inventory,
+                    "Unexpected source entry",
+                )
+                tracked = source_order(name)[0] < len(BUILD_INPUTS)
+                if tracked:
+                    path = name.encode("utf-8")
+                    source.update(len(path).to_bytes(8, "little"))
+                    source.update(path)
+                    source.update(member.size.to_bytes(8, "little"))
+                content = hashlib.sha256()
+                with tar.extractfile(member) as data:
+                    for block in iter(lambda: data.read(1024 * 1024), b""):
+                        content.update(block)
+                        if tracked:
+                            source.update(block)
+                inventory[name] = content.hexdigest()
+    except (tarfile.TarError, OverflowError) as error:
+        raise ValueError("Invalid source archive") from error
+    empty = hashlib.sha256(b"").hexdigest()
+    for name in REQUIRED:
+        require(
+            inventory.get(name, empty) != empty, f"Missing resource or module: {name}"
+        )
+    return inventory, source.hexdigest()
 
 
 def clean_commit():
@@ -170,6 +237,20 @@ def verify(directory):
     require(
         actual["source.tar"] == report["archive_sha256"], "Source checksum mismatch"
     )
+    inventory, source_id = inspect_source(directory / "source.tar", report["commit"])
+    require(
+        report.get("source_files") == len(inventory)
+        and (directory / "source.SHA256SUMS").read_bytes() == sums(inventory).encode(),
+        "Inconsistent source inventory",
+    )
+    require(source_id == report["source"], "Build and archive source IDs differ")
+    for name in ICONS:
+        require(actual[name] == inventory["apps/writer/assets/" + name], "Icon changed")
+    for name in LAUNCHERS:
+        require(
+            actual[name] == inventory["apps/writer/packaging/" + name],
+            "Launcher changed",
+        )
     return report
 
 
@@ -177,6 +258,10 @@ def compare(directories):
     reports = [verify(path) for path in directories]
     for key in ("commit", "source", "version", "formats", "profile"):
         require(len({r[key] for r in reports}) == 1, f"Candidates differ in {key}")
+    require(
+        len({digest(path / "source.SHA256SUMS") for path in directories}) == 1,
+        "Candidates differ in source inventory",
+    )
     return reports
 
 

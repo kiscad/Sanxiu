@@ -1,9 +1,11 @@
 """Candidate integrity and clean-archive checks with artificial data only."""
 
+import io
 import json
 import os
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
 from pathlib import Path
@@ -16,16 +18,32 @@ import candidate
 
 def make_report(root, target="x86_64-unknown-linux-gnu", source="a", profile="daily"):
     root.mkdir()
+    for name in candidate.PAYLOAD:
+        (root / name).write_text(name)
+    for name in candidate.LAUNCHERS:
+        (root / name).write_bytes((Path(candidate.__file__).parent / name).read_bytes())
+    files = {name: name.encode() for name in candidate.REQUIRED}
+    files["Cargo.toml"] = source.encode()
+    for name in (*candidate.ICONS, *candidate.LAUNCHERS):
+        relative = "assets" if name in candidate.ICONS else "packaging"
+        files[f"apps/writer/{relative}/{name}"] = (root / name).read_bytes()
+    commit = "0" * 40
+    with tarfile.open(root / "source.tar", "w", pax_headers={"comment": commit}) as tar:
+        for name, content in files.items():
+            member = tarfile.TarInfo(name)
+            member.size = len(content)
+            tar.addfile(member, io.BytesIO(content))
+    inventory, source_id = candidate.inspect_source(root / "source.tar", commit)
+    (root / "source.SHA256SUMS").write_text(candidate.sums(inventory))
     version = (
         f"Sanxiu 0.1.0 · {profile} · {target} · release\n"
-        f"source {source * 64}\nbuild {'b' * 20} · rustc 1.100.1\n"
+        f"source {source_id}\nbuild {'b' * 20} · rustc 1.100.1\n"
         "schema 1..=2 (write 2) · repository 1..=2"
     )
     report = candidate.parse_version(version)
-    for name in candidate.PAYLOAD:
-        (root / name).write_text(name)
     report.update(
-        commit="0" * 40,
+        commit=commit,
+        source_files=len(inventory),
         version_text=version,
         writer_sha256=candidate.digest(root / "writer"),
         archive_sha256=candidate.digest(root / "source.tar"),
@@ -72,6 +90,58 @@ class CandidateTests(unittest.TestCase):
         (a / candidate.ICONS[0]).unlink()
         with self.assertRaisesRegex(ValueError, "Missing"):
             candidate.verify(a)
+
+    def test_consistent_outer_checksums_do_not_replace_source_validation(self):
+        for change, error in (
+            ("broken-tar", "source archive"),
+            ("removed-module", "Missing resource or module"),
+            ("commit", "source commit"),
+            ("manifest", "source inventory"),
+            ("count", "source inventory"),
+            ("binary-id", "source IDs"),
+            ("icon", "Icon changed"),
+            ("launcher", "Launcher changed"),
+        ):
+            with self.subTest(change=change):
+                folder = self.root / change
+                report = make_report(folder)
+                archive = folder / "source.tar"
+                if change == "broken-tar":
+                    archive.write_bytes(b"source.tar")
+                elif change == "removed-module":
+                    original = archive.rename(folder / "original.tar")
+                    with (
+                        tarfile.open(original, "r:") as src,
+                        tarfile.open(
+                            archive, "w", pax_headers={"comment": report["commit"]}
+                        ) as dst,
+                    ):
+                        for member in src:
+                            if (
+                                member.name
+                                != "apps/writer/src/sync/protocol/transfer.rs"
+                            ):
+                                dst.addfile(member, src.extractfile(member))
+                elif change == "commit":
+                    report["commit"] = "1" * 40
+                elif change == "manifest":
+                    (folder / "source.SHA256SUMS").write_text("incomplete")
+                elif change == "count":
+                    report["source_files"] += 1
+                elif change == "binary-id":
+                    report["version_text"] = report["version_text"].replace(
+                        report["source"], "f" * 64
+                    )
+                    report["source"] = "f" * 64
+                elif change == "icon":
+                    (folder / candidate.ICONS[0]).write_bytes(b"other icon")
+                elif change == "launcher":
+                    (folder / candidate.LAUNCHERS[0]).write_bytes(b"other launcher")
+                report["archive_sha256"] = candidate.digest(archive)
+                (folder / "release.json").write_text(json.dumps(report))
+                checksums(folder)
+                with self.assertRaisesRegex(ValueError, error):
+                    candidate.verify(folder)
 
     def test_archive_rejects_missing_module_or_resource_and_dirty_tree(self):
         repo = self.root / "repo"
