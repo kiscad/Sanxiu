@@ -1,0 +1,15 @@
+{
+  "version": "0.1.0",
+  "profile": "daily",
+  "target": "x86_64-unknown-linux-gnu",
+  "source": "6a11b2f0403f1c46dfdb2cab3de34fb04441fb2ad1faf43ec74cf1118cab3abf",
+  "build": "cedb6766f234bd43c66c",
+  "compiler": "rustc 1.100.1 (20ddd0171 2026-11-25)",
+  "formats": "schema 1..=2 (write 2) · repository 1..=2",
+  "commit": "d441e594d41d0d251f9b403a3089336f8138335e",
+  "version_text": "Sanxiu 0.1.0 · daily · x86_64-unknown-linux-gnu · release\nsource 6a11b2f0403f1c46dfdb2cab3de34fb04441fb2ad1faf43ec74cf1118cab3abf\nbuild cedb6766f234bd43c66c · rustc 1.100.1 (20ddd0171 2026-11-25)\nschema 1..=2 (write 2) · repository 1..=2",
+  "writer_sha256": "b250363a135fa28642f76b814d35d82f51a9d32e0c3876c6ebb36a7f7b5b3b0c",
+  "archive_sha256": "84baaeff06c2dba7cc8aa8a9ee52cec20ec88f0b45f6259407ea4b82bcd27d79",
+  "source_files": 1088,
+  "cargo": "cargo 1.100.1 (3acc79c0c 2026-11-05)"
+}
