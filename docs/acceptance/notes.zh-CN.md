@@ -43,3 +43,5 @@ writer import-markdown VAULT SOURCE_DIR [--copies] [--apply]
 偏好设置 → 快捷键，可搜索、录入、恢复默认、导入和导出本机配置。更多操作 → 命令面板，默认 Ctrl+Shift+P，Mac 使用对应主修饰键。旧配置已占用时保留原绑定。面板支持中英文名称与关键词、方向键和翻页、回车执行及 Esc 返回。命令显示当前按键和不可用原因。全库 Markdown 迁移也使用同一命令表。
 
 用 `cargo test --locked -p writer --bin writer shortcuts::tests` 和 `cargo test --locked -p writer-core shortcuts` 覆盖录入冲突、重置、文件选择往返、旧绑定、无结果、焦点、中文预编辑、子编辑器、导出与系统保留键。Linux 与模拟 Mac 的 GPUI 测试通过。实际窗口管理器拦截和系统修饰键留到 T22、T25、T26 确认。
+
+[Wayland 脚本](../../tests/desktop/wayland.sh)还会在隔离桌面上用键盘打开快捷键设置，尝试把“快速打开”绑定到保存键，确认没有创建配置文件，再改成 Ctrl+J。脚本核对配置内容及 0600 权限，在拼音组词、脚注和表格编辑期间尝试相同按键，逐步检查正文、版本、脚注和表格。重开后验证 Ctrl+J，按退格重置单项，再用 Ctrl+O 搜索。2026-12-22，Ubuntu 嵌套 Sway 1.10.1、Fcitx5 和软件 Vulkan 上的候选 `bdd05ea` 通过 50 次文库核对和 12 处候选窗定位。实机仍需按[设备清单](device-trials.zh-CN.md)核对桌面快捷键占用及 Mac 修饰键。

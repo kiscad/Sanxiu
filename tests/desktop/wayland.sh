@@ -98,6 +98,15 @@ launch_writer() {
 }
 key() { outer_input key "$@"; }
 type_text() { outer_input type --delay 90 "$1"; }
+check_shortcut() {
+    python3 - "$keys" "$1" <<'PY'
+import json,pathlib,stat,sys
+path=pathlib.Path(sys.argv[1])
+overrides={'search.quick_open':sys.argv[2]} if sys.argv[2] else {}
+assert stat.S_IMODE(path.stat().st_mode)==0o600
+assert json.loads(path.read_text())=={'version':1,'overrides':overrides}
+PY
+}
 close_writer() {
     key ctrl+w
     for i in {1..70}; do kill -0 "$app" 2>/dev/null || break; sleep .1; done
@@ -156,6 +165,14 @@ launch_writer writer
 grim "$EVIDENCE/first.png"
 key ctrl+n; sleep .4
 type_text abc; snapshot abc 3 abc
+# Try to steal Save, then record a free combination while still in the panel.
+keys="$XDG_CONFIG_HOME/ulysses-rust/shortcuts.json"
+key ctrl+slash; sleep .35; type_text quick; sleep .25; key Return; sleep .2
+key ctrl+s; snapshot keys_conflict 3 abc
+test ! -e "$keys"
+key ctrl+j; snapshot keys_bound 3 abc
+check_shortcut Ctrl+J
+key Escape; sleep .3
 fcitx5-remote -s pinyin; sleep .3
 test "$(fcitx5-remote -n)" = pinyin
 type_text nihao
@@ -167,11 +184,12 @@ for i in {1..180}; do
 done
 grep -Eq 'preedit_string\("ni ?hao"' writer.log
 snapshot preedit 3 abc
+key ctrl+j; snapshot preedit_shortcut 3 abc
 key space; snapshot commit 4 abc你好
 type_text zhong; snapshot cancel_ime 4 abc你好
 key Escape; snapshot cancel_done 4 abc你好
 fcitx5-remote -c; sleep .3
-key ctrl+o; sleep .35; type_text needle; snapshot quick 4 abc你好
+key ctrl+j; sleep .35; type_text needle; snapshot quick 4 abc你好
 key Escape; sleep .4; type_text y; snapshot refocus 5 abc你好y
 key ctrl+comma; sleep .3; type_text zx; snapshot settings 5 abc你好y
 key Escape; sleep .4; type_text z; snapshot prefsdone 6 abc你好yz
@@ -181,6 +199,7 @@ sleep .25
 outer_input mousemove 755 260 click 1
 note='abc你好yz(fn)'
 snapshot foot 7 "$note"
+key ctrl+j; sleep .2
 scale_child foot 7 "$note" nihao
 fcitx5-remote -s pinyin; sleep .35
 type_text nihao; snapshot footpre 7 "$note"
@@ -190,6 +209,7 @@ key Return; sleep .15; key slash; sleep .2
 key Return  # Table is the first command in the slash menu.
 table=$'abc你好yz(fn)\n(tbl)'
 snapshot table 11 "$table"
+key ctrl+j; sleep .2
 scale_child table 11 "$table" zhongwen
 fcitx5-remote -s pinyin; sleep .2
 type_text zhongwen; snapshot tablepre 11 "$table"
@@ -220,6 +240,15 @@ key space; sleep .1; fcitx5-remote -c; sleep .1
 type_text q; close_writer
 launch_writer reopened
 snapshot reopen 15 "${table}e文字q"
+check_shortcut Ctrl+J
+key ctrl+j; sleep .35; type_text needle; snapshot quick_reopened 15 "${table}e文字q"
+key Escape; sleep .3
+key ctrl+slash; sleep .35; type_text quick; sleep .25; key Return; sleep .2
+key BackSpace; snapshot keys_reset 15 "${table}e文字q"
+check_shortcut ''
+key Escape; sleep .3
+key ctrl+o; sleep .35; type_text needle; snapshot quick_reset 15 "${table}e文字q"
+key Escape; sleep .3
 close_writer
 python3 - <<'PY'
 import os,re,pathlib
