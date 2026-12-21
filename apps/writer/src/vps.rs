@@ -474,7 +474,7 @@ fn safe_component(s: &str) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::fs;
     use std::os::unix::fs::{PermissionsExt, symlink};
@@ -516,7 +516,7 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(3));
     }
 
-    fn local_ssh(root: &Path, script: &str) -> Vps {
+    pub(crate) fn local_ssh(root: &Path, script: &str) -> Vps {
         let mut vps = endpoint(&format!("alias:{}/snapshots", root.display())).unwrap();
         vps.binary = root.join("local-ssh");
         executable(&vps.binary, script);

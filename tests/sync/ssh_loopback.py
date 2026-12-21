@@ -1,6 +1,7 @@
 """Exercise check-ssh via real OpenSSH, ephemeral credentials and loopback only.
 
 Run with python3 -B tests/sync/ssh_loopback.py /absolute/path/to/writer.
+Pass the Rust test executable and --contract for the transport trial.
 Requires Paramiko and the OpenSSH client. No sshd or user configuration needed.
 """
 
@@ -14,6 +15,7 @@ import subprocess
 import sys
 import tempfile
 import threading
+import time
 
 import paramiko
 
@@ -43,7 +45,10 @@ class ProbeServer(paramiko.ServerInterface):
         # shell, file service, forwarding or persistent daemon is provided.
         if not text.startswith("sh -c 'unset CDPATH;") or str(self.root) not in text:
             return False
-        if "command -v find" not in text and ".sanxiu-check-" not in text:
+        if not any(marker in text for marker in (
+            "command -v find", ".sanxiu-check-", "mktemp -d ./.sanxiu-",
+            "read -r namespace hash size", "command -v cat",
+        )):
             return False
         self.command = text
         self.requested.set()
@@ -64,11 +69,13 @@ def serve(listener, home, server_key, client_key, stop):
                 channel = transport.accept(4)
                 if not channel or not server.requested.wait(2):
                     continue
+                channel.settimeout(6)
+                payload = channel.makefile("rb").read(1 << 20)
                 result = subprocess.run(
                     shlex.split(server.command),
                     env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
                     cwd=home,
-                    stdin=subprocess.DEVNULL,
+                    input=payload,
                     capture_output=True,
                     timeout=5,
                     check=False,
@@ -77,6 +84,12 @@ def serve(listener, home, server_key, client_key, stop):
                 channel.send_exit_status(result.returncode)
                 channel.shutdown_write()
                 channel.close()
+                # Let the client consume the exit status and close the TCP
+                # connection before tearing down the server-side transport.
+                for _ in range(100):
+                    if not transport.is_active():
+                        break
+                    time.sleep(0.005)
             except (EOFError, paramiko.SSHException, ConnectionResetError):
                 # The client aborts before authentication on a host-key error.
                 continue
@@ -164,6 +177,28 @@ def trial(writer, home, listener):
         known.write_text(f"isolated-host ssh-ed25519 {key.get_base64()}\n")
 
     try:
+        if "--contract" in sys.argv:
+            trust(host_key)
+            result = subprocess.run(
+                [writer, "openssh_loopback_contract", "--ignored", "--nocapture"],
+                cwd=home,
+                env={
+                    "HOME": str(home),
+                    "PATH": f"{home}:/usr/bin:/bin",
+                    "SANXIU_CONTRACT_HOME": str(home),
+                    "WRITER_DATA_DIR": str(home / "never-open"),
+                },
+                capture_output=True,
+                text=True,
+                timeout=180,
+                stdin=subprocess.DEVNULL,
+                check=False,
+            )
+            assert result.returncode == 0 and "1 passed" in result.stdout, (
+                result.stdout, result.stderr
+            )
+            print(result.stdout)
+            return
         known.touch()
         run("untrusted host", 1, "请在终端核对")
         trust(other)

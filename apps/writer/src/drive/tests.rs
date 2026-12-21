@@ -178,7 +178,7 @@ fn cancellation_and_invalid_credentials_never_publish_a_session() {
     assert_eq!(drive.connect().unwrap_err(), CANCELLED);
 }
 
-fn with_client(root: &Path) -> Drive {
+pub(crate) fn with_client(root: &Path) -> Drive {
     let drive = fake(root);
     fs::create_dir(root.join("private")).unwrap();
     fs::write(root.join("private/client_secret.json"), r#"{"installed":{"client_id":"id.apps.googleusercontent.com","client_secret":"dummy-secret"}}"#).unwrap();

@@ -74,3 +74,21 @@ cargo test --locked -p writer --bin writer -- browse_repository browser_keeps hi
 cargo test --locked -p writer-store --test backup_notes
 cargo test --locked -p writer --bin writer -- history:: browse_repository
 ```
+
+## T50 仓库契约
+
+[共用试验](../../apps/writer/src/sync/protocol/tests/contract.rs)对同一组操作运行五种组合。每次都从空仓库开始，上传首个块后取消，确认没有发布半成品。重试后让第二台写作端接收并核对摘要。在最后一次新鲜度检查与实际提交之间插入第二次发布，确认两个分支都保留并可独立合并。尝试覆盖同名文件必须失败。随后篡改附件块但保留长度，验证审计和后续发布均失败，历史不变。最后用事先导出的独立包恢复文库，核对摘要和附件原始字节。
+
+- 本地目录、SSH 命令夹具、rclone 命令夹具三项在默认测试中通过。
+- 使用真实 OpenSSH 9.6p1 客户端和仅回环可见的临时 Paramiko 服务通过。服务器仅接受测试密钥，客户端只使用临时 SSH 别名和已生成的主机公钥。
+- 使用 rclone v1.76.0 的本地目录 alias 通过。实际执行列举、校验、上传和下载，显式使用临时配置并清空继承环境。未进行 OAuth 授权，也未验证真实 Google Drive 的配额、重名处理或并发一致性。
+- 以上采用同一份应用测试程序。当前没有新增仓库适配器。
+
+```bash
+export RUST_FONTCONFIG_DLOPEN=1
+cargo test --locked -p writer --bin writer contract::
+SANXIU_CONTRACT_RCLONE="$(command -v rclone)" cargo test --locked -p writer --bin writer real_rclone_contract -- --ignored
+test_binary=$(cargo test --locked -p writer --bin writer --no-run --message-format=json |
+  python3 -c 'import json,sys; print(next(m["executable"] for m in map(json.loads,sys.stdin) if m.get("executable") and m["target"]["name"]=="writer" and m["profile"]["test"]))')
+python3 -B tests/sync/ssh_loopback.py "$test_binary" --contract
+```

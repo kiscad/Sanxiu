@@ -1164,3 +1164,4 @@ fn optional_device_labels_survive_archiving_but_cannot_change_a_review() {
     assert_eq!(read(), root);
     assert!(origin::parse("03-a-aaaa-bbbb.origin").is_none());
 }
+mod contract;
