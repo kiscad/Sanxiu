@@ -7,7 +7,8 @@ type Page = (String, SearchScope, Results);
 #[derive(Default)]
 pub(super) struct Navigation {
     pub(super) anchors: HashMap<SheetId, Selection>,
-    scroll: HashMap<SheetId, f32>,
+    pub(super) scroll: HashMap<SheetId, f32>,
+    pub(super) recent: Vec<SheetId>,
     quick: Option<Page>,
     recent_pages: VecDeque<Page>,
     query_task: Option<gpui_kit::Task<()>>,
@@ -80,9 +81,9 @@ impl WriterWorkspace {
         let repo = self.repo.clone();
         let q = query.trim().to_owned();
         let recent = self
-            .nav_history
+            .navigation
+            .recent
             .iter()
-            .rev()
             .take(50)
             .cloned()
             .collect::<Vec<_>>();
@@ -497,6 +498,7 @@ impl WriterWorkspace {
                 cx.notify();
             });
         }
+        self.remember_opened(&id);
         self.trace_command(diagnostics::Action::Open, cx);
         self.selected_sheets = vec![id.clone()];
         self.list.anchor = Some(id.clone());
@@ -543,6 +545,7 @@ impl WriterWorkspace {
         e: writer_store::library::WorkspaceExtras,
         cx: &mut Context<Self>,
     ) {
+        self.navigation.recent = e.recent;
         self.navigation.anchors = e.anchors;
         self.navigation.scroll = e.scroll;
         if e.nav_history.get(e.nav_history_index) == self.active_sheet_id.as_ref() {
@@ -566,7 +569,11 @@ impl WriterWorkspace {
         &self,
         cx: &Context<Self>,
     ) -> writer_store::library::WorkspaceExtras {
-        let keep = self.nav_history.iter().collect::<HashSet<_>>();
+        let keep = self
+            .nav_history
+            .iter()
+            .chain(&self.navigation.recent)
+            .collect::<HashSet<_>>();
         let mut anchors = self
             .navigation
             .anchors
@@ -585,7 +592,15 @@ impl WriterWorkspace {
             anchors.insert(id.clone(), self.editor_session.read(cx).selection);
             scroll.insert(id.clone(), self.editor_view.read(cx).scroll_offset());
         }
+        if let (Some(peer), Some(view)) = (&self.secondary_session, &self.secondary_view) {
+            let session = peer.read(cx);
+            if self.active_sheet_id.as_ref() != Some(&session.snapshot.id) {
+                anchors.insert(session.snapshot.id.clone(), session.selection);
+                scroll.insert(session.snapshot.id.clone(), view.read(cx).scroll_offset());
+            }
+        }
         writer_store::library::WorkspaceExtras {
+            recent: self.navigation.recent.clone(),
             anchors,
             scroll,
             nav_history: self.nav_history.clone(),

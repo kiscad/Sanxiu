@@ -117,6 +117,7 @@ impl WriterWorkspace {
             Export => self.after_save(w, cx, Self::open_export),
             Sync => self.open_sync(w, cx),
             Backups => self.after_save(w, cx, Self::open_backups),
+            Recent => self.after_save(w, cx, Self::open_recent),
             InsertNoteLink => self.after_save(w, cx, Self::start_note_link),
             NoteRelations => self.after_save(w, cx, Self::open_note_relations),
             FileLinks => self.after_save(w, cx, Self::open_file_links),

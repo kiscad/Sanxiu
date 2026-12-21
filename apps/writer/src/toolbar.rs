@@ -105,13 +105,14 @@ enum Tool {
     Language,
     Contrast,
     Diagnostics,
+    Recent,
     InsertNoteLink,
     NoteRelations,
     FileLinks,
     AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 21] = [
+const MENU: [Tool; 22] = [
     New,
     List,
     Back,
@@ -126,6 +127,7 @@ const MENU: [Tool; 21] = [
     Prefs,
     Shortcuts,
     Hide,
+    Recent,
     InsertNoteLink,
     NoteRelations,
     FileLinks,
@@ -154,6 +156,7 @@ impl Tool {
             Hide => Some(Cmd::Hide),
             Close => Some(Cmd::Close),
             Shortcuts => Some(Cmd::Shortcuts),
+            Recent => Some(Cmd::Recent),
             InsertNoteLink => Some(Cmd::InsertNoteLink),
             NoteRelations => Some(Cmd::NoteRelations),
             FileLinks => Some(Cmd::FileLinks),
@@ -420,6 +423,14 @@ impl WriterWorkspace {
                 "paperclip",
                 "Attachment manager",
                 "附件管理中心",
+                false,
+                true,
+            ),
+            Recent => (
+                "recent",
+                "clock",
+                "Recently opened",
+                "最近打开",
                 false,
                 true,
             ),
@@ -812,6 +823,8 @@ impl WriterWorkspace {
                 .bg(gpui_kit::rgba(0x12162235));
             if self.overlay == OverlayMode::ExportDialog {
                 modal = modal.child(self.render_export_dialog(window, cx));
+            } else if self.overlay == OverlayMode::Recent {
+                modal = modal.child(self.render_recent(window, cx));
             } else if self.overlay == OverlayMode::NoteRelations {
                 modal = modal.child(self.render_note_relations(window, cx));
             } else if self.overlay == OverlayMode::LibraryBackups {

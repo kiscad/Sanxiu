@@ -498,3 +498,50 @@ fn browse_repository_export_restore_then_open_verified_vault(cx: &mut TestAppCon
         assert_eq!(body(&WriterStore::open(&a).unwrap()), "Alpha");
     });
 }
+
+#[gpui_kit::test]
+fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppContext) {
+    if run_isolated("recent_is_local_to_the_open_vault_even_with_matching_ids") {
+        return;
+    }
+    cx.update(gpui_kit::init);
+    let (a, b, store, repo, backups) = setup();
+    let other = SheetId("only-in-a".into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(other.clone(), GroupId("inbox".into()), "Second"),
+            2,
+        )
+        .unwrap();
+    let (ws, v) =
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+    v.update(|_, c| {
+        ws.update(c, |s, c| {
+            s.open_sheet(sid(), c);
+            s.open_sheet(other.clone(), c);
+            s.editor_session
+                .update(c, |e, _| e.set_selection(Selection::caret(ByteOffset(3))));
+            assert_eq!(s.navigation.recent, [other.clone(), sid()]);
+            let pack = a.join("offline");
+            writer_store::drive::VaultBundle::create(&s.store, &pack, 20).unwrap();
+            let restored = writer_store::drive::VaultBundle::restore(
+                &pack,
+                a.join("other-device"),
+                writer_store::drive::MAX_BUNDLE_BYTES,
+            )
+            .unwrap();
+            let state = LibraryRepository::new(restored.db_path())
+                .load_workspace_with_extras()
+                .unwrap();
+            assert!(state.1.is_none());
+        })
+    });
+    v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));
+    v.update(|_, c| assert_eq!(ws.read(c).navigation.recent, [sid()]));
+    v.update(|w, c| ws.update(c, |s, c| switch(s, &a, w, c)));
+    v.update(|_, c| {
+        let s = ws.read(c);
+        assert_eq!(s.navigation.recent, [other, sid()]);
+        assert_eq!(s.editor_session.read(c).selection.head, ByteOffset(3));
+    });
+}

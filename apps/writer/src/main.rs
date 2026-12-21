@@ -21,6 +21,7 @@ mod library_view;
 mod metrics_probe;
 mod navigation;
 mod note_links;
+mod recent;
 mod recovery;
 mod saving;
 mod shortcuts;
@@ -128,6 +129,7 @@ enum OverlayMode {
     ExportDialog,
     LibraryBackups,
     NoteRelations,
+    Recent,
     NewProjectDialog,
     ExternalFolderDialog,
     PreferencesDialog,
@@ -206,6 +208,7 @@ struct WriterWorkspace {
     backup_panel: history::BackupPanel,
     attachments: attachments::Attachments,
     note_links: note_links::State,
+    recent_panel: recent::Panel,
     project_layouts: HashMap<GroupId, writer_store::m04_ops::ProjectLayout>,
     prior_focus: Option<FocusHandle>,
 
@@ -444,6 +447,7 @@ impl WriterWorkspace {
         let mut ws = Self {
             attachments: Default::default(),
             note_links: Default::default(),
+            recent_panel: Default::default(),
             generation: 0,
             trace: Default::default(),
             barrier_seq: 0,
@@ -535,6 +539,8 @@ impl WriterWorkspace {
         };
         if let Some(extra) = extras {
             ws.restore_layout(extra, cx);
+        } else if let Some(id) = ws.active_sheet_id.clone() {
+            ws.remember_opened(&id);
         }
         ws.init_search(cx);
         let mut continuous = prefs.continuous_mode;
@@ -576,7 +582,7 @@ impl WriterWorkspace {
                 .list_all_sheet_summaries()
                 .unwrap_or_default()
                 .into_iter()
-                .filter(|s| s.created_at >= now - 7 * 86_400)
+                .filter(|s| s.updated_at >= now - 7 * 86_400)
                 .collect(),
             LibraryFilterView::Favorites => self
                 .repo
@@ -924,6 +930,8 @@ impl WriterWorkspace {
         let Ok(snap) = self.store.load_sheet(&sheet_id) else {
             return;
         };
+        self.remember_secondary(cx);
+        self.remember_opened(&sheet_id);
         self.secondary_id = Some(sheet_id.clone());
         // If primary is already editing the exact same sheet, share its in-memory snapshot & history
         let (snap_to_open, shared_hist) = {
@@ -947,11 +955,13 @@ impl WriterWorkspace {
                 .ui
                 .text("Opened note in Secondary Editor", "已在副编辑器打开笔记")
                 .into();
+            self.save_state(cx);
             cx.notify();
             return;
         }
         self.spawn_secondary_pane(snap_to_open, shared_hist, cx);
         self.active_editor_pane = EditorPaneSide::Secondary;
+        self.save_state(cx);
     }
 
     fn toggle_split_editor(&mut self, cx: &mut Context<Self>) {
@@ -959,6 +969,7 @@ impl WriterWorkspace {
             return;
         }
         if self.secondary_session.is_some() {
+            self.remember_secondary(cx);
             self.drain_edits(cx);
             self.secondary_id = None;
             self.secondary_session = None;
@@ -1148,6 +1159,9 @@ impl WriterWorkspace {
             return;
         }
         if self.dashboard_input_key(key, window, cx) {
+            return;
+        }
+        if self.overlay == OverlayMode::Recent && self.recent_key(key, window, cx) {
             return;
         }
         if self.overlay == OverlayMode::NoteRelations && self.relation_key(key, window, cx) {
@@ -1343,7 +1357,7 @@ impl Render for WriterWorkspace {
                 (
                     "lib-7d",
                     "calendar",
-                    self.ui.text("Last 7 Days", "最近七天"),
+                    self.ui.text("Edited in 7 days", "近七天修改"),
                     LibraryFilterView::Last7Days,
                 ),
                 (

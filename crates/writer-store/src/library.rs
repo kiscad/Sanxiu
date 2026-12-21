@@ -76,6 +76,8 @@ impl Default for WorkspaceState {
 pub struct WorkspaceExtras {
     pub anchors: HashMap<SheetId, writer_core::Selection>,
     pub scroll: HashMap<SheetId, f32>,
+    /// Most recently opened first, separate from back/forward history.
+    pub recent: Vec<SheetId>,
     pub nav_history: Vec<SheetId>,
     pub nav_history_index: usize,
     pub split_ratio: f32,
@@ -88,6 +90,7 @@ impl Default for WorkspaceExtras {
         Self {
             anchors: HashMap::new(),
             scroll: HashMap::new(),
+            recent: Vec::new(),
             nav_history: Vec::new(),
             nav_history_index: 0,
             split_ratio: 0.5,
@@ -99,6 +102,9 @@ impl Default for WorkspaceExtras {
 }
 impl WorkspaceExtras {
     fn normalized(mut self) -> Self {
+        let mut seen = HashSet::new();
+        self.recent.retain(|id| seen.insert(id.clone()));
+        self.recent.truncate(100);
         self.nav_history_index = self
             .nav_history_index
             .min(self.nav_history.len().saturating_sub(1));
@@ -481,6 +487,21 @@ impl LibraryRepository {
 
     pub fn list_all_sheet_summaries(&self) -> Result<Vec<SheetSummary>, StoreError> {
         self.summaries("s.deleted=0 ORDER BY s.updated_at DESC,s.rowid", [])
+    }
+
+    /// Keep the caller's opening order. A deleted target can't be revived
+    /// by an old workspace snapshot, and titles reflect the current library.
+    pub fn recent_sheets(&self, ids: &[SheetId]) -> Result<Vec<SheetSummary>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let ids = &ids[..ids.len().min(100)];
+        let params = serde_json::to_string(ids)?;
+        self.summaries(
+            "s.deleted=0 AND s.id IN (SELECT value FROM json_each(?1))
+             ORDER BY (SELECT key FROM json_each(?1) WHERE value=s.id LIMIT 1)",
+            [params],
+        )
     }
 
     pub fn list_trashed_sheets(&self) -> Result<Vec<SheetSummary>, StoreError> {

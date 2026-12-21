@@ -784,6 +784,7 @@ fn workspace_extras_are_optional_and_layout_failure_never_blocks_content() {
             (b.clone(), Selection::caret(ByteOffset(3))),
         ]),
         scroll: std::collections::HashMap::from([(a.clone(), -180.25)]),
+        recent: vec![a.clone(), b.clone()],
         nav_history: vec![b.clone(), a.clone()],
         nav_history_index: 1,
         split_ratio: 0.68,
