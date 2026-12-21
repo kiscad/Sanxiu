@@ -48,12 +48,17 @@ cargo test --locked -p writer --test recovery_cli
 | 0750、0500、文库下的仓库目录 | 分别提示其他用户可访问、拒绝写入、拒绝文库嵌套 |
 | 本地 shell 夹具 | 仓库内另有文库时拒绝。BSD 命令仿真在没有 df 时报告余量未知。校验错误或禁止硬链接会失败，正常和异常均清除测试目录 |
 
-[本机复测](local-2026-12-22.zh-CN.md)的 SSH 回环八项通过，其中新增一项使用真实 OpenSSH 初始化加密标记，拒绝覆盖，再从空配置导入密钥。应用测试目标 `vps::` 常规 15 项通过，列表规模用例单独通过。复跑回环需 Python 的 Paramiko 模块及 OpenSSH 客户端。没有安装这些测试工具时仍可运行散修。
+[本机复测](local-2026-12-22.zh-CN.md)的 SSH 回环八项通过，其中新增一项使用真实 OpenSSH 初始化加密标记，拒绝覆盖，再从空配置导入密钥。当时应用测试目标 `vps::` 常规 15 项通过，列表规模用例单独通过。
+
+**含空格路径复测。** 修复前，`Test Account/Library/Application Support` 在启动 SSH 前就会被拒绝。修复后，`vps::` 常规 16 项通过。新增 BSD 参数夹具覆盖目录创建、列举、上传、整批校验、下载及显式预检，强制使用 `stat -f %Lp` 解析 0750 权限，检查 `df -Pk` 返回的可用空间。真实 OpenSSH 回环的主目录、凭据及仓库路径均含空格。分别以 `/bin/sh` 和 zsh 5.9 执行收到的原始命令，两轮各通过八项检查及 `--contract` 传输测试。另在带空格的临时目录中通过九项明文及加密仓库、归档、恢复和轮换相关测试。
+
+回环脚本限 Linux 构建，依赖 Python 的 Paramiko 模块及 OpenSSH 客户端。加 `--zsh` 需要安装 zsh。macOS 版固定使用 `/usr/bin/ssh`，会绕过夹具的临时配置，脚本会提前退出。
 
 ```bash
 cargo test --locked -p writer --bin writer vps::
 cargo build --locked -p writer
 python3 -B tests/sync/ssh_loopback.py target/debug/writer
+python3 -B tests/sync/ssh_loopback.py target/debug/writer --zsh
 ```
 
 **仍待实机验收。** 在 Tailscale 中分别从实际写作电脑连接独立 Linux 主机和 Mac mini，核对真实主机指纹和登录权限。Mac mini 分别在正常登录、锁屏、睡眠、唤醒、重启后尚未登录及再次登录的状态运行预检，记录可达性、超时和恢复时间。兼任写作端时从本机别名复验。用独立文库测试发布、接收、离线修改、唤醒后重试与离线恢复。回环和 BSD 工具仿真不代表这些项目通过。

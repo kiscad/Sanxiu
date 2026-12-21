@@ -38,7 +38,7 @@ df -Pk . 2>/dev/null | {{
     case "$percent" in *%) case "$free" in ''|*[!0-9]*) ;; *) printf ' %s' "$free";; esac;; esac
 }}
 printf '\n'"#,
-            dir = self.path,
+            dir = self.quoted_dir,
         );
         let mut reply = Vec::new();
         self.run(&script, Stdio::null(), &mut reply, 128, LIST_TIMEOUT)?;

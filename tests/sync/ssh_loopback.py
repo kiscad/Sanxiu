@@ -2,6 +2,8 @@
 
 Run with python3 -B tests/sync/ssh_loopback.py /absolute/path/to/writer.
 Pass the Rust test executable and --contract for the transport trial.
+Add --zsh to run the raw OpenSSH command through zsh -f before POSIX sh.
+Use a Linux build. The macOS build intentionally ignores PATH for ssh.
 Requires Paramiko and the OpenSSH client. No sshd or user configuration needed.
 """
 
@@ -54,7 +56,7 @@ class ProbeServer(paramiko.ServerInterface):
         return True
 
 
-def serve(listener, home, server_key, client_key, stop):
+def serve(listener, home, server_key, client_key, stop, login_shell):
     while not stop.is_set():
         try:
             stream, _ = listener.accept()
@@ -71,8 +73,8 @@ def serve(listener, home, server_key, client_key, stop):
                 channel.settimeout(6)
                 payload = channel.makefile("rb").read(1 << 20)
                 result = subprocess.run(
-                    shlex.split(server.command),
-                    env={"PATH": "/usr/bin:/bin", "HOME": str(home)},
+                    [*login_shell, "-c", server.command],
+                    env={"PATH": "/usr/bin:/bin", "HOME": str(home), "ZDOTDIR": str(home)},
                     cwd=home,
                     input=payload,
                     capture_output=True,
@@ -91,7 +93,7 @@ def serve(listener, home, server_key, client_key, stop):
                 continue
 
 
-def trial(writer, home, listener):
+def trial(writer, home, listener, login_shell):
     ssh = shutil.which("ssh")
     if not ssh:
         raise SystemExit("OpenSSH is required")
@@ -121,8 +123,8 @@ def trial(writer, home, listener):
     Port {port}
     IdentitiesOnly yes
     IdentityAgent none
-    IdentityFile {identity}
-    UserKnownHostsFile {known}
+    IdentityFile "{identity}"
+    UserKnownHostsFile "{known}"
     GlobalKnownHostsFile /dev/null
     CheckHostIP no
     PasswordAuthentication no
@@ -137,7 +139,7 @@ def trial(writer, home, listener):
     wrapper.chmod(0o700)
     stop = threading.Event()
     process = threading.Thread(
-        target=serve, args=(listener, home, host_key, client, stop), daemon=True
+        target=serve, args=(listener, home, host_key, client, stop, login_shell), daemon=True
     )
     process.start()
 
@@ -264,9 +266,17 @@ def test_encrypted_setup(writer, home, repo, alias):
 
 
 if __name__ == "__main__":
+    if sys.platform == "darwin":
+        raise SystemExit("Use Linux. The macOS build would bypass the isolated SSH configuration.")
+    shell = ["/bin/sh"]
+    if "--zsh" in sys.argv:
+        zsh = shutil.which("zsh")
+        if not zsh:
+            raise SystemExit("--zsh requires zsh on PATH")
+        shell = [zsh, "-f"]
     logging.getLogger("paramiko.transport").setLevel(logging.CRITICAL)
-    with tempfile.TemporaryDirectory(dir="/tmp") as directory, socket.socket() as listener:
+    with tempfile.TemporaryDirectory(prefix="Sanxiu SSH ", dir="/tmp") as directory, socket.socket() as listener:
         listener.bind(("127.0.0.1", 0))
         listener.settimeout(0.25)
         listener.listen()
-        trial(Path(sys.argv[1]).resolve(strict=True), Path(directory), listener)
+        trial(Path(sys.argv[1]).resolve(strict=True), Path(directory), listener, shell)

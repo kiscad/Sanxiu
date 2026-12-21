@@ -128,7 +128,8 @@ fn check_name(name: &str) -> Result<(), String> {
 pub(crate) struct Vps {
     binary: PathBuf,
     host: String,
-    path: String,
+    // A single POSIX shell word. All remote operations use this form.
+    quoted_dir: String,
     cancel: Arc<AtomicBool>,
 }
 
@@ -145,11 +146,11 @@ impl Vps {
                 s.bytes()
                     .next()
                     .is_some_and(|c| c.is_ascii_alphanumeric() || c == b'_')
-                    && safe_component(s)
+                    && safe_component(s, false)
             })
             || path.len() > 3500
             || !path.starts_with('/')
-            || !path[1..].split('/').all(safe_component)
+            || !path[1..].split('/').all(|s| safe_component(s, true))
         {
             return Err(invalid.into());
         }
@@ -161,7 +162,9 @@ impl Vps {
             }
             .into(),
             host: host.into(),
-            path: path.into(),
+            // The allowlist excludes single quotes. Vps::run separately
+            // quotes the entire script for the user's login shell.
+            quoted_dir: format!("'{path}'"),
             cancel,
         })
     }
@@ -186,7 +189,7 @@ fi
 [ ! -L {dir} ] && cd {dir} && [ -r . ] && [ -x . ] || exit 21
 {OUTSIDE_VAULT}
 find . ! -name . -prune -type f \( -name "*.bundle" -o -name "*.object" -o -name "*.origin" \) -print0 || exit 29"#,
-            dir = self.path
+            dir = self.quoted_dir
         );
         let mut bytes = Vec::new();
         let result = self.run(&script, Stdio::null(), &mut bytes, MAX_LIST, LIST_TIMEOUT);
@@ -252,7 +255,7 @@ while read -r namespace hash size extra; do
 done
 [ "$count" -eq {count} ] || exit 31
 printf 'checked\n'"#,
-            dir = self.path,
+            dir = self.quoted_dir,
             count = expected.len(),
         );
         let mut reply = Vec::new();
@@ -332,7 +335,7 @@ if ! ln "$file" .; then
     if [ -e {name} ] || [ -L {name} ]; then exit 24; fi
     exit 30
 fi"#,
-            dir = self.path,
+            dir = self.quoted_dir,
             hash = hash.finalize()
         );
         self.run(&script, input.into(), &mut io::sink(), 0, TRANSFER_TIMEOUT)?;
@@ -357,7 +360,7 @@ command -v wc >/dev/null && command -v cat >/dev/null || exit 27
 [ -f {name} ] && [ ! -L {name} ] || exit 25
 n=$(wc -c < {name}) && [ "$n" -gt 0 ] && [ "$n" -le {limit} ] || exit 26
 cat < {name} || exit 25"#,
-            dir = self.path
+            dir = self.quoted_dir
         );
         let bytes = self.run(
             &script,
@@ -519,11 +522,16 @@ fn local_error(e: io::Error) -> String {
     format!("SSH transfer failed · SSH 传输失败 · {e}")
 }
 
-fn safe_component(s: &str) -> bool {
+fn safe_component(s: &str, allow_spaces: bool) -> bool {
     !matches!(s, "" | "." | "..")
         && s.len() <= 255
-        && s.bytes()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
+        && !s.starts_with(' ')
+        && !s.ends_with(' ')
+        && s.bytes().all(|c| {
+            c.is_ascii_alphanumeric()
+                || matches!(c, b'.' | b'_' | b'-')
+                || (allow_spaces && c == b' ')
+        })
 }
 
 #[cfg(test)]
@@ -632,6 +640,7 @@ exec sh -c "$arg""#,
             "writer-vps:/home/notes",
             "alice@box.test:/srv/sanxiu/",
             "me@127.0.0.1:/data/.vault",
+            "alias:/Users/Test Account/Library/Application Support/Sanxiu Notes",
         ] {
             assert!(endpoint(valid).is_ok(), "{valid}");
         }
@@ -643,7 +652,15 @@ exec sh -c "$arg""#,
             "host:/a;ls",
             "me@@host:/notes",
             "me@:/.notes",
-            "host:/a b",
+            "my host:/data",
+            "host:/ /data",
+            "host:/a /data",
+            "host:/ a/data",
+            "host:/a b/../data",
+            "host:/a b;ls",
+            "host:/a b'c",
+            "host:/a b\"c",
+            "host:/a b\tc",
             "host:/a\nb",
             "host:/a$(pwd)",
         ] {
@@ -768,6 +785,45 @@ exec sh -c "$arg""#,
         assert!(vps.list().unwrap_err().contains("文库"));
         assert!(!dir.exists());
         assert_eq!(fs::read(root.join("library.sqlite")).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn bsd_commands_use_the_exact_repository_path_with_spaces() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path().join("Test Account/Library/Application Support");
+        fs::create_dir_all(&root).unwrap();
+        let vps = bsd_ssh(&root);
+        let dir = root.join("snapshots");
+        let bin = root.join("bsd-bin");
+        executable(
+            &bin.join("stat"),
+            r#"test "$*" = "-f %Lp ."
+printf '750\n'"#,
+        );
+        executable(
+            &bin.join("df"),
+            r#"test "$*" = "-Pk ."
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n/dev/disk1s1  4096  1024   3072  25%%  /Volumes/Test Disk\n'"#,
+        );
+        assert!(vps.list().unwrap().is_empty());
+        assert!(!dir.exists());
+        let src = root.join("source");
+        let bytes = b"macOS fixture";
+        fs::write(&src, bytes).unwrap();
+        let name = format!("02-aba0123456789def-{:x}.object", Sha256::digest(bytes));
+        vps.upload(&src, &name).unwrap();
+        assert_eq!(fs::read(dir.join(&name)).unwrap(), bytes);
+        assert_eq!(vps.list().unwrap(), [name.as_str()]);
+        vps.verify_objects(&BTreeMap::from([(name.clone(), bytes.len() as u64)]))
+            .unwrap();
+        let dest = root.join("download");
+        vps.download(&name, &dest, bytes.len() as u64).unwrap();
+        assert_eq!(fs::read(dest).unwrap(), bytes);
+        let report = vps.check_repository().unwrap();
+        assert!(report.contains("0750 · Review"), "{report}");
+        assert!(report.contains("3145728 B"), "{report}");
+        assert_eq!(fs::read_dir(dir).unwrap().count(), 1);
+        assert!(!temp.path().join("Test").exists());
     }
 
     #[test]

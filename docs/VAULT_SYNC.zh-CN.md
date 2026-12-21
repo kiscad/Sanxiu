@@ -64,7 +64,11 @@ writer check-ssh notes-host:/Users/sanxiu/Repository
 
 预检会检查目录内和上级是否存在文库数据库。Mac mini 同时写作时，建议给自身另设指向本机的 SSH 别名，也从本机运行一次预检。仓库和文库必须使用互不包含的独立目录。预检报告 Unix 权限、SSH 目录列表字节数和远端文件系统余量。若无法读取权限或可用容量，明确标为未知。文件系统余量可能不包含账号配额和快照占用，权限位也不能代替 ACL 审查。
 
-在「SSH 文件仓库」填 `notes-host:/Users/sanxiu/Repository`，也可填 `sanxiu@mac-mini:/Users/sanxiu/Repository`。目录每段允许英文字母、数字、下划线、点和短横线，不能是根目录、相对路径或符号链接。请避免空格和波浪号。
+在「SSH 文件仓库」填 `notes-host:/Users/sanxiu/Repository`，也可填 `sanxiu@mac-mini:/Users/sanxiu/Repository`。目录每段允许英文字母、数字、下划线、点、短横线和段内空格。不要使用波浪号、根目录、相对路径或符号链接。目录含空格时，界面里直接填写完整地址，终端里用引号包住整个参数。
+
+```bash
+writer check-ssh 'notes-host:/Users/sanxiu/Library/Application Support/Sanxiu Repository'
+```
 
 散修用 `find -print0` 读取当前层文件，同一文件系统内先写临时文件，校验后通过硬链接发布。支持 `sha256sum`、`shasum -a 256`、`sha256 -q` 或 `openssl dgst -sha256 -r`。仅有 SFTP 权限、无法创建硬链接、额外输出登录横幅的环境可能失败。只读检查不会创建远端仓库，首次确认上传时才尝试创建。最可靠的接入检查是小文库实际上传、接收和恢复。
 
