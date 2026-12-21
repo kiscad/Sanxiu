@@ -1,4 +1,4 @@
-use crate::assets::AssetStore;
+use crate::assets::{AssetStore, PendingAsset};
 use crate::library::{WorkspaceExtras, WorkspaceState, persist_workspace};
 use crate::schema::{StoreError, init_schema_with_status};
 use rusqlite::{Connection, OptionalExtension, params};
@@ -64,6 +64,7 @@ enum StoreCommand {
         now_secs: i64,
         reply: mpsc::Sender<Result<DurableReceipt, StoreError>>,
         track_failure: bool,
+        pending: Vec<PendingAsset>,
     },
     LoadSheet {
         sheet_id: SheetId,
@@ -139,6 +140,7 @@ impl WriterStore {
                         now_secs,
                         reply,
                         track_failure,
+                        pending,
                     } => {
                         let result = if let Some((id, reason)) = failures.get(&sheet_id)
                             && id != &tx.id.0
@@ -147,8 +149,14 @@ impl WriterStore {
                                 "waiting for transaction {id}: {reason}"
                             )))
                         } else {
-                            let result =
-                                handle_commit_tx(&conn, &worker_faults, &sheet_id, &tx, now_secs);
+                            let result = handle_commit_tx(
+                                &conn,
+                                &worker_faults,
+                                &sheet_id,
+                                &tx,
+                                now_secs,
+                                &pending,
+                            );
                             match &result {
                                 Ok(_) => {
                                     failures.remove(&sheet_id);
@@ -397,7 +405,8 @@ impl WriterStore {
         tx: EditTransaction,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
-        self.submit(sheet_id, tx, now_secs, false)?.wait()
+        self.submit(sheet_id, tx, now_secs, false, Vec::new())?
+            .wait()
     }
 
     pub fn commit_transaction_async(
@@ -406,7 +415,20 @@ impl WriterStore {
         tx: EditTransaction,
         now_secs: i64,
     ) -> Result<PendingCommit, StoreError> {
-        self.submit(sheet_id, tx, now_secs, true)
+        self.submit(sheet_id, tx, now_secs, true, Vec::new())
+    }
+
+    pub fn commit_transaction_with_assets_async(
+        &self,
+        sheet_id: SheetId,
+        tx: EditTransaction,
+        now_secs: i64,
+        pending: Vec<PendingAsset>,
+    ) -> Result<PendingCommit, StoreError> {
+        for item in &pending {
+            item.check_vault(self.assets())?;
+        }
+        self.submit(sheet_id, tx, now_secs, true, pending)
     }
 
     fn submit(
@@ -415,6 +437,7 @@ impl WriterStore {
         tx: EditTransaction,
         now_secs: i64,
         track_failure: bool,
+        pending: Vec<PendingAsset>,
     ) -> Result<PendingCommit, StoreError> {
         if self.is_read_only() {
             return Err(StoreError::ReadOnly);
@@ -433,6 +456,7 @@ impl WriterStore {
                 now_secs,
                 reply,
                 track_failure,
+                pending,
             })
             .map_err(|_| writer_closed())?;
         Ok(receipt)
@@ -871,6 +895,7 @@ fn handle_commit_tx(
     sheet_id: &SheetId,
     tx: &EditTransaction,
     now_secs: i64,
+    pending: &[PendingAsset],
 ) -> Result<DurableReceipt, StoreError> {
     check_write_faults(faults)?;
     let txn = crate::schema::write_transaction(conn)?;
@@ -907,6 +932,7 @@ fn handle_commit_tx(
     }
     let current = load_sheet_from_conn(&txn, sheet_id)?;
     let (next, _) = apply_transaction(&current, tx)?;
+    crate::assets::bind_pending(&txn, &next, pending, now_secs)?;
     txn.execute(
         "INSERT INTO changes (sheet_id,rev,base_rev,tx_id,tx_json,created_at)
         VALUES (?1,?2,?3,?4,?5,?6)",

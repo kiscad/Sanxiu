@@ -87,7 +87,7 @@ fn collect_source(source: &str, refs: &mut Refs) {
     }
 }
 
-fn collect(source: &str, objects: &[InlineObject]) -> Refs {
+pub(super) fn collect(source: &str, objects: &[InlineObject]) -> Refs {
     let mut refs = Refs::new();
     let mut stack = vec![(source, objects)];
     while let Some((source, objects)) = stack.pop() {

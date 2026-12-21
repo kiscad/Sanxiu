@@ -9,8 +9,11 @@ use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
 use writer_core::AssetHash;
 
+mod pending;
 mod references;
 pub use references::referenced_hashes;
+pub use pending::PendingAsset;
+pub(crate) use pending::bind_pending;
 pub(crate) use references::{
     needs_recovery, record_current, recovery_keys, repair_in_transaction, repair_references,
     validate_references, verify_sheet_blobs,
