@@ -10,6 +10,7 @@ Usage:
   writer                             Launch desktop GUI
   writer --version                   Show build and supported formats
   writer doctor                      Inspect the local environment without opening a vault
+  writer check-ssh HOST:/DIR         Test SSH and temporary writes in an existing directory
   writer new-sheet [--group ID]      Insert UTF-8 stdin as a new note
   writer list-sheets [--group ID]    List notes (default group: inbox)
   writer export <SHEET_ID>           Export a note as Markdown
@@ -60,6 +61,22 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         (Some("--version" | "-V"), []) => {
             println!("{}", build_info::version());
             return 0;
+        }
+        (Some("check-ssh"), [endpoint]) => {
+            let Some(endpoint) = text(endpoint) else {
+                return usage("usage: writer check-ssh HOST:/DIR");
+            };
+            match vps::Vps::new(endpoint, Default::default()).and_then(|vps| vps.check_repository())
+            {
+                Ok(report) => {
+                    println!("{report}");
+                    return 0;
+                }
+                Err(error) => {
+                    eprintln!("{error}");
+                    return 1;
+                }
+            }
         }
         (Some("doctor"), []) => {
             println!("{}", build_info::doctor());

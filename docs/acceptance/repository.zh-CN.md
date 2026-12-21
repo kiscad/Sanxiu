@@ -34,3 +34,26 @@ cargo test --release --locked -p writer --bin writer repository_listing_scale --
 cargo test --locked -p writer --bin writer repository
 cargo test --locked -p writer --test recovery_cli
 ```
+
+## T32 非交互 SSH 仓库预检
+
+可用 `writer check-ssh 别名:/仓库绝对路径` 在各写作端主动验证已有目录。初次主机密钥的人工核对、权限和脱机处理见[使用说明](../VAULT_SYNC.zh-CN.md#以-mac-mini-为例)。
+
+本次在 Ubuntu 上用真实 OpenSSH 客户端连接仅监听 `127.0.0.1` 随机端口的临时 Paramiko 服务，独立生成主机和客户端密钥，使用专用 `-F` 配置、独立 known_hosts 和临时主目录。测试未用现有 SSH 凭据，也没有连接外部主机。
+
+| 已实测 | 结果 |
+| --- | --- |
+| 可信列表为空、主机密钥改变、客户端私钥不匹配 | 三次均拒绝，可信列表不变，没有回退到交互登录 |
+| 正确的本机别名、无 agent 的独立测试密钥 | 非交互进入私有目录，读写、摘要、硬链接、文件系统余量通过 |
+| 0750、0500、文库下的仓库目录 | 分别提示其他用户可访问、拒绝写入、拒绝文库嵌套 |
+| 本地 shell 夹具 | 仓库内另有文库时拒绝。BSD 命令仿真在没有 df 时报告余量未知。校验错误或禁止硬链接会失败，正常和异常均清除测试目录 |
+
+本机 SSH 回环七项通过，应用测试目标 `vps::` 通过 13 项。复跑回环需 Python 的 Paramiko 模块及 OpenSSH 客户端。没有安装这些测试工具时仍可运行散修。
+
+```bash
+cargo test --locked -p writer --bin writer vps::
+cargo build --locked -p writer
+python3 -B tests/sync/ssh_loopback.py target/debug/writer
+```
+
+**仍待实机验收。** 在 Tailscale 中分别从实际写作电脑连接独立 Linux 主机和 Mac mini，核对真实主机指纹和登录权限。Mac mini 分别在正常登录、锁屏、睡眠、唤醒、重启后尚未登录及再次登录的状态运行预检，记录可达性、超时和恢复时间。兼任写作端时从本机别名复验。用独立文库测试发布、接收、离线修改、唤醒后重试与离线恢复。回环和 BSD 工具仿真不代表这些项目通过。

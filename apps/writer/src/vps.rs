@@ -1,5 +1,6 @@
 //! Immutable files on a Unix SSH host. OpenSSH handles key selection, the
 //! agent and jump hosts. No password or private key passes through Sanxiu.
+mod preflight;
 use crate::drive::transport::{
     BAD_OBJECT, Diagnostics, check_name, object_digest, spawn, valid_name,
 };
@@ -36,8 +37,16 @@ const AUTH: &str =
 const SHELL: &str =
     "SSH requires remote shell commands · 远端需支持执行 shell 命令，仅 SFTP 不可用";
 
-// These checks make no changes. Probe actual link creation only when an upload
-// is approved, since even a temporary test file would violate read-only polling.
+// Don't write to live vaults through a local alias or a remote path.
+// pwd -P also resolves a symlink in an intermediate component.
+const OUTSIDE_VAULT: &str = r#"cursor=$(pwd -P) || exit 21
+while [ -n "$cursor" ]; do
+    [ ! -e "$cursor/library.sqlite" ] && [ ! -L "$cursor/library.sqlite" ] || exit 32
+    cursor=${cursor%/*}
+done"#;
+
+// These checks make no changes. Actual link creation only happens during
+// an approved upload or an explicit CLI probe, never read-only polling.
 const DIGEST_TOOL: &str = r#"command -v wc >/dev/null || exit 27
 if command -v sha256sum >/dev/null; then digest() { sha256sum; }
 elif command -v shasum >/dev/null; then digest() { shasum -a 256; }
@@ -144,10 +153,12 @@ if [ ! -e {dir} ] && [ ! -L {dir} ]; then
         parent=${{parent%/*}}
         parent=${{parent:-/}}
     done
-    [ -d "$parent" ] && [ -x "$parent" ] && [ -w "$parent" ] || exit 21
+    [ -d "$parent" ] && [ -x "$parent" ] && [ -w "$parent" ] && cd "$parent" || exit 21
+    {OUTSIDE_VAULT}
     exit 0
 fi
 [ ! -L {dir} ] && cd {dir} && [ -r . ] && [ -x . ] || exit 21
+{OUTSIDE_VAULT}
 find . ! -name . -prune -type f \( -name "*.bundle" -o -name "*.object" -o -name "*.origin" \) -print0 || exit 29"#,
             dir = self.path
         );
@@ -256,6 +267,7 @@ printf 'checked\n'"#,
 {DIGEST_TOOL}
 umask 077
 [ ! -L {dir} ] && mkdir -p {dir} && [ ! -L {dir} ] && cd {dir} || exit 21
+{OUTSIDE_VAULT}
 [ ! -e {name} ] && [ ! -L {name} ] || exit 24
 tmp=$(mktemp -d ./.sanxiu-XXXXXXXXXX) || exit 22
 file="$tmp/{name}"
@@ -433,6 +445,8 @@ cat < {name} || exit 25"#,
                     Some(29) => "SSH listing failed · 请检查目录读取权限及远端 find -print0 支持",
                     Some(30) => NO_LINK,
                     Some(31) => BAD_OBJECT,
+                    Some(32) => "Keep repository and vault separate · 仓库和本地文库不能重合或相互嵌套",
+                    Some(33) => "Create a private repository directory first · 请先在服务器上创建独立的私有仓库目录",
                     Some(126 | 127) => SHELL,
                     _ if diagnostics.contains("host key verification failed")
                         || diagnostics.contains("remote host identification has changed") => HOST_KEY,
@@ -671,6 +685,53 @@ exec sh -c "$arg""#,
             .unwrap_err();
         assert_eq!(err, TIMED_OUT);
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn explicit_preflight_is_private_cleans_up_and_rejects_a_vault_even_with_an_alias() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let vps = local_ssh(root, "for arg do :; done\nexec sh -c \"$arg\"");
+        let dir = root.join("snapshots");
+        assert!(vps.check_repository().unwrap_err().contains("请先"));
+        assert!(!dir.exists());
+        fs::create_dir(&dir).unwrap();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+        let report = vps.check_repository().unwrap();
+        assert!(report.contains("0700") && report.contains("SSH OK"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        fs::create_dir(dir.join("vault")).unwrap();
+        fs::write(dir.join("vault/library.sqlite"), "sentinel").unwrap();
+        assert!(vps.check_repository().unwrap_err().contains("嵌套"));
+        fs::remove_file(dir.join("vault/library.sqlite")).unwrap();
+        fs::remove_dir(dir.join("vault")).unwrap();
+        fs::write(root.join("library.sqlite"), "sentinel").unwrap();
+        assert!(vps.check_repository().unwrap_err().contains("文库"));
+        assert!(vps.list().unwrap_err().contains("文库"));
+        let file = root.join("test");
+        fs::write(&file, "hello").unwrap();
+        assert!(vps.upload(&file, "a.bundle").unwrap_err().contains("文库"));
+        fs::remove_dir(&dir).unwrap();
+        assert!(vps.list().unwrap_err().contains("文库"));
+        assert!(!dir.exists());
+        assert_eq!(fs::read(root.join("library.sqlite")).unwrap(), b"sentinel");
+    }
+
+    #[test]
+    fn bsd_preflight_accepts_unknown_space_and_cleans_up_link_and_digest_failures() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let ssh = bsd_ssh(root);
+        let dir = root.join("snapshots");
+        fs::create_dir(&dir).unwrap();
+        let report = ssh.check_repository().unwrap();
+        assert!(report.contains("远端余量 · unknown / 未知"), "{report}");
+        executable(&root.join("bsd-bin/shasum"), "printf bad");
+        assert!(ssh.check_repository().unwrap_err().contains("校验失败"));
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        executable(&root.join("bsd-bin/ln"), "exit 1");
+        assert_eq!(ssh.check_repository().unwrap_err(), NO_LINK);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
     }
 
     #[test]

@@ -54,6 +54,14 @@ ssh -T -o BatchMode=yes -o StrictHostKeyChecking=yes -o PreferredAuthentications
   'sh -c "command -v sh find mktemp mkdir ln wc cat rm rmdir && (command -v sha256sum || command -v shasum || command -v sha256 || command -v openssl)"'
 ```
 
+在仓库机为散修单独准备一个空的私有目录。先从每台写作端执行下列预检。命令要求目录已存在，使用与实际同步相同的非交互 OpenSSH 选项，读取目录列表，在私有临时子目录里验证写入、校验和硬链接，结束时移除测试文件。正常后台轮询不运行写入探测。首次主机指纹须通过可信的独立渠道核对，不能仅凭本命令信任新主机。
+
+```bash
+writer check-ssh notes-host:/Users/sanxiu/Repository
+```
+
+预检会检查目录内和上级是否存在文库数据库。Mac mini 同时写作时，建议给自身另设指向本机的 SSH 别名，也从本机运行一次预检。仓库和文库必须使用互不包含的独立目录。预检报告 Unix 权限、SSH 目录列表字节数和远端文件系统余量。若无法读取权限或可用容量，明确标为未知。文件系统余量可能不包含账号配额和快照占用，权限位也不能代替 ACL 审查。
+
 在「SSH 文件仓库」填 `notes-host:/Users/sanxiu/Repository`，也可填 `sanxiu@mac-mini:/Users/sanxiu/Repository`。目录每段允许英文字母、数字、下划线、点和短横线，不能是根目录、相对路径或符号链接。请避免空格和波浪号。
 
 散修用 `find -print0` 读取当前层文件，同一文件系统内先写临时文件，校验后通过硬链接发布。支持 `sha256sum`、`shasum -a 256`、`sha256 -q` 或 `openssl dgst -sha256 -r`。仅有 SFTP 权限、无法创建硬链接、额外输出登录横幅的环境可能失败。只读检查不会创建远端仓库，首次确认上传时才尝试创建。最可靠的接入检查是小文库实际上传、接收和恢复。
