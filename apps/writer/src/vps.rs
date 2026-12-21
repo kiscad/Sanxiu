@@ -584,6 +584,18 @@ pub(crate) mod tests {
         vps
     }
 
+    // The production Mac client resolves /usr/bin/ssh even when PATH is
+    // private. Use only the loopback harness's explicit -F wrapper here.
+    pub(crate) fn loopback_ssh(root: &Path, repo: &Path) -> Vps {
+        assert!(root.is_absolute() && repo.starts_with(root));
+        let mut vps = endpoint(&format!("sanxiu-isolated:{}", repo.display())).unwrap();
+        for name in ["config", "ssh", "known_hosts"] {
+            assert!(root.join(name).symlink_metadata().unwrap().is_file());
+        }
+        vps.binary = root.join("ssh");
+        vps
+    }
+
     // This isolated command path deliberately excludes GNU checksum tools.
     // The wrappers enforce the BSD command forms used by macOS and emulate
     // wc's padded output. The underlying tools process real files.

@@ -52,7 +52,7 @@ cargo test --locked -p writer --test recovery_cli
 
 **含空格路径复测。** 修复前，`Test Account/Library/Application Support` 在启动 SSH 前就会被拒绝。修复后，`vps::` 常规 16 项通过。新增 BSD 参数夹具覆盖目录创建、列举、上传、整批校验、下载及显式预检，强制使用 `stat -f %Lp` 解析 0750 权限，检查 `df -Pk` 返回的可用空间。真实 OpenSSH 回环的主目录、凭据及仓库路径均含空格。分别以 `/bin/sh` 和 zsh 5.9 执行收到的原始命令，两轮各通过八项检查及 `--contract` 传输测试。另在带空格的临时目录中通过九项明文及加密仓库、归档、恢复和轮换相关测试。
 
-回环脚本限 Linux 构建，依赖 Python 的 Paramiko 模块及 OpenSSH 客户端。加 `--zsh` 需要安装 zsh。macOS 版固定使用 `/usr/bin/ssh`，会绕过夹具的临时配置，脚本会提前退出。
+回环脚本依赖 Python 的 Paramiko 模块和系统 OpenSSH 客户端。加 `--zsh` 需要安装 zsh。CLI 预检只在 Linux 上运行，macOS 发行版固定使用 `/usr/bin/ssh`，脚本会拒绝该用法。两平台的 Rust 测试目标均可传入 `--contract`，由测试代码显式指定临时 SSH 配置和已知主机文件。此处仅实测了 Linux，macOS 仍待原生验证。
 
 ```bash
 cargo test --locked -p writer --bin writer vps::

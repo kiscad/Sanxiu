@@ -209,15 +209,11 @@ exec env -i HOME="$home" PATH=/usr/bin:/bin "$home/real" --config "$home/local.c
 
 #[test]
 #[ignore = "run exclusively through tests/sync/ssh_loopback.py --contract"]
-fn openssh_loopback_contract() {
+fn isolated_openssh_loopback_contract() {
     let home =
         PathBuf::from(std::env::var_os("SANXIU_CONTRACT_HOME").expect("use the SSH test harness"));
-    let temp = tempfile::tempdir_in(home).unwrap();
+    let temp = tempfile::tempdir_in(&home).unwrap();
     let directory = temp.path().join("repository");
-    let wire = Vps::new(
-        &format!("sanxiu-isolated:{}", directory.display()),
-        Arc::default(),
-    )
-    .unwrap();
+    let wire = crate::vps::tests::loopback_ssh(&home, &directory);
     exercise(&wire, &directory);
 }

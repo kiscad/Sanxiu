@@ -3,7 +3,7 @@
 Run with python3 -B tests/sync/ssh_loopback.py /absolute/path/to/writer.
 Pass the Rust test executable and --contract for the transport trial.
 Add --zsh to run the raw OpenSSH command through zsh -f before POSIX sh.
-Use a Linux build. The macOS build intentionally ignores PATH for ssh.
+The CLI trial requires Linux. The isolated Rust contract also supports macOS.
 Requires Paramiko and the OpenSSH client. No sshd or user configuration needed.
 """
 
@@ -94,7 +94,7 @@ def serve(listener, home, server_key, client_key, stop, login_shell):
 
 
 def trial(writer, home, listener, login_shell):
-    ssh = shutil.which("ssh")
+    ssh = shutil.which("ssh", path="/usr/bin:/bin")
     if not ssh:
         raise SystemExit("OpenSSH is required")
     config = home / "config"
@@ -178,7 +178,15 @@ def trial(writer, home, listener, login_shell):
         if "--contract" in sys.argv:
             trust(host_key)
             result = subprocess.run(
-                [writer, "openssh_loopback_contract", "--ignored", "--nocapture"],
+                # Older test binaries rely on PATH, which is unsafe on macOS.
+                # Only match the test with an explicit path to our -F wrapper.
+                [
+                    writer,
+                    "--exact",
+                    "sync::protocol::tests::contract::isolated_openssh_loopback_contract",
+                    "--ignored",
+                    "--nocapture",
+                ],
                 cwd=home,
                 env={
                     "HOME": str(home),
@@ -266,8 +274,8 @@ def test_encrypted_setup(writer, home, repo, alias):
 
 
 if __name__ == "__main__":
-    if sys.platform == "darwin":
-        raise SystemExit("Use Linux. The macOS build would bypass the isolated SSH configuration.")
+    if sys.platform == "darwin" and "--contract" not in sys.argv:
+        raise SystemExit("The Mac CLI uses system SSH. Use the Rust test binary with --contract.")
     shell = ["/bin/sh"]
     if "--zsh" in sys.argv:
         zsh = shutil.which("zsh")
