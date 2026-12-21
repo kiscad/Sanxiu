@@ -239,6 +239,7 @@ impl WriterWorkspace {
             self.block_save(e);
         }
         if !changed.is_empty() {
+            self.sync.schedule.saved();
             self.invalidate_quick_open();
             self.changed_sheets.extend(changed);
             self.schedule_debounced_sidebar_sync(self.editor_session.read(cx).selection.head.0, cx);

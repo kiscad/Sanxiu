@@ -1,0 +1,301 @@
+{
+  "started": "2026-12-21T16:16:54.981689+00:00",
+  "cases": [
+    {
+      "case": "after_save",
+      "checks": [
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "actual_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "ok": true
+        },
+        {
+          "step": "a-signed-in",
+          "ok": true
+        },
+        {
+          "step": "initial",
+          "ok": true
+        },
+        {
+          "step": "first-save",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "276799548004e024082142f2b78ac3c850fc3692f8c3b047608e92d0e4660907",
+          "actual_sha256": "276799548004e024082142f2b78ac3c850fc3692f8c3b047608e92d0e4660907",
+          "ok": true
+        },
+        {
+          "step": "second-save",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "7d596e4895b9034f15101b329ba7ed292b0bee6bc916ed244fa310ab3c65d186",
+          "actual_sha256": "7d596e4895b9034f15101b329ba7ed292b0bee6bc916ed244fa310ab3c65d186",
+          "ok": true
+        },
+        {
+          "step": "auto-published",
+          "ok": true
+        },
+        {
+          "step": "opted-out",
+          "ok": true
+        },
+        {
+          "step": "local-only-save",
+          "head_revs": [
+            3
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "798b2fbcf9603d87459437aca6e29ea81d2317f767eba694cb7bb24e04a17a25",
+          "actual_sha256": "798b2fbcf9603d87459437aca6e29ea81d2317f767eba694cb7bb24e04a17a25",
+          "ok": true
+        },
+        {
+          "step": "pending-after-restart",
+          "head_revs": [
+            3
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "798b2fbcf9603d87459437aca6e29ea81d2317f767eba694cb7bb24e04a17a25",
+          "actual_sha256": "798b2fbcf9603d87459437aca6e29ea81d2317f767eba694cb7bb24e04a17a25",
+          "ok": true
+        },
+        {
+          "step": "re-enabled",
+          "ok": true
+        },
+        {
+          "step": "caught-up",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "59c0305d339b040cc64502abc6d18c19c412ec063c9cda0564d55056d1a6548a",
+          "actual_sha256": "59c0305d339b040cc64502abc6d18c19c412ec063c9cda0564d55056d1a6548a",
+          "ok": true
+        },
+        {
+          "step": "b-signed-in",
+          "ok": true
+        },
+        {
+          "step": "b-still-local",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "59c0305d339b040cc64502abc6d18c19c412ec063c9cda0564d55056d1a6548a",
+          "actual_sha256": "59c0305d339b040cc64502abc6d18c19c412ec063c9cda0564d55056d1a6548a",
+          "ok": true
+        },
+        {
+          "step": "b-received",
+          "head_revs": [
+            3
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "798b2fbcf9603d87459437aca6e29ea81d2317f767eba694cb7bb24e04a17a25",
+          "actual_sha256": "798b2fbcf9603d87459437aca6e29ea81d2317f767eba694cb7bb24e04a17a25",
+          "ok": true
+        },
+        {
+          "step": "b-locked-backup",
+          "ok": true
+        },
+        {
+          "step": "no-extra-versions",
+          "ok": true
+        }
+      ],
+      "screenshots": [
+        {
+          "step": "a-offline",
+          "file": "after_save-a-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "4f4be309e4c00d8e7648d7fa52f1501361a922356b337ddab03c9670d2359803"
+        },
+        {
+          "step": "a-connected",
+          "file": "after_save-a-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "2b5bb50f388e4eb0eb75a614015a09cb1bda6764bda6785c68c02ba4e52554cd"
+        },
+        {
+          "step": "empty-join",
+          "file": "after_save-empty-join.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "00d50f6b444f7661a7a47414f1f83c81cec8df448db2ad20905c415e008b3fcb"
+        },
+        {
+          "step": "a-review",
+          "file": "after_save-a-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "6e800c5221ba80e5fcdf90a4b433cfd592ad9583ffad3fbfbadd47e8e541942c"
+        },
+        {
+          "step": "initial",
+          "file": "after_save-initial.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "25e1a13f4af7c0411789c32ede93eb8ade82ef1e171a6ed598d43529b19be36a"
+        },
+        {
+          "step": "pending",
+          "file": "after_save-pending.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "4f10dd9a8ba746bb1011c9ab50967cebc6efdeb47b86efbeed07b7d53942a72e"
+        },
+        {
+          "step": "confirmed",
+          "file": "after_save-confirmed.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "0f364616ef6d946c1cd6c4afd6cc50ea85b281bc7af54694cefb7e3ccf250be8"
+        },
+        {
+          "step": "pending-after-restart",
+          "file": "after_save-pending-after-restart.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "3b3ed96f9b100f576378ae71678a13c78a352ccaa4cb8bdafcb10e41a4a65285"
+        },
+        {
+          "step": "b-offline",
+          "file": "after_save-b-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "cb2061604556f37b4ce603f979312310e2b1f6815b9099002b9a88be61d9483b"
+        },
+        {
+          "step": "b-connected",
+          "file": "after_save-b-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f3ee26a62ecb7a4f9da146af3a1bfbdf923dc099a828943af4439757a4f08bec"
+        },
+        {
+          "step": "b-refuse-create",
+          "file": "after_save-b-refuse-create.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "dbf21d0d2e11e1fba0286a6610bf4d94fa840caed3b5289ec7a5d2eadd6598ab"
+        },
+        {
+          "step": "b-review",
+          "file": "after_save-b-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "7b6cc20d604bfae6571cdf7ca51cf452fa4a9e177c72ab68a985f811f39f1c8b"
+        },
+        {
+          "step": "b-confirm",
+          "file": "after_save-b-confirm.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "0d0d1f416b6e18a4bd1de327214c42aa21bc2793eddf687b6140b8f505604a1c"
+        },
+        {
+          "step": "b-result",
+          "file": "after_save-b-result.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "6fcb66f500131e60e68214771e17499436c3b25e0385f465c731f94567e2e4a2"
+        }
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0
+      ],
+      "seconds_after_local_save": 5.95,
+      "status": "passed"
+    }
+  ],
+  "writer_sha256": "86ae6963bd514d2ff16bea14237a0429740dad600b5161aaad8c024f0d37200b",
+  "server": "Xvfb 1600x1000x24",
+  "icd": "lvp_icd.json",
+  "script_sha256": "e8456b0001b97775843e50fdd2abefdcfd0fe8e1580b603fe9460d510a9c2b30"
+}

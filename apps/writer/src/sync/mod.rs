@@ -293,6 +293,11 @@ impl WriterWorkspace {
                     prefs.automatic = !prefs.automatic;
                 } else {
                     prefs.disable_on_return = !prefs.disable_on_return;
+                    if prefs.disable_on_return {
+                        prefs.automatic = false;
+                    } else {
+                        self.sync.schedule.request();
+                    }
                 }
                 match self.sync.store_settings(&self.data_root, prefs) {
                     Ok(()) => {
@@ -395,6 +400,7 @@ impl WriterWorkspace {
             && self.save_error.is_none()
             && !self.has_child(cx)
             && !self.backup_busy
+            && !self.importing_attachments()
             && self.sync.last_edit.elapsed() >= Duration::from_secs(2)
     }
 
@@ -583,8 +589,17 @@ impl WriterWorkspace {
                     });
                     if offline || protocol::retryable(&e) {
                         if auto {
-                            self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
-                            e.push_str(self.ui.text(" · Retrying in 30s", " · 30 秒后重试"));
+                            if protocol::retryable(&e) {
+                                self.sync.schedule.request();
+                                self.sync.retry_at = Some(Instant::now() + Duration::from_secs(5));
+                                e.push_str(
+                                    self.ui
+                                        .text(" · Rechecking after edits", " · 编辑结束后重新核对"),
+                                );
+                            } else {
+                                self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+                                e.push_str(self.ui.text(" · Retrying in 30s", " · 30 秒后重试"));
+                            }
                         }
                     } else {
                         self.sync.paused = true;

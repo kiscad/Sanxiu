@@ -86,9 +86,20 @@ impl WriterWorkspace {
                 if epoch != obs.epoch {
                     return;
                 }
-                let changed = obs.local.as_ref() != result.as_ref().ok()
-                    || obs.unconfirmed
-                    || obs.unreadable != result.is_err();
+                let different = obs.local.as_ref() != result.as_ref().ok();
+                if let Ok(local) = &result
+                    && let Some(base) = s.sync.settings.base()
+                {
+                    if local == &base.digest {
+                        s.sync.schedule.clean();
+                    } else if different
+                        && !obs.unconfirmed
+                        && (obs.local.is_some() || !s.sync.schedule.launch_pending())
+                    {
+                        s.sync.schedule.saved();
+                    }
+                }
+                let changed = different || obs.unconfirmed || obs.unreadable != result.is_err();
                 obs.observe(result);
                 if changed {
                     cx.notify();

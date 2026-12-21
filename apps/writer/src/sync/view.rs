@@ -466,20 +466,20 @@ impl WriterWorkspace {
                             .child(self.sync_button(
                                 "sync-on-return",
                                 if s.settings.disable_on_return {
-                                    tr("Enable on return", "开启启动与返回同步")
+                                    tr("Enable auto sync", "开启自动同步")
                                 } else {
-                                    tr("Disable on return", "关闭启动与返回同步")
+                                    tr("Disable auto sync", "关闭自动同步")
                                 },
                                 Action::OnReturn,
                                 false,
                                 cx,
                             ))
                             .child(muted().child(if s.settings.disable_on_return {
-                                tr("Startup and return sync is off", "启动与返回同步已关闭")
+                                tr("Automatic handoff is off", "自动交接已关闭")
                             } else {
                                 tr(
-                                    "Sync on launch and after 5 min away",
-                                    "启动时及闲置 5 分钟后返回时同步",
+                                    "On launch, 5 s after saving, and after 5 min away",
+                                    "启动、保存后空闲 5 秒及闲置 5 分钟后返回时同步",
                                 )
                             })),
                     );
@@ -503,8 +503,8 @@ impl WriterWorkspace {
                 }
                 if !s.ssh && s.inputs(cx).base().is_none() && !s.settings.disable_on_return {
                     body = body.child(muted().child(tr(
-                        "Sync on launch and return starts after the first sync.",
-                        "首次同步后默认在启动及久置返回时同步。",
+                        "Automatic handoff starts after setup.",
+                        "首次绑定后默认自动交接。",
                     )));
                 }
                 if s.ssh
@@ -513,8 +513,8 @@ impl WriterWorkspace {
                     && !s.settings.disable_on_return
                 {
                     body = body.child(muted().child(tr(
-                        "After setup, sync runs on launch and return. Periodic SSH checks are optional.",
-                        "首次同步后默认在启动及久置返回时同步。可另外开启 SSH 定时检查。",
+                        "Automatic handoff starts after setup. Periodic SSH checks are optional.",
+                        "首次绑定后默认自动交接。可另外开启 SSH 定时检查。",
                     )));
                 }
             }
