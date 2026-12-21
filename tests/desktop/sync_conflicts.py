@@ -10,6 +10,15 @@ from x11 import main, require
 
 
 class ConflictCase(DriveCase):
+    def review(self, step):
+        self.shot(step)
+
+    def cancel_confirmation(self):
+        self.click(517, 353)
+
+    def confirm_merge(self):
+        self.click(425, 352)
+
     def change(self, suffix):
         for name in ("alpha", "beta"):
             self.key("ctrl+o", "ctrl+a")
@@ -64,7 +73,7 @@ class ConflictCase(DriveCase):
             sleep(0.5)
             self.click(400, 250)
             sleep(3.2)  # Wait for the manual comparison before choosing a default.
-            self.shot("preview")
+            self.review("preview")
             self.click(537, 324)  # All notes default to local.
             self.click(697, 404)  # The first note takes the remote edit.
             self.click(431, 362)
@@ -72,15 +81,15 @@ class ConflictCase(DriveCase):
             self.click(562, 404)  # Override the second, then reset it.
             self.click(458, 404)
             self.click(429, 446)
-            self.shot("pending")
+            self.review("pending")
             self.expect("still-local", ["alphab", "betab"])
-            self.click(517, 353)  # Cancel the confirmation and keep both drafts.
+            self.cancel_confirmation()
             self.click(442, 363)  # Back to the first note with its override.
             self.shot("back")
             self.expect("cancel-keeps-drafts", ["alphab", "betab"])
             require(len(self.bundles()) == 2, "preview published a resolution")
             self.click(427, 445)
-            self.click(425, 352)
+            self.confirm_merge()
             wanted = [
                 name + ("a" if name == first else "b") for name in ("alpha", "beta")
             ]

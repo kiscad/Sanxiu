@@ -746,6 +746,7 @@ impl WriterWorkspace {
                     .id("delivery-status")
                     .role(Role::Button)
                     .aria_label(status)
+                    .when(width < 530., |el| el.max_w(px(90.)).truncate())
                     .text_xs()
                     .text_color(theme.fg_muted)
                     .cursor_pointer()
