@@ -1788,6 +1788,40 @@ impl EditorSession {
         self.insert_labeled_object(at..at, SlashCommandKind::Footnote, "")
     }
 
+    pub fn note_link_at(
+        &self,
+        at: ByteOffset,
+        object: Option<&writer_core::ObjectId>,
+    ) -> Option<String> {
+        if let Some(ObjectKind::Link { url: Some(url), .. }) = object
+            .and_then(|id| self.snapshot.object_by_id(id))
+            .map(|o| &o.kind)
+            && url.starts_with("writer-local://sheet/")
+        {
+            return Some(url.clone());
+        }
+        let text = self.snapshot.text_string();
+        for block in writer_core::xl::parse_for_display(&self.snapshot).blocks {
+            for span in block.spans {
+                if span.has_link_destination()
+                    && span.full_range.start <= at.0
+                    && at.0 <= span.full_range.end
+                {
+                    let value = text[span.content_range.end + 2..span.full_range.end - 1].trim();
+                    let url = value
+                        .strip_prefix('<')
+                        .and_then(|s| s.split_once('>'))
+                        .map(|(url, _)| url)
+                        .unwrap_or_else(|| value.split_whitespace().next().unwrap_or(""));
+                    if url.starts_with("writer-local://sheet/") {
+                        return Some(url.to_owned());
+                    }
+                }
+            }
+        }
+        None
+    }
+
     pub fn insert_link(&mut self) -> bool {
         let selection = self.selection.ordered_usize();
         if self.selected_text().contains('\n')

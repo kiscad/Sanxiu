@@ -50,7 +50,7 @@ impl WriterWorkspace {
         true
     }
 
-    pub(super) fn file_button(&self, label: &'static str, primary: bool) -> Div {
+    pub(crate) fn file_button(&self, label: &'static str, primary: bool) -> Div {
         let theme = self.theme();
         div()
             .text_xs()

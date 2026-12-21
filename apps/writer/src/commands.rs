@@ -35,6 +35,7 @@ impl WriterWorkspace {
             self.prior_focus = window.focused(cx);
         }
         if mode == OverlayMode::QuickOpen {
+            self.note_links.picker = None;
             self.invalidate_quick_open();
         }
         if mode == OverlayMode::ExportDialog {
@@ -55,6 +56,7 @@ impl WriterWorkspace {
             return;
         }
         if self.overlay == OverlayMode::QuickOpen {
+            self.note_links.picker = None;
             self.search.open_pending = None;
             self.invalidate_quick_open();
         }

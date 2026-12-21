@@ -292,6 +292,10 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
+        if self.note_links.picker.is_some() {
+            self.insert_note_link(id, window, cx);
+            return;
+        }
         self.sheet_filter_off();
         if reveal && let Ok(row) = self.repo.sheet_summary(&id) {
             self.active_group_id = row.group_id.clone();
@@ -425,10 +429,13 @@ impl WriterWorkspace {
         let width = f32::from(window.viewport_size().width);
         let modal = (width - 32.).clamp(250., 590.);
         let mut modes = div().flex().items_center().gap(px(4.)).child(
-            div()
-                .mr(px(8.))
-                .text_color(theme.fg_muted)
-                .child(self.ui.text("Library", "全文库")),
+            div().mr(px(8.)).text_color(theme.fg_muted).child(
+                if self.note_links.picker.is_some() {
+                    self.ui.text("Insert note link", "插入笔记链接")
+                } else {
+                    self.ui.text("Library", "全文库")
+                },
+            ),
         );
         for (mode, en, zh) in [
             (SearchScope::All, "Full text", "全文"),
@@ -582,7 +589,14 @@ impl WriterWorkspace {
             .child(
                 div()
                     .text_color(theme.fg_muted)
-                    .child(if self.saves.pending() {
+                    .child(if self.note_links.picker.is_some() {
+                        self.ui
+                            .text(
+                                "↑↓ · Enter to insert · Esc to cancel",
+                                "↑↓ · 回车插入 · Esc 取消",
+                            )
+                            .into()
+                    } else if self.saves.pending() {
                         self.ui
                             .text(
                                 "Saving · search results may change",

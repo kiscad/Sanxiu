@@ -440,6 +440,7 @@ pub struct ContinuousSheetItem {
 /// boundary with the keyboard (`Up`/`Down`/`Left`/`Right`) in Continuous Group Stream mode.
 /// `caret_at_end`: `true` places caret at the end of the target sheet (when moving upward);
 /// `false` places caret at the start (when moving downward or clicking).
+pub type NoteLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
 pub type SheetActivateCallback = Rc<dyn Fn(SheetId, bool, &mut Window, &mut App) + 'static>;
 
 #[derive(Clone, Copy)]
@@ -559,6 +560,7 @@ pub struct EditorView {
     clamped_restore: Option<Pixels>,
     /// Callback to activate a neighboring sheet when clicked or crossed via keyboard.
     pub on_activate_sheet: Option<SheetActivateCallback>,
+    pub on_note_link: Option<NoteLinkCallback>,
     pub folded_headings: HashSet<usize>,
     /// Session-local IDs, independent of heading text or ordinal.
     folded_keys: HashSet<u64>,
@@ -621,6 +623,7 @@ impl EditorView {
             restore_scroll: None,
             clamped_restore: None,
             on_activate_sheet: None,
+            on_note_link: None,
             folded_headings: HashSet::new(),
             folded_keys: HashSet::new(),
             rail_folds: HashMap::new(),
@@ -1218,6 +1221,37 @@ impl EditorView {
         let click_count = event.click_count;
         let pos = event.position;
         let mut started_drag = false;
+        if (ctrl || event.modifiers.platform)
+            && !shift
+            && let Some(callback) = self.on_note_link.clone()
+        {
+            let s = self.session.read(cx);
+            if let Some((offset, hit)) = s.hit_test(s.hit_map.generation, pos)
+                && let Some(url) = s.note_link_at(offset, hit.as_ref())
+            {
+                let session = self.session.clone();
+                let snapshot = (
+                    s.snapshot.id.clone(),
+                    s.snapshot.rev,
+                    s.snapshot.content_id(),
+                );
+                window.defer(cx, move |w, cx| {
+                    let s = session.read(cx);
+                    if s.focus_handle.is_focused(w)
+                        && snapshot
+                            == (
+                                s.snapshot.id.clone(),
+                                s.snapshot.rev,
+                                s.snapshot.content_id(),
+                            )
+                    {
+                        callback(url, w, cx);
+                    }
+                });
+                cx.stop_propagation();
+                return;
+            }
+        }
 
         self.session.update(cx, |sess, cx| {
             let gen_id = sess.hit_map.generation;

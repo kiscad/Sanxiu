@@ -40,7 +40,10 @@ impl WriterWorkspace {
             return;
         }
         if self.store.is_read_only()
-            && matches!(cmd, Save | New | NewGroup | Trash | SplitNote | Pin)
+            && matches!(
+                cmd,
+                Save | New | NewGroup | Trash | SplitNote | Pin | InsertNoteLink
+            )
         {
             return;
         }
@@ -114,6 +117,8 @@ impl WriterWorkspace {
             Export => self.after_save(w, cx, Self::open_export),
             Sync => self.open_sync(w, cx),
             Backups => self.after_save(w, cx, Self::open_backups),
+            InsertNoteLink => self.after_save(w, cx, Self::start_note_link),
+            NoteRelations => self.after_save(w, cx, Self::open_note_relations),
             FileLinks => self.after_save(w, cx, Self::open_file_links),
             AssetCenter => self.after_save(w, cx, Self::open_asset_center),
             Dashboard => self.show_pane(Pane::Dashboard, true, w, cx),

@@ -23,8 +23,8 @@ pub(super) struct Attachments {
 }
 
 #[derive(Clone)]
-struct Target {
-    editor: Entity<EditorSession>,
+pub(super) struct Target {
+    pub(super) editor: Entity<EditorSession>,
     generation: u64,
     sheet: SheetId,
     rev: writer_core::Revision,
@@ -33,7 +33,7 @@ struct Target {
 }
 
 impl Target {
-    fn new(
+    pub(super) fn new(
         ws: &WriterWorkspace,
         editor: Entity<EditorSession>,
         cx: &Context<WriterWorkspace>,
@@ -57,7 +57,7 @@ impl Target {
         })
     }
 
-    fn matches(&self, ws: &WriterWorkspace, cx: &Context<WriterWorkspace>) -> bool {
+    pub(super) fn matches(&self, ws: &WriterWorkspace, cx: &Context<WriterWorkspace>) -> bool {
         Self::new(ws, self.editor.clone(), cx).is_some_and(|now| {
             now.sheet == self.sheet
                 && now.generation == self.generation

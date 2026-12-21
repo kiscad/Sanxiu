@@ -65,6 +65,8 @@ commands! {
     Back => ("navigate.back", "Back", "后退", "Ctrl+["),
     Forward => ("navigate.forward", "Forward", "前进", "Ctrl+]"),
     Export => ("export.preview", "Export Preview", "导出预览", "Ctrl+6"),
+    InsertNoteLink => ("sheet.insert-link", "Insert Note Link", "插入笔记链接", ""),
+    NoteRelations => ("sheet.backlinks", "Links and Backlinks", "链接与反向链接", ""),
     FileLinks => ("sheet.links", "Check File Links", "检查文件链接", ""),
     AssetCenter => ("vault.attachments", "Attachment Manager", "附件管理中心", ""),
     Backups => ("vault.backups", "Library Backups", "文库备份", "Ctrl+Alt+B"),

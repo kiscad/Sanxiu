@@ -20,6 +20,7 @@ mod library_view;
 #[cfg(feature = "frame-metrics")]
 mod metrics_probe;
 mod navigation;
+mod note_links;
 mod recovery;
 mod saving;
 mod shortcuts;
@@ -126,6 +127,7 @@ enum OverlayMode {
     FindReplace,
     ExportDialog,
     LibraryBackups,
+    NoteRelations,
     NewProjectDialog,
     ExternalFolderDialog,
     PreferencesDialog,
@@ -203,6 +205,7 @@ struct WriterWorkspace {
     keyword_undo: Option<(SheetId, String, bool)>,
     backup_panel: history::BackupPanel,
     attachments: attachments::Attachments,
+    note_links: note_links::State,
     project_layouts: HashMap<GroupId, writer_store::m04_ops::ProjectLayout>,
     prior_focus: Option<FocusHandle>,
 
@@ -381,6 +384,7 @@ impl WriterWorkspace {
         editor_view.update(cx, |view, _| {
             view.asset_root = Some(store.assets().root().to_path_buf());
         });
+        Self::install_note_links(&editor_view, EditorPaneSide::Primary, cx);
         cx.subscribe(&editor_session, Self::request_drop).detach();
 
         let quick_open_input = cx.new(|cx| {
@@ -439,6 +443,7 @@ impl WriterWorkspace {
 
         let mut ws = Self {
             attachments: Default::default(),
+            note_links: Default::default(),
             generation: 0,
             trace: Default::default(),
             barrier_seq: 0,
@@ -993,6 +998,7 @@ impl WriterWorkspace {
         sec_view.update(cx, |view, _| {
             view.asset_root = Some(self.store.assets().root().to_path_buf());
         });
+        Self::install_note_links(&sec_view, EditorPaneSide::Secondary, cx);
         cx.subscribe(&sec_session, Self::request_drop).detach();
         cx.subscribe(&sec_session, Self::paste_images).detach();
         cx.observe(&sec_session, Self::observe_edits).detach();
@@ -1142,6 +1148,9 @@ impl WriterWorkspace {
             return;
         }
         if self.dashboard_input_key(key, window, cx) {
+            return;
+        }
+        if self.overlay == OverlayMode::NoteRelations && self.relation_key(key, window, cx) {
             return;
         }
         if self.handle_find_key(event, window, cx) {

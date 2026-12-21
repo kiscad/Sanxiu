@@ -120,6 +120,12 @@ pub(super) fn run(args: &[OsString]) -> i32 {
             return 0;
         }
         (Some("open"), [uri]) => {
+            if let Some(note) = text(uri).and_then(writer_store::note_links::NoteLink::parse)
+                && note.created.is_some()
+            {
+                println!("{note:?}");
+                return 0;
+            }
             let Some(target) = text(uri).and_then(writer_store::sync_privacy::parse_deep_link)
             else {
                 eprintln!("rejected invalid or unsafe deep-link");

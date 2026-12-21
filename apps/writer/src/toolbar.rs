@@ -105,11 +105,13 @@ enum Tool {
     Language,
     Contrast,
     Diagnostics,
+    InsertNoteLink,
+    NoteRelations,
     FileLinks,
     AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 19] = [
+const MENU: [Tool; 21] = [
     New,
     List,
     Back,
@@ -124,6 +126,8 @@ const MENU: [Tool; 19] = [
     Prefs,
     Shortcuts,
     Hide,
+    InsertNoteLink,
+    NoteRelations,
     FileLinks,
     AssetCenter,
     Language,
@@ -150,6 +154,8 @@ impl Tool {
             Hide => Some(Cmd::Hide),
             Close => Some(Cmd::Close),
             Shortcuts => Some(Cmd::Shortcuts),
+            InsertNoteLink => Some(Cmd::InsertNoteLink),
+            NoteRelations => Some(Cmd::NoteRelations),
             FileLinks => Some(Cmd::FileLinks),
             AssetCenter => Some(Cmd::AssetCenter),
             _ => None,
@@ -416,6 +422,22 @@ impl WriterWorkspace {
                 "附件管理中心",
                 false,
                 true,
+            ),
+            InsertNoteLink => (
+                "insert-note-link",
+                "link",
+                "Insert note link",
+                "插入笔记链接",
+                false,
+                self.command_target().is_some() && !self.store.is_read_only(),
+            ),
+            NoteRelations => (
+                "note-relations",
+                "arrow-left",
+                "Note links and backlinks",
+                "笔记链接与反向链接",
+                false,
+                self.command_target().is_some(),
             ),
             FileLinks => (
                 "file-links",
@@ -790,6 +812,8 @@ impl WriterWorkspace {
                 .bg(gpui_kit::rgba(0x12162235));
             if self.overlay == OverlayMode::ExportDialog {
                 modal = modal.child(self.render_export_dialog(window, cx));
+            } else if self.overlay == OverlayMode::NoteRelations {
+                modal = modal.child(self.render_note_relations(window, cx));
             } else if self.overlay == OverlayMode::LibraryBackups {
                 modal = modal.child(self.render_backup_dialog(window, cx));
             } else {
