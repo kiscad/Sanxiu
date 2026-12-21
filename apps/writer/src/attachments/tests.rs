@@ -110,3 +110,102 @@ fn malformed_screenshot_cannot_replace_a_selection(cx: &mut TestAppContext) {
         assert_eq!(s.store.verify_integrity().unwrap(), 0);
     });
 }
+
+fn drop_event(paths: Vec<PathBuf>) -> writer_ui::editor_session::DroppedFiles {
+    writer_ui::editor_session::DroppedFiles { paths, block: 0 }
+}
+
+#[gpui_kit::test]
+fn drop_images_and_files_validates_individually_and_undoes_as_one(cx: &mut TestAppContext) {
+    let (workspace, view, _root) = crate::tests::interaction::setup(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let image = dir.path().join("猫 [1].png");
+    std::fs::write(&image, &screenshot().bytes).unwrap();
+    let other = dir.path().join("same.png");
+    std::fs::copy(&image, &other).unwrap();
+    let broken = dir.path().join("broken.png");
+    std::fs::write(&broken, b"bad").unwrap();
+    let file = dir.path().join("note.md");
+    std::fs::write(&file, b"test").unwrap();
+    let paths = vec![
+        image.clone(),
+        image,
+        other,
+        broken,
+        dir.path().join("gone.txt"),
+        dir.path().to_path_buf(),
+        file,
+    ];
+    let (id, original) = view.update(|_, app| {
+        workspace.update(app, |s, cx| {
+            let e = s.editor_session.clone();
+            let original = e.read(cx).snapshot.text_string();
+            let id = e.read(cx).snapshot.id.clone();
+            e.update(cx, |_, cx| cx.emit(drop_event(paths)));
+            (id, original)
+        })
+    });
+    view.run_until_parked();
+    view.simulate_keystrokes("enter");
+    view.run_until_parked();
+    view.update(|_, app| {
+        let s = workspace.read(app);
+        let lines = &s.attachments.drop_files.as_ref().unwrap().lines;
+        assert_eq!(lines.len(), 7, "{lines:?}");
+        assert!(lines[1].contains("Duplicate") && lines[2].contains("Duplicate"));
+        for name in ["broken.png", "gone.txt", "Skip folders"] {
+            assert!(lines.iter().any(|l| l.contains(name)), "{lines:?}");
+        }
+        let text = s.store.load_sheet(&id).unwrap().text_string();
+        assert!(text.starts_with("![猫 _1_.png](asset://"), "{text:?}");
+        assert!(
+            text.contains(".png)\n[note.md](asset://")
+                && text.ends_with(&format!(".md)\n{original}"))
+        );
+        assert_eq!(s.store.verify_integrity().unwrap(), 2);
+    });
+    view.simulate_keystrokes("escape ctrl-z");
+    view.run_until_parked();
+    view.update(|_, app| {
+        let s = workspace.read(app);
+        assert_eq!(s.store.load_sheet(&id).unwrap().text_string(), original);
+        assert_eq!(s.store.verify_integrity().unwrap(), 2);
+    });
+}
+
+#[gpui_kit::test]
+fn drop_requires_choice_cancel_before_commit_and_link_never_copies(cx: &mut TestAppContext) {
+    let (workspace, view, _root) = crate::tests::interaction::setup(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("my (note).txt");
+    std::fs::write(&file, b"secret").unwrap();
+    let event = drop_event(vec![file.clone()]);
+    let original = view.update(|_, app| {
+        workspace.update(app, |s, cx| {
+            let original = s.editor_session.read(cx).snapshot.text_string();
+            s.request_drop(s.editor_session.clone(), &event, cx);
+            assert!(!s.importing_attachments());
+            s.start_drop(true, cx);
+            s.cancel_drop(cx);
+            original
+        })
+    });
+    view.run_until_parked();
+    view.update(|_, app| {
+        workspace.update(app, |s, cx| {
+            assert_eq!(s.editor_session.read(cx).snapshot.text_string(), original);
+            s.request_drop(s.editor_session.clone(), &event, cx);
+        })
+    });
+    view.simulate_keystrokes("l");
+    view.run_until_parked();
+    view.update(|_, app| {
+        let s = workspace.read(app);
+        let text = s.editor_session.read(app).snapshot.text_string();
+        assert!(
+            text.contains("](file:///") && text.contains("my%20%28note%29.txt)"),
+            "{text}"
+        );
+        assert_eq!(s.store.verify_integrity().unwrap(), 0);
+    });
+}

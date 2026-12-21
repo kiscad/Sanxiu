@@ -79,6 +79,24 @@ fn collect_source(source: &str, refs: &mut Refs) {
             }
             let role = if extension.eq_ignore_ascii_case("lottie") {
                 "dotlottie"
+            } else if !extension.is_empty()
+                && !matches!(
+                    extension.to_ascii_lowercase().as_str(),
+                    "png"
+                        | "jpg"
+                        | "jpeg"
+                        | "gif"
+                        | "webp"
+                        | "bmp"
+                        | "svg"
+                        | "avif"
+                        | "tif"
+                        | "tiff"
+                        | "ico"
+                        | "qoi"
+                )
+            {
+                "file"
             } else {
                 "image"
             };
@@ -149,7 +167,7 @@ pub(crate) fn record_current(
     let managed = conn
         .prepare(
             "SELECT sha256,role FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1
-         AND role IN ('image','dotlottie')",
+         AND role IN ('image','dotlottie','file')",
         )?
         .query_map([sheet], |r| {
             Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))

@@ -10,9 +10,11 @@ impl WriterWorkspace {
         }
     }
     pub(super) fn has_child(&self, cx: &Context<Self>) -> bool {
-        std::iter::once(&self.editor_session)
-            .chain(&self.secondary_session)
-            .any(|e| e.read(cx).child_active() || e.read(cx).ime_state.is_some())
+        self.attachment_modal()
+            || self.importing_attachments()
+            || std::iter::once(&self.editor_session)
+                .chain(&self.secondary_session)
+                .any(|e| e.read(cx).child_active() || e.read(cx).ime_state.is_some())
     }
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.target_editor_session(self.active_editor_pane);

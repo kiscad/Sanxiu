@@ -16,6 +16,18 @@ pub struct PendingAsset {
     mime: String,
 }
 
+/// Open an explicitly chosen file without following a swapped symlink or
+/// blocking on a named pipe. Verify the opened descriptor, not just the path.
+pub fn open_regular(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use rustix::fs::{Mode, OFlags, open};
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK;
+    let file = std::fs::File::from(open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(std::io::Error::other("not a regular file"));
+    }
+    Ok(file)
+}
+
 impl PendingAsset {
     pub fn hash(&self) -> &str {
         &self.hash

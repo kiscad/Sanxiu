@@ -5,6 +5,9 @@ use gpui_kit::ClipboardEntry;
 use writer_store::assets::PendingAsset;
 use writer_ui::editor_session::PasteImages;
 
+mod drop_files;
+mod view;
+
 #[cfg(test)]
 mod tests;
 
@@ -12,6 +15,7 @@ mod tests;
 pub(super) struct Attachments {
     pub(super) pending: HashMap<writer_core::TransactionId, Vec<PendingAsset>>,
     busy: bool,
+    drop_files: Option<drop_files::Batch>,
 }
 
 struct Target {
@@ -130,7 +134,7 @@ impl WriterWorkspace {
         event: &PasteImages,
         cx: &mut Context<Self>,
     ) {
-        if self.attachments.busy || self.waiting_for_save {
+        if self.attachments.busy || self.attachment_modal() || self.waiting_for_save {
             return;
         }
         let Some(target) = Target::new(self, editor, cx) else {
@@ -204,6 +208,19 @@ impl WriterWorkspace {
             false,
             "paste image",
         );
+        self.commit_import(target, import, tx, cx)
+    }
+
+    fn commit_import(
+        &mut self,
+        target: &Target,
+        import: &Import,
+        tx: EditTransaction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !target.matches(self, cx) {
+            return false;
+        }
         if !writer_core::transaction::apply_transaction(&target.editor.read(cx).snapshot, &tx)
             .is_ok_and(|(next, _)| PendingAsset::all_referenced(&next, &import.assets))
         {
@@ -218,7 +235,9 @@ impl WriterWorkspace {
             changed
         });
         if changed {
-            self.attachments.pending.insert(id, import.assets.clone());
+            if !import.assets.is_empty() {
+                self.attachments.pending.insert(id, import.assets.clone());
+            }
             self.observe_edits(target.editor.clone(), cx);
         }
         changed

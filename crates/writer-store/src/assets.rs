@@ -11,8 +11,8 @@ use writer_core::AssetHash;
 
 mod pending;
 mod references;
-pub use pending::PendingAsset;
 pub(crate) use pending::bind_pending;
+pub use pending::{PendingAsset, open_regular};
 pub use references::referenced_hashes;
 pub(crate) use references::{
     needs_recovery, record_current, recovery_keys, repair_in_transaction, repair_references,

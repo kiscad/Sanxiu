@@ -1093,7 +1093,7 @@ fn copy_references(
     conn.execute(
         "INSERT OR IGNORE INTO asset_refs (sha256,owner_kind,owner_id,role)
          SELECT sha256,'sheet',?2,role FROM asset_refs WHERE owner_kind='sheet'
-           AND owner_id=?1 AND role<>'history' AND (NOT ?3 OR role NOT IN ('image','dotlottie'))",
+           AND owner_id=?1 AND role<>'history' AND (NOT ?3 OR role NOT IN ('image','dotlottie','file'))",
         params![old.0, new.0, splitting],
     )?;
     conn.execute("INSERT OR IGNORE INTO sheet_keywords (sheet_id,keyword_id) SELECT ?2,keyword_id FROM sheet_keywords WHERE sheet_id=?1",params![old.0,new.0])?;

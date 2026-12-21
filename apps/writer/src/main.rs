@@ -375,43 +375,10 @@ impl WriterWorkspace {
         let editor_view = cx.new(|cx| {
             EditorView::new_observing(editor_session.clone(), metrics::EDITOR_BODY_WIDTH_PX, cx)
         });
-        {
-            let store_for_assets = store.clone();
-            let asset_root = store_for_assets.assets().root().to_path_buf();
-            editor_view.update(cx, |view, _| {
-                view.asset_root = Some(asset_root);
-                view.dotlottie_importer =
-                    Some(std::rc::Rc::new(move |paths, sheet_id, target, cx| {
-                        let store_for_task = store_for_assets.clone();
-                        let target_sheet = sheet_id.clone();
-                        let task = cx.background_spawn(async move {
-                            paths
-                                .into_iter()
-                                .filter(|path| {
-                                    writer_ui::preview::is_image_path(path)
-                                        || writer_ui::preview::is_dotlottie_path(path)
-                                })
-                                .map(|path| import_editor_asset(&store_for_task, &sheet_id, &path))
-                                .collect::<Result<Vec<_>, String>>()
-                        });
-                        cx.spawn(async move |this, cx| {
-                            if let Ok(paths) = task.await {
-                                let _ = this.update(cx, |view, cx| {
-                                    if view.session.read(cx).snapshot.id == target_sheet {
-                                        view.session.update(cx, |session, cx| {
-                                            if session.insert_images_at_block(target, &paths) {
-                                                cx.notify();
-                                            }
-                                        });
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                    }));
-            });
-        }
+        editor_view.update(cx, |view, _| {
+            view.asset_root = Some(store.assets().root().to_path_buf());
+        });
+        cx.subscribe(&editor_session, Self::request_drop).detach();
 
         let quick_open_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Type title or text to Quick Open...")
@@ -1020,43 +987,10 @@ impl WriterWorkspace {
             v.dark_theme = dark;
             v
         });
-        {
-            let store_for_assets = self.store.clone();
-            let asset_root = store_for_assets.assets().root().to_path_buf();
-            sec_view.update(cx, |view, _| {
-                view.asset_root = Some(asset_root);
-                view.dotlottie_importer =
-                    Some(std::rc::Rc::new(move |paths, sheet_id, target, cx| {
-                        let store_for_task = store_for_assets.clone();
-                        let target_sheet = sheet_id.clone();
-                        let task = cx.background_spawn(async move {
-                            paths
-                                .into_iter()
-                                .filter(|path| {
-                                    writer_ui::preview::is_image_path(path)
-                                        || writer_ui::preview::is_dotlottie_path(path)
-                                })
-                                .map(|path| import_editor_asset(&store_for_task, &sheet_id, &path))
-                                .collect::<Result<Vec<_>, String>>()
-                        });
-                        cx.spawn(async move |this, cx| {
-                            if let Ok(paths) = task.await {
-                                let _ = this.update(cx, |view, cx| {
-                                    if view.session.read(cx).snapshot.id == target_sheet {
-                                        view.session.update(cx, |session, cx| {
-                                            if session.insert_images_at_block(target, &paths) {
-                                                cx.notify();
-                                            }
-                                        });
-                                    }
-                                    cx.notify();
-                                });
-                            }
-                        })
-                        .detach();
-                    }));
-            });
-        }
+        sec_view.update(cx, |view, _| {
+            view.asset_root = Some(self.store.assets().root().to_path_buf());
+        });
+        cx.subscribe(&sec_session, Self::request_drop).detach();
         cx.subscribe(&sec_session, Self::paste_images).detach();
         cx.observe(&sec_session, Self::observe_edits).detach();
         self.secondary_id = Some(sec_session.read(cx).snapshot.id.clone());
@@ -2266,7 +2200,13 @@ impl Render for WriterWorkspace {
         let mut root = div()
             .id("writer-workspace-shell")
             .track_focus(&self.shell_focus)
-            .capture_key_down(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
+            .capture_key_down(cx.listener(|s, e, window, cx| {
+                s.sync.schedule.activity();
+                if s.attachment_key(e, window, cx) {
+                    cx.stop_propagation();
+                    window.prevent_default();
+                }
+            }))
             .capture_any_mouse_down(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
             .on_scroll(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
             .on_key_down(cx.listener(Self::handle_shell_key_down))
@@ -2946,6 +2886,7 @@ impl Render for WriterWorkspace {
         }
 
         let root = self.render_frontmost(root, window, cx);
+        let root = self.render_attachments(root, window, cx);
         self.sync_shield(root)
     }
 }
@@ -2959,36 +2900,6 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-/// Copy a supported editor attachment into the content-addressed Vault and
-/// return the stable URI that is stored in the note source. Keeping the
-/// original extension in the URI lets the reader choose the correct image or
-/// dotLottie decoder while the on-disk blob remains extensionless.
-fn import_editor_asset(
-    store: &WriterStore,
-    sheet_id: &SheetId,
-    path: &std::path::Path,
-) -> Result<PathBuf, String> {
-    let mime = writer_ui::preview::asset_mime_for_path(path)
-        .ok_or_else(|| format!("unsupported editor attachment: {}", path.display()))?;
-    if writer_ui::preview::is_dotlottie_path(path) {
-        writer_io::dotlottie::inspect_dotlottie_path(path).map_err(|error| error.to_string())?;
-    }
-    let extension = path
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .map(|extension| extension.to_ascii_lowercase())
-        .ok_or_else(|| format!("attachment has no usable extension: {}", path.display()))?;
-    let role = if writer_ui::preview::is_dotlottie_path(path) {
-        "dotlottie"
-    } else {
-        "image"
-    };
-    let hash = store
-        .import_asset_for_sheet(sheet_id, path, mime, role, now_secs())
-        .map_err(|error| error.to_string())?;
-    Ok(PathBuf::from(format!("asset://{}.{}", hash.0, extension)))
 }
 
 fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot {

@@ -4,8 +4,8 @@ use crate::code_highlight::{
 };
 use crate::editor_session::{EditorSession, SlashCommandKind};
 use crate::preview::{
-    image_dimensions, is_dotlottie_path, is_image_path, parse_markdown_image_line,
-    resolve_asset_path, resolve_image_path,
+    image_dimensions, is_dotlottie_path, parse_markdown_image_line, resolve_asset_path,
+    resolve_image_path,
 };
 use crate::projection::{DocumentProjection, ProjectedSegment};
 use gpui_kit::{
@@ -544,11 +544,6 @@ pub struct EditorView {
     pub high_contrast: bool,
     /// Vault asset root used to resolve `asset://<sha256>.lottie` references.
     pub asset_root: Option<std::path::PathBuf>,
-    /// Optional asynchronous importer installed by the workspace. The callback owns the
-    /// paths and inserts stable asset URIs after Vault I/O finishes off the render thread.
-    pub dotlottie_importer: Option<
-        Rc<dyn Fn(Vec<std::path::PathBuf>, SheetId, usize, &mut Context<EditorView>) + 'static>,
-    >,
     /// Ordered list of sheets in the current group/view for continuous stream rendering.
     pub stream_sheets: Vec<ContinuousSheetItem>,
     neighbors: HashMap<SheetId, Neighbor>,
@@ -613,7 +608,6 @@ impl EditorView {
             chinese: false,
             high_contrast: false,
             asset_root: None,
-            dotlottie_importer: None,
             stream_sheets: Vec::new(),
             neighbors: HashMap::new(),
             scroll: gpui_kit::ScrollHandle::new(),
@@ -3972,28 +3966,18 @@ impl Render for EditorView {
                     .unwrap_or_else(|| this.session.read(cx).projection().blocks.len());
                 let focus = this.session.read(cx).focus_handle.clone();
                 window.focus(&focus, cx);
-                let sheet_id = this.session.read(cx).snapshot.id.clone();
+                let managed = this.asset_root.is_some();
                 let dropped = paths.paths().to_vec();
-                let has_supported_asset = dropped
-                    .iter()
-                    .any(|path| is_dotlottie_path(path) || is_image_path(path));
-                if has_supported_asset {
-                    if let Some(importer) = this.dotlottie_importer.clone() {
-                        importer(dropped, sheet_id, target, cx);
-                    } else {
-                        this.session.update(cx, |sess, cx| {
-                            if sess.insert_images_at_block(target, &dropped) {
-                                cx.notify();
-                            }
+                this.session.update(cx, |sess, cx| {
+                    if managed {
+                        cx.emit(crate::editor_session::DroppedFiles {
+                            paths: dropped,
+                            block: target,
                         });
+                    } else if sess.insert_images_at_block(target, &dropped) {
+                        cx.notify();
                     }
-                } else {
-                    this.session.update(cx, |sess, cx| {
-                        if sess.insert_images_at_block(target, &dropped) {
-                            cx.notify();
-                        }
-                    });
-                }
+                });
                 cx.notify();
             }))
             .flex()

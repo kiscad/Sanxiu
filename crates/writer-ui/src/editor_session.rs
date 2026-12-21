@@ -21,6 +21,12 @@ use writer_core::{
 pub struct PasteImages(pub std::sync::Arc<gpui_kit::ClipboardItem>);
 impl gpui_kit::EventEmitter<PasteImages> for EditorSession {}
 
+pub struct DroppedFiles {
+    pub paths: Vec<std::path::PathBuf>,
+    pub block: usize,
+}
+impl gpui_kit::EventEmitter<DroppedFiles> for EditorSession {}
+
 struct LocalFragment {
     scope: String,
     token: String,
@@ -910,7 +916,13 @@ impl EditorSession {
         if md_lines.is_empty() {
             return false;
         }
-        let payload = md_lines.join("\n");
+        let tx = self.block_insert_edit(block_index, &md_lines.join("\n"));
+        self.commit_transaction(tx)
+    }
+
+    /// Resolve the insertion point once, against the snapshot used by the
+    /// workspace to validate a completed batch.
+    pub fn block_insert_edit(&self, block_index: usize, payload: &str) -> EditTransaction {
         let proj = self.projection();
         let src = self.snapshot.text_string();
 
@@ -963,15 +975,14 @@ impl EditorSession {
             }
         };
 
-        let tx = EditTransaction::simple_text(
+        EditTransaction::simple_text(
             &self.snapshot,
             edit,
             self.selection,
             Selection::caret(caret_after),
             false,
-            "drop image",
-        );
-        self.commit_transaction(tx)
+            "drop files",
+        )
     }
 
     /// Resolve a window-space drop position `point` to a target block insertion index
