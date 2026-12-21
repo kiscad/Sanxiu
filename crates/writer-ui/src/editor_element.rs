@@ -3529,8 +3529,7 @@ impl EditorView {
         let available_height = (viewport_height - 84.).max(1.);
         let fit = (available_width / natural_width.max(1) as f32)
             .min(available_height / natural_height.max(1) as f32)
-            .min(1.0)
-            .max(0.05);
+            .clamp(0.05, 1.0);
         let scale = self.image_viewer_zoom.unwrap_or(fit);
         let width = natural_width.max(1) as f32 * scale;
         let height = natural_height.max(1) as f32 * scale;
@@ -3614,12 +3613,12 @@ impl EditorView {
                 }),
             )
             .on_mouse_move(cx.listener(move |this, event: &MouseMoveEvent, _, cx| {
-                if let Some((start, offset)) = this.image_viewer_drag {
-                    if event.pressed_button == Some(MouseButton::Left) {
-                        let delta = event.position - start;
-                        scroll_move.set_offset(point(offset.x - delta.x, offset.y - delta.y));
-                        cx.notify();
-                    }
+                if let Some((start, offset)) = this.image_viewer_drag
+                    && event.pressed_button == Some(MouseButton::Left)
+                {
+                    let delta = event.position - start;
+                    scroll_move.set_offset(point(offset.x - delta.x, offset.y - delta.y));
+                    cx.notify();
                 }
             }))
             .on_mouse_up(

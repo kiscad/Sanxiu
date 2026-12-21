@@ -61,7 +61,7 @@ impl Cache {
             });
             cx.spawn(async move |_this, cx| {
                 let result = task.await;
-                let _ = view.update(cx, |view, cx| {
+                view.update(cx, |view, cx| {
                     let cache = view.dotlottie_cache.get_mut();
                     cache.running = cache.running.saturating_sub(1);
                     if let Some(entry) = cache.metadata.get_mut(&key) {
@@ -121,16 +121,15 @@ impl Cache {
             });
             cx.spawn(async move |_this, cx| {
                 if let Some(poster) = poster_task.await {
-                    let _ = poster_view.update(cx, |view, cx| {
+                    poster_view.update(cx, |view, cx| {
                         if let Some(entry) = view
                             .dotlottie_cache
                             .get_mut()
                             .metadata
                             .get_mut(&poster_metadata_key)
+                            && let Some(Ok(preview)) = entry.result.as_mut()
                         {
-                            if let Some(Ok(preview)) = entry.result.as_mut() {
-                                preview.poster = Some(poster);
-                            }
+                            preview.poster = Some(poster);
                         }
                         cx.notify();
                     });
@@ -139,7 +138,7 @@ impl Cache {
             .detach();
             cx.spawn(async move |_this, cx| {
                 let result = task.await;
-                let _ = view.update(cx, |view, cx| {
+                view.update(cx, |view, cx| {
                     let cache = view.dotlottie_cache.get_mut();
                     cache.running = cache.running.saturating_sub(1);
                     let metadata_result = result

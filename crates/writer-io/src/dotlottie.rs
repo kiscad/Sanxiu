@@ -355,7 +355,7 @@ fn frame_metrics(pixels: &[u8], width: u32, height: u32) -> DotLottieFrameMetric
     let mut min_y = height;
     let mut max_x = None;
     let mut max_y = None;
-    for (index, rgba) in pixels.chunks_exact(4).enumerate() {
+    for (index, rgba) in pixels.as_chunks::<4>().0.iter().enumerate() {
         let x = (index as u32) % width.max(1);
         let y = (index as u32) / width.max(1);
         let alpha = rgba[3];
@@ -763,10 +763,9 @@ pub fn ensure_dotlottie_preview(path: impl AsRef<Path>) -> Result<PathBuf, DotLo
         fn drop(&mut self) {
             if let Some(active) = ACTIVE_RENDER_PATHS.get()
                 && let Ok(mut guard) = active.lock()
+                && let Some(signal) = guard.remove(&self.0)
             {
-                if let Some(signal) = guard.remove(&self.0) {
-                    signal.condvar.notify_all();
-                }
+                signal.condvar.notify_all();
             }
         }
     }
