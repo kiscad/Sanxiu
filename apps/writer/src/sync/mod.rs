@@ -3,6 +3,7 @@
 //! applicable incoming snapshot briefly takes exclusive control of the UI.
 use super::*;
 use protocol::enroll::{Details, Mode};
+pub(crate) use protocol::offline::browser;
 use protocol::{Choice, Decision, Outcome, Result, Review, Settings, Tip, err};
 use std::{
     path::Path,

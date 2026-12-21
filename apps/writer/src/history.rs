@@ -1,6 +1,7 @@
 //! A library backup can be inspected without changing the open note.
 //! Restoration imports a separate note into Inbox.
 mod cleanup;
+mod repository;
 use super::*;
 use gpui_kit::Role;
 use writer_store::backup::{BackupManifest, BackupSource};
@@ -96,6 +97,7 @@ pub(super) struct BackupPanel {
     preview: Option<gpui_kit::SharedString>,
     scroll: gpui_kit::ScrollHandle,
     cleanup: Option<writer_store::backup::BackupPreview>,
+    repository: Option<repository::Panel>,
 }
 
 impl WriterWorkspace {
@@ -316,6 +318,10 @@ impl WriterWorkspace {
         if self.backup_busy {
             return self.backup_panel.preview.is_some() || key != "escape";
         }
+        if self.backup_panel.repository.is_some() {
+            self.repository_action(key, window, cx);
+            return true;
+        }
         if self.backup_panel.cleanup.is_some() {
             match key {
                 "escape" => self.finish_cleanup(cx),
@@ -328,6 +334,7 @@ impl WriterWorkspace {
             return true;
         }
         match key {
+            "r" => self.show_repository(cx),
             "u" => self.show_usage(2048 << 20, cx),
             "n" => self.start_backup(cx),
             "enter" if self.backup_panel.preview.is_some() => self.restore_backup_copy(window, cx),
@@ -357,6 +364,9 @@ impl WriterWorkspace {
         let restore_label = text("Restore copy to Inbox", "将副本恢复到收件箱");
         let width = (f32::from(window.viewport_size().width) - 40.).clamp(280., 640.);
         let height = (f32::from(window.viewport_size().height) - 64.).clamp(230., 480.);
+        if let Some(panel) = &self.backup_panel.repository {
+            return self.render_repository(panel, width, height, cx);
+        }
         if let Some(plan) = &self.backup_panel.cleanup {
             return self.render_cleanup(plan, width, height, cx);
         }
@@ -400,6 +410,7 @@ impl WriterWorkspace {
         let count = self.backup_panel.backups.len();
         let mut controls = div()
             .flex()
+            .flex_wrap()
             .flex_shrink_0()
             .items_center()
             .gap(px(8.))
@@ -415,18 +426,31 @@ impl WriterWorkspace {
                     }),
             );
         if !self.backup_busy {
-            controls = controls.child(
-                button(false)
-                    .id("backup-usage")
-                    .role(Role::Button)
-                    .aria_label(text("Storage and cleanup", "备份用量与清理"))
-                    .aria_keyshortcuts("U")
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|s, _, _, cx| s.show_usage(2048 << 20, cx)),
-                    )
-                    .child(text("Storage", "用量")),
-            );
+            controls = controls
+                .child(
+                    button(false)
+                        .id("backup-repository")
+                        .role(Role::Button)
+                        .aria_label(text("Restore a library", "恢复整个文库"))
+                        .aria_keyshortcuts("R")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| s.show_repository(cx)),
+                        )
+                        .child(text("Restore vault", "恢复文库")),
+                )
+                .child(
+                    button(false)
+                        .id("backup-usage")
+                        .role(Role::Button)
+                        .aria_label(text("Storage and cleanup", "备份用量与清理"))
+                        .aria_keyshortcuts("U")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, _, cx| s.show_usage(2048 << 20, cx)),
+                        )
+                        .child(text("Storage", "用量")),
+                );
         }
         if !self.backup_busy && !self.store.is_read_only() {
             controls = controls.child(

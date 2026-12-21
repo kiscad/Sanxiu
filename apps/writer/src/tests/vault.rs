@@ -409,3 +409,92 @@ fn occupied_destination_preserves_source_and_its_lease(cx: &mut TestAppContext) 
     v.update(|_, c| assert_eq!(body(&ws.read(c).store), "Bravo"));
     assert_eq!(body(&WriterStore::open_exclusive(&a).unwrap()), "XAlpha");
 }
+
+#[gpui_kit::test]
+fn browse_repository_export_restore_then_open_verified_vault(cx: &mut TestAppContext) {
+    if run_isolated("browse_repository_export_restore_then_open_verified_vault") {
+        return;
+    }
+    use writer_store::drive::VaultBundle;
+    cx.update(gpui_kit::init);
+    let (a, b, store, repo, backups) = setup();
+    let root = a.parent().unwrap();
+    let source = root.join("repository");
+    fs::create_dir(&source).unwrap();
+    let original = WriterStore::open(&b).unwrap();
+    let scratch = root.join("scratch");
+    let m = VaultBundle::create(&original, &scratch, 17).unwrap();
+    let name = format!(
+        "01-0123456789abcdef-0-{}-{}-11-1.bundle",
+        m.digest, m.sha256
+    );
+    fs::rename(&scratch, source.join(name)).unwrap();
+    let (ws, v) =
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+    v.update(|w, c| ws.update(c, |s, c| s.open_backups(w, c)));
+    v.simulate_keystrokes("r d");
+    v.simulate_path_prompt_response(|options| {
+        assert!(options.directories && !options.files && !options.multiple);
+        Some(vec![source.clone()])
+    });
+    v.run_until_parked();
+    v.simulate_keystrokes("v");
+    v.run_until_parked();
+    v.update(|_, c| {
+        let s = ws.read(c);
+        assert!(
+            s.status_banner.contains("verified") || s.status_banner.contains("校验通过"),
+            "{}",
+            s.status_banner
+        );
+    });
+    v.simulate_keystrokes("down e");
+    let exported = root.join("独立包.bundle");
+    v.simulate_new_path_selection(|_| Some(exported.clone()));
+    v.run_until_parked();
+    assert!(exported.is_file());
+    fs::remove_dir_all(source).unwrap();
+    v.simulate_keystrokes("f");
+    v.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories);
+        Some(vec![exported])
+    });
+    v.run_until_parked();
+    v.simulate_keystrokes("down r");
+    v.simulate_new_path_selection(|_| None);
+    v.run_until_parked();
+    v.simulate_keystrokes("r");
+    v.simulate_new_path_selection(|_| Some(a.clone()));
+    v.run_until_parked();
+    v.update(|_, c| {
+        let s = ws.read(c);
+        assert!(
+            s.status_banner.contains("empty") || s.status_banner.contains("不会被覆盖"),
+            "{}",
+            s.status_banner
+        );
+        assert_eq!(body(&s.store), "Alpha");
+    });
+    let target = root.join("recovered");
+    v.simulate_keystrokes("r");
+    v.simulate_new_path_selection(|_| Some(target.clone()));
+    v.run_until_parked();
+    v.update(|_, c| {
+        let s = ws.read(c);
+        assert_eq!(s.data_root, a);
+        assert!(
+            target.join("library.sqlite").is_file(),
+            "{}",
+            s.status_banner
+        );
+    });
+    v.simulate_keystrokes("o");
+    v.run_until_parked();
+    v.update(|_, c| {
+        let s = ws.read(c);
+        assert_eq!(s.data_root, target, "{}", s.status_banner);
+        assert_eq!(body(&s.store), "Bravo");
+        assert_eq!(VaultBundle::logical_digest(&s.store).unwrap(), m.digest);
+        assert_eq!(body(&WriterStore::open(&a).unwrap()), "Alpha");
+    });
+}

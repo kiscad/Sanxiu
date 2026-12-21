@@ -1,6 +1,7 @@
 //! Recovery from a copied directory must work without SSH, tokens, the
 //! current vault, a matching machine name, or access to settings.
 pub(in crate::sync) mod archive;
+pub(crate) mod browser;
 use super::*;
 use std::io::{Read, Write};
 use writer_store::drive::repository::{self, MAX_INDEX, object_name};
@@ -71,7 +72,8 @@ fn materialize(file: &Path, output: &Path) -> Result<BundleManifest> {
     let dir = file.parent().ok_or(DAMAGED)?;
     let meta = repository::assemble(&raw, ns, &tip.parents, output, |block| {
         let mut data = Vec::with_capacity(block.bytes);
-        regular(&dir.join(object_name(ns, block.sha256)), block.bytes as u64)?
+        regular(&dir.join(object_name(ns, block.sha256)), block.bytes as u64)
+            .map_err(|_| "Missing or invalid block · 所需数据块缺失或损坏，请复制完整仓库，包括 .object 文件")?
             .take(block.bytes as u64 + 1)
             .read_to_end(&mut data)
             .map_err(err)?;
@@ -240,5 +242,56 @@ mod tests {
         reject(&first_index);
         fs::copy(one, &first_index).unwrap();
         reject(&first_index);
+    }
+
+    #[test]
+    fn browser_keeps_each_branch_and_detects_missing_blocks_and_replaced_packages() {
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("repository");
+        fs::create_dir(&dir).unwrap();
+        let (one, meta) = snapshot(tmp.path(), "one", &"历史".repeat(20000));
+        let a = index(&dir, &one, &meta);
+        let (other, second) = snapshot(tmp.path(), "two", "另一份");
+        let b = dir.join(Tip::build(SPACE, &second, &[], false).unwrap().name);
+        fs::copy(&other, &b).unwrap();
+        let catalog = browser::Catalog::open(&dir).unwrap();
+        assert_eq!(catalog.versions.len(), 2);
+        assert!(catalog.versions.iter().all(|v| v.head));
+        catalog.verify().unwrap();
+        let broken = catalog
+            .versions
+            .iter()
+            .find(|v| v.digest == meta.digest)
+            .unwrap();
+        let object = fs::read_dir(&dir)
+            .unwrap()
+            .flatten()
+            .map(|e| e.path())
+            .find(|p| p.extension().is_some_and(|x| x == "object"))
+            .unwrap();
+        fs::remove_file(&object).unwrap();
+        assert!(catalog.verify().unwrap_err().contains("数据块"));
+        let target = tmp.path().join("new");
+        assert!(
+            broken
+                .recover(&target, true)
+                .unwrap_err()
+                .contains("数据块")
+        );
+        assert!(!target.exists() && a.is_file());
+        let healthy = catalog
+            .versions
+            .iter()
+            .find(|v| v.digest == second.digest)
+            .unwrap();
+        healthy.recover(&target, true).unwrap();
+        let file = browser::Catalog::open(&other).unwrap();
+        fs::copy(&one, &other).unwrap();
+        let missing = tmp.path().join("never");
+        assert_eq!(
+            file.versions[0].recover(&missing, true).unwrap_err(),
+            CHANGED
+        );
+        assert!(!missing.exists());
     }
 }

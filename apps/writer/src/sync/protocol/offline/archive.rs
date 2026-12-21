@@ -241,3 +241,15 @@ pub(in crate::sync) fn command(command: &str, args: &[OsString]) -> Result<()> {
     );
     Ok(())
 }
+
+pub(super) fn verify_all(dir: &Path) -> Result<()> {
+    let inventory = Inventory::read(dir)?;
+    if dir.join(SEAL).symlink_metadata().is_ok() {
+        inventory.check_seal(dir)?;
+    }
+    inventory.verify_payloads(dir)?;
+    if Inventory::read(dir)? != inventory {
+        return Err(CHANGED.into());
+    }
+    Ok(())
+}
