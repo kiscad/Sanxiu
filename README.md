@@ -55,6 +55,8 @@ WRITER_DATA_DIR="$demo/vault" XDG_CONFIG_HOME="$demo/config" target/release/writ
 
 ### 安装桌面入口
 
+在 Omarchy 等 Linux 发行版上优先使用[用户级安装、升级与回退](docs/acceptance/linux-install.zh-CN.md)。它从干净源码构建候选，核对桌面与终端版本，并保留上一版。下列手动安装与托管安装任选一种。
+
 以下命令将程序和图标安装到当前用户的目录。桌面会话的 `PATH` 需要包含 `$HOME/.local/bin`。桌面入口直接启动应用，命令行用法见 `writer --help`。
 
 ```bash
