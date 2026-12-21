@@ -133,3 +133,67 @@ fn invalid_paths_bad_encoding_attachment_swap_and_competing_publish_are_safe() {
     assert!(plan.apply(None).is_err());
     assert_eq!(fs::read_dir(target).unwrap().count(), 0);
 }
+
+#[gpui_kit::test]
+fn menu_preview_cancel_confirm_skip_copy_and_export(cx: &mut gpui_kit::TestAppContext) {
+    let (ws, v, _root) = crate::tests::interaction::setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let from = temp.path().join("notes");
+    let to = temp.path().join("portable");
+    make(&from);
+    let click = |v: &mut gpui_kit::VisualTestContext, name: &'static str| {
+        let bounds = v.debug_bounds(name).expect(name);
+        v.simulate_click(bounds.center(), Default::default());
+        v.run_until_parked();
+    };
+    let open = |v: &mut gpui_kit::VisualTestContext| {
+        v.simulate_keystrokes("f10 up up up up up up up up up enter");
+        v.run_until_parked();
+    };
+    let choose = |v: &mut gpui_kit::VisualTestContext| {
+        click(v, "md-import");
+        v.simulate_path_prompt_response(|opts| {
+            assert!(opts.directories && !opts.files && !opts.multiple);
+            Some(vec![from.clone()])
+        });
+        v.run_until_parked();
+    };
+    open(v);
+    choose(v);
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    v.update(|_, app| {
+        assert_eq!(
+            ws.read(app).repo.list_all_sheet_summaries().unwrap().len(),
+            3
+        )
+    });
+    open(v);
+    choose(v);
+    click(v, "md-apply");
+    v.update(|_, app| {
+        assert_eq!(
+            ws.read(app).repo.list_all_sheet_summaries().unwrap().len(),
+            7
+        )
+    });
+    choose(v);
+    assert!(v.debug_bounds("md-apply").is_none());
+    click(v, "md-copies");
+    click(v, "md-apply");
+    v.update(|_, app| {
+        assert_eq!(
+            ws.read(app).repo.list_all_sheet_summaries().unwrap().len(),
+            11
+        )
+    });
+    click(v, "md-export");
+    v.simulate_new_path_selection(|_| Some(to.clone()));
+    v.run_until_parked();
+    assert!(!to.exists());
+    click(v, "md-apply");
+    assert!(to.join(SIDECAR).is_file());
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    v.update(|_, app| assert_eq!(ws.read(app).overlay, OverlayMode::None));
+}

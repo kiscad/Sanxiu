@@ -24,6 +24,17 @@ use writer_store::{
 
 mod export;
 mod import;
+mod panel;
+
+#[derive(Default)]
+pub(super) struct Panel {
+    request: uuid::Uuid,
+    busy: bool,
+    pub(super) applying: bool,
+    status: String,
+    page: usize,
+    plan: Option<Plan>,
+}
 use export::preview_export;
 use import::preview_import;
 #[cfg(test)]

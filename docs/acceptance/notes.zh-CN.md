@@ -16,3 +16,24 @@
 - 更多操作 → 最近打开。记录本机实际打开顺序，去重后保留 100 条，前进、返回或另开分支不会丢弃此前访问。按回车恢复上次选区和滚动位置，丢失或删除的目标自动过滤。“清除记录”清空访问列表和非当前笔记的导航位置。文库侧栏“近七天修改”独立按修改时间筛选。
 - 记录随本机工作区写入，不进入同步包。相同笔记 ID 的两个文库不会交叉继承阅读位置。完整的本机数据库备份仍可包含工作区数据。
 - `cargo test --offline --locked -j 3 -p writer --bin writer -- recent::tests recent_is_local_to_the_open_vault` 覆盖分支历史、删除、定位和清除，以及独立临时配置下切库、恢复选区和脱机包隔离。`cargo test --offline --locked -j 3 -p writer-store --test r3_store workspace_extras` 验证旧格式读取和布局写入失败隔离。
+
+## T43　全库 Markdown 迁移
+
+通过更多操作 → 全库 Markdown 迁移，选择普通导入目录，或指定文库外未占用的新导出目录。先查看文件列表、跳过数量、失败和转换原因，确认后才写入。预览可关闭。命令行与界面使用同一套预览和执行逻辑，默认输出 JSON 预览，只有 `--apply` 执行写入。
+
+```sh
+writer export-markdown VAULT NEW_DIR [--apply]
+writer import-markdown VAULT SOURCE_DIR [--copies] [--apply]
+```
+
+- 导出包含未删除的笔记、项目下的笔记及其目录。对重名、大小写和非法文件名分配安全名称，正文标题不改。保留原始纯文本，结构化对象通过修订导出转换，未嵌入的附件追加为链接。隐藏报告 `.sanxiu-report.json` 记录目录原名、附件列表和转换项。目标路径已存在或发布时被抢占则停止。
+- 导入支持 UTF-8 的 `.md` 和 `.markdown`，按正文中的行内 Markdown 链接解析相对路径，处理循环链接、图片和普通附件。代码示例不参与转换。只导入目录内实际引用的普通附件。跳过隐藏项和符号链接，绝对路径和网络链接仅保留文字，引用目录外的相对文件或无效附件会阻止整批提交。单篇上限 16 MiB，合计正文 256 MiB，单附件 128 MiB，目录条目 10 万个。
+- 默认根据相对路径、原始正文和直接引用的附件内容判重。重复导入不会覆盖本地改写。内容变化会导入新笔记，已跳过的旧笔记不重写链接。原件位于废纸篓时需恢复或选择副本。`--copies` 始终新建一组副本，并在这组副本内解析链接。附件在预览和写入时各核验一次，目录、笔记和附件绑定一并提交。失败后未绑定的暂存附件可由附件中心清理。
+- Markdown 迁移不保留历史、废纸篓、草稿、项目设置、标签、置顶、阅读位置及结构化对象的编辑能力。链接锚点或查询参数在转换时省略并报告。引用式链接、Wiki 链接和 HTML 嵌入不自动转换。备份恢复或原样交接应使用原生备份和离线包。
+
+合成测试均在 Linux 临时目录运行，实体 macOS/Omarchy 文件选择器和跨文件系统迁移待验。
+
+- `cargo test --offline --locked -j 3 -p writer-store --test markdown` 验证事务故障回滚、跳过目标被删除和路径替换。
+- `cargo test --offline --locked -j 3 -p writer-io --lib exchange::markdown` 验证大小写、中文、转义和目录边界。
+- `cargo test --offline --locked -j 3 -p writer --test cli markdown_batch` 在隔离用户目录验证预览无写入，执行、跳过、副本与导出都指定显式路径。
+- `cargo test --offline --locked -j 3 -p writer --bin writer -- markdown::tests note_links::tests recent::tests attachments::tests language_contrast_and_keyboard_navigation` 共 14 项通过。包括界面预览、取消、确认、再导入和副本。四篇笔记、两级目录、同名及大小写冲突、跨目录双向链接和附件导出后回导空库，核对标题、正文、层级和附件字节。另验证预览后附件被替换、非法编码、越界访问、目录被抢占。

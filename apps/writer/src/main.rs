@@ -132,6 +132,7 @@ enum OverlayMode {
     LibraryBackups,
     NoteRelations,
     Recent,
+    MarkdownFolder,
     NewProjectDialog,
     ExternalFolderDialog,
     PreferencesDialog,
@@ -211,6 +212,7 @@ struct WriterWorkspace {
     attachments: attachments::Attachments,
     note_links: note_links::State,
     recent_panel: recent::Panel,
+    markdown_panel: markdown::Panel,
     project_layouts: HashMap<GroupId, writer_store::m04_ops::ProjectLayout>,
     prior_focus: Option<FocusHandle>,
 
@@ -452,6 +454,7 @@ impl WriterWorkspace {
             attachments: Default::default(),
             note_links: Default::default(),
             recent_panel: Default::default(),
+            markdown_panel: Default::default(),
             generation: 0,
             trace: Default::default(),
             barrier_seq: 0,

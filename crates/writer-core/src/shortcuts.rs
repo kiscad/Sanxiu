@@ -66,6 +66,7 @@ commands! {
     Back => ("navigate.back", "Back", "后退", "Ctrl+["),
     Forward => ("navigate.forward", "Forward", "前进", "Ctrl+]"),
     Export => ("export.preview", "Export Preview", "导出预览", "Ctrl+6"),
+    MarkdownFolder => ("vault.markdown", "Markdown Folder Migration", "全库 Markdown 迁移", ""),
     Recent => ("vault.recent", "Recently Opened", "最近打开", ""),
     InsertNoteLink => ("sheet.insert-link", "Insert Note Link", "插入笔记链接", ""),
     NoteRelations => ("sheet.backlinks", "Links and Backlinks", "链接与反向链接", ""),

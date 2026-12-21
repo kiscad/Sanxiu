@@ -25,6 +25,7 @@ pub(super) fn keywords(cmd: Cmd) -> &'static str {
         Hide => "focus distraction free 专注 隐藏",
         Theme => "light dark appearance 浅色 深色 外观",
         Back | Forward | Recent => "history navigate 历史 导航",
+        MarkdownFolder => "import export batch folder 批量 导入 导出 文件夹",
         Export => "markdown html epub rtf txt 输出",
         InsertNoteLink | NoteRelations => "wiki reference 双链 引用",
         FileLinks => "repair broken 修复 失效",

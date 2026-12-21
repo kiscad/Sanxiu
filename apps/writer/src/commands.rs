@@ -63,6 +63,12 @@ impl WriterWorkspace {
         if self.overlay == OverlayMode::FindReplace {
             self.clear_search_highlights(cx);
         }
+        if self.overlay == OverlayMode::MarkdownFolder {
+            if self.markdown_panel.applying {
+                return;
+            }
+            self.markdown_panel = Default::default();
+        }
         if self.overlay == OverlayMode::LibraryBackups {
             self.backup_panel = Default::default();
             self.status_banner.clear();

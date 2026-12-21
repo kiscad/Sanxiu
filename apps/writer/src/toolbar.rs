@@ -106,6 +106,7 @@ enum Tool {
     Language,
     Contrast,
     Diagnostics,
+    MarkdownFolder,
     Recent,
     InsertNoteLink,
     NoteRelations,
@@ -113,7 +114,7 @@ enum Tool {
     AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 23] = [
+const MENU: [Tool; 24] = [
     New,
     List,
     Back,
@@ -129,6 +130,7 @@ const MENU: [Tool; 23] = [
     Shortcuts,
     Palette,
     Hide,
+    MarkdownFolder,
     Recent,
     InsertNoteLink,
     NoteRelations,
@@ -159,6 +161,7 @@ impl Tool {
             Close => Some(Cmd::Close),
             Shortcuts => Some(Cmd::Shortcuts),
             Palette => Some(Cmd::Palette),
+            MarkdownFolder => Some(Cmd::MarkdownFolder),
             Recent => Some(Cmd::Recent),
             InsertNoteLink => Some(Cmd::InsertNoteLink),
             NoteRelations => Some(Cmd::NoteRelations),
@@ -426,6 +429,14 @@ impl WriterWorkspace {
                 "paperclip",
                 "Attachment manager",
                 "附件管理中心",
+                false,
+                true,
+            ),
+            MarkdownFolder => (
+                "markdown-folder",
+                "external-link",
+                "Markdown folder migration",
+                "全库 Markdown 迁移",
                 false,
                 true,
             ),
@@ -836,6 +847,8 @@ impl WriterWorkspace {
                 modal = modal.child(self.render_palette(window, cx));
             } else if self.overlay == OverlayMode::ExportDialog {
                 modal = modal.child(self.render_export_dialog(window, cx));
+            } else if self.overlay == OverlayMode::MarkdownFolder {
+                modal = modal.child(self.render_markdown_folder(window, cx));
             } else if self.overlay == OverlayMode::Recent {
                 modal = modal.child(self.render_recent(window, cx));
             } else if self.overlay == OverlayMode::NoteRelations {
