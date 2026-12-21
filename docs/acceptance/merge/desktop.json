@@ -1,0 +1,294 @@
+{
+  "started": "2026-12-21T14:53:38.675796+00:00",
+  "cases": [
+    {
+      "case": "mixed",
+      "checks": [
+        {
+          "step": "seed",
+          "head_revs": [
+            0,
+            0
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "a5c89d20c2e6b5e1cd423f33691a97ea2796dd600c70e674a53f263ffbe2b028",
+          "actual_sha256": "a5c89d20c2e6b5e1cd423f33691a97ea2796dd600c70e674a53f263ffbe2b028",
+          "ok": true
+        },
+        {
+          "step": "a-signed-in",
+          "ok": true
+        },
+        {
+          "step": "created",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "ba9f701e23a492d796edc906df1560afdd5d272a2ecf5cbebd7e31f981e29585",
+          "actual_sha256": "ba9f701e23a492d796edc906df1560afdd5d272a2ecf5cbebd7e31f981e29585",
+          "ok": true
+        },
+        {
+          "step": "b-signed-in",
+          "ok": true
+        },
+        {
+          "step": "joined",
+          "head_revs": [
+            0,
+            0
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "a5c89d20c2e6b5e1cd423f33691a97ea2796dd600c70e674a53f263ffbe2b028",
+          "actual_sha256": "a5c89d20c2e6b5e1cd423f33691a97ea2796dd600c70e674a53f263ffbe2b028",
+          "ok": true
+        },
+        {
+          "step": "independent-edits-b",
+          "head_revs": [
+            1,
+            1
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "3d15606978c95fdd2dab544af76057e97424db5f6f8f41b7d72b6a1aaeee3c5b",
+          "actual_sha256": "3d15606978c95fdd2dab544af76057e97424db5f6f8f41b7d72b6a1aaeee3c5b",
+          "ok": true
+        },
+        {
+          "step": "independent-edits-a",
+          "head_revs": [
+            1,
+            1
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "de72b552bf80a941b47ce944d6ef75ed0a8a5eb42ceb3f4bc7615515cc820504",
+          "actual_sha256": "de72b552bf80a941b47ce944d6ef75ed0a8a5eb42ceb3f4bc7615515cc820504",
+          "ok": true
+        },
+        {
+          "step": "a-published",
+          "ok": true
+        },
+        {
+          "step": "still-local",
+          "head_revs": [
+            1,
+            1
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "3d15606978c95fdd2dab544af76057e97424db5f6f8f41b7d72b6a1aaeee3c5b",
+          "actual_sha256": "3d15606978c95fdd2dab544af76057e97424db5f6f8f41b7d72b6a1aaeee3c5b",
+          "ok": true
+        },
+        {
+          "step": "cancel-keeps-drafts",
+          "head_revs": [
+            1,
+            1
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "3d15606978c95fdd2dab544af76057e97424db5f6f8f41b7d72b6a1aaeee3c5b",
+          "actual_sha256": "3d15606978c95fdd2dab544af76057e97424db5f6f8f41b7d72b6a1aaeee3c5b",
+          "ok": true
+        },
+        {
+          "step": "mixed-resolution",
+          "head_revs": [
+            1,
+            1
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "558fc8e943f22fc05458afb667f4f5cb129570e77e551124397b8c7b43ed3ea2",
+          "actual_sha256": "558fc8e943f22fc05458afb667f4f5cb129570e77e551124397b8c7b43ed3ea2",
+          "ok": true
+        },
+        {
+          "step": "one-publication",
+          "ok": true
+        },
+        {
+          "step": "other-device-received",
+          "head_revs": [
+            1,
+            1
+          ],
+          "live": 2,
+          "trashed": 0,
+          "expected_sha256": "558fc8e943f22fc05458afb667f4f5cb129570e77e551124397b8c7b43ed3ea2",
+          "actual_sha256": "558fc8e943f22fc05458afb667f4f5cb129570e77e551124397b8c7b43ed3ea2",
+          "ok": true
+        }
+      ],
+      "screenshots": [
+        {
+          "step": "a-offline",
+          "file": "mixed-a-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "904a115eb4af415d0f3f1e0f23f8b410a4ce027ef2b6c37d00338ab3573d12f1"
+        },
+        {
+          "step": "a-connected",
+          "file": "mixed-a-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "d3d8172ab6757cd8edd68f59bbef8e0bda4aef37416880ae5bd413837dbe1ea4"
+        },
+        {
+          "step": "a-review",
+          "file": "mixed-a-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "43881767fabdff0ed793812cf861df7ee82d7cb4a1c1b1377ab9b12a2e1cb74f"
+        },
+        {
+          "step": "created",
+          "file": "mixed-created.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "3f4ad03883ceaccab82e30e50d305d972e9fb0fda1536e397439ef698e973a06"
+        },
+        {
+          "step": "b-offline",
+          "file": "mixed-b-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "d38e7c6fda1fcbab269dc9421c459d3b49b5b05bf7f685ac6e8964271d18fda3"
+        },
+        {
+          "step": "b-connected",
+          "file": "mixed-b-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f4cf404d44f8688697d6bab47bfc3b4d9f683b0137c50650237a9954c823eb39"
+        },
+        {
+          "step": "b-review",
+          "file": "mixed-b-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "69e1856ed2daff7a340a1d6bdb7d1e49950c2de5d0581b70b3fabe11fbd7b71e"
+        },
+        {
+          "step": "a-published",
+          "file": "mixed-a-published.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "2ad75630ef7db2bf3c3c9f1df568d874346b1537d4c62941e8c640394b13ab1e"
+        },
+        {
+          "step": "preview",
+          "file": "mixed-preview.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "c631d2d3f91c73bab345bba20394c918c5dd9da79ce0ddfde3fb4b4eb39f005b"
+        },
+        {
+          "step": "next",
+          "file": "mixed-next.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f1f97dff5fb1946ad7cc1708dfdc9829dd9ae8bc279fadf336f4ffaeab15c94b"
+        },
+        {
+          "step": "pending",
+          "file": "mixed-pending.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "20a4a3dba7377b229b5dfcfe527b12b359752c9089b42bee88706038fc0c90e0"
+        },
+        {
+          "step": "back",
+          "file": "mixed-back.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "01f501ff582e6110283693f77fec99311ba28ba75d99e6519d9847cd1cad838d"
+        },
+        {
+          "step": "applied",
+          "file": "mixed-applied.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "d2c27a22b517356ef726223948415a5ed2df0e931b195e931ea7310f9389fcfd"
+        }
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "status": "passed"
+    }
+  ],
+  "writer_sha256": "c9f6018cee4d8ce6749c1e4f52f1f112b8bf8f5db497a321fdd2b5a97d974e7e",
+  "server": "Xvfb 1600x1000x24",
+  "icd": "lvp_icd.json",
+  "script_sha256": "1d84b9a88f9d2589a052018e9d3612a8ed204030f48ea706b02bc5a788a6fb67"
+}
