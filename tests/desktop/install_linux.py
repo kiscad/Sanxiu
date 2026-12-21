@@ -104,24 +104,40 @@ def exercise(args, root, env):
 
     install("install", args.first)
     note = run("writer", "new-sheet", stdin="跨版本演练")
-    for action, version in [
+
+    def read_note():
+        return json.loads(run("writer", "read-note", note, "--json"))
+
+    expected = read_note()
+    require(
+        expected["id"] == note and expected["markdown"].strip() == "跨版本演练",
+        "Unexpected initial note",
+    )
+    steps = [
         (None, args.first),
         ("install", args.second),
         ("rollback", args.first),
-    ]:
+    ]
+    if args.signed:
+        # Reuse the already enrolled ZIP and sequence before a third device joins.
+        steps.append(("install", args.second))
+    for action, version in steps:
         if action == "install":
             install(action, version)
         elif action:
             install(action)
         launch(version)
-        require(run("writer", "read-note", note) == "跨版本演练", "Note changed")
+        require(read_note() == expected, "Note, revision or metadata changed")
     db = vault / "library.sqlite"
     before = db.read_bytes()
     install("uninstall")
     require(db.read_bytes() == before, "Uninstall touched the vault")
     require(not os.path.lexists(launcher), "Launcher left behind")
     require(not os.path.lexists(home / ".local/bin/writer"), "CLI left behind")
-    print("Note preserved after upgrade, rollback and uninstall")
+    if args.signed:
+        print("Note preserved after upgrade, rollback, signed reapply and uninstall")
+    else:
+        print("Note preserved after upgrade, rollback and uninstall")
 
 
 if __name__ == "__main__":
@@ -133,7 +149,7 @@ if __name__ == "__main__":
     parser.add_argument(
         "--signed",
         action="store_true",
-        help="Use locally signed packages and require verified rollback",
+        help="Verify signed upgrade, rollback and reapplication of the same package",
     )
     args = parser.parse_args()
     args.first = args.first.resolve(strict=True)
