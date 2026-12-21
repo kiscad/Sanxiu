@@ -2,6 +2,7 @@
 //! endpoint syntax. No read, write, audit or retry can silently fall back to
 //! a plain transport when the key, marker or format is unavailable.
 mod key;
+mod migration;
 mod names;
 mod stream;
 
@@ -30,7 +31,7 @@ fn check(cancel: &AtomicBool) -> Result<()> {
 }
 
 pub(super) fn reserved(name: &str) -> bool {
-    name.starts_with("04-") || name.starts_with("05-")
+    name.starts_with("04-") || name.starts_with("05-") || name == migration::SEAL
 }
 
 pub(super) fn endpoint(raw: &str) -> Result<(&str, Option<&str>)> {
@@ -212,7 +213,7 @@ pub(in crate::sync) fn command(command: &str, args: &[OsString]) -> Result<()> {
             println!("Encrypted SSH · {prefix}{}", settings.endpoint);
             return Ok(());
         }
-        _ => return Err("Invalid encryption arguments".into()),
+        _ => return migration::command(command, args),
     };
     key.install()?;
     println!("SSH prefix · age+{}+", key.id);

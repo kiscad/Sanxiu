@@ -177,3 +177,139 @@ fn recovery_keys_are_private_and_profiles_are_independent() {
     fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
     assert!(Key::read(&file).is_err());
 }
+
+fn offline_command(command: &str, paths: &[&Path]) -> Result<()> {
+    let mut args = vec![std::ffi::OsString::from(command)];
+    args.extend(paths.iter().map(|p| p.as_os_str().to_owned()));
+    match crate::cli::run(&args) {
+        0 => Ok(()),
+        1 => Err("Rejected repository".into()),
+        code => panic!("CLI did not recognise {command} ({code})"),
+    }
+}
+
+fn copy_all(source: &Path, target: &Path) {
+    fs::create_dir(target).unwrap();
+    for entry in fs::read_dir(source).unwrap() {
+        let entry = entry.unwrap();
+        fs::copy(entry.path(), target.join(entry.file_name())).unwrap();
+    }
+}
+
+#[test]
+fn new_machine_recovers_every_channel_head_origin_and_attachment_then_rotates() {
+    let (live, mut a, mut b, base) = pair();
+    a.edit("left fork");
+    let left = a.sync(&live, None);
+    let fork = Folder::new();
+    fork.upload(&live.path(&base.name), &base.name).unwrap();
+    b.edit("right fork");
+    let right = b.sync(&fork, None);
+    live.upload(&fork.path(&right.name), &right.name).unwrap();
+    let label = format!("03-{}-{}-0123456789ab.origin", a.cfg.namespace(), left.id());
+    fs::write(live.path(&label), &label).unwrap();
+    let mut c = Peer::new();
+    c.cfg.channel = "second channel".into();
+    c.edit("with asset");
+    let file = c.dir.path().join("private.bin");
+    let asset = b"attachment for recovery".repeat(5000);
+    fs::write(&file, &asset).unwrap();
+    let sha = c
+        .store
+        .import_asset_for_sheet(
+            &SheetId("with asset".into()),
+            &file,
+            "application/octet-stream",
+            "attachment",
+            101,
+        )
+        .unwrap()
+        .0;
+    let last = c.sync(&live, Some(Choice::Local));
+    let versions = [base, left, right, last.clone()];
+
+    let first = tempfile::tempdir().unwrap();
+    let source = first.path().join("old");
+    let archive = first.path().join("archive");
+    let encrypted = first.path().join("private");
+    let offline = first.path().join("offline");
+    let old = first.path().join("offline.agekey");
+    let identity = Key::generate(&old).unwrap();
+    copy_all(live.0.path(), &source);
+    offline_command("archive-repository", &[&source, &archive]).unwrap();
+    assert!(offline_command("encrypt-repository", &[&old, &source, &encrypted]).is_err());
+    assert!(!encrypted.exists());
+    offline_command("encrypt-repository", &[&old, &archive, &encrypted]).unwrap();
+    offline_command("verify-encrypted-repository", &[&old, &encrypted]).unwrap();
+    assert!(offline_command("encrypt-repository", &[&old, &archive, &encrypted]).is_err());
+    assert!(offline_command("verify-encrypted-archive", &[&old, &encrypted]).is_err());
+    offline_command(
+        "archive-encrypted-repository",
+        &[&old, &encrypted, &offline],
+    )
+    .unwrap();
+    offline_command("verify-encrypted-archive", &[&old, &offline]).unwrap();
+    let orphan = identity.wire_name(&versions[2].name).unwrap();
+    drop((a, b, c, live, fork, identity));
+
+    // Only an independent encrypted archive and recovery material travel.
+    let machine = tempfile::tempdir().unwrap();
+    let copy = machine.path().join("archive");
+    let recovery = machine.path().join("recovery.key");
+    copy_all(&offline, &copy);
+    fs::copy(&old, &recovery).unwrap();
+    drop(first);
+    let plain = machine.path().join("recovered");
+    offline_command("decrypt-repository", &[&recovery, &copy, &plain]).unwrap();
+    offline_command("verify-archive", &[&plain]).unwrap();
+    assert_eq!(fs::read_to_string(plain.join(&label)).unwrap(), label);
+    let catalog = offline::browser::Catalog::open(&plain).unwrap();
+    assert_eq!(catalog.versions.len(), 4);
+    assert_eq!(catalog.versions.iter().filter(|v| v.head).count(), 3);
+    for tip in &versions {
+        let version = catalog.versions.iter().find(|v| v.id == tip.id()).unwrap();
+        let target = machine.path().join(&version.id);
+        version.recover(&target, true).unwrap();
+        let restored = WriterStore::open(&target).unwrap();
+        assert_eq!(VaultBundle::logical_digest(&restored).unwrap(), tip.digest);
+        if tip.id() == last.id() {
+            assert_eq!(fs::read(restored.assets().path_for(&sha)).unwrap(), asset);
+        }
+    }
+
+    let rotated = machine.path().join("rotated");
+    let new_key = machine.path().join("new.key");
+    Key::generate(&new_key).unwrap();
+    assert!(
+        offline_command(
+            "rotate-repository-key",
+            &[&recovery, &recovery, &copy, &rotated]
+        )
+        .is_err()
+    );
+    assert!(!rotated.exists());
+    offline_command(
+        "rotate-repository-key",
+        &[&recovery, &new_key, &copy, &rotated],
+    )
+    .unwrap();
+    assert!(offline_command("verify-encrypted-repository", &[&recovery, &rotated]).is_err());
+    offline_command("verify-encrypted-repository", &[&new_key, &rotated]).unwrap();
+    offline_command("verify-encrypted-archive", &[&recovery, &copy]).unwrap();
+    let rotated_copy = machine.path().join("new-archive");
+    let restored = machine.path().join("rotated-plain");
+    offline_command(
+        "archive-encrypted-repository",
+        &[&new_key, &rotated, &rotated_copy],
+    )
+    .unwrap();
+    offline_command("decrypt-repository", &[&new_key, &rotated_copy, &restored]).unwrap();
+    offline_command("compare-repository", &[&plain, &restored]).unwrap();
+
+    // Removing an entire leaf still leaves a valid graph. The seal catches it.
+    fs::remove_file(copy.join(orphan)).unwrap();
+    assert!(offline_command("verify-encrypted-archive", &[&recovery, &copy]).is_err());
+    let failed = machine.path().join("never");
+    assert!(offline_command("decrypt-repository", &[&recovery, &copy, &failed]).is_err());
+    assert!(!failed.exists());
+}

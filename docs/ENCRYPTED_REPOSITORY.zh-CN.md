@@ -37,3 +37,57 @@ writer import-repository-key /offline/sanxiu.agekey
 线上的 `04-<同步名摘要>-<指纹>.bundle` 是加密标记。`05-<Base32>.bundle`、`.object`、`.origin` 是加密后的不可变条目。没有标记、密钥错误、混入旧数据或格式未知时会停止。旧客户端不了解加密格式，切勿让其访问此目录。不要删除 `age+` 前缀尝试排障。不得把历史明文仓库与加密仓库混放。旧目录和备份中的明文不会因新仓库启用加密而消失。
 
 依赖版本由 Cargo.lock 固定。age 0.13 的库文档仍将 1.0 之前的实现标为测试阶段。该组合未做独立安全审计，建议首先使用测试文库，保留可恢复的独立备份。
+
+## 迁入、备份和轮换
+
+以下离线命令只处理本机独立目录，目标目录必须尚不存在。先在所有设备暂停写入，确认各设备已同步或已分别备份，保留完整 SSH 目录副本。以下路径是示例，操作应在可信的本地文件系统上执行。密钥材料始终与仓库分开。
+
+### 从明文仓库迁入
+
+```sh
+writer archive-repository ./plain-copy ./plain-archive
+writer verify-archive ./plain-archive
+writer encrypt-repository /offline/old.agekey ./plain-archive ./encrypted-live
+writer verify-encrypted-repository /offline/old.agekey ./encrypted-live
+```
+
+把 `encrypted-live` 整个目录原样复制到服务器的新路径，复制完成前不允许任何设备连接。该目录已经具有加密标记，不再执行初始化。原本存在的各同步名和版本号不变。用 `import-repository-key` 的指纹前缀拼接新 SSH 地址，各设备按「加入」重新检查仓库。原仓库、旧客户端登录权限和明文备份需分别处理。
+
+### 归档及独立恢复
+
+```sh
+writer archive-encrypted-repository /offline/old.agekey ./encrypted-copy ./encrypted-archive
+writer verify-encrypted-archive /offline/old.agekey ./encrypted-archive
+writer decrypt-repository /offline/old.agekey ./encrypted-archive ./recovered-plain
+writer verify-archive ./recovered-plain
+writer verify-repository ./recovered-plain main
+```
+
+`encrypted-copy` 是从服务器完整复制的当前目录。归档新增只用于备份的 `06-0000000000000000-01.bundle`，用 AES-SIV 保护完整文件清单的摘要。已归档的目录不能直接接收同步。归档校验能发现归档后缺失的整个分支。归档之前已被服务器隐藏的历史仍需要另一个可信副本才能比对。
+
+`decrypt-repository` 会在本机写出含所有历史的**明文归档**，不要把它放入远端目录。可在「从本地副本恢复」里查看各分支、逐一恢复到新文库，或用 `restore-bundle` 恢复选中的文件。恢复每个版本时仍需保留相邻数据块。仅为了日常检查时，使用验证命令即可，无需发布明文目录。
+
+### 更换密钥
+
+```sh
+writer generate-repository-key /offline/new.agekey
+writer rotate-repository-key /offline/old.agekey /offline/new.agekey ./encrypted-archive ./rotated-live
+writer verify-encrypted-repository /offline/new.agekey ./rotated-live
+```
+
+换钥会重新加密每个条目，包括所有历史与附件。上传到全新的远端目录，并按新指纹重新加入。确认新设备已成功恢复历史后再处理旧目录和账户。旧密钥仍可打开旧副本，泄露过的明文及旧密文无法远程撤回。需要保留旧归档时也要单独保管对应密钥。
+
+### 中断处理和磁盘空间
+
+- 迁入和换钥在目标目录旁创建私有的 `.sanxiu-resume-*` 目录保存已完成的密文。中断后用同一来源、目标路径和密钥重跑。程序校验每个已完成条目与来源的内容一致才会复用。检查点损坏时会停止，改用全新目标路径可重新开始。
+- 导出、归档、恢复和验证都不会覆盖已有目录。目标可见前需通过完整历史回读。强制终止可能遗留 `.sanxiu-convert-*` 临时目录。确认没有转换仍在运行、路径与内容确属此次操作后再清理。
+- 临时目录和解密输出包含明文，应位于可信的加密磁盘上。即使是检查或换钥也需要在临时卷写入完整副本，换钥时要为两份解密副本以及单次快照重组预留空间。目标文件系统需支持硬链接和不可覆盖的目录发布。
+
+## 隔离验收记录
+
+Linux 合成文库跑过以下用例。未访问个人配置、远端主机或真实文库。
+
+- 两端交换完整快照和分块索引，加入、正文修改、附件下载与复用、在线核验、错误密钥、错误文件绑定、截断、无标记和明文降级拒绝。
+- 通过 CLI 入口迁入包含两个同步名、四个版本、三个分支顶端、来源提示与附件的文库。删除来源环境，只在新环境保留加密归档与密钥。逐一恢复所有版本，核对逻辑摘要及附件，轮换后旧密钥不能读取新仓库。完全移除一个仍可独立成图的叶节点后，归档校验拒绝。
+- 中断后重跑复用字节相同的密文，损坏的检查点拒绝发布。没有在真实断电条件下测试。
+- 在 `tests/sync/ssh_loopback.py` 中通过真实 OpenSSH 客户端、仅监听回环地址的临时服务和临时 SSH 密钥，检查加密标记初始化、不可覆盖与新环境密钥导入。尚未在 macOS、Omarchy、Tailscale 或实际远程服务器上实测。

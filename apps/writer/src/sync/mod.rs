@@ -878,7 +878,18 @@ impl WriterWorkspace {
 pub(super) fn recovery_command(command: &str, args: &[std::ffi::OsString]) -> Result<()> {
     use protocol::offline;
     match (command, args) {
-        ("generate-repository-key" | "import-repository-key" | "init-encrypted-ssh", args) => {
+        (
+            "generate-repository-key"
+            | "import-repository-key"
+            | "init-encrypted-ssh"
+            | "encrypt-repository"
+            | "archive-encrypted-repository"
+            | "verify-encrypted-repository"
+            | "verify-encrypted-archive"
+            | "decrypt-repository"
+            | "rotate-repository-key",
+            args,
+        ) => {
             protocol::sealed::command(command, args)?;
         }
         (

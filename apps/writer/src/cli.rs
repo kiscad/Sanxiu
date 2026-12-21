@@ -13,6 +13,12 @@ Usage:
   writer generate-repository-key NEW Write a private offline age recovery key and import it
   writer import-repository-key KEY   Add a recovery key to this local profile
   writer init-encrypted-ssh KEY NAME HOST:/DIR  Initialize a dedicated empty SSH repository
+  writer encrypt-repository KEY ARCH NEW   Encrypt a verified plain archive into a new live repository
+  writer archive-encrypted-repository KEY COPY NEW  Seal an encrypted snapshot of all channels
+  writer verify-encrypted-repository KEY DIR       Check an encrypted live copy
+  writer verify-encrypted-archive KEY ARCH         Verify the encrypted archive and its inventory
+  writer decrypt-repository KEY ARCH NEW   Recover all versions as a private plaintext archive
+  writer rotate-repository-key OLD NEWKEY ARCH NEW  Re-encrypt history into a new live repository
   writer check-ssh HOST:/DIR         Test SSH and temporary writes in an existing directory
   writer new-sheet [--group ID]      Insert UTF-8 stdin as a new note
   writer list-sheets [--group ID]    List notes (default group: inbox)
@@ -106,7 +112,13 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                 | "compare-repository"
                 | "generate-repository-key"
                 | "import-repository-key"
-                | "init-encrypted-ssh"),
+                | "init-encrypted-ssh"
+                | "encrypt-repository"
+                | "archive-encrypted-repository"
+                | "verify-encrypted-repository"
+                | "verify-encrypted-archive"
+                | "decrypt-repository"
+                | "rotate-repository-key"),
             ),
             paths,
         ) => {
@@ -116,7 +128,11 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                 | "verify-archive"
                 | "generate-repository-key"
                 | "import-repository-key" => 1,
-                "init-encrypted-ssh" => 3,
+                "init-encrypted-ssh"
+                | "encrypt-repository"
+                | "archive-encrypted-repository"
+                | "decrypt-repository" => 3,
+                "rotate-repository-key" => 4,
                 _ => 2,
             };
             if paths.len() != count

@@ -15,7 +15,6 @@ import subprocess
 import sys
 import tempfile
 import threading
-import time
 
 import paramiko
 
@@ -84,12 +83,9 @@ def serve(listener, home, server_key, client_key, stop):
                 channel.send_exit_status(result.returncode)
                 channel.shutdown_write()
                 channel.close()
-                # Let the client consume the exit status and close the TCP
-                # connection before tearing down the server-side transport.
-                for _ in range(100):
-                    if not transport.is_active():
-                        break
-                    time.sleep(0.005)
+                # Give OpenSSH time to consume the final status before the
+                # transport context closes the loopback socket.
+                transport.join(timeout=1.0)
             except (EOFError, paramiko.SSHException, ConnectionResetError):
                 # The client aborts before authentication on a host-key error.
                 continue
@@ -215,12 +211,56 @@ def trial(writer, home, listener):
         if not os.access(repo, os.W_OK):
             run("read-only directory", 1, "目录和访问权限")
         repo.chmod(0o700)
+        test_encrypted_setup(writer, home, repo, alias)
         (home / "library.sqlite").write_bytes(b"vault marker")
         run("same-host alias inside vault", 1, "不能重合或相互嵌套")
     finally:
         repo.chmod(0o700)
         stop.set()
         process.join(5)
+
+
+def test_encrypted_setup(writer, home, repo, alias):
+    env = {
+        "HOME": str(home),
+        "PATH": f"{home}:/usr/bin:/bin",
+        "SANXIU_PROFILE": "dev",
+        "WRITER_DATA_DIR": str(home / "never-open"),
+    }
+
+    def invoke(*args, status=0):
+        res = subprocess.run(
+            [writer, *args],
+            cwd=home,
+            env=env,
+            text=True,
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            timeout=25,
+            check=False,
+        )
+        assert res.returncode == status, (res.returncode, res.stdout, res.stderr)
+        assert "AGE-SECRET" not in res.stdout + res.stderr
+        return res.stdout
+
+    key = home / "fixture.agekey"
+    prefix = invoke("generate-repository-key", key).split()[-1]
+    assert prefix.startswith("age+") and prefix.endswith("+")
+    assert key.stat().st_mode & 0o777 == 0o600
+    init = ["init-encrypted-ssh", key, "main", f"{alias}:{repo}"]
+    assert prefix in invoke(*init)
+    markers = list(repo.glob("04-*.bundle"))
+    assert len(markers) == 1 and markers[0].read_bytes().startswith(b"age-encryption.org/v1")
+    assert key.read_bytes().strip() not in markers[0].read_bytes()
+    invoke(*init, status=1)
+    assert len(list(repo.glob("04-*.bundle"))) == 1
+    assert not (home / "never-open").exists()
+    env["XDG_CONFIG_HOME"] = str(home / "fresh-device")
+    assert prefix in invoke("import-repository-key", key)
+    local = home / "fresh-device/sanxiu-dev/repository-keys" / prefix.split("+")[1]
+    assert local.read_bytes() == key.read_bytes()
+    markers[0].unlink()
+    print("PASS encrypted marker via real OpenSSH, no-overwrite, and clean profile key import")
 
 
 if __name__ == "__main__":

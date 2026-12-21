@@ -61,7 +61,7 @@ fn unpack(mut packed: &[u8]) -> Result<String> {
 }
 
 impl Key {
-    fn siv(&self) -> Aes256Siv {
+    pub(super) fn siv(&self) -> Aes256Siv {
         Aes256Siv::new((&*self.names).into())
     }
 

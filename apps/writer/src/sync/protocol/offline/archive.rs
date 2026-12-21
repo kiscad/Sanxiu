@@ -9,13 +9,13 @@ use std::{
 };
 use writer_store::space;
 
-const SEAL: &str = "SANXIU-ARCHIVE-v1.sha256";
+pub(in crate::sync::protocol) const SEAL: &str = "SANXIU-ARCHIVE-v1.sha256";
 const MISMATCH: &str = "Archive inventory mismatch · 归档记录不符，请检查是否漏复制了版本或数据块";
 const UNEXPECTED: &str = "Unexpected repository entry · 仓库文件名或类型异常，请检查目录";
 
 #[derive(PartialEq, Eq)]
-struct Inventory {
-    files: BTreeMap<String, u64>,
+pub(in crate::sync::protocol) struct Inventory {
+    pub(in crate::sync::protocol) files: BTreeMap<String, u64>,
     snapshots: usize,
     channels: usize,
     heads: usize,
@@ -79,7 +79,7 @@ impl Inventory {
     // Wire names already bind payload SHA-256 hashes. Hashing the ordered,
     // unambiguous names and sizes seals the *set*, including every head and
     // even valid objects left by an interrupted publisher.
-    fn seal(&self) -> String {
+    pub(in crate::sync::protocol) fn seal(&self) -> String {
         let mut digest = Sha256::new();
         for (name, size) in &self.files {
             digest.update(format!("{size} {name}\n"));
@@ -243,13 +243,20 @@ pub(in crate::sync) fn command(command: &str, args: &[OsString]) -> Result<()> {
 }
 
 pub(super) fn verify_all(dir: &Path) -> Result<()> {
+    verified(dir, false).map(|_| ())
+}
+
+pub(in crate::sync::protocol) fn verified(dir: &Path, require_seal: bool) -> Result<Inventory> {
     let inventory = Inventory::read(dir)?;
-    if dir.join(SEAL).symlink_metadata().is_ok() {
+    if require_seal || dir.join(SEAL).symlink_metadata().is_ok() {
         inventory.check_seal(dir)?;
     }
     inventory.verify_payloads(dir)?;
     if Inventory::read(dir)? != inventory {
         return Err(CHANGED.into());
     }
-    Ok(())
+    if require_seal {
+        inventory.check_seal(dir)?;
+    }
+    Ok(inventory)
 }

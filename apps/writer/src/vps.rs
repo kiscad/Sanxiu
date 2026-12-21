@@ -295,14 +295,17 @@ printf 'checked\n'"#,
                 [ ! -e "$entry" ] && [ ! -L "$entry" ] || exit 39
             done"#
         } else if sealed_name(name) {
-            r#"found=
+            r#"for entry in 06-*.bundle; do
+                [ ! -e "$entry" ] && [ ! -L "$entry" ] || exit 39
+            done
+            found=
             for entry in 04-*.bundle; do
                 [ ! -L "$entry" ] && [ -f "$entry" ] || exit 39
                 found=1
             done
             [ -n "$found" ] || exit 39"#
         } else {
-            r#"for entry in 04-*.bundle 05-*.bundle 05-*.object 05-*.origin; do
+            r#"for entry in 04-*.bundle 05-*.bundle 05-*.object 05-*.origin 06-*.bundle; do
                 [ ! -e "$entry" ] && [ ! -L "$entry" ] || exit 39
             done"#
         };
