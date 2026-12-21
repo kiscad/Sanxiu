@@ -17,11 +17,22 @@ pub(super) struct Saves {
     pub(super) committed: u64,
     pub(super) last_rev: Option<u64>,
     pub(super) polling: bool,
+    pub(super) recovery: Option<PathBuf>,
+    pub(super) recovering: bool,
 }
 
 impl Saves {
     pub(super) fn pending(&self) -> bool {
         !self.by_sheet.is_empty()
+    }
+
+    fn matches(&self, snapshots: &[SheetSnapshot]) -> bool {
+        self.drafts.len() == snapshots.len()
+            && snapshots.iter().all(|s| {
+                self.drafts
+                    .get(&s.id)
+                    .is_some_and(|d| d.content_id() == s.content_id())
+            })
     }
 
     fn submit(
@@ -167,6 +178,7 @@ impl WriterWorkspace {
         if let Some(row) = self.sheets.iter_mut().find(|row| row.id == snap.id) {
             row.head_rev = snap.rev.0;
         }
+        self.saves.recovery = None;
         self.saves.drafts.insert(snap.id.clone(), snap);
         for (id, tx) in batch {
             let pane = if primary {
@@ -267,58 +279,134 @@ impl WriterWorkspace {
     }
 
     pub(super) fn save_recovery_copy(&mut self, cx: &mut Context<Self>) {
+        let Some(home) = std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .filter(|p| p.is_absolute())
+        else {
+            self.status_banner = "Cannot locate home directory · 无法确定恢复目录".into();
+            cx.notify();
+            return;
+        };
+        self.save_copy_at(home, cx);
+    }
+
+    pub(super) fn save_copy_at(&mut self, parent: PathBuf, cx: &mut Context<Self>) {
         self.drain_edits(cx);
-        let drafts = self.saves.drafts.values().cloned().collect::<Vec<_>>();
-        if drafts.is_empty() {
+        if self.saves.recovering || self.saves.drafts.is_empty() {
             return;
         }
-        let root = std::env::var_os("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir)
-            .join(format!("{}-Recovery-{}", brand::NAME, uuid::Uuid::new_v4()));
+        if self.has_child(cx) {
+            self.status_banner = self
+                .ui
+                .text(
+                    "Finish the open cell, note or composition first",
+                    "请先完成单元格、批注或输入法预编辑",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let drafts = self.saves.drafts.values().cloned().collect::<Vec<_>>();
         let assets = self.store.assets().clone();
         let generation = self.generation;
+        self.saves.recovering = true;
+        self.status_banner = self
+            .ui
+            .text("Saving recovery copy…", "正在保存恢复副本…")
+            .into();
+        cx.notify();
         let job = cx.background_spawn(async move {
-            use std::os::unix::fs::DirBuilderExt;
-            let mut blobs = HashMap::new();
-            std::fs::DirBuilder::new()
-                .mode(0o700)
-                .create(&root)
-                .map_err(|e| e.to_string())?;
-            let mut objects = drafts.iter().flat_map(|s| &s.objects).collect::<Vec<_>>();
-            while let Some(obj) = objects.pop() {
-                match &obj.kind {
-                    ObjectKind::Image {
-                        asset: Some(hash), ..
-                    } if hash.0.len() == 64 && hash.0.bytes().all(|b| b.is_ascii_hexdigit()) => {
-                        let bytes =
-                            std::fs::read(assets.path_for(&hash.0)).map_err(|e| e.to_string())?;
-                        blobs.insert(hash.0.clone(), bytes);
-                    }
-                    ObjectKind::Footnote { body } | ObjectKind::Annotation { note: body } => {
-                        objects.extend(&body.objects)
-                    }
-                    _ => {}
-                }
-            }
-            writer_io::exchange::export_native_exchange_bundle(&root, "recovery", &drafts, &blobs)
-                .map_err(|e| e.to_string())?;
-            writer_io::exchange::import_native_exchange_bundle(&root).map_err(|e| e.to_string())?;
-            Ok::<_, String>(root)
+            let result = recovery::save(&parent, &drafts, &assets);
+            (result, drafts)
         });
         cx.spawn(async move |this, cx| {
-            let result = job.await;
+            let (result, drafts) = job.await;
             let _ = this.update(cx, |s, cx| {
-                if generation == s.generation {
-                    s.status_banner = match result {
-                        Ok(root) => format!("Recovery copy · {}", root.display()),
-                        Err(e) => format!("Recovery copy failed · {e}"),
-                    };
-                    cx.notify();
+                if generation != s.generation {
+                    return;
                 }
+                s.saves.recovering = false;
+                s.drain_edits(cx);
+                s.status_banner = match result {
+                    Ok(root) if s.saves.matches(&drafts) => {
+                        s.saves.recovery = Some(root.clone());
+                        format!("Recovery copy · 恢复副本 · {}", root.display())
+                    }
+                    Ok(root) => format!("Draft changed · 请再保存最新草稿 · {}", root.display()),
+                    Err(e) => format!("Recovery copy failed · 另存失败 · {e}"),
+                };
+                cx.notify();
             });
         })
         .detach();
+    }
+
+    pub(super) fn open_recovery_copy(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.drain_edits(cx);
+        let Some(root) = self.saves.recovery.clone() else {
+            return;
+        };
+        if self.saves.recovering || self.backup_busy || self.sync.busy() || self.has_child(cx) {
+            self.status_banner = self
+                .ui
+                .text(
+                    "Finish editing or wait for the current operation",
+                    "请先结束编辑或等待当前操作完成",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
+        let generation = self.generation;
+        self.saves.recovering = true;
+        let job = cx.background_spawn(async move {
+            let target = root.join(format!("Recovered-{}", uuid::Uuid::new_v4()));
+            recovery::prepare(&root, target)
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = job.await;
+            let _ = cx.update(|w, cx| {
+                this.update(cx, |s, cx| {
+                    if s.generation != generation {
+                        return;
+                    }
+                    s.saves.recovering = false;
+                    s.drain_edits(cx);
+                    s.collect_receipts(cx);
+                    match result {
+                        Ok(ready)
+                            if s.save_error.is_some()
+                                && !s.has_child(cx)
+                                && !s.sync.busy()
+                                && !s.backup_busy
+                                && s.saves.matches(&ready.sheets) =>
+                        {
+                            // Do not persist the recovery vault as the normal default.
+                            let mut next = Self::new(
+                                ready.store,
+                                ready.repo,
+                                ready.backups,
+                                ready.target.clone(),
+                                w,
+                                cx,
+                            );
+                            next.generation = generation + 1;
+                            next.status_banner =
+                                format!("Independent copy · 独立副本 · {}", ready.target.display());
+                            *s = next;
+                            s.focus_editor(w, cx);
+                        }
+                        Ok(_) => {
+                            s.status_banner = "Draft changed · 草稿有新变化，未切换文库".into()
+                        }
+                        Err(e) => s.status_banner = format!("Recovery failed · 未切换文库 · {e}"),
+                    }
+                    cx.notify();
+                })
+            });
+        })
+        .detach();
+        cx.notify();
     }
 
     /// Guard synchronous command boundaries (also used by direct API callers).

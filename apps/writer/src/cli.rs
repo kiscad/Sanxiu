@@ -15,6 +15,7 @@ Usage:
   writer export <SHEET_ID>           Export a note as Markdown
   writer read-note <ID> [--json]     Read one saved note
   writer open <writer-local://...>   Validate and print a deep-link target
+  writer restore-drafts COPY DIR     Reopen a recovery copy in a new, unbound vault
   writer restore-bundle FILE DIR     Verify and restore to an empty directory
   writer export-bundle FILE OUTPUT   Export a self-contained recovery bundle
   writer verify-vault DIR            Check a local vault without editing
@@ -61,8 +62,8 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         }
         (
             Some(
-                cmd @ ("restore-bundle" | "export-bundle" | "verify-vault" | "recover-assets"
-                | "list-repository" | "verify-repository"),
+                cmd @ ("restore-drafts" | "restore-bundle" | "export-bundle" | "verify-vault"
+                | "recover-assets" | "list-repository" | "verify-repository"),
             ),
             paths,
         ) => {
@@ -74,7 +75,17 @@ pub(super) fn run(args: &[OsString]) -> i32 {
             {
                 return usage("Invalid recovery arguments. See writer --help");
             }
-            if let Err(e) = sync::recovery_command(cmd, paths) {
+            let result = if cmd == "restore-drafts" {
+                recovery::restore(
+                    std::path::Path::new(&paths[0]),
+                    std::path::Path::new(&paths[1]),
+                )
+                .map(|_| println!("Restored drafts · 已恢复到独立文库"))
+                .map_err(|e| e.to_string())
+            } else {
+                sync::recovery_command(cmd, paths)
+            };
+            if let Err(e) = result {
                 eprintln!("Recovery failed · {e}");
                 return 1;
             }

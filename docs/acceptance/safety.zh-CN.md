@@ -15,3 +15,13 @@ Linux x86_64，基于 `81d3202`。新事务必须从起始快照构造，记录�
 - `cargo test --locked -p writer --bin writer replacement` 3 项通过。两句柄分别持有同编号的 `VWXYZ中文` 和 `ABCDE中文`。再次读取后提交旧操作、排队提交、反序列化旧日志提交都被拒。两端仍是 `ABCDE中文`，仓库未新增记录，新编辑可正常保存。另测分屏主副窗口在刷新后收到旧观察通知，均未改变已保存稿。
 - `cargo test --locked -p writer-core --lib origin_tests` 通过。同号异文和仅脚注变化都会拒绝旧操作，失败后撤销、重做历史仍可用于正确原稿。
 - 接入编辑起点后工作区原有 434 项测试通过，另有 2 项规模实验默认跳过。旧行为对照仍由 T01 的固定版本执行。
+
+## T04 · 找回被拒绝的草稿
+
+Linux x86_64，基于 `30d8778`。保存失败时先用「重试」。如检测到旧正文，点击「另存恢复副本」，在主目录生成私有的 `Sanxiu-Recovery-…` 恢复目录。校验成功后选择「切换到恢复副本」可以直接续写。恢复库位于该目录下单独的 `Recovered-…` 子目录。原文库、默认文库指针和同步绑定不随操作改变。恢复后只包含未提交稿和引用的附件，稿件放在收件箱，作为新历史的起点。要取回原文库全部历史，请使用整库备份。
+
+也可用 `writer restore-drafts 恢复副本目录 尚不存在的目标目录` 重新生成独立文库。该命令不会打开当前文库。恢复副本校验失败时保留错误和当前编辑器。若保存期间继续编辑，应重新另存最新草稿。
+
+- `cargo test --locked -p writer --bin writer rejected_same_revision` 通过。用第二个存储句柄将 `from Aba` 换为同修订的 `from Abc`，旧窗口输入 x 后仍显示 `from Abax`。重试和发布均被拒绝，独立恢复后可续写为 `from Abax续写`，源库和远端稿始终为 `from Abc`。
+- `cargo test --locked -p writer --bin writer recovery::tests` 通过。删除源附件后恢复中文、嵌套脚注图片、批注、表格内图片与 Markdown 图片，三个附件全部核验。改动正文文件、缺少图片和已存在的目标均停止。
+- `cargo test --locked -p writer --test recovery_cli` 5 项通过。`cargo test --locked -p writer-io --test m06_interchange` 2 项通过。

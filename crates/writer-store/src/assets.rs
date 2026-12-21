@@ -10,6 +10,7 @@ use tempfile::NamedTempFile;
 use writer_core::AssetHash;
 
 mod references;
+pub use references::referenced_hashes;
 pub(crate) use references::{
     needs_recovery, record_current, recovery_keys, repair_in_transaction, repair_references,
     validate_references, verify_sheet_blobs,

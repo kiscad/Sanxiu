@@ -117,6 +117,14 @@ fn collect(source: &str, objects: &[InlineObject]) -> Refs {
     refs
 }
 
+/// The same graph drives recovery, retention and integrity checks. A draft
+/// may contain new Markdown URLs that have not reached the database yet.
+pub fn referenced_hashes(sheet: &SheetSnapshot) -> Vec<String> {
+    collect(&sheet.text_string(), &sheet.objects)
+        .into_keys()
+        .collect()
+}
+
 fn insert_ref(conn: &Connection, sheet: &str, hash: &str, role: &str) -> Result<(), StoreError> {
     // Keep otherwise editable text if a pasted URI refers to an unavailable
     // blob. Integrity checks reject the incomplete graph before GC or export.

@@ -1133,3 +1133,90 @@ fn replacement_detaches_both_editors_and_invalidates_their_history(cx: &mut Test
         )
     });
 }
+
+#[gpui_kit::test]
+fn rejected_same_revision_draft_survives_retry_and_reopens_without_overwriting(
+    cx: &mut TestAppContext,
+) {
+    use writer_store::drive::{MAX_BUNDLE_BYTES, VaultBundle};
+    let (ws, v, source) = setup_with_middle(cx, "from Aba".into());
+    let scratch = tempfile::tempdir().unwrap();
+    let incoming = scratch.path().join("incoming");
+    let id = SheetId("beta".into());
+    let remote = WriterStore::open(scratch.path().join("remote")).unwrap();
+    remote
+        .create_sheet(
+            SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "from Abc"),
+            1,
+        )
+        .unwrap();
+    VaultBundle::create(&remote, &incoming, 2).unwrap();
+    v.update(|_, cx| {
+        ws.update(cx, |s, cx| {
+            s.open_sheet(id.clone(), cx);
+            assert_eq!(s.editor_session.read(cx).snapshot.text_string(), "from Aba");
+            let another = WriterStore::open(&source.0).unwrap();
+            let digest = VaultBundle::logical_digest(&another).unwrap();
+            VaultBundle::apply(&another, &incoming, &digest, MAX_BUNDLE_BYTES).unwrap();
+            s.editor_session.update(cx, |ed, cx| {
+                ed.set_selection(Selection::caret(ByteOffset(8)));
+                assert!(ed.insert_text_plain("x", "type"));
+                cx.notify();
+            });
+            assert!(!s.saved(cx));
+            assert_eq!(
+                s.editor_session.read(cx).snapshot.text_string(),
+                "from Abax"
+            );
+            s.retry_saves(cx);
+            assert!(!s.saved(cx));
+            assert_eq!(s.store.load_sheet(&id).unwrap().text_string(), "from Abc");
+            assert!(
+                VaultBundle::create(&s.store, scratch.path().join("must-not-publish"), 3).is_err()
+            );
+            s.save_copy_at(scratch.path().to_owned(), cx);
+        })
+    });
+    v.run_until_parked();
+    v.update(|w, cx| {
+        ws.update(cx, |s, cx| {
+            assert!(s.saves.recovery.is_some(), "{}", s.status_banner);
+            s.open_recovery_copy(w, cx);
+        })
+    });
+    v.run_until_parked();
+    let reopened = v.update(|_, cx| {
+        ws.update(cx, |s, cx| {
+            assert_ne!(s.data_root, source.0, "{}", s.status_banner);
+            assert_eq!(
+                s.editor_session.read(cx).snapshot.text_string(),
+                "from Abax"
+            );
+            assert!(s.save_error.is_none());
+            s.editor_session.update(cx, |ed, cx| {
+                ed.set_selection(Selection::caret(ByteOffset(9)));
+                assert!(ed.insert_text_plain("续写", "type"));
+                cx.notify();
+            });
+            assert!(s.saved(cx));
+            s.data_root.clone()
+        })
+    });
+    assert_eq!(
+        WriterStore::open(&reopened)
+            .unwrap()
+            .load_sheet(&id)
+            .unwrap()
+            .text_string(),
+        "from Abax续写"
+    );
+    assert_eq!(
+        WriterStore::open(&source.0)
+            .unwrap()
+            .load_sheet(&id)
+            .unwrap()
+            .text_string(),
+        "from Abc"
+    );
+    assert_eq!(remote.load_sheet(&id).unwrap().text_string(), "from Abc");
+}

@@ -19,6 +19,7 @@ mod library_view;
 #[cfg(feature = "frame-metrics")]
 mod metrics_probe;
 mod navigation;
+mod recovery;
 mod saving;
 mod sync;
 mod toolbar;

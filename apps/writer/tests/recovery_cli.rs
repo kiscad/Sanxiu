@@ -198,3 +198,27 @@ fn verify_reports_a_missing_binding_without_auto_repairing_it() {
     assert!(cli(root, "verify-vault", &[&vault], 0).contains("1 asset"));
     assert_eq!(fs::read(blob).unwrap(), b"intact bytes");
 }
+
+#[test]
+fn recovery_copy_cli_never_uses_the_active_vault_or_overwrites_a_destination() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("drafts");
+    let target = dir.path().join("restored");
+    let id = SheetId("draft".into());
+    let draft = SheetSnapshot::new(id.clone(), GroupId("old".into()), "未提交的中文草稿");
+    writer_io::exchange::export_native_exchange_bundle(
+        &copy,
+        "recovery",
+        &[draft],
+        &Default::default(),
+    )
+    .unwrap();
+    cli(dir.path(), "restore-drafts", &[&copy, &target], 0);
+    cli(dir.path(), "restore-drafts", &[&copy, &target], 1);
+    let restored = WriterStore::open_exclusive(target).unwrap();
+    assert_eq!(
+        restored.load_sheet(&id).unwrap().text_string(),
+        "未提交的中文草稿"
+    );
+    assert!(restored.verify_integrity().is_ok());
+}

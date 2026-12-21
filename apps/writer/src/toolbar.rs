@@ -683,7 +683,9 @@ impl WriterWorkspace {
     pub(super) fn render_save_status(&self, mut root: Root, cx: &mut Context<Self>) -> Root {
         let theme = self.theme();
         if let Some(error) = &self.save_error {
-            let action = |label: &'static str, retry: bool, cx: &mut Context<Self>| {
+            let action = |label: &'static str,
+                          callback: fn(&mut Self, &mut Window, &mut Context<Self>),
+                          cx: &mut Context<Self>| {
                 div()
                     .id(label)
                     .role(Role::Button)
@@ -699,11 +701,7 @@ impl WriterWorkspace {
                         MouseButton::Left,
                         cx.listener(move |s, _, w, cx| {
                             cx.stop_propagation();
-                            if retry {
-                                s.retry_saves(cx)
-                            } else {
-                                s.save_recovery_copy(cx)
-                            }
+                            callback(s, w, cx);
                             s.focus_editor(w, cx);
                         }),
                     )
@@ -719,12 +717,29 @@ impl WriterWorkspace {
                     .text_color(rgb(0xffffff))
                     .text_xs()
                     .child(div().flex_1().min_w_0().child(error.clone()))
-                    .child(action(self.ui.text("Retry", "重试"), true, cx))
-                    .child(action(
-                        self.ui.text("Save recovery copy", "另存恢复副本"),
-                        false,
-                        cx,
-                    )),
+                    .flex_wrap()
+                    .when(!self.saves.recovering, |d| {
+                        d.child(action(
+                            self.ui.text("Retry", "重试"),
+                            |s, _, cx| s.retry_saves(cx),
+                            cx,
+                        ))
+                        .child(action(
+                            self.ui.text("Save recovery copy", "另存恢复副本"),
+                            |s, _, cx| s.save_recovery_copy(cx),
+                            cx,
+                        ))
+                        .when(self.saves.recovery.is_some(), |d| {
+                            d.child(action(
+                                self.ui.text("Switch to recovery copy", "切换到恢复副本"),
+                                Self::open_recovery_copy,
+                                cx,
+                            ))
+                        })
+                    })
+                    .when(self.saves.recovering, |d| {
+                        d.child(self.ui.text("Verifying copy…", "正在校验副本…"))
+                    }),
             );
         }
         root

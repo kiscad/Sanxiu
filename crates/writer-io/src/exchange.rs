@@ -162,6 +162,8 @@ pub struct ExchangeManifest {
     pub schema: u32,
     pub source_library_id: String,
     pub sheet_order: Vec<String>,
+    #[serde(default)]
+    pub sheet_checksums: BTreeMap<String, String>,
     pub asset_checksums: BTreeMap<String, usize>,
 }
 
@@ -189,6 +191,7 @@ pub fn export_native_exchange_bundle(
     fs::create_dir_all(root.join("assets"))?;
 
     let mut sheet_order = Vec::with_capacity(sheets.len());
+    let mut sheet_checksums = BTreeMap::new();
     for snap in sheets {
         let rec = ExchangeSheetRecord {
             id: snap.id.clone(),
@@ -202,10 +205,16 @@ pub fn export_native_exchange_bundle(
         };
         let filename = format!("{}.json", snap.id.0);
         validate_safe_relative_path(Path::new(&filename))?;
-        fs::write(
-            root.join("sheets").join(filename),
-            serde_json::to_vec_pretty(&rec)?,
-        )?;
+        let data = serde_json::to_vec_pretty(&rec)?;
+        if snap.id.0.is_empty()
+            || Path::new(&filename).components().count() != 1
+            || sheet_checksums
+                .insert(snap.id.0.clone(), sha256_hex(&data))
+                .is_some()
+        {
+            return Err(ExchangeError::UnsafePath(filename));
+        }
+        fs::write(root.join("sheets").join(filename), data)?;
         sheet_order.push(snap.id.0.clone());
     }
 
@@ -224,6 +233,7 @@ pub fn export_native_exchange_bundle(
         schema: 1,
         source_library_id: source_library_id.to_string(),
         sheet_order,
+        sheet_checksums,
         asset_checksums,
     };
     fs::write(
@@ -244,15 +254,42 @@ pub fn import_native_exchange_bundle(
     in_dir: impl AsRef<Path>,
 ) -> Result<ImportedExchangeBundle, ExchangeError> {
     let root = in_dir.as_ref();
-    let manifest: ExchangeManifest =
-        serde_json::from_str(&fs::read_to_string(root.join("manifest.json"))?)?;
+    let read = |path: PathBuf| -> Result<Vec<u8>, ExchangeError> {
+        if !path.symlink_metadata()?.is_file() {
+            return Err(ExchangeError::UnsafePath(path.display().to_string()));
+        }
+        Ok(fs::read(path)?)
+    };
+    let manifest: ExchangeManifest = serde_json::from_slice(&read(root.join("manifest.json"))?)?;
+    if manifest.schema != 1
+        || !root.join("sheets").symlink_metadata()?.is_dir()
+        || !root.join("assets").symlink_metadata()?.is_dir()
+        || (!manifest.sheet_checksums.is_empty()
+            && manifest.sheet_checksums.len() != manifest.sheet_order.len())
+    {
+        return Err(ExchangeError::UnsafePath(
+            "invalid exchange manifest or directory".into(),
+        ));
+    }
+    let mut seen = std::collections::HashSet::new();
 
     let mut sheets = Vec::with_capacity(manifest.sheet_order.len());
     for sid in &manifest.sheet_order {
         let rel = PathBuf::from(format!("{sid}.json"));
         validate_safe_relative_path(&rel)?;
-        let raw = fs::read_to_string(root.join("sheets").join(rel))?;
-        let rec: ExchangeSheetRecord = serde_json::from_str(&raw)?;
+        if sid.is_empty() || rel.components().count() != 1 || !seen.insert(sid) {
+            return Err(ExchangeError::UnsafePath(sid.clone()));
+        }
+        let raw = read(root.join("sheets").join(rel))?;
+        if !manifest.sheet_checksums.is_empty()
+            && manifest.sheet_checksums.get(sid) != Some(&sha256_hex(&raw))
+        {
+            return Err(ExchangeError::ChecksumMismatch(sid.clone()));
+        }
+        let rec: ExchangeSheetRecord = serde_json::from_slice(&raw)?;
+        if &rec.id.0 != sid {
+            return Err(ExchangeError::ChecksumMismatch(sid.clone()));
+        }
         let mut snap = SheetSnapshot::new(rec.id, rec.group_id, &rec.source);
         snap.rev = rec.rev;
         snap.markup = rec.markup;
@@ -265,7 +302,10 @@ pub fn import_native_exchange_bundle(
     let mut assets = HashMap::new();
     for (sha, expected_len) in &manifest.asset_checksums {
         validate_safe_relative_path(Path::new(sha))?;
-        let bytes = fs::read(root.join("assets").join(sha))?;
+        if sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(ExchangeError::UnsafePath(sha.clone()));
+        }
+        let bytes = read(root.join("assets").join(sha))?;
         if bytes.len() != *expected_len || sha256_hex(&bytes) != *sha {
             return Err(ExchangeError::ChecksumMismatch(sha.clone()));
         }
