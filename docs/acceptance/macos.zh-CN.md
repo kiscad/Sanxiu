@@ -10,11 +10,17 @@ python3 -B apps/writer/packaging/mac_check.py build "$out/mac" -j 3
 python3 -B apps/writer/packaging/candidate.py verify "$out/mac"
 ```
 
-脚本拒绝在 Linux、Rosetta 转译进程或 Rust 主机架构不符时宣告成功。依次核对 SDK、Clang、SQLite、ThorVG 所用的 dotLottie 与 bindgen、GPUI、Metal 和着色器特性，在临时文库运行核心、存储、应用与启动测试，再生成同提交的本机日用候选。构建成功后 `mac-check.json` 保存系统、工具链、各组测试数、版本与无连接诊断结果，`release.json` 和 `SHA256SUMS` 用于候选比对。
+脚本按 [Apple 的 Rosetta 检查方法](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment/)直接查询当前 Python 进程。明确处于转译模式、返回异常值或查询失败时停止，系统缺少该查询项（`ENOENT`）按 Apple 文档视为原生。脚本同时比对 Rust、Cargo 和本机架构，拒绝指向其他架构的 `CARGO_BUILD_TARGET`。每次测试显式指定本机目标，候选的编译目标也须与其一致。
+
+核对 SDK、Clang、SQLite、ThorVG 所用的 dotLottie 与 bindgen、GPUI、Metal 和着色器特性后，在临时文库运行核心、存储、字体、应用与启动测试。脚本核对逐项通过记录与结果汇总，并要求关键用例实际通过，包括 Core Text、Finder 与 CLI 路径、Dock 重开、文库租约与恢复。其他用例通过无法抵消这些用例缺失或被忽略。若重命名关键测试，请同步维护 `mac_check.py` 中的 `REQUIRED_TESTS`。
+
+构建成功后 `mac-check.json` 保存系统、工具链、各组测试数、关键用例清单、版本与无连接诊断结果，`release.json` 和 `SHA256SUMS` 用于候选比对。
 
 ### 已验证和待验证
 
 2026-12-21 在 Ubuntu x86_64 复核。两个 Mac 目标的依赖图均选择 GPUI Apple 和 macOS 0.3.16、rusqlite 0.39.0、libsqlite3-sys 0.37.0、dotlottie-rs 0.1.62、bindgen 0.72.1 和 objc2-metal 0.3.2，已启用 runtime_shaders。跨目标 `cargo check --locked --offline -p writer-core --lib --target aarch64-apple-darwin` 通过。对 writer-store 的同一检查在编译 SQLite 时停止，当前 Linux 的 cc 不支持 `-arch` 和 `-mmacosx-version-min`。原生构建入口在本机拒绝执行，未产生伪造候选。
+
+2026-12-22 在 Ubuntu 运行 `python3 -B tests/packaging/test_mac_check.py -v`，4 项测试通过。替身覆盖转译状态、查询失败、交叉目标、缺失用例及候选架构不符。另用已有的 Linux Cargo 输出复核，核心与存储 150 项通过记录可解析，应用测试因缺少 macOS 专有的 Finder 用例被拒绝。
 
 尚缺目标 Mac 的编译、测试与运行记录。依赖图和核心跨目标检查不能证明任一架构的桌面端可用。图形和输入实测请另记录终端与 Finder 启动、系统版本、真实显示与输入法、中文预编辑和候选窗、Retina、触控板、分屏、多屏、文件选择、睡眠和唤醒结果。
 
