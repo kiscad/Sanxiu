@@ -125,6 +125,7 @@ struct ContextMenuState {
 enum OverlayMode {
     None,
     QuickOpen,
+    Palette,
     FindReplace,
     ExportDialog,
     LibraryBackups,
@@ -281,6 +282,7 @@ struct WriterWorkspace {
     prefs: WriterPreferences,
     prefs_tab: PrefsTab,
     shortcuts: shortcuts::Panel,
+    palette: shortcuts::Palette,
     open_font_picker: Option<FontPickerSlot>,
     font_search_input: Entity<InputState>,
     vault_path_input: Entity<InputState>,
@@ -530,6 +532,7 @@ impl WriterWorkspace {
             prefs: prefs.clone(),
             prefs_tab: PrefsTab::General,
             shortcuts: shortcuts::Panel::new(window, cx),
+            palette: shortcuts::Palette::new(window, cx),
             open_font_picker: None,
             font_search_input,
             vault_path_input,
@@ -1083,7 +1086,7 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.prefer_character_input {
+        if event.prefer_character_input || self.overlay == OverlayMode::Palette {
             return;
         }
         let key = event.keystroke.key.as_str();
@@ -2083,7 +2086,10 @@ impl Render for WriterWorkspace {
             .track_focus(&self.shell_focus)
             .capture_key_down(cx.listener(|s, e, window, cx| {
                 s.sync.schedule.activity();
-                if s.attachment_key(e, window, cx) || s.shortcut_key(e, window, cx) {
+                if s.attachment_key(e, window, cx)
+                    || s.shortcut_key(e, window, cx)
+                    || s.palette_key(e, window, cx)
+                {
                     cx.stop_propagation();
                     window.prevent_default();
                 }

@@ -211,3 +211,114 @@ fn mac_recording_reserves_system_chords_and_never_reaches_child_editors(cx: &mut
         assert!(s.repo.list_trashed_sheets().unwrap().is_empty());
     });
 }
+
+#[test]
+fn older_palette_chord_assignment_survives_upgrade_and_round_trip() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("keys.json");
+    for mac in [false, true] {
+        std::fs::write(
+            &path,
+            r#"{"version":1,"overrides":{"export.preview":"Ctrl+Shift+P"}}"#,
+        )
+        .unwrap();
+        let map = settings::read(&path, mac).unwrap();
+        assert_eq!(map.command("Ctrl+Shift+P"), Some(Cmd::Export));
+        assert_eq!(map.key(Cmd::Palette), "");
+        settings::write(&path, &map, mac, false).unwrap();
+        assert_eq!(settings::read(&path, mac).unwrap(), map);
+        std::fs::write(&path,
+            r#"{"version":1,"overrides":{"export.preview":"Ctrl+Shift+P","app.command_palette":"Ctrl+Shift+P"}}"#).unwrap();
+        assert!(settings::read(&path, mac).is_err());
+    }
+}
+
+#[gpui_kit::test]
+fn palette_explains_disabled_commands_and_keeps_focus_on_no_match(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    v.simulate_keystrokes("ctrl-shift-p");
+    v.run_until_parked();
+    v.simulate_input("redo");
+    v.run_until_parked();
+    assert!(v.debug_bounds("palette-edit.redo").is_some());
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        ws.update(cx, |s, cx| {
+            assert_eq!(s.overlay, OverlayMode::Palette);
+            assert_eq!(s.palette_rows(cx), vec![Cmd::Redo]);
+            assert!(s.palette_reason(Cmd::Redo, cx).is_some());
+        })
+    });
+    v.simulate_input("xyzzy");
+    v.simulate_keystrokes("enter down");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let s = ws.read(cx);
+        assert!(s.palette_rows(cx).is_empty());
+        assert!(s.palette.query.read(cx).focus_handle(cx).is_focused(w));
+    });
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        assert!(
+            ws.read(cx)
+                .editor_session
+                .read(cx)
+                .focus_handle
+                .is_focused(w)
+        )
+    });
+}
+
+#[gpui_kit::test]
+fn palette_combines_aliases_and_current_bindings_and_restores_the_editor(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    v.update(|_, cx| {
+        let mut map = keys::current(cx).clone();
+        map.rebind(Cmd::Bold.id(), "Ctrl+J");
+        cx.set_global(keys::Keymap(map));
+    });
+    v.simulate_keystrokes("ctrl-a ctrl-shift-p");
+    v.run_until_parked();
+    v.simulate_input("加粗 ctrl+j");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(ws.read(cx).palette_rows(cx), vec![Cmd::Bold]));
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let s = ws.read(cx);
+        assert_eq!(s.overlay, OverlayMode::None);
+        assert!(s.editor_session.read(cx).focus_handle.is_focused(w));
+        assert_eq!(
+            s.editor_session.read(cx).snapshot.text_string(),
+            "**alpha**"
+        );
+    });
+    v.simulate_keystrokes("ctrl-shift-p");
+    v.run_until_parked();
+    v.simulate_input("epub 导出");
+    v.run_until_parked();
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(ws.read(cx).overlay, OverlayMode::ExportDialog));
+}
+
+#[gpui_kit::test]
+fn mac_palette_navigates_with_wraparound_and_never_steals_export(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup_platform(cx, "beta".into(), OperatingSystem::Mac);
+    v.simulate_keystrokes("cmd-shift-p up");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = ws.read(cx);
+        assert_eq!(keys::label(Cmd::Palette, cx), "⇧⌘P");
+        assert_eq!(s.overlay, OverlayMode::Palette);
+        assert_eq!(s.palette.selected, s.palette_rows(cx).len() - 1);
+    });
+    v.simulate_keystrokes("tab down");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(ws.read(cx).palette.selected, 1));
+    v.simulate_keystrokes("cmd-shift-p cmd-6");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(ws.read(cx).overlay, OverlayMode::ExportDialog));
+}

@@ -83,6 +83,7 @@ impl Chrome {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
+    Palette,
     Shortcuts,
     Library,
     List,
@@ -112,7 +113,7 @@ enum Tool {
     AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 22] = [
+const MENU: [Tool; 23] = [
     New,
     List,
     Back,
@@ -126,6 +127,7 @@ const MENU: [Tool; 22] = [
     Dashboard,
     Prefs,
     Shortcuts,
+    Palette,
     Hide,
     Recent,
     InsertNoteLink,
@@ -156,6 +158,7 @@ impl Tool {
             Hide => Some(Cmd::Hide),
             Close => Some(Cmd::Close),
             Shortcuts => Some(Cmd::Shortcuts),
+            Palette => Some(Cmd::Palette),
             Recent => Some(Cmd::Recent),
             InsertNoteLink => Some(Cmd::InsertNoteLink),
             NoteRelations => Some(Cmd::NoteRelations),
@@ -483,6 +486,14 @@ impl WriterWorkspace {
                 true,
             ),
             Hide => ("hide", "eye-off", "Immersive Mode", "沉浸模式", false, true),
+            Palette => (
+                "palette",
+                "search",
+                "Command Palette",
+                "命令面板",
+                false,
+                true,
+            ),
             Shortcuts => (
                 "shortcuts",
                 "settings",
@@ -821,7 +832,9 @@ impl WriterWorkspace {
                 .items_center()
                 .justify_center()
                 .bg(gpui_kit::rgba(0x12162235));
-            if self.overlay == OverlayMode::ExportDialog {
+            if self.overlay == OverlayMode::Palette {
+                modal = modal.child(self.render_palette(window, cx));
+            } else if self.overlay == OverlayMode::ExportDialog {
                 modal = modal.child(self.render_export_dialog(window, cx));
             } else if self.overlay == OverlayMode::Recent {
                 modal = modal.child(self.render_recent(window, cx));

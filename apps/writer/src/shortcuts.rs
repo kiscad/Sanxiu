@@ -2,7 +2,9 @@
 use super::*;
 use gpui_kit::App;
 
+mod palette;
 mod panel;
+pub(super) use palette::Palette;
 mod settings;
 pub(super) use panel::Panel;
 
@@ -29,11 +31,16 @@ impl WriterWorkspace {
             .iter()
             .copied()
             .filter(|cmd| {
-                query.is_empty()
-                    || cmd.label(false).to_lowercase().contains(&query)
-                    || cmd.label(true).contains(&query)
-                    || cmd.id().contains(&query)
-                    || keys::label(*cmd, cx).to_lowercase().contains(&query)
+                let terms = format!(
+                    "{} {} {} {} {}",
+                    cmd.label(false),
+                    cmd.label(true),
+                    cmd.id(),
+                    keys::label(*cmd, cx),
+                    palette::keywords(*cmd)
+                )
+                .to_lowercase();
+                query.split_whitespace().all(|word| terms.contains(word))
             })
             .collect()
     }
@@ -104,6 +111,7 @@ impl WriterWorkspace {
                 self.show_sheet_filter = true;
                 w.focus(&self.sheet_filter_input.read(cx).focus_handle(cx), cx);
             }
+            Palette => self.open_palette(w, cx),
             Quick => {
                 self.enter_overlay(OverlayMode::QuickOpen, w, cx);
                 self.quick_open_selected = 0;

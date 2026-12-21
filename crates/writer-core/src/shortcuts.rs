@@ -46,6 +46,7 @@ commands! {
     Bold => ("format.bold", "Bold", "粗体", "Ctrl+B"),
     Emphasis => ("format.emphasis", "Emphasis", "斜体", "Ctrl+I"),
     Link => ("format.link", "Insert Link", "插入链接", "Ctrl+K"),
+    Palette => ("app.command_palette", "Command Palette", "命令面板", "Ctrl+Shift+P"),
     Quick => ("search.quick_open", "Quick Open", "快速打开", "Ctrl+O"),
     Find => ("search.find", "Find", "查找", "Ctrl+F"),
     Replace => ("search.replace", "Find & Replace", "查找与替换", "Ctrl+H"),
@@ -127,7 +128,7 @@ mod tests {
             }
             assert_eq!(keys.command("ctrl+s"), Some(CommandId::Save));
             assert_eq!(keys.command("Ctrl+6"), Some(CommandId::Export));
-            assert_ne!(keys.command("Ctrl+Shift+P"), Some(CommandId::Export));
+            assert_eq!(keys.command("Ctrl+Shift+P"), Some(CommandId::Palette));
             assert!(keys.command("Ctrl+H").is_none() == mac);
             assert!(!keys.bindings.contains_key("sheet.create_version"));
         }

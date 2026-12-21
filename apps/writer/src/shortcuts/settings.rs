@@ -89,6 +89,16 @@ pub(super) fn read(path: &Path, mac: bool) -> Result<KeybindingRegistry, String>
         return Err(bad.into());
     }
     let mut map = KeybindingRegistry::for_platform(mac);
+    // The palette was added after custom bindings shipped. Keep a user's
+    // existing assignment and leave the new command in the More menu.
+    if !settings.overrides.contains_key(Cmd::Palette.id())
+        && settings
+            .overrides
+            .values()
+            .any(|v| v == Cmd::Palette.default_key(mac))
+    {
+        map.rebind(Cmd::Palette.id(), "");
+    }
     for (id, chord) in settings.overrides {
         *map.bindings.get_mut(&id).ok_or(bad)? = chord;
     }
