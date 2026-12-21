@@ -2,6 +2,7 @@
 //! divergent copies, even if two machines publish at the same instant.
 //! No mutable "latest" pointer, clock ordering, remote deletion or live WAL.
 pub(super) mod branches;
+pub(super) mod enroll;
 pub(super) mod offline;
 mod recovery;
 mod transfer;
@@ -134,6 +135,13 @@ impl Settings {
         self.base().is_some()
             && (self.ssh || connected)
             && (!self.disable_on_return || (self.ssh && self.automatic))
+    }
+    pub fn same_destination(&self, other: &Self) -> bool {
+        self.key() == other.key()
+    }
+    pub fn require_enrollment(&mut self) {
+        self.automatic = false;
+        self.bases.remove(&self.key());
     }
     pub fn base(&self) -> Option<&Base> {
         self.bases.get(&self.key())
@@ -491,6 +499,9 @@ pub(super) fn run(
     decision: Option<Decision>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Outcome> {
+    if settings.base().is_none() && decision.is_none() {
+        return Err(CHANGED.into());
+    }
     let remote = connect(settings, cancel.clone())?;
     exchange(store, settings, &*remote, decision, &cancel)
 }
@@ -544,6 +555,15 @@ fn exchange(
             || expected.heads != review.heads
             || expected.key != review.key
             || expected.first != review.first)
+    {
+        return Err(CHANGED.into());
+    }
+    if base.is_none()
+        && let Some(choice) = &approved
+        && !matches!(
+            (choice, review.heads.as_slice()),
+            (Choice::Local, []) | (Choice::Cloud(0), [_])
+        )
     {
         return Err(CHANGED.into());
     }
@@ -721,7 +741,10 @@ fn exchange(
         }
         Choice::Cloud(i) => {
             let tip = review.heads.get(i).ok_or(CHANGED)?;
-            (transfer.download(tip, &file, false)?, Some(tip.clone()))
+            (
+                transfer.download(tip, &file, base.is_none())?,
+                Some(tip.clone()),
+            )
         }
     };
     let tip = if let Some(selected) = selected

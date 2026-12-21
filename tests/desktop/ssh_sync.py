@@ -36,14 +36,14 @@ exec sh -c "$script"
 """)
         ssh.chmod(0o700)
 
-    def connect(self):
+    def connect(self, create=False):
         self.key("ctrl+shift+s")
         sleep(0.3)
         self.click(500, 167)
         self.click(570, 207)
         self.type_text("test:" + str(self.remote))
-        self.click(400, 326)
-        sleep(0.4)
+        self.click(532 if create else 400, 326)
+        sleep(0.65)
 
     def snapshots(self):
         return list(self.remote.glob("*.bundle"))
@@ -60,7 +60,7 @@ exec sh -c "$script"
         attachment, data = attach(self)
         first = self.vault
         with self.open():
-            self.connect()
+            self.connect(create=True)
             self.shot("new")
             require(not self.remote.exists(), "Unexpected automatic upload")
             self.click(940, 366)

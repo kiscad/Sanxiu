@@ -2,6 +2,7 @@
 //! accepting edits during background transfers. Only a verified, still
 //! applicable incoming snapshot briefly takes exclusive control of the UI.
 use super::*;
+use protocol::enroll::{Details, Mode};
 use protocol::{Choice, Decision, Outcome, Result, Review, Settings, Tip, err};
 use std::{
     path::Path,
@@ -23,6 +24,7 @@ enum Action {
     Connect,
     Logout,
     Check,
+    Create,
     Local,
     KeepBoth,
     Notes(conflicts::Edit),
@@ -43,17 +45,20 @@ enum Job {
     Verify,
     Logout,
     BeforeClose,
+    Preview(Mode),
     Check(Option<Box<Decision>>),
 }
 enum Reply {
     Auth,
     UnchangedOnClose,
+    Preview(Box<(Review, Details)>),
     Transfer(Outcome),
     Applied(Tip, bool),
     Verified(usize, usize),
 }
 
 struct Running {
+    target: Settings,
     cancel: Arc<AtomicBool>,
     applying: bool,
     auto: bool,
@@ -71,6 +76,7 @@ pub(super) struct Panel {
     task: Option<Running>,
     timer: Option<gpui_kit::Task<()>>,
     review: Option<Review>,
+    details: Option<Details>,
     pending: Option<Choice>,
     notes: conflicts::Editor,
     branches: branches::Inspector,
@@ -105,6 +111,7 @@ impl Panel {
             task: None,
             timer: None,
             review: None,
+            details: None,
             pending: None,
             notes: Default::default(),
             branches: Default::default(),
@@ -138,6 +145,7 @@ impl Panel {
     }
     fn reset(&mut self) {
         self.review = None;
+        self.details = None;
         self.pending = None;
         self.notes = Default::default();
         self.branches = Default::default();
@@ -172,7 +180,7 @@ impl Panel {
                 .into();
         }
         if next != self.settings {
-            next.automatic = false;
+            next.require_enrollment();
         }
         next
     }
@@ -289,7 +297,7 @@ impl WriterWorkspace {
                     Err(e) => self.sync_error(e, cx),
                 }
             }
-            Action::Check | Action::Confirm => {
+            Action::Check | Action::Create | Action::Confirm => {
                 let decision = if matches!(action, Action::Confirm) {
                     let (Some(review), Some(choice)) =
                         (self.sync.review.clone(), self.sync.pending.clone())
@@ -301,16 +309,25 @@ impl WriterWorkspace {
                     None
                 };
                 let next = self.sync.inputs(cx);
-                if let Err(e) = next
-                    .validate()
-                    .and_then(|_| self.sync.store_settings(&self.data_root, next))
-                {
+                if let Err(e) = next.validate() {
                     self.sync_error(e, cx);
                     return;
                 }
-                self.start_sync_timer(w, cx);
+                let job = if decision.is_none() && next.base().is_none() {
+                    Job::Preview(if matches!(action, Action::Create) {
+                        Mode::Create
+                    } else {
+                        Mode::Join
+                    })
+                } else if matches!(action, Action::Create) {
+                    return;
+                } else {
+                    Job::Check(decision)
+                };
                 self.after_save(w, cx, move |s, w, cx| {
-                    s.start_job(Job::Check(decision), false, w, cx)
+                    if s.on_sync_tab() && s.sync.inputs(cx) == next {
+                        s.start_job(job, false, w, cx)
+                    }
                 });
             }
             Action::Cancel => {}
@@ -391,7 +408,7 @@ impl WriterWorkspace {
         if self.sync.busy() {
             return;
         }
-        if matches!(job, Job::Check(_) | Job::BeforeClose)
+        if matches!(job, Job::Preview(_) | Job::Check(_) | Job::BeforeClose)
             && (self.has_child(cx)
                 || self.dashboard.editing_keyword()
                 || self.renaming_group.is_some()
@@ -420,8 +437,15 @@ impl WriterWorkspace {
             // actually compared, even if an earlier dialog left a draft.
             self.sync.restore_inputs(window, cx);
         }
+        let persisted = self.sync.settings.clone();
+        let settings = if !auto && matches!(job, Job::Preview(_) | Job::Check(_)) {
+            self.sync.inputs(cx)
+        } else {
+            persisted.clone()
+        };
         self.sync.reset();
         self.sync.task = Some(Running {
+            target: settings.clone(),
             cancel: cancel.clone(),
             applying: false,
             auto,
@@ -442,13 +466,16 @@ impl WriterWorkspace {
                 "Syncing before closing… Esc to cancel",
                 "正在同步最后的更改，按 Esc 取消关闭…",
             ),
+            Job::Preview(_) => self.ui.text(
+                "Checking the destination without uploading…",
+                "正在核对仓库，不会上传本机内容…",
+            ),
             Job::Check(_) => self
                 .ui
                 .text("Comparing and verifying snapshots…", "正在比对并校验快照…"),
         }
         .into();
         let store = self.store.clone();
-        let settings = self.sync.settings.clone();
         let root = self.data_root.clone();
         let generation = self.generation;
         let task = cx.background_spawn(async move {
@@ -462,10 +489,14 @@ impl WriterWorkspace {
                 }
                 Job::Login => drive::Drive::new(cancel)?.connect().map(|_| Reply::Auth),
                 Job::Logout => drive::Drive::new(cancel)?.disconnect().map(|_| Reply::Auth),
-                Job::Check(_) | Job::BeforeClose => {
+                Job::Preview(_) | Job::Check(_) | Job::BeforeClose => {
                     let path = Settings::path(&root)?;
-                    if settings != Settings::load(&path)? {
+                    if persisted != Settings::load(&path)? {
                         return Err("Reopen the vault · 请重新打开文库".into());
+                    }
+                    if let Job::Preview(mode) = job {
+                        return protocol::enroll::preview(&store, &settings, mode, cancel)
+                            .map(|data| Reply::Preview(Box::new(data)));
                     }
                     let decision = if let Job::Check(decision) = job {
                         decision.map(|d| *d)
@@ -529,7 +560,11 @@ impl WriterWorkspace {
                 } else if auto && run.applying {
                     self.focus_editor(w, cx);
                 }
-                if run.sync_job && !run.closing && !run.cancel.load(Ordering::Acquire) {
+                if run.sync_job
+                    && !run.closing
+                    && run.target == self.sync.settings
+                    && !run.cancel.load(Ordering::Acquire)
+                {
                     if vps::retryable(&e) || drive::retryable(&e) || protocol::retryable(&e) {
                         if auto {
                             self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
@@ -545,6 +580,16 @@ impl WriterWorkspace {
             Ok(Reply::UnchangedOnClose) => {
                 w.remove_window();
                 return;
+            }
+            Ok(Reply::Preview(data)) => {
+                if !run.cancel.load(Ordering::Acquire)
+                    && self.on_sync_tab()
+                    && run.target == self.sync.inputs(cx)
+                {
+                    let (review, details) = *data;
+                    self.sync.review = Some(review);
+                    self.sync.details = Some(details);
+                }
             }
             Ok(Reply::Verified(local, heads)) => {
                 self.sync.message = format!(
@@ -664,7 +709,7 @@ impl WriterWorkspace {
                 };
                 self.sync.message = text.into();
                 let previous = self.sync.settings.clone();
-                let mut cfg = previous.clone();
+                let mut cfg = run.target;
                 // Avoid writing local settings on every unchanged polling cycle.
                 if cfg.base().is_none_or(|base| base.revision != tip.id()) {
                     cfg.record(&tip);
@@ -676,7 +721,9 @@ impl WriterWorkspace {
                     }
                     self.sync_error(format!("{text} · {e}"), cx);
                 } else {
-                    if previous != self.sync.settings {
+                    if previous != self.sync.settings
+                        && previous.same_destination(&self.sync.settings)
+                    {
                         protocol::acknowledged(&self.store, &previous);
                     }
                     if run.closing {

@@ -1,0 +1,409 @@
+{
+  "started": "2026-12-21T15:51:33.435305+00:00",
+  "cases": [
+    {
+      "case": "drive",
+      "checks": [
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "actual_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "ok": true
+        },
+        {
+          "step": "a-signed-in",
+          "ok": true
+        },
+        {
+          "step": "a-uploaded",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "64efd60caad28c27e2bf86f94e7e7341b8d3679d91ba989aa7973d7e37d38911",
+          "actual_sha256": "64efd60caad28c27e2bf86f94e7e7341b8d3679d91ba989aa7973d7e37d38911",
+          "ok": true
+        },
+        {
+          "step": "b-signed-in",
+          "ok": true
+        },
+        {
+          "step": "b-still-local",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "64efd60caad28c27e2bf86f94e7e7341b8d3679d91ba989aa7973d7e37d38911",
+          "actual_sha256": "64efd60caad28c27e2bf86f94e7e7341b8d3679d91ba989aa7973d7e37d38911",
+          "ok": true
+        },
+        {
+          "step": "b-received",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "actual_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "ok": true
+        },
+        {
+          "step": "b-locked-backup",
+          "ok": true
+        },
+        {
+          "step": "edit-after-restore",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "da27582ff31bf21f36dad173f0e68ced9074df1b590161e4a463942677822a33",
+          "actual_sha256": "da27582ff31bf21f36dad173f0e68ced9074df1b590161e4a463942677822a33",
+          "ok": true
+        },
+        {
+          "step": "b-uploaded",
+          "ok": true
+        },
+        {
+          "step": "startup-download",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "da27582ff31bf21f36dad173f0e68ced9074df1b590161e4a463942677822a33",
+          "actual_sha256": "da27582ff31bf21f36dad173f0e68ced9074df1b590161e4a463942677822a33",
+          "ok": true
+        },
+        {
+          "step": "independent-local-edit",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "cba5735f83f5e245765945f389be61cea352bfa836f016a4f9b15bd15cc952d2",
+          "actual_sha256": "cba5735f83f5e245765945f389be61cea352bfa836f016a4f9b15bd15cc952d2",
+          "ok": true
+        },
+        {
+          "step": "peer-edit",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "a2a4404ecd4c3ccc639b26004829f68ff601b866959f604802c0caaa2dc29cd6",
+          "actual_sha256": "a2a4404ecd4c3ccc639b26004829f68ff601b866959f604802c0caaa2dc29cd6",
+          "ok": true
+        },
+        {
+          "step": "peer-published",
+          "ok": true
+        },
+        {
+          "step": "conflict-never-overwrites",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "cba5735f83f5e245765945f389be61cea352bfa836f016a4f9b15bd15cc952d2",
+          "actual_sha256": "cba5735f83f5e245765945f389be61cea352bfa836f016a4f9b15bd15cc952d2",
+          "ok": true
+        },
+        {
+          "step": "before-confirm",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "cba5735f83f5e245765945f389be61cea352bfa836f016a4f9b15bd15cc952d2",
+          "actual_sha256": "cba5735f83f5e245765945f389be61cea352bfa836f016a4f9b15bd15cc952d2",
+          "ok": true
+        },
+        {
+          "step": "conflict-preserved",
+          "ok": true
+        },
+        {
+          "step": "local-signout",
+          "ok": true
+        },
+        {
+          "step": "active-vault-untouched",
+          "ok": true
+        },
+        {
+          "step": "no-duplicate-asset",
+          "ok": true
+        },
+        {
+          "step": "restored-attachment",
+          "ok": true
+        },
+        {
+          "step": "recovered-previous-snapshot",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "actual_sha256": "c2ca6cad73a66b0d225e8e4f8a466c963f9e65ac610106cc063e90c5e97847cb",
+          "ok": true
+        }
+      ],
+      "screenshots": [
+        {
+          "step": "a-offline",
+          "file": "drive-a-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "3ab469ee5b9ee4c3c3aef00e7277bae45d5eabe66841098eac9da3c2c666bc24"
+        },
+        {
+          "step": "a-connected",
+          "file": "drive-a-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "14d97314bc18f806e74a50fdf0f3f4c389ad6c26d2da0178a96cea4bd8f4e5c5"
+        },
+        {
+          "step": "empty-join",
+          "file": "drive-empty-join.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "abb5498d4464857e6310284b9c2d9fd2ad4ebd2556808cbc1e5dd9e141b48b1e"
+        },
+        {
+          "step": "a-review",
+          "file": "drive-a-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "77d81b1b19447f5e411ccf5002be0e93bc4face626ac4c5cea00b3167ac2d97d"
+        },
+        {
+          "step": "a-confirm",
+          "file": "drive-a-confirm.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "2f760180623b3c70f850aed9a0963f3ad83a536678ea7a600aa0c51c02590a2d"
+        },
+        {
+          "step": "a-uploaded",
+          "file": "drive-a-uploaded.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "58f831622f6c1b016110865cd0b55ba97683c23a011d5d8c0ce21ccd874a7703"
+        },
+        {
+          "step": "b-offline",
+          "file": "drive-b-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "e6dbd304be930a0761bb4c4495efca7e355c6f38d828b8c251e3efb2ab6f9277"
+        },
+        {
+          "step": "b-connected",
+          "file": "drive-b-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "28c1f3b4f21cd14c0fabe9db23aff6e69a1cffe09d7dc483d73fde13af8f1175"
+        },
+        {
+          "step": "b-refuse-create",
+          "file": "drive-b-refuse-create.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "933a5d1691d695c047bf492ff643dff375f2f15446119e5c9934f2dbdceafe8a"
+        },
+        {
+          "step": "b-review",
+          "file": "drive-b-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "b41477155a329edbe01c047f558d7a25f4c3dbbefb4f5555e2eec45f6e8c52fa"
+        },
+        {
+          "step": "b-confirm",
+          "file": "drive-b-confirm.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "e5ae11ebd81d2131111519fa27ddb60c0176e5f134b2c3f2b6530f473e8b2e92"
+        },
+        {
+          "step": "b-result",
+          "file": "drive-b-result.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "c5cbf9e517a1ab72178dd37fc4bdd081c4f55c1bd9982f70a73e439d7b26debf"
+        },
+        {
+          "step": "b-uploaded",
+          "file": "drive-b-uploaded.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "86ff6c562ebca83e26b9a5ba486d678e056bc51c0bf42fb5205a61d79293de5d"
+        },
+        {
+          "step": "restarted",
+          "file": "drive-restarted.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f57f21ba8e882bef98356c99f919f439666e78932628151fcb5a09c460f0416b"
+        },
+        {
+          "step": "verified",
+          "file": "drive-verified.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "cf259bf42123ca494af9698c7aec013942e2dc100c40718f5b5f7d7c246649f0"
+        },
+        {
+          "step": "peer-published",
+          "file": "drive-peer-published.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "e38b32cf213080134c53c04122cd9eb097623c9cf3a9934fbab6c9774bc23304"
+        },
+        {
+          "step": "conflict",
+          "file": "drive-conflict.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "129b9dfb14bb82498248fff96b1ab873fcc8d6615e74495572a6fbd2478572e6"
+        },
+        {
+          "step": "conflict-confirm",
+          "file": "drive-conflict-confirm.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "5a761190461ffe02153f7138f4de230f3a0fec4229957be907145b06b43acfca"
+        },
+        {
+          "step": "merged",
+          "file": "drive-merged.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "3e7a4af0416c96cf34e371f035957b0855ca418be773025db36eb9de8352925c"
+        },
+        {
+          "step": "signed-out",
+          "file": "drive-signed-out.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "5c94cb359824f588781c0eb7ca1cb1a0eb7db02c5ce3cb62240758bb51aec802"
+        }
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "status": "passed"
+    }
+  ],
+  "writer_sha256": "90744e46873c128c6dba6c121ea820d1aac0bb0b52484f3072d24815b3de9622",
+  "server": "Xvfb 1600x1000x24",
+  "icd": "lvp_icd.json",
+  "script_sha256": "e8456b0001b97775843e50fdd2abefdcfd0fe8e1580b603fe9460d510a9c2b30"
+}

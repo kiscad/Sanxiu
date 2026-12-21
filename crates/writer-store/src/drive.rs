@@ -278,6 +278,17 @@ impl VaultBundle {
             dir.path().join("library.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
+        Self::recent_titles(&db)
+    }
+
+    /// Use the same ordering, cap and trash filter as the verified remote sample.
+    pub fn local_titles(store: &WriterStore) -> Result<Vec<String>, StoreError> {
+        store.flush()?;
+        let db = Connection::open_with_flags(store.db_path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+        Self::recent_titles(&db)
+    }
+
+    fn recent_titles(db: &Connection) -> Result<Vec<String>, StoreError> {
         Ok(db
             .prepare(
                 "SELECT substr(i.title,1,80) FROM sheets s JOIN sheet_index i ON i.sheet_id=s.id

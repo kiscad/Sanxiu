@@ -27,6 +27,7 @@ impl WriterWorkspace {
         }
         let cancel = Arc::new(AtomicBool::new(false));
         self.sync.task = Some(Running {
+            target: self.sync.settings.clone(),
             cancel: cancel.clone(),
             applying: false,
             auto: false,

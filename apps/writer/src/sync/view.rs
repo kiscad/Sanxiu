@@ -61,10 +61,7 @@ impl WriterWorkspace {
         let title = if review.heads.is_empty() {
             tr("New remote vault", "创建远端文库")
         } else if review.first && review.heads.len() == 1 {
-            tr(
-                "First sync · choose a starting version",
-                "首次同步 · 选择起始版本",
-            )
+            tr("Join · download only", "加入已有仓库 · 只接收，不上传")
         } else if self.sync.settings.background_allowed(self.sync.connected) {
             tr(
                 "Conflicting edits · automatic sync paused",
@@ -132,7 +129,11 @@ impl WriterWorkspace {
                 row()
                     .child(self.sync_button(
                         "sync-confirm",
-                        if by_note {
+                        if review.first && review.heads.is_empty() {
+                            tr("Confirm creation", "确认创建仓库")
+                        } else if review.first {
+                            tr("Back up and join", "备份并加入")
+                        } else if by_note {
                             tr("Confirm merge", "确认合并")
                         } else if matches!(choice, Choice::Local) {
                             tr("Confirm upload", "确认上传")
@@ -188,13 +189,26 @@ impl WriterWorkspace {
                     notes(count),
                     &review.local[..8]
                 ))
-                .child(self.sync_button(
-                    "sync-local",
-                    tr("Use local", "使用本机版本"),
-                    Action::Local,
-                    review.heads.is_empty(),
-                    cx,
-                )),
+                .when(review.first && !review.heads.is_empty(), |d| {
+                    d.child(
+                        div()
+                            .py(px(6.))
+                            .child(tr("Back up before joining", "加入前备份本机文库")),
+                    )
+                })
+                .when(!review.first || review.heads.is_empty(), |d| {
+                    d.child(self.sync_button(
+                        "sync-local",
+                        if review.first {
+                            tr("Create from local", "用本机文库创建")
+                        } else {
+                            tr("Use local", "使用本机版本")
+                        },
+                        Action::Local,
+                        review.heads.is_empty(),
+                        cx,
+                    ))
+                }),
         );
         if review.heads.len() > 1 {
             content = content.child(tr(
@@ -220,7 +234,11 @@ impl WriterWorkspace {
                     ))
                     .child(self.sync_button(
                         format!("sync-remote-{i}"),
-                        tr("Use remote", "使用远端版本"),
+                        if review.first {
+                            tr("Join this version", "加入此版本")
+                        } else {
+                            tr("Use remote", "使用远端版本")
+                        },
                         Action::Remote(i),
                         true,
                         cx,
@@ -350,15 +368,60 @@ impl WriterWorkspace {
             ));
         } else if let Some(review) = &s.review {
             body = body.child(self.sync_review(review, cx));
+            if let Some(details) = &s.details {
+                let target = s.inputs(cx);
+                let folder = if target.ssh {
+                    target.endpoint.as_str()
+                } else {
+                    "Google Drive / Sanxiu"
+                };
+                body = body.child(muted().child(format!("{folder}  ·  {}", target.channel)));
+                let line = |label, sample: &protocol::branches::Sample| {
+                    let titles = sample
+                        .titles
+                        .iter()
+                        .map(|title| title.split_whitespace().collect::<Vec<_>>().join(" "))
+                        .collect::<Vec<_>>()
+                        .join(" · ");
+                    muted().child(format!(
+                        "{label}  ·  {} {}  ·  {}",
+                        sample.assets,
+                        tr("attachments", "个附件"),
+                        if titles.is_empty() {
+                            tr("No visible titles", "无可见标题")
+                        } else {
+                            &titles
+                        }
+                    ))
+                };
+                body = body.child(line(tr("Local", "本机"), &details.local));
+                if let Some(remote) = &details.remote {
+                    body = body.child(line(tr("Remote", "远端"), remote));
+                }
+            }
         } else {
             if ready {
+                let unbound = s.inputs(cx).base().is_none();
                 let mut actions = row().flex_wrap().child(self.sync_button(
                     "sync-check",
-                    tr("Sync now", "立即同步"),
+                    if unbound {
+                        tr("Join repository", "加入已有仓库")
+                    } else {
+                        tr("Sync now", "立即同步")
+                    },
                     Action::Check,
                     true,
                     cx,
                 ));
+                if unbound {
+                    actions = actions.child(self.sync_button(
+                        "sync-create",
+                        tr("Create repository", "创建仓库"),
+                        Action::Create,
+                        false,
+                        cx,
+                    ));
+                }
                 if !s.ssh {
                     actions = actions.child(self.sync_button(
                         "sync-disconnect",
@@ -369,6 +432,7 @@ impl WriterWorkspace {
                     ));
                 }
                 if s.ssh
+                    && !unbound
                     && (s.settings.automatic || (s.settings.ssh && s.settings.base().is_some()))
                 {
                     actions = actions.child(self.sync_button(

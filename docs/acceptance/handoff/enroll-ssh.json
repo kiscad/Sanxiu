@@ -1,0 +1,273 @@
+{
+  "started": "2026-12-21T15:51:33.852987+00:00",
+  "cases": [
+    {
+      "case": "ssh_sync",
+      "checks": [
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "c5da89bc85b6a39384e54e4bb75d3c34c16f5062d5695210342027413ee63547",
+          "actual_sha256": "c5da89bc85b6a39384e54e4bb75d3c34c16f5062d5695210342027413ee63547",
+          "ok": true
+        },
+        {
+          "step": "publish",
+          "ok": true
+        },
+        {
+          "step": "enable",
+          "ok": true
+        },
+        {
+          "step": "local-save",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "22d9dcaa957e07aab6f88f75a9039c1d2d499dc26a8ffa1a9cc342c2f8253c3d",
+          "actual_sha256": "22d9dcaa957e07aab6f88f75a9039c1d2d499dc26a8ffa1a9cc342c2f8253c3d",
+          "ok": true
+        },
+        {
+          "step": "auto-publish",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "83d65b89c96921b081c3ab0afb6c0a705f6720145ce590018ece21036f596816",
+          "actual_sha256": "83d65b89c96921b081c3ab0afb6c0a705f6720145ce590018ece21036f596816",
+          "ok": true
+        },
+        {
+          "step": "download",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "22d9dcaa957e07aab6f88f75a9039c1d2d499dc26a8ffa1a9cc342c2f8253c3d",
+          "actual_sha256": "22d9dcaa957e07aab6f88f75a9039c1d2d499dc26a8ffa1a9cc342c2f8253c3d",
+          "ok": true
+        },
+        {
+          "step": "handoff",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "fce4a3874ce9d764685a0ae2dfb9c65c9df94d35f6f6cadb373ecc3bc7fb7bcb",
+          "actual_sha256": "fce4a3874ce9d764685a0ae2dfb9c65c9df94d35f6f6cadb373ecc3bc7fb7bcb",
+          "ok": true
+        },
+        {
+          "step": "send-back",
+          "ok": true
+        },
+        {
+          "step": "temporary-network-failure-on-launch",
+          "ok": true
+        },
+        {
+          "step": "offline-still-local",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "22d9dcaa957e07aab6f88f75a9039c1d2d499dc26a8ffa1a9cc342c2f8253c3d",
+          "actual_sha256": "22d9dcaa957e07aab6f88f75a9039c1d2d499dc26a8ffa1a9cc342c2f8253c3d",
+          "ok": true
+        },
+        {
+          "step": "auto-receive",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "fce4a3874ce9d764685a0ae2dfb9c65c9df94d35f6f6cadb373ecc3bc7fb7bcb",
+          "actual_sha256": "fce4a3874ce9d764685a0ae2dfb9c65c9df94d35f6f6cadb373ecc3bc7fb7bcb",
+          "ok": true
+        },
+        {
+          "step": "edit-after-apply",
+          "head_revs": [
+            3
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "9ba73cc84361683b63dac2629740c4a932f4b661df9981dca7524e4cf48842bd",
+          "actual_sha256": "9ba73cc84361683b63dac2629740c4a932f4b661df9981dca7524e4cf48842bd",
+          "ok": true
+        },
+        {
+          "step": "upload-before-close",
+          "ok": true
+        },
+        {
+          "step": "resume-after-close",
+          "head_revs": [
+            3
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "9ba73cc84361683b63dac2629740c4a932f4b661df9981dca7524e4cf48842bd",
+          "actual_sha256": "9ba73cc84361683b63dac2629740c4a932f4b661df9981dca7524e4cf48842bd",
+          "ok": true
+        },
+        {
+          "step": "offline-save",
+          "head_revs": [
+            4
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "2a364897a722f642fa5e2f7c1c16e71094e4c86ff2a8e2db3d69715363e8b306",
+          "actual_sha256": "2a364897a722f642fa5e2f7c1c16e71094e4c86ff2a8e2db3d69715363e8b306",
+          "ok": true
+        },
+        {
+          "step": "disable",
+          "ok": true
+        },
+        {
+          "step": "disable-return",
+          "ok": true
+        },
+        {
+          "step": "restart-after-opt-out",
+          "head_revs": [
+            4
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "2a364897a722f642fa5e2f7c1c16e71094e4c86ff2a8e2db3d69715363e8b306",
+          "actual_sha256": "2a364897a722f642fa5e2f7c1c16e71094e4c86ff2a8e2db3d69715363e8b306",
+          "ok": true
+        },
+        {
+          "step": "no-duplicate-asset",
+          "ok": true
+        },
+        {
+          "step": "standalone-attachment",
+          "ok": true
+        },
+        {
+          "step": "restored-last-published",
+          "head_revs": [
+            3
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "9ba73cc84361683b63dac2629740c4a932f4b661df9981dca7524e4cf48842bd",
+          "actual_sha256": "9ba73cc84361683b63dac2629740c4a932f4b661df9981dca7524e4cf48842bd",
+          "ok": true
+        }
+      ],
+      "screenshots": [
+        {
+          "step": "new",
+          "file": "ssh_sync-new.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "47dcf1fc404f86f1ce9d13c3970c553f32689ce284bd674f6a23774aa66e72d6"
+        },
+        {
+          "step": "second",
+          "file": "ssh_sync-second.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f1a384cb1d9d6c260215bd19974047319cc2cab0afb7d8628d8fbf23446530d1"
+        },
+        {
+          "step": "confirm",
+          "file": "ssh_sync-confirm.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f63fc0ddf10fb62f9cc157d6ec08ede3533eae98fa41142c0242bd14aa4fadf6"
+        },
+        {
+          "step": "applied",
+          "file": "ssh_sync-applied.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "9838ff489e17d311c1581c164e5ff0ef5db52ca8e7cea81a0a16a5c832c763e1"
+        },
+        {
+          "step": "offline",
+          "file": "ssh_sync-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "bf5baf5b3e267c696628db733c7bfe8646e40bce9e709e11f6cf2925831b9126"
+        },
+        {
+          "step": "received",
+          "file": "ssh_sync-received.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "3ae5ad47e5324f6a24a79b4042ceb3f1a00219b938a62346ec5e25282b60ff31"
+        },
+        {
+          "step": "offline-close",
+          "file": "ssh_sync-offline-close.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "e782d1e321e84093d4bfe6aea5ce4fbc8ecf9b14421d08381b5f1439b7b7c5b5"
+        }
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "status": "passed"
+    }
+  ],
+  "writer_sha256": "90744e46873c128c6dba6c121ea820d1aac0bb0b52484f3072d24815b3de9622",
+  "server": "Xvfb 1600x1000x24",
+  "icd": "lvp_icd.json",
+  "script_sha256": "e8456b0001b97775843e50fdd2abefdcfd0fe8e1580b603fe9460d510a9c2b30"
+}

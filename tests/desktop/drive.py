@@ -80,9 +80,22 @@ class DriveCase(Case):
             lambda: self.token.is_file() and self.token.stat().st_mode & 0o077 == 0,
         )
         self.shot(peer + "-connected")
-        self.click(398, 250)
-        sleep(0.6)
+        if peer == "a":
+            self.click(398, 250)
+            sleep(0.45)
+            self.shot("empty-join")
+            require(not self.bundles() and not list(self.state.glob("*.json")),
+                    "joining an empty repository changed the binding or remote")
+            self.click(528, 250)
+        else:
+            self.click(528, 250)
+            sleep(0.45)
+            self.shot(peer + "-refuse-create")
+            require(not list(self.state.glob("*.json")), "create bound an existing repository")
+            self.click(398, 250)
+        sleep(0.75)
         self.shot(peer + "-review")
+        require(not list(self.state.glob("*.json")), "a preview must not bind a vault")
 
     def bundles(self):
         return set(self.remote.glob("Sanxiu/*.bundle"))

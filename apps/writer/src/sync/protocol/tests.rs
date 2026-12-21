@@ -959,3 +959,75 @@ fn mixed_decisions_are_scoped_to_exact_versions_and_preserve_independent_edits()
 mod branches;
 
 mod scale;
+
+#[test]
+fn enrollment_is_explicit_and_never_publishes_a_new_peers_notes() {
+    use enroll::{Mode, inspect};
+    let (remote, mut a, _, root) = pair();
+    let mut b = Peer::new();
+    b.edit("本机样稿");
+    let draft = b.digest();
+    let cancel = AtomicBool::new(false);
+    let missing = Folder::new();
+    let preview = |target: &Folder, mode| inspect(&b.store, &b.cfg, target, mode, &cancel);
+    assert!(preview(&missing, Mode::Join).is_err());
+    assert!(missing.list().unwrap().is_empty());
+    let (create, details) = preview(&missing, Mode::Create).unwrap();
+    assert!(details.remote.is_none());
+    assert_eq!(details.local.titles, ["本机样稿"]);
+    assert!(preview(&remote, Mode::Create).is_err());
+    assert!(
+        b.check(&remote, Some(Decision(create, Choice::Local)))
+            .is_err()
+    );
+    let (r, details) = preview(&remote, Mode::Join).unwrap();
+    assert_eq!(details.remote.unwrap().titles, ["中文"]);
+    assert!(
+        b.check(&remote, Some(Decision(r.clone(), Choice::Local)))
+            .is_err()
+    );
+    assert_eq!(remote.list().unwrap(), [root.name]);
+    assert!(b.cfg.base().is_none());
+    assert_eq!(draft, b.digest());
+    a.edit("new remote edit");
+    a.sync(&remote, None);
+    assert!(
+        b.check(&remote, Some(Decision(r, Choice::Cloud(0))))
+            .is_err()
+    );
+    let (r, _) = preview(&remote, Mode::Join).unwrap();
+    cancel.store(true, Ordering::Release);
+    assert!(preview(&remote, Mode::Join).is_err());
+    assert_eq!(draft, b.digest());
+    let Outcome::Incoming(i) = b
+        .check(&remote, Some(Decision(r, Choice::Cloud(0))))
+        .unwrap()
+    else {
+        panic!()
+    };
+    assert_eq!(draft, b.digest());
+    b.cfg.record(&i.apply(&b.store).unwrap());
+    assert_eq!(a.digest(), b.digest());
+    assert_eq!(remote.list().unwrap().len(), 2);
+}
+
+#[test]
+fn switching_back_to_an_old_binding_requires_new_approval() {
+    let (remote, a, _, _) = pair();
+    let mut draft = a.cfg.clone();
+    draft.automatic = true;
+    draft.require_enrollment();
+    assert!(!draft.background_allowed(true));
+    assert!(draft.base().is_none() && a.cfg.base().is_some());
+    let (r, _) = enroll::inspect(
+        &a.store,
+        &draft,
+        &remote,
+        enroll::Mode::Join,
+        &AtomicBool::new(false),
+    )
+    .unwrap();
+    assert!(r.first);
+    assert_eq!(r.heads[0].digest, r.local);
+    assert_eq!(remote.list().unwrap().len(), 1);
+}
