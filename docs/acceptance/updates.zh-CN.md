@@ -24,6 +24,8 @@ ZIP 中包含候选文件和签名清单。清单绑定版本序号、渠道与�
 python3 -B "$release" apply "$package" --channel stable --trusted-key "$pub" --expect-commit "$commit"
 python3 -B "$release" apply "$next" --channel stable --trusted-key "$pub" --expect-commit "$next_commit"
 python3 -B "$release" rollback "$package" --channel stable --trusted-key "$pub" --expect-commit "$commit"
+# T33 在每次切换后打开、核对、关闭并采集，完成 rollback 采集后再执行下一行
+python3 -B "$release" apply "$next" --channel stable --trusted-key "$pub" --expect-commit "$next_commit"
 ```
 
 [更新器](../../apps/writer/packaging/update.py)在 `~/.local/lib/sanxiu/<环境>` 持久保存公钥、已接受的序号上限和安装文件摘要。校验归档和安装内容后切换同一个 `current` 链接。低序号包不能用 apply 重放，版本号降低也会被拒绝。请自行保留此前的签名包。rollback 仅接受刚才被替换的已登记旧版本，必须重新验签，回退程序不会还原笔记内容。回退后仍可重新应用已登记的最新包。Linux 卸载保留签名信任记录。改变签名公钥必须另行核对，脚本不会自行信任新密钥。此机制假设本机用户账户和本地信任记录安全。
