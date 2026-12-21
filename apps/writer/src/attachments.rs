@@ -6,7 +6,7 @@ use writer_store::assets::PendingAsset;
 use writer_ui::editor_session::PasteImages;
 
 mod catalog;
-mod drop_files;
+pub(crate) mod drop_files;
 mod links;
 mod view;
 

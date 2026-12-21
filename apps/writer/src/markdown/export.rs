@@ -1,0 +1,166 @@
+use super::*;
+
+pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
+    let vault = vault.canonicalize().map_err(message)?;
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
+        .canonicalize()
+        .map_err(message)?;
+    let target = parent.join(
+        target
+            .file_name()
+            .ok_or("Choose a new folder · 请选择新目录")?,
+    );
+    if parent.starts_with(&vault) || target.symlink_metadata().is_ok() {
+        return Err("Choose a new directory outside the vault · 请选择文库外未占用的新目录".into());
+    }
+    let snapshot = LibraryRepository::read_only(vault.join("library.sqlite"))
+        .markdown_snapshot()
+        .map_err(message)?;
+    let mut report = Report::new("export");
+    let mut names = Names::default();
+    names.allocate(Path::new(""), "assets", "");
+    let mut folders: HashMap<GroupId, PathBuf> = HashMap::new();
+    let mut groups = snapshot.groups;
+    while !groups.is_empty() {
+        let before = groups.len();
+        groups.retain(|group| {
+            let parent = match &group.parent {
+                Some(id) => match folders.get(id) {
+                    Some(path) => path,
+                    None => return true,
+                },
+                None => Path::new(""),
+            };
+            let path = names.allocate(parent, &group.name, "");
+            if group.id.0 == "inbox" {
+                report.layout.inbox = Some(path.clone());
+            }
+            report
+                .layout
+                .folders
+                .insert(path.clone(), group.name.clone());
+            folders.insert(group.id.clone(), path);
+            false
+        });
+        if groups.len() == before {
+            return Err("Missing folder or parent cycle · 文件夹缺失或层级循环".into());
+        }
+    }
+    let mut paths = HashMap::new();
+    for note in &snapshot.notes {
+        let folder = folders
+            .get(&note.sheet.group_id)
+            .ok_or("Missing note folder")?;
+        let path = names.allocate(folder, &note.title, ".md");
+        paths.insert(note.sheet.id.clone(), (path, note.created));
+    }
+    let mut blobs = BTreeMap::new();
+    let mut texts = BTreeMap::new();
+    for note in snapshot.notes {
+        let path = &paths[&note.sheet.id].0;
+        let mut row = item(path);
+        if path.file_stem().and_then(|s| s.to_str()) != Some(&note.title) {
+            warn(
+                &mut row,
+                "Filename adjusted for portability · 已规避文件名冲突或非法字符",
+            );
+        }
+        let mut text = portable_body(&note.sheet, &mut row);
+        let mut unlinked: BTreeSet<_> = referenced_hashes(&note.sheet).into_iter().collect();
+        let mut resources = HashMap::new();
+        for hash in &unlinked {
+            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                row.status = Status::Failed;
+                row.details
+                    .push("Invalid attachment ID · 附件标识无效".into());
+                continue;
+            }
+            let Some(name) = snapshot.assets.get(hash) else {
+                row.status = Status::Failed;
+                row.details.push(format!("Missing asset · 缺失附件 {hash}"));
+                continue;
+            };
+            let ext = Path::new(name)
+                .extension()
+                .and_then(|s| s.to_str())
+                .filter(|s| {
+                    s.len() <= 16 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
+                })
+                .unwrap_or("bin")
+                .to_ascii_lowercase();
+            let resource = PathBuf::from(format!("assets/{hash}.{ext}"));
+            if !blobs.contains_key(&resource) {
+                let mut blob = Blob {
+                    path: PathBuf::from(format!("assets/{}/{hash}", &hash[..2])),
+                    hash: hash.clone(),
+                    mime: "",
+                    len: 0,
+                };
+                match blob.verified(&vault) {
+                    Ok(data) => {
+                        blob.len = data.len() as u64;
+                        blobs.insert(resource.clone(), blob);
+                    }
+                    Err(e) => {
+                        row.status = Status::Failed;
+                        row.details.push(e);
+                        continue;
+                    }
+                }
+            }
+            resources.insert(hash.clone(), relative(path, &resource));
+        }
+        for range in markdown_destinations(&text).into_iter().rev() {
+            let raw = &text[range.clone()];
+            if let Some(dest) = NoteLink::parse(raw) {
+                if let Some((to, _)) = paths
+                    .get(&dest.id)
+                    .filter(|(_, created)| dest.created.is_none_or(|at| at == *created))
+                {
+                    text.replace_range(range, &relative(path, to));
+                    warn(&mut row, "Relative links · 已转为相对链接");
+                } else {
+                    warn(&mut row, "Unresolved note link · 笔记链接失效");
+                }
+            } else if let Some(hash) = raw
+                .strip_prefix("asset://")
+                .and_then(|v| v.split('.').next())
+            {
+                if let Some(to) = resources.get(hash) {
+                    unlinked.remove(hash);
+                    text.replace_range(range, to);
+                    warn(&mut row, "Relative links · 已转为相对链接");
+                }
+            } else if raw.starts_with("file:") || (!raw.contains(':') && !raw.starts_with('#')) {
+                warn(
+                    &mut row,
+                    "External file path retained without copying · 外部文件路径原样保留，未复制",
+                );
+            }
+        }
+        for hash in unlinked {
+            if let Some(to) = resources.get(&hash) {
+                text.push_str(&format!("\n\n[Attachment]({to})\n"));
+                warn(
+                    &mut row,
+                    "Attachment appended as a link · 附件已作为链接附在末尾",
+                );
+            }
+        }
+        texts.insert(path.clone(), text);
+        report.items.push(row);
+    }
+    report.notes = texts.len();
+    report.assets = blobs.len();
+    report.layout.resources = blobs.keys().cloned().collect();
+    Ok(Plan {
+        report,
+        root: target,
+        vault,
+        blobs,
+        work: Work::Export(texts),
+    })
+}

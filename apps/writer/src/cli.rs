@@ -16,6 +16,8 @@ Usage:
   writer export <SHEET_ID>           Export a note as Markdown
   writer read-note <ID> [--json]     Read one saved note
   writer open <writer-local://...>   Validate and print a deep-link target
+  writer import-markdown VAULT DIR [--copies] [--apply]  Preview or import a Markdown folder
+  writer export-markdown VAULT NEW [--apply]  Preview or export to a new Markdown folder
   writer restore-drafts COPY DIR     Reopen a recovery copy in a new, unbound vault
   writer restore-bundle FILE DIR     Verify and restore to an empty directory
   writer export-bundle FILE OUTPUT   Export a self-contained recovery bundle
@@ -77,6 +79,9 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                     return 1;
                 }
             }
+        }
+        (Some(cmd @ ("import-markdown" | "export-markdown")), args) => {
+            return markdown::command(cmd, args);
         }
         (Some("doctor"), []) => {
             println!("{}", build_info::doctor());

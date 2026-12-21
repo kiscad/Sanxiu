@@ -430,3 +430,51 @@ fn doctor_never_runs_helpers_or_prints_private_values() {
     assert!(!dir.join("vault").exists());
     assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
 }
+
+#[test]
+fn markdown_batch_preview_apply_and_copy_use_explicit_directories_only() {
+    let p = Profile::new();
+    let root = p.root.path();
+    fs::create_dir(root.join("source")).unwrap();
+    fs::write(root.join("source/note.md"), "# Test\n\nBody").unwrap();
+    let run = |args: &[&str]| -> serde_json::Value {
+        serde_json::from_slice(&success(p.run(None, args, b""))).unwrap()
+    };
+    assert_eq!(run(&["import-markdown", "library", "source"])["notes"], 1);
+    assert!(!root.join("library").exists());
+    assert_eq!(
+        run(&["import-markdown", "library", "source", "--apply"])["notes"],
+        1
+    );
+    assert_eq!(
+        run(&["import-markdown", "library", "source", "--apply"])["skipped"],
+        1
+    );
+    assert_eq!(
+        run(&[
+            "import-markdown",
+            "library",
+            "source",
+            "--copies",
+            "--apply"
+        ])["notes"],
+        1
+    );
+    assert_eq!(run(&["export-markdown", "library", "portable"])["notes"], 2);
+    assert!(!root.join("portable").exists());
+    assert_eq!(
+        run(&["export-markdown", "library", "portable", "--apply"])["notes"],
+        2
+    );
+    assert!(root.join("portable/Inbox/Test.md").is_file());
+    assert!(root.join("portable/Inbox/Test (2).md").is_file());
+    assert!(root.join("portable/.sanxiu-report.json").is_file());
+    assert!(!p.pointer.exists() && !p.current.exists());
+    let bad = p.run(
+        None,
+        &["import-markdown", "source/bad", "source", "--apply"],
+        b"",
+    );
+    assert!(!bad.status.success());
+    assert!(!root.join("source/bad").exists());
+}

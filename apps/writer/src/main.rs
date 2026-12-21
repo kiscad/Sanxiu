@@ -17,6 +17,7 @@ mod drive;
 mod fonts;
 mod history;
 mod library_view;
+mod markdown;
 #[cfg(feature = "frame-metrics")]
 mod metrics_probe;
 mod navigation;

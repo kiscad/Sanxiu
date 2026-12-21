@@ -8,6 +8,7 @@ use std::fs;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
 use writer_core::{GroupId, InlineObject, Revision, SheetId, SheetSnapshot};
+pub mod markdown;
 
 #[derive(Debug, Error)]
 pub enum ExchangeError {
@@ -28,6 +29,7 @@ pub enum FidelityStatus {
     Exact,
     Transformed,
     SourceAbsent,
+    Skipped,
     Unsupported,
     Failed,
 }

@@ -55,7 +55,7 @@ fn read_file(path: &Path, len: u64) -> Result<Vec<u8>, String> {
     Ok(bytes)
 }
 
-fn file_type(path: &Path, data: &[u8]) -> Result<(&'static str, String, bool), String> {
+pub(crate) fn file_type(path: &Path, data: &[u8]) -> Result<(&'static str, String, bool), String> {
     let ext = path
         .extension()
         .and_then(|e| e.to_str())

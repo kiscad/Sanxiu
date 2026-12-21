@@ -35,22 +35,7 @@ pub(super) struct Panel {
     pub busy: bool,
 }
 
-fn decode_path(raw: &str) -> Option<String> {
-    let mut result = Vec::new();
-    let mut bytes = raw.bytes();
-    while let Some(b) = bytes.next() {
-        if b == b'%' {
-            let hi = (bytes.next()? as char).to_digit(16)?;
-            let lo = (bytes.next()? as char).to_digit(16)?;
-            result.push((hi * 16 + lo) as u8);
-        } else {
-            result.push(b);
-        }
-    }
-    String::from_utf8(result)
-        .ok()
-        .filter(|s| !s.is_empty() && !s.contains('\0'))
-}
+use writer_io::exchange::markdown::decode_path;
 pub(super) fn classify(raw: &str, base: &Path) -> (Kind, Option<PathBuf>) {
     if raw.starts_with("asset://") {
         return (Kind::Asset, None);
