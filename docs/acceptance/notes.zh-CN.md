@@ -37,3 +37,9 @@ writer import-markdown VAULT SOURCE_DIR [--copies] [--apply]
 - `cargo test --offline --locked -j 3 -p writer-io --lib exchange::markdown` 验证大小写、中文、转义和目录边界。
 - `cargo test --offline --locked -j 3 -p writer --test cli markdown_batch` 在隔离用户目录验证预览无写入，执行、跳过、副本与导出都指定显式路径。
 - `cargo test --offline --locked -j 3 -p writer --bin writer -- markdown::tests note_links::tests recent::tests attachments::tests language_contrast_and_keyboard_navigation` 共 14 项通过。包括界面预览、取消、确认、再导入和副本。四篇笔记、两级目录、同名及大小写冲突、跨目录双向链接和附件导出后回导空库，核对标题、正文、层级和附件字节。另验证预览后附件被替换、非法编码、越界访问、目录被抢占。
+
+## T44、T45　快捷键和命令面板
+
+偏好设置 → 快捷键，可搜索、录入、恢复默认、导入和导出本机配置。更多操作 → 命令面板，默认 Ctrl+Shift+P，Mac 使用对应主修饰键。旧配置已占用时保留原绑定。面板支持中英文名称与关键词、方向键和翻页、回车执行及 Esc 返回。命令显示当前按键和不可用原因。全库 Markdown 迁移也使用同一命令表。
+
+用 `cargo test --locked -p writer --bin writer shortcuts::tests` 和 `cargo test --locked -p writer-core shortcuts` 覆盖录入冲突、重置、文件选择往返、旧绑定、无结果、焦点、中文预编辑、子编辑器、导出与系统保留键。Linux 与模拟 Mac 的 GPUI 测试通过。实际窗口管理器拦截和系统修饰键留到 T22、T25、T26 确认。

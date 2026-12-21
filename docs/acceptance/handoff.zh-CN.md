@@ -39,3 +39,13 @@ Ubuntu 合成桌面 SHA-256 为 `59d9150e5b4035914c65c6342536820e102cc79c9af4fd5
 - 同构建复跑 `ssh_sync.py`、`drive.py`、`sync_after_save.py`、`sync_branches.py` 和 `sync_conflicts.py`。覆盖 Esc 取消、关闭自动同步后重启、明确恢复传输、退出本机 Drive 登录、保留另一个配置、三端分歧和两篇不同选择。普通 SSH 由系统管理身份，没有应用账号退出步骤。
 - GPUI 测试 `pending_handoff_may_cancel_or_switch_without_crossing_vaults` 使用已暂停的绑定。先取消，继续原稿，随后选择仅存本机切库。相同 ID 的两篇正文分别为 `XYAlpha` 和 `Bravo`。旧会话的延迟任务有单独的代际回归。等待编辑队列和子编辑器结束才允许离开。
 - 按[复跑说明](../SYNC_REPOSITORY.zh-CN.md#复现实验)执行 [sync_leave.py](../../tests/desktop/sync_leave.py) 及 [sync_resume.py](../../tests/desktop/sync_resume.py)。后者默认依次跑两个后端，可用 `--case ssh_resume` 或 `--case resume` 分别运行。真正的主机休眠、凭据与 Tailscale 网络见 T22、T26、T32–T34。
+
+## T17　接收时保护编辑现场
+
+在新的数据库上重建两个编辑器和观察器。只按仍然存在的笔记 ID 恢复各自的选区、滚动位置、分屏比例和焦点。正文缩短时，选区两端收敛到完整字素或行内对象边界。原笔记移组时跟随原文，主笔记删除时优先显示尚存的副窗笔记。两个目标均消失时按新文库选择有效目标，空库不补演示稿。旧撤销记录不可用于新内容。
+
+运行 `cargo test --locked -p writer --bin writer -- sync::reading replacement_detaches review_rejects_changes`。六项专项通过，同构建共 171 项应用测试通过，4 项外部命令和规模实验单独执行。
+
+- 合成 GPUI 在两侧分别进入中文预编辑、表格、批注和脚注，检查子编辑器、尚未提交的事务以及备份任务均能阻止接收。使用真实本机写入队列。
+- 已下载后再次本机编辑时，应用前的摘要复核拒绝替换。选择冲突处理方式后又编辑或远端发生变化，同样要求重新比较。
+- 同一笔记的两个反向选区和独立滚动请求均能重建。新内容从 5 字节改为“界”后选区合法，旧编辑器通知及撤销不会写入新版本。滚动高度最终以新正文可显示范围为限。实机输入法候选窗与触控板仍需在平台验收。
