@@ -4,7 +4,7 @@
 
 **目标是让一个人在 Ubuntu、Omarchy 和 macOS 上安心接力写作。** 各机独立保存本地文库，允许离线编辑。默认用 Tailscale 连接普通 SSH 文件仓库，Mac mini 可兼任写作端和仓库机，两个目录必须分开。更换服务器只需要迁移和校验仓库，不依赖 NAS 品牌、专用备份套件或常驻的散修服务。
 
-**2026-12-22 · 37 / 50 项已通过清单验收。** 按[双版本源码包说明](acceptance/trial-source.zh-CN.md)试装，双机回退后要重新应用新版再接入 Mac。此前的 [Linux 回归](acceptance/trial-d441e59.zh-CN.md)和[旧版记录](acceptance/local-2026-12-22.zh-CN.md)保留供对照。以下 13 项需要目标设备或跨机结果，先用合成文库验收。
+**2026-12-22 · 37 / 50 项已通过清单验收。** 使用 [035c61d 试装包与验收记录](acceptance/trial-035c61d.zh-CN.md)，按[双版本源码包说明](acceptance/trial-source.zh-CN.md)构建。双机回退后要重新应用新版再接入 Mac。此前的 [Linux 回归](acceptance/trial-d441e59.zh-CN.md)保留供对照。以下 13 项需要目标设备或跨机结果，先用合成文库验收。
 
 | 下一步 | 编号 | 尚缺的证据 |
 | --- | --- | --- |
