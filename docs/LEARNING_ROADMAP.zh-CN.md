@@ -4,7 +4,7 @@
 
 2026-12-16　·　规划稿 v2　·　[学习工作区基线](LEARNING_ADJUSTMENTS.zh-CN.md)　·　Linux 桌面优先
 
-> **当前优先做日常收集和统一阅读。** 看到值得留下的 X 串文、Substack 长文或微博转发，先收进散修。晚上离线读，选一句写进笔记。即使下周网页改了，也能找到当时引用的那一段。
+> **本路线图暂缓排期。** 当前按[多设备笔记开发清单](DEVELOPMENT_TASKS.zh-CN.md)完善日常笔记体验。AI、网页剪藏和 PDF 阅读留待体验验收后再评估。下文保留学习中心内部的设计顺序与验收依据。
 
 [体验资料收件箱](learning/capture.html)　·　[日常剪藏与格式规格](learning/CAPTURE.zh-CN.md)　·　[首批开发任务](#backlog)　·　[分期和验收](#phases)　·　[长期学习设计](#design)　·　[判断成效](#metrics)
 
