@@ -32,8 +32,43 @@ def exercise(args, root, env):
             cmd, env=env, cwd=root, text=True, input=stdin, timeout=30
         ).strip()
 
+    signed = {}
+    if args.signed:
+        key = root / "disposable-release-key"
+        public = Path(str(key) + ".pub")
+        release = (sys.executable, "-B", PACKAGING / "release.py")
+        run("/usr/bin/ssh-keygen", "-q", "-t", "ed25519", "-N", "", "-f", key)
+        for sequence, candidate in enumerate((args.first, args.second), 1):
+            package = root / f"offline-{sequence}.zip"
+            run(
+                *release,
+                "sign",
+                candidate,
+                package,
+                "--channel",
+                "stable",
+                "--sequence",
+                str(sequence),
+                "--private-key",
+                key,
+            )
+            signed[candidate] = package
+
     def install(*cmd):
-        run(sys.executable, "-B", PACKAGING / "linux.py", *cmd)
+        if args.signed and cmd[0] in {"install", "rollback"}:
+            action = "apply" if cmd[0] == "install" else "rollback"
+            candidate = cmd[1] if action == "apply" else args.first
+            run(
+                *release,
+                action,
+                signed[candidate],
+                "--channel",
+                "stable",
+                "--trusted-key",
+                public,
+            )
+        else:
+            run(sys.executable, "-B", PACKAGING / "linux.py", *cmd)
 
     def launch(candidate):
         report = json.loads((candidate / "release.json").read_text())
@@ -95,6 +130,11 @@ if __name__ == "__main__":
     parser.add_argument("second", type=Path)
     parser.add_argument("--xvfb", default=shutil.which("Xvfb") or "Xvfb")
     parser.add_argument("--icd", type=Path)
+    parser.add_argument(
+        "--signed",
+        action="store_true",
+        help="Use locally signed packages and require verified rollback",
+    )
     args = parser.parse_args()
     args.first = args.first.resolve(strict=True)
     args.second = args.second.resolve(strict=True)

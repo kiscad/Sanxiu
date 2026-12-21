@@ -93,6 +93,7 @@ class Installer:
         if not data.is_absolute():
             data = home / ".local/share"
         self.root = home / ".local/lib/sanxiu" / profile
+        self.policy = self.root / "signed-releases.json"
         self.current = self.root / "current"
         self.previous = self.root / "previous"
         self.bin = home / ".local/bin" / self.command
@@ -172,7 +173,22 @@ class Installer:
             probe(folder / "writer", meta)
         return meta
 
-    def install(self, source):
+    def launcher(self, source):
+        template = (source / (self.app_id + ".desktop")).read_text()
+        launcher = re.sub(
+            r"(?m)^Exec=.*$",
+            lambda _: f"Exec={desktop_exec(self.bin)}",
+            template,
+        )
+        launcher = re.sub(r"(?m)^Icon=.*$", f"Icon={self.app_id}", launcher)
+        require(
+            f"Exec={desktop_exec(self.bin)}\n" in launcher
+            and f"Icon={self.app_id}\n" in launcher,
+            "Missing desktop metadata",
+        )
+        return launcher
+
+    def install(self, source, authorize=None):
         meta = verify(source)
         check_linux(meta)
         self.check_links(True)
@@ -185,18 +201,7 @@ class Installer:
                 for file in FILES:
                     if file != "launcher.desktop":
                         shutil.copy2(source / file, stage / file)
-                template = (source / (self.app_id + ".desktop")).read_text()
-                launcher = re.sub(
-                    r"(?m)^Exec=.*$",
-                    lambda _: f"Exec={desktop_exec(self.bin)}",
-                    template,
-                )
-                launcher = re.sub(r"(?m)^Icon=.*$", f"Icon={self.app_id}", launcher)
-                require(
-                    f"Exec={desktop_exec(self.bin)}\n" in launcher
-                    and f"Icon={self.app_id}\n" in launcher,
-                    "Missing desktop metadata",
-                )
+                launcher = self.launcher(source)
                 (stage / "launcher.desktop").write_text(launcher)
                 (stage / "SHA256SUMS").write_text(
                     sums({name: digest(stage / name) for name in FILES})
@@ -208,7 +213,24 @@ class Installer:
                         check=True,
                     )
                 stage.rename(version)
+        if authorize:
+            self.inspect(version, execute=False)
+            require(
+                (version / "launcher.desktop").read_text() == self.launcher(source),
+                "Installed launcher differs from signed candidate",
+            )
+            for file in FILES:
+                if file != "launcher.desktop":
+                    require(
+                        digest(version / file) == digest(source / file),
+                        "Installed file differs from signed candidate",
+                    )
         self.inspect(version)
+        self.publish(version, authorize)
+
+    def publish(self, version, authorize):
+        if authorize:
+            authorize(version)
         for path, name in self.links.items():
             path.parent.mkdir(parents=True, exist_ok=True)
             if not os.path.lexists(path):
@@ -306,6 +328,11 @@ def main():
     fd = os.open(manager.root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        if args.action in ("install", "rollback"):
+            require(
+                not os.path.lexists(manager.policy),
+                "Use release.py for signed updates and rollbacks",
+            )
         if args.action == "uninstall":
             return manager.remove()
         if args.action == "install":

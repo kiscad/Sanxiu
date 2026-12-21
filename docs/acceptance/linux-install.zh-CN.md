@@ -2,7 +2,7 @@
 
 在要使用的 Linux 电脑本机构建。无需 root、系统服务、专用 NAS 或 rclone。准备 Rust 与 Cargo、Git、Python 3、C/C++ 编译器、pkg-config、libclang、Fontconfig、Wayland/X11 和 XKB 库、Vulkan 加载器与对应的显卡驱动。需要 SSH 仓库时检查 OpenSSH 和密钥代理，需要中文输入时检查字体及 Fcitx5。脚本只报告环境，不会安装系统包或修改 shell 配置。
 
-[安装脚本](../../apps/writer/packaging/linux.py)采用用户目录，使用[桌面入口规范的 Exec 参数转义](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html)和 [XDG 用户数据位置](https://specifications.freedesktop.org/basedir/latest/)。安装前退出写作端，确认手中有独立的可恢复副本。安装器使用本地校验和防止损坏，不能验证第三方发布者身份。仅安装自己构建的候选。
+[安装脚本](../../apps/writer/packaging/linux.py)采用用户目录，使用[桌面入口规范的 Exec 参数转义](https://specifications.freedesktop.org/desktop-entry/latest/exec-variables.html)和 [XDG 用户数据位置](https://specifications.freedesktop.org/basedir/latest/)。安装前退出写作端，确认手中有独立的可恢复副本。安装器使用本地校验和防止损坏，不能验证第三方发布者身份。仅安装自己构建的候选。若需校验来源，请使用[签名包和受控回退](updates.zh-CN.md)。一旦登记签名安装，后续升级和回退都通过签名包进行。
 
 ```bash
 python3 -B apps/writer/packaging/linux.py preflight

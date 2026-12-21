@@ -191,25 +191,32 @@ def main():
     sign_cmd.add_argument("output", type=Path)
     sign_cmd.add_argument("--private-key", type=Path, required=True)
     sign_cmd.add_argument("--sequence", type=int, required=True)
-    check_cmd = actions.add_parser("verify")
-    for cmd in (sign_cmd, check_cmd):
+    sign_cmd.add_argument("--channel", required=True, choices=CHANNELS)
+    for name in ("verify", "apply", "rollback"):
+        cmd = actions.add_parser(name)
+        cmd.add_argument("package", type=Path)
+        cmd.add_argument("--trusted-key", type=Path, required=True)
         cmd.add_argument("--channel", required=True, choices=CHANNELS)
-    check_cmd.add_argument("package", type=Path)
-    check_cmd.add_argument("--trusted-key", type=Path, required=True)
-    check_cmd.add_argument("--expect-commit")
+        cmd.add_argument("--expect-commit")
     args = parser.parse_args()
     if args.action == "sign":
         sequence = args.sequence
         meta = sign(args.source, args.output, args.private_key, args.channel, sequence)
     else:
+        key = signing_key(args.trusted_key)
         with tempfile.TemporaryDirectory() as tmp:
+            source = Path(tmp) / "candidate"
             meta, sequence = check(
                 args.package,
-                Path(tmp) / "candidate",
-                signing_key(args.trusted_key),
+                source,
+                key,
                 args.channel,
                 args.expect_commit,
             )
+            if args.action != "verify":
+                from update import install
+
+                install(source, meta, key, sequence, rollback=args.action == "rollback")
     print(args.channel, sequence, meta["commit"], meta["writer_sha256"])
     print(meta["version_text"])
 
