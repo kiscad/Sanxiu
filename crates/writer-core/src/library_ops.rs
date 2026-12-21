@@ -91,7 +91,7 @@ pub fn project_multi_selection(selected: &[SheetId]) -> MultiSelectProjection {
     }
 }
 
-/// Customizable Linux keybinding registry with conflict detection and JSON import/export.
+/// Customizable cross-platform keybinding registry with conflict detection and JSON import/export.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct KeybindingRegistry {
     pub bindings: HashMap<String, String>,
@@ -105,24 +105,7 @@ pub struct KeybindingConflict {
 
 impl Default for KeybindingRegistry {
     fn default() -> Self {
-        let mut bindings = HashMap::new();
-        bindings.insert("sheet.new".into(), "Ctrl+N".into());
-        bindings.insert("sheet.split".into(), "Ctrl+Shift+B".into());
-        bindings.insert("sheet.create_version".into(), "Ctrl+S".into());
-        bindings.insert("pane.library".into(), "Ctrl+1".into());
-        bindings.insert("pane.sheet_list".into(), "Ctrl+2".into());
-        bindings.insert("pane.editor".into(), "Ctrl+3".into());
-        bindings.insert("view.split_editor".into(), "Ctrl+Alt+3".into());
-        bindings.insert("view.hide_interface".into(), "Ctrl+.".into());
-        bindings.insert("view.toggle_theme".into(), "Ctrl+Alt+L".into());
-        bindings.insert("search.quick_open".into(), "Ctrl+O".into());
-        bindings.insert("search.find".into(), "Ctrl+F".into());
-        bindings.insert("export.preview".into(), "Ctrl+Shift+P".into());
-        bindings.insert("edit.undo".into(), "Ctrl+Z".into());
-        bindings.insert("edit.redo".into(), "Ctrl+Shift+Z".into());
-        bindings.insert("format.bold".into(), "Ctrl+B".into());
-        bindings.insert("format.emphasis".into(), "Ctrl+I".into());
-        Self { bindings }
+        Self::for_platform(cfg!(target_os = "macos"))
     }
 }
 

@@ -7,6 +7,7 @@ pub mod library_ops;
 pub mod markup_config;
 pub mod model;
 pub mod search;
+pub mod shortcuts;
 pub mod stats;
 pub mod transaction;
 pub mod xl;
@@ -30,6 +31,7 @@ pub use search::{
     MatchField, QuickOpenCandidate, SearchHit, SearchOptions, build_replace_all_edits,
     find_in_sheet, rank_quick_open,
 };
+pub use shortcuts::CommandId;
 pub use stats::{
     GoalDirection, GoalProgress, GoalUnit, ProofreadSuggestion, SessionHistory, StandardPageConfig,
     TextStatistics, WritingGoal, compute_sheet_statistics, compute_text_statistics,
