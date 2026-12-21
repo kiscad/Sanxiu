@@ -82,3 +82,132 @@ fn mapped_commands_share_the_help_labels_and_do_not_interrupt_ime(cx: &mut TestA
     v.run_until_parked();
     v.update(|_, cx| assert_eq!(ws.read(cx).overlay, OverlayMode::ExportDialog));
 }
+
+#[gpui_kit::test]
+fn shortcut_editor_records_conflicts_resets_and_round_trips_through_pickers(
+    cx: &mut TestAppContext,
+) {
+    let (ws, v, _vault) = setup(cx);
+    let temp = tempfile::tempdir().unwrap();
+    let local = temp.path().join("profile/keys.json");
+    let exported = temp.path().join("export.json");
+    v.update(|_, cx| panel::load(local.clone(), cx));
+    v.simulate_keystrokes("ctrl-/");
+    v.run_until_parked();
+    v.simulate_input("快速打开");
+    v.run_until_parked();
+    assert!(v.debug_bounds("key-search.quick_open").is_some());
+    assert!(v.debug_bounds("key-search.find").is_none());
+    v.simulate_keystrokes("enter ctrl-s");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(ws.read(cx).shortcuts.notice.contains("Conflict"));
+        assert_eq!(ws.read(cx).shortcuts.recording, Some(Cmd::Quick));
+        assert_eq!(keys::label(Cmd::Save, cx), "Ctrl+S");
+        assert!(!local.exists());
+    });
+    v.simulate_keystrokes("ctrl-j");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert_eq!(keys::label(Cmd::Quick, cx), "Ctrl+J");
+        assert_eq!(settings::read(&local, false).unwrap(), *keys::current(cx));
+    });
+    let click = |v: &mut gpui_kit::VisualTestContext, id: &'static str| {
+        let bounds = v.debug_bounds(id).expect(id);
+        v.simulate_click(bounds.center(), Default::default());
+        v.run_until_parked();
+    };
+    click(v, "keys-export");
+    assert!(v.did_prompt_for_new_path());
+    v.simulate_new_path_selection(|_| Some(exported.clone()));
+    v.run_until_parked();
+    assert_eq!(
+        std::fs::read(&local).unwrap(),
+        std::fs::read(&exported).unwrap()
+    );
+    click(v, "keys-reset");
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(keys::label(Cmd::Quick, cx), "Ctrl+O"));
+    click(v, "keys-import");
+    assert!(v.did_prompt_for_paths());
+    v.simulate_path_prompt_response(|_| Some(vec![exported]));
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(ws.read(cx).shortcuts.pending.is_some());
+        assert_eq!(keys::label(Cmd::Quick, cx), "Ctrl+O");
+    });
+    v.simulate_keystrokes("enter");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        let s = ws.read(cx);
+        assert_eq!(
+            keys::label(Cmd::Quick, cx),
+            "Ctrl+J",
+            "pending={} focused={:?} notice={}",
+            s.shortcuts.pending.is_some(),
+            w.focused(cx).is_some(),
+            s.shortcuts.notice
+        );
+    });
+    v.simulate_keystrokes("escape");
+    v.run_until_parked();
+    v.update(|w, cx| {
+        assert_eq!(
+            ws.read(cx).overlay,
+            OverlayMode::None,
+            "focus={:?}",
+            w.focused(cx).is_some()
+        )
+    });
+    v.simulate_keystrokes("ctrl-j");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert_eq!(ws.read(cx).overlay, OverlayMode::QuickOpen);
+        assert_eq!(keys::label(Cmd::Quick, cx), "Ctrl+J");
+        assert_eq!(
+            ws.read(cx).editor_session.read(cx).snapshot.text_string(),
+            "alpha"
+        );
+    });
+}
+
+#[gpui_kit::test]
+fn mac_recording_reserves_system_chords_and_never_reaches_child_editors(cx: &mut TestAppContext) {
+    let (ws, v, _vault) = setup_platform(cx, "beta".into(), OperatingSystem::Mac);
+    let temp = tempfile::tempdir().unwrap();
+    let path = temp.path().join("mac/shortcuts.json");
+    v.update(|_, cx| panel::load(path.clone(), cx));
+    v.simulate_keystrokes("cmd-/");
+    v.run_until_parked();
+    v.simulate_input("quick");
+    v.run_until_parked();
+    v.simulate_keystrokes("enter cmd-h");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert!(ws.read(cx).shortcuts.notice.contains("reserved"));
+        assert_eq!(keys::label(Cmd::Quick, cx), "⌘O");
+        assert!(!path.exists());
+    });
+    v.simulate_keystrokes("cmd-j escape");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        panel::load(path, cx);
+        assert_eq!(keys::label(Cmd::Quick, cx), "⌘J");
+        let session = ws.read(cx).editor_session.clone();
+        session.update(cx, |s, cx| {
+            assert!(s.insert_footnote());
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+    v.simulate_keystrokes("cmd-j cmd-alt-backspace cmd-n");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = ws.read(cx);
+        assert_eq!(s.overlay, OverlayMode::None);
+        assert_eq!(s.sheets.len(), 3);
+        assert!(s.editor_session.read(cx).child_active());
+        assert!(s.repo.list_trashed_sheets().unwrap().is_empty());
+    });
+}

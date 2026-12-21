@@ -70,7 +70,12 @@ impl WriterWorkspace {
             _ => General,
         };
         self.open_font_picker = None;
-        w.focus(&self.shell_focus, cx);
+        self.shortcuts.cancel();
+        if self.prefs_tab == PrefsTab::Shortcuts {
+            self.open_shortcut_settings(w, cx);
+        } else {
+            w.focus(&self.shell_focus, cx);
+        }
         cx.notify();
     }
 
@@ -118,7 +123,11 @@ impl WriterWorkspace {
                     }
                     this.open_font_picker = None;
                     w.focus(&this.shell_focus, cx);
+                    this.shortcuts.cancel();
                     this.prefs_tab = tab;
+                    if tab == PrefsTab::Shortcuts {
+                        this.open_shortcut_settings(w, cx);
+                    }
                     cx.notify();
                 }))
                 .child(label)
@@ -136,7 +145,7 @@ impl WriterWorkspace {
 
         match self.prefs_tab {
             PrefsTab::Sync => body = body.child(self.sync_panel(cx)),
-            PrefsTab::Shortcuts => body = body.child(self.shortcut_help(cx)),
+            PrefsTab::Shortcuts => body = body.child(self.shortcut_help(window, cx)),
             PrefsTab::General => {
                 body = body.child(self.list_preferences(cx));
                 let prefs_file = WriterPreferences::file_path(&self.data_root);

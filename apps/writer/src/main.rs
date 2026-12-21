@@ -280,6 +280,7 @@ struct WriterWorkspace {
     // Vault-scoped Preferences (`<vault>/preferences.json`)
     prefs: WriterPreferences,
     prefs_tab: PrefsTab,
+    shortcuts: shortcuts::Panel,
     open_font_picker: Option<FontPickerSlot>,
     font_search_input: Entity<InputState>,
     vault_path_input: Entity<InputState>,
@@ -528,6 +529,7 @@ impl WriterWorkspace {
             project_ui: Default::default(),
             prefs: prefs.clone(),
             prefs_tab: PrefsTab::General,
+            shortcuts: shortcuts::Panel::new(window, cx),
             open_font_picker: None,
             font_search_input,
             vault_path_input,
@@ -2076,7 +2078,7 @@ impl Render for WriterWorkspace {
             .track_focus(&self.shell_focus)
             .capture_key_down(cx.listener(|s, e, window, cx| {
                 s.sync.schedule.activity();
-                if s.attachment_key(e, window, cx) {
+                if s.attachment_key(e, window, cx) || s.shortcut_key(e, window, cx) {
                     cx.stop_propagation();
                     window.prevent_default();
                 }
@@ -2821,6 +2823,7 @@ fn main() {
             cx.set_app_identity(brand::app_id(), brand::window_name(false));
             gpui_kit::init(cx);
             fonts::init(cx);
+            shortcuts::init(cx);
             writer_ui::editor_element::init_editor_keybindings(cx);
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let window_opts = WindowOptions {

@@ -72,6 +72,7 @@ impl WriterWorkspace {
             self.remember_delivery(cx);
             self.delivery.cancel();
         }
+        self.shortcuts.cancel();
         self.overlay = OverlayMode::None;
         if let Some(f) = self.prior_focus.take() {
             window.focus(&f, cx);

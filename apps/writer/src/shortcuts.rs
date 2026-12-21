@@ -1,6 +1,16 @@
 //! One command path for the toolbar, keyboard, shortcut help and menus.
 use super::*;
-use gpui_kit::{App, Div};
+use gpui_kit::App;
+
+mod panel;
+mod settings;
+pub(super) use panel::Panel;
+
+pub(super) fn init(cx: &mut App) {
+    if let Some(config) = writer_store::profile::Profile::current().config_dir() {
+        panel::load(config.join("shortcuts.json"), cx);
+    }
+}
 
 impl WriterWorkspace {
     pub(super) fn command_label(&self, cmd: Cmd, cx: &App) -> String {
@@ -13,21 +23,19 @@ impl WriterWorkspace {
         }
     }
 
-    pub(super) fn shortcut_help(&self, cx: &App) -> Div {
-        let theme = self.theme();
-        div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .children(Cmd::ALL.iter().map(|&cmd| {
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(cmd.label(self.ui.chinese))
-                    .child(div().text_color(theme.fg_muted).child(keys::label(cmd, cx)))
-            }))
+    fn matching_commands(&self, query: &Entity<InputState>, cx: &App) -> Vec<Cmd> {
+        let query = query.read(cx).value().trim().to_lowercase();
+        Cmd::ALL
+            .iter()
+            .copied()
+            .filter(|cmd| {
+                query.is_empty()
+                    || cmd.label(false).to_lowercase().contains(&query)
+                    || cmd.label(true).contains(&query)
+                    || cmd.id().contains(&query)
+                    || keys::label(*cmd, cx).to_lowercase().contains(&query)
+            })
+            .collect()
     }
 
     pub(super) fn run_command(&mut self, cmd: Cmd, w: &mut Window, cx: &mut Context<Self>) {
