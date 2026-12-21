@@ -6,8 +6,8 @@ use writer_store::{
     preferences::WriterPreferences,
 };
 
-const RECORD: &str = "SANXIU-TRIAL-0123456789abcdef";
-const PAYLOAD: &[u8] = &[0x37; 96 * 1024];
+const RECORD: &str = "SANXIU-TRIAL-FIXTURE";
+const PAYLOAD: &[u8] = b"Sanxiu trial attachment v1\n";
 
 struct Fixture {
     version: String,
@@ -54,12 +54,12 @@ impl Fixture {
         assert_eq!(trash.len(), if after_delete { 2 } else { 1 });
         assert!(trash.iter().any(|s| s.id.0 == "废纸篓"));
         let live = repo.list_all_sheet_summaries().unwrap();
-        for text in ["A 双改", "B 双改"] {
+        for text in ["DUAL-A 双改", "DUAL-B 双改"] {
             assert_eq!(live.iter().filter(|s| s.title == text).count(), 1);
         }
         if after_delete {
             assert!(trash.iter().any(|s| s.id.0 == "删改"));
-            let copy = live.iter().find(|s| s.title == "C 删改").unwrap();
+            let copy = live.iter().find(|s| s.title == "EDIT-C 删改").unwrap();
             assert_ne!(copy.id.0, "删改");
         }
     }
@@ -97,6 +97,7 @@ fn local(peer: &Peer, i: usize, initialize: bool) {
 }
 
 fn enroll_peer(peer: &mut Peer, remote: &Folder, role: usize) {
+    peer.cfg.channel = "0123456789abcdef".into();
     let (mode, choice) = if role == 1 {
         (enroll::Mode::Create, Choice::Local)
     } else {
@@ -124,14 +125,15 @@ fn two_computers() -> (Fixture, Folder, Peer, Peer) {
     let remote = Folder::new();
     let (mut a, mut b) = (Peer::new(), Peer::new());
     let fixture = Fixture::seed(&a);
+    a.edit("SANXIU-RUN-0123456789abcdef");
     enroll_peer(&mut a, &remote, 1);
     enroll_peer(&mut b, &remote, 2);
-    b.add_text("接力", "B ");
+    b.add_text("接力", "B0 ");
     let handoff = b.sync(&remote, None);
     assert_eq!(a.sync(&remote, None), handoff);
-    assert_eq!(a.body("接力"), "B 接力");
-    a.add_text("双改", "A ");
-    b.add_text("双改", "B ");
+    assert_eq!(a.body("接力"), "B0 接力");
+    a.add_text("双改", "DUAL-A ");
+    b.add_text("双改", "DUAL-B ");
     a.sync(&remote, None);
     let review = b.review(&remote);
     assert_eq!(review.merge.unwrap().conflicts[0].sheet_id, "双改");
@@ -171,7 +173,7 @@ fn dual_handoff_conflict_and_restart() {
 fn race(remote: &Folder, peers: [&mut Peer; 3]) -> Vec<Tip> {
     let names = remote.list().unwrap();
     let mut tips = Vec::new();
-    for (peer, label) in peers.into_iter().zip(["A ", "B ", "C "]) {
+    for (peer, label) in peers.into_iter().zip(["HEAD-A ", "HEAD-B ", "HEAD-C "]) {
         let branch = Folder::new();
         for name in &names {
             branch.upload(&remote.path(name), name).unwrap();
@@ -192,7 +194,7 @@ fn three_writers_recover_an_archived_branch_and_keep_writing_without_either_host
     let (fixture, remote, mut a, mut b) = two_computers();
     let mut c = Peer::new();
     enroll_peer(&mut c, &remote, 3);
-    for (i, label) in ["A ", "B ", "C "].into_iter().enumerate() {
+    for (i, label) in ["A1 ", "B1 ", "C1 "].into_iter().enumerate() {
         let mut peers = [&mut a, &mut b, &mut c];
         peers[i].add_text("接力", label);
         let tip = peers[i].sync(&remote, None);
@@ -202,11 +204,11 @@ fn three_writers_recover_an_archived_branch_and_keep_writing_without_either_host
             }
         }
     }
-    assert_eq!(a.body("接力"), "C B A B 接力");
+    assert_eq!(a.body("接力"), "C1 B1 A1 B0 接力");
     LibraryRepository::new(a.store.db_path())
         .trash_sheet(&SheetId("删改".into()), now_secs())
         .unwrap();
-    c.add_text("删改", "C ");
+    c.add_text("删改", "EDIT-C ");
     a.sync(&remote, None);
     let review = c.review(&remote);
     assert_eq!(review.merge.unwrap().conflicts[0].sheet_id, "删改");
@@ -230,7 +232,7 @@ fn three_writers_recover_an_archived_branch_and_keep_writing_without_either_host
     b.cfg.record(&same);
     assert_eq!(c.sync(&remote, None), converged);
     for (i, peer) in [&a, &b, &c].into_iter().enumerate() {
-        assert_eq!(peer.body("三头"), "B 三头");
+        assert_eq!(peer.body("三头"), "HEAD-B 三头");
         fixture.verify(&peer.store, true);
         local(peer, i + 1, false);
     }
@@ -270,13 +272,13 @@ fn three_writers_recover_an_archived_branch_and_keep_writing_without_either_host
         assert_eq!(t, converged);
         peer.cfg.record(&t);
     }
-    c.add_text("接力", "换仓 ");
+    c.add_text("接力", "MOVE-C ");
     let next = c.sync(&moved, None);
     assert_eq!(next.parents, [converged.id()]);
     assert_eq!(a.sync(&moved, None), next);
     assert_eq!(b.sync(&moved, None), next);
     for (i, peer) in [&a, &b, &c].into_iter().enumerate() {
-        assert_eq!(peer.body("接力"), "换仓 C B A B 接力");
+        assert_eq!(peer.body("接力"), "MOVE-C C1 B1 A1 B0 接力");
         local(peer, i + 1, false);
         fixture.verify(&peer.store, true);
     }
@@ -293,9 +295,11 @@ fn three_writers_recover_an_archived_branch_and_keep_writing_without_either_host
     assert_eq!(c.digest(), draft);
     assert_eq!(c.cfg.base().unwrap().revision, next.id());
 
+    verify_field_tool(&archive, &converged);
+
     for (name, tip, body) in [
-        ("chosen", &converged, "B 三头"),
-        ("other", &tips[2], "C 三头"),
+        ("chosen", &converged, "HEAD-B 三头"),
+        ("other", &tips[2], "HEAD-C 三头"),
     ] {
         let dest = other.path().join(name);
         offline::restore(&archive.join(&tip.name), &dest).unwrap();
@@ -320,7 +324,7 @@ fn three_writers_recover_an_archived_branch_and_keep_writing_without_either_host
                 .load_sheet(&SheetId("接力".into()))
                 .unwrap()
                 .text_string(),
-            "C B A B 接力"
+            "C1 B1 A1 B0 接力"
         );
         store
             .create_sheet(
@@ -343,4 +347,67 @@ fn three_writers_recover_an_archived_branch_and_keep_writing_without_either_host
         );
         fixture.verify(&reopened, true);
     }
+}
+
+/// Generate a synthetic v1 fixture with real store methods for portable trials.
+/// Publish no local IDs, sync destinations, private preferences or credentials.
+#[test]
+#[ignore = "set SANXIU_TRIAL_OUTPUT to a new file, then update the fixture digest"]
+fn export_machine_trial_fixture() {
+    let a = Peer::new();
+    Fixture::seed(&a);
+    // The field operator moves this note to Trash at the start of the trial.
+    // Shipping a timestamped trash entry would age it out on future runs.
+    LibraryRepository::new(a.store.db_path())
+        .restore_trashed_sheet(&SheetId("废纸篓".into()), now_secs())
+        .unwrap();
+    let path = PathBuf::from(std::env::var_os("SANXIU_TRIAL_OUTPUT").unwrap());
+    assert!(path.is_absolute() && !path.exists());
+    let meta = VaultBundle::create(&a.store, &path, now_secs()).unwrap();
+    assert_eq!(VaultBundle::verify(&path, MAX_BUNDLE_BYTES).unwrap(), meta);
+    println!("{}", serde_json::to_string(&meta).unwrap());
+}
+
+// Optional cross-check with the CLI, without a Python dependency in cargo test.
+fn verify_field_tool(archive: &Path, tip: &Tip) {
+    let Some(writer) = std::env::var_os("SANXIU_TRIAL_WRITER") else {
+        return;
+    };
+    let sandbox = tempfile::tempdir().unwrap();
+    let root = sandbox.path().join("D");
+    let script = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/sync/machine_trial.py");
+    let call = |action: &str, args: &[&std::ffi::OsStr]| {
+        let out = std::process::Command::new("python3")
+            .arg("-B")
+            .arg(&script)
+            .arg(action)
+            .arg(&root)
+            .args(args)
+            .arg("--writer")
+            .arg(&writer)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice::<serde_json::Value>(&out.stdout).unwrap()
+    };
+    call("init", &["D".as_ref(), "0123456789abcdef".as_ref()]);
+    let report = call("restore", &[archive.as_os_str()]);
+    assert_eq!(report["verified_forks"], 3);
+    assert_eq!(report["digest"], tip.digest);
+    let vault = root.join("vault");
+    let peer = Peer {
+        store: WriterStore::open(&vault).unwrap(),
+        cfg: Settings::default(),
+        dir: sandbox,
+    };
+    peer.add_text("接力", "OFFLINE-D ");
+    let saved = peer.digest();
+    drop(peer.store);
+    let edited = call("capture", &["continued".as_ref()]);
+    assert_eq!(edited["digest"], saved);
+    assert_ne!(saved, tip.digest);
 }
