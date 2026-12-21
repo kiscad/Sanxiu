@@ -18,14 +18,12 @@ fn repository_tip(file: &Path) -> Result<Option<(&str, Tip)>> {
     let Some(name) = file.file_name().and_then(|s| s.to_str()) else {
         return Ok(None);
     };
-    let Some((ns, _)) = name
-        .strip_prefix("01-")
-        .and_then(|s| s.strip_suffix(".bundle"))
-        .and_then(|s| s.split_once('-'))
-        .filter(|(ns, _)| ns.len() == 16 && ns.bytes().all(|c| c.is_ascii_hexdigit()))
-    else {
+    let Some((version, ns)) = bundle_namespace(name) else {
         return Ok(None);
     };
+    if version != "01" {
+        return Err(FUTURE_FORMAT.into());
+    }
     Ok(Some((ns, Tip::parse(name, ns)?)))
 }
 

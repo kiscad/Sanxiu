@@ -27,6 +27,8 @@ use writer_store::{
 
 pub(super) type Result<T> = std::result::Result<T, String>;
 const CHANGED: &str = "Versions changed. Check again · 版本已变化，请重新同步";
+const FUTURE_FORMAT: &str =
+    "Unsupported repository format. Update Sanxiu · 仓库格式暂不支持，请更新散修";
 const DAMAGED: &str = "Invalid snapshot history · 快照记录不完整或重复，已暂停同步";
 const CANCELLED: &str = "Sync cancelled · 同步已取消";
 
@@ -227,6 +229,9 @@ impl Tip {
             ["01", ns, "02", parents, digest, sha, time, count] => {
                 (true, ns, parents, digest, sha, time, count)
             }
+            ["01", _, version, ..] if parts.len() == 8 && version.len() == 2 => {
+                return Err(FUTURE_FORMAT.into());
+            }
             _ => return Err(DAMAGED.into()),
         };
         if *ns != space
@@ -278,6 +283,20 @@ impl Tip {
     }
 }
 
+// A future publisher must keep the namespace and file suffix visible. A
+// client that cannot interpret its commits must not infer an empty channel.
+fn bundle_namespace(name: &str) -> Option<(&str, &str)> {
+    let (format, rest) = name.strip_suffix(".bundle")?.split_once('-')?;
+    let (namespace, _) = rest.split_once('-')?;
+    (format.len() == 2
+        && namespace.len() == 16
+        && format
+            .bytes()
+            .chain(namespace.bytes())
+            .all(|c| c.is_ascii_hexdigit()))
+    .then_some((format, namespace))
+}
+
 struct History {
     objects: HashSet<String>,
     revisions: BTreeMap<String, Tip>,
@@ -298,6 +317,9 @@ impl History {
                 continue;
             }
             if !name.starts_with(&prefix) {
+                if bundle_namespace(&name).is_some_and(|(_, ns)| ns == space) {
+                    return Err(FUTURE_FORMAT.into());
+                }
                 continue;
             }
             let tip = Tip::parse(&name, space)?;

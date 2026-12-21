@@ -844,3 +844,51 @@ fn same_revision_replacement_rejects_old_intents_even_after_a_reread() {
     b.add_text("中文", "new ");
     assert_eq!(b.body("中文"), "new ABCDE中文");
 }
+
+#[test]
+fn future_repository_cannot_look_empty_or_be_overwritten_even_with_an_old_approval() {
+    let remote = Folder::new();
+    let peer = Peer::new();
+    peer.edit("unpublished");
+    let original = peer.digest();
+    let namespace = peer.cfg.namespace();
+    fs::write(
+        remote.path("99-123456789abcdeff-0.bundle"),
+        b"another channel",
+    )
+    .unwrap();
+    let approval = peer.review(&remote);
+    assert!(approval.heads.is_empty());
+    for name in [
+        format!("03-{namespace}-0.bundle"),
+        format!(
+            "01-{namespace}-03-0-{}-{}-1-1.bundle",
+            "0".repeat(64),
+            "a".repeat(64)
+        ),
+    ] {
+        let path = remote.path(&name);
+        fs::write(&path, b"future version").unwrap();
+        let files = remote.list().unwrap();
+        assert_eq!(
+            peer.check(&remote, None).err().as_deref(),
+            Some(FUTURE_FORMAT)
+        );
+        assert_eq!(
+            peer.check(&remote, Some(Decision(approval.clone(), Choice::Local)))
+                .err()
+                .as_deref(),
+            Some(FUTURE_FORMAT)
+        );
+        let target = peer.dir.path().join("restored");
+        assert_eq!(
+            offline::restore(&path, &target).err().as_deref(),
+            Some(FUTURE_FORMAT)
+        );
+        assert!(!target.exists());
+        assert_eq!(peer.digest(), original);
+        assert_eq!(remote.list().unwrap(), files);
+        assert_eq!(fs::read(&path).unwrap(), b"future version");
+        fs::remove_file(path).unwrap();
+    }
+}
