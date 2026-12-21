@@ -39,6 +39,7 @@ impl BackupManager {
             return Err(StoreError::ReadOnly);
         }
         let needed = recovery_keys(&tx)?;
+        let asset_dir = backup.assets_root(&source)?;
         let available: HashSet<_> = backup.assets.into_iter().collect();
         let assets = AssetStore::for_vault(root.join("assets"), true)?;
         let mut count = 0;
@@ -51,7 +52,7 @@ impl BackupManager {
                 missing += 1;
                 continue;
             }
-            let from = source.join("assets").join(&hash[..2]).join(&hash);
+            let from = asset_dir.join(&hash[..2]).join(&hash);
             let staged = assets.stage(&hash)?;
             copy_blob(&from, staged.path(), &hash)?;
             assets.publish(staged, &hash)?;

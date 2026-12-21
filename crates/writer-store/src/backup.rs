@@ -6,11 +6,14 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
+use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use writer_core::{GroupId, SheetId, SheetSnapshot};
 
+mod objects;
 mod recovery;
+pub use objects::BackupAssets;
 
 /// Automatic retention is opt-in. Old and unknown manifests stay protected.
 /// Keep writing the legacy lock bit so older readers also respect protection.
@@ -42,6 +45,8 @@ pub struct BackupManifest {
     pub manual_locked: bool,
     #[serde(default)]
     pub source: BackupSource,
+    #[serde(default)]
+    pub layout: BackupAssets,
     pub db_sha256: String,
     pub assets: Vec<String>,
 }
@@ -68,7 +73,10 @@ impl BackupManager {
     /// directory or rotating snapshots written by a newer application.
     pub fn for_vault(backup_root: impl AsRef<Path>, read_only: bool) -> Result<Self, StoreError> {
         if !read_only {
-            fs::create_dir_all(backup_root.as_ref())?;
+            fs::DirBuilder::new()
+                .recursive(true)
+                .mode(0o700)
+                .create(backup_root.as_ref())?;
         }
         Ok(Self {
             read_only,
@@ -134,8 +142,6 @@ impl BackupManager {
         let tmp_dir = self.backup_root.join(format!(".tmp-{backup_id}"));
         let final_dir = self.backup_root.join(&backup_id);
         let staging = StagingDirectory::new(&tmp_dir)?;
-        let assets_dir = tmp_dir.join("assets");
-        fs::create_dir(&assets_dir)?;
 
         let dst_db_path = tmp_dir.join("library.sqlite");
         {
@@ -152,16 +158,8 @@ impl BackupManager {
         }
 
         let asset_hashes = snapshot_assets(&dst_db_path)?;
-        for sha in &asset_hashes {
-            let dst = assets_dir.join(&sha[..2]);
-            fs::create_dir_all(&dst)?;
-            let source = assets.existing_blob(sha)?.ok_or_else(|| {
-                StoreError::IntegrityFailed(format!("missing or unsafe source asset {sha}"))
-            })?;
-            copy_blob(&source, &dst.join(sha), sha)?;
-            sync_dir(&dst)?;
-        }
-        sync_dir(&assets_dir)?;
+        let _guard = self.lock_catalog()?;
+        let layout = self.snapshot_blobs(assets, &tmp_dir, &asset_hashes, source)?;
         File::open(&dst_db_path)?.sync_all()?;
         let db_sha256 = sha256_file(&dst_db_path)?;
         let manifest = BackupManifest {
@@ -169,6 +167,7 @@ impl BackupManager {
             created_at_secs: now_secs,
             manual_locked: source.protected(),
             source,
+            layout,
             db_sha256,
             assets: asset_hashes,
         };
@@ -219,6 +218,7 @@ impl BackupManager {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
+        let _guard = self.lock_catalog()?;
         let all = self.list_backups()?;
         if all.is_empty() {
             return Ok(0);
@@ -290,8 +290,17 @@ impl BackupManager {
         sheet_id: &SheetId,
         target_group: GroupId,
     ) -> Result<SheetSnapshot, StoreError> {
-        let _ = self.verify_backup(backup_id)?;
-        let db_path = self.backup_root.join(backup_id).join("library.sqlite");
+        let manifest = self.verify_backup(backup_id)?;
+        self.read_sheet_copy(&manifest, sheet_id, target_group)
+    }
+
+    fn read_sheet_copy(
+        &self,
+        manifest: &BackupManifest,
+        sheet_id: &SheetId,
+        target_group: GroupId,
+    ) -> Result<SheetSnapshot, StoreError> {
+        let db_path = self.backup_root.join(&manifest.id).join("library.sqlite");
         let conn =
             Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut snap = load_sheet_from_conn(&conn, sheet_id)?;
@@ -318,8 +327,10 @@ impl BackupManager {
         let _lease = store
             .assets()
             .acquire_lease(uuid::Uuid::new_v4().to_string());
-        let copy = self.restore_sheet_as_copy(backup_id, id, target)?;
+        let manifest = self.verify_backup(backup_id)?;
+        let copy = self.read_sheet_copy(&manifest, id, target)?;
         let dir = self.backup_root.join(backup_id);
+        let asset_dir = manifest.assets_root(&dir)?;
         let backup = Connection::open_with_flags(
             dir.join("library.sqlite"),
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
@@ -351,7 +362,7 @@ impl BackupManager {
                         "invalid backup asset key".into(),
                     ));
                 }
-                let bytes = fs::read(dir.join("assets").join(&hash[..2]).join(hash))?;
+                let bytes = fs::read(asset_dir.join(&hash[..2]).join(hash))?;
                 if bytes.len() != *size || assets.write_blob(&bytes)?.0 != *hash {
                     return Err(StoreError::IntegrityFailed(
                         "could not verify restored asset".into(),
@@ -397,7 +408,10 @@ impl BackupManager {
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(Path::new("."));
-        fs::create_dir_all(parent)?;
+        fs::DirBuilder::new()
+            .recursive(true)
+            .mode(0o700)
+            .create(parent)?;
         let stage =
             StagingDirectory::new(&parent.join(format!(".restore-{}", uuid::Uuid::new_v4())))?;
         let restored = &stage.0;
@@ -408,15 +422,12 @@ impl BackupManager {
             &restored.join("library.sqlite"),
             &manifest.db_sha256,
         )?;
+        let asset_dir = manifest.assets_root(&src_dir)?;
         for sha in &manifest.assets {
             let prefix = &sha[..2];
             let child = assets.join(prefix);
             fs::create_dir_all(&child)?;
-            copy_blob(
-                &src_dir.join("assets").join(prefix).join(sha),
-                &child.join(sha),
-                sha,
-            )?;
+            copy_blob(&asset_dir.join(prefix).join(sha), &child.join(sha), sha)?;
             sync_dir(&child)?;
         }
         sync_dir(&assets)?;
@@ -432,7 +443,7 @@ impl BackupManager {
 struct StagingDirectory(PathBuf);
 impl StagingDirectory {
     fn new(path: &Path) -> Result<Self, StoreError> {
-        fs::create_dir(path)?;
+        fs::DirBuilder::new().mode(0o700).create(path)?;
         Ok(Self(path.to_path_buf()))
     }
     fn publish(mut self, target: &Path) -> Result<(), StoreError> {
@@ -534,7 +545,7 @@ fn verify_dir(dir: &Path, id: &str) -> Result<BackupManifest, StoreError> {
             "backup asset list mismatch".into(),
         ));
     }
-    AssetStore::for_vault(dir.join("assets"), true)?.verify_files(&conn)?;
+    AssetStore::for_vault(manifest.assets_root(dir)?, true)?.verify_files(&conn)?;
     Ok(manifest)
 }
 
