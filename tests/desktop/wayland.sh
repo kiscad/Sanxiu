@@ -17,7 +17,7 @@ cp "$binary" "$work/writer"
 sha256sum "$work/writer" | grep -q "^$hash "
 printf '%s\n' "$hash" >"$out/writer.sha256"
 if ! env -i PATH="${WAYLAND_TEST_PATH:-/usr/bin:/bin}" LD_LIBRARY_PATH="${WAYLAND_TEST_LIB:-}" \
-    HOME="$work/home" WRITER_DATA_DIR="$work/vault" TMPDIR="$work/tmp" \
+    HOME="$work/home" SANXIU_PROFILE=daily WRITER_DATA_DIR="$work/vault" TMPDIR="$work/tmp" \
     XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" \
     XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" \
     XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway LANG=C.UTF-8 \
@@ -35,6 +35,8 @@ xwayland disable
 default_border none
 focus_follows_mouse no
 output * scale 1
+# Cold loading of Fcitx's pinyin helper can delay the first key release.
+input type:keyboard repeat_delay 30000
 EOS
 mkdir -p "$XDG_CONFIG_HOME/fcitx5"
 cat > "$XDG_CONFIG_HOME/fcitx5/profile" <<'PROFILE'
@@ -156,7 +158,15 @@ key ctrl+n; sleep .4
 type_text abc; snapshot abc 3 abc
 fcitx5-remote -s pinyin; sleep .3
 test "$(fcitx5-remote -n)" = pinyin
-type_text nihao; snapshot preedit 3 abc
+type_text nihao
+# Wait for actual IME preedit on a cold profile. A fixed delay may capture
+# only "n" while the dictionary is still loading.
+for i in {1..180}; do
+    grep -Eq 'preedit_string\("ni ?hao"' writer.log && break
+    sleep .1
+done
+grep -Eq 'preedit_string\("ni ?hao"' writer.log
+snapshot preedit 3 abc
 key space; snapshot commit 4 abc你好
 type_text zhong; snapshot cancel_ime 4 abc你好
 key Escape; snapshot cancel_done 4 abc你好
@@ -165,7 +175,10 @@ key ctrl+o; sleep .35; type_text needle; snapshot quick 4 abc你好
 key Escape; sleep .4; type_text y; snapshot refocus 5 abc你好y
 key ctrl+comma; sleep .3; type_text zx; snapshot settings 5 abc你好y
 key Escape; sleep .4; type_text z; snapshot prefsdone 6 abc你好yz
-outer_input mousemove 1081 817 click 1
+# Open Insert Footnote in the editor's current context menu.
+outer_input mousemove 700 110 click 3
+sleep .25
+outer_input mousemove 755 260 click 1
 note='abc你好yz(fn)'
 snapshot foot 7 "$note"
 scale_child foot 7 "$note" nihao
@@ -174,7 +187,7 @@ type_text nihao; snapshot footpre 7 "$note"
 key space; snapshot footcommit 7 "$note"
 fcitx5-remote -c; sleep .3; key ctrl+Return; snapshot footdone 8 "$note"
 key Return; sleep .15; key slash; sleep .2
-key Down Down Down Down Down Return
+key Return  # Table is the first command in the slash menu.
 table=$'abc你好yz(fn)\n(tbl)'
 snapshot table 11 "$table"
 scale_child table 11 "$table" zhongwen

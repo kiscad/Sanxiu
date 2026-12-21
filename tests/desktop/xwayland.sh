@@ -17,7 +17,7 @@ cp "$binary" "$work/writer"
 sha256sum "$work/writer" | grep -q "^$hash "
 printf '%s\n' "$hash" >"$out/writer.sha256"
 if ! env -i PATH="${WAYLAND_TEST_PATH:-/usr/bin:/bin}" LD_LIBRARY_PATH="${WAYLAND_TEST_LIB:-}" \
-    HOME="$work/home" WRITER_DATA_DIR="$work/vault" TMPDIR="$work/tmp" \
+    HOME="$work/home" SANXIU_PROFILE=daily WRITER_DATA_DIR="$work/vault" TMPDIR="$work/tmp" \
     XDG_DATA_HOME="$work/data" XDG_CONFIG_HOME="$work/config" XDG_CACHE_HOME="$work/cache" \
     XDG_STATE_HOME="$work/state" XDG_RUNTIME_DIR="$work/runtime" \
     XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=sway LANG=C.UTF-8 \
