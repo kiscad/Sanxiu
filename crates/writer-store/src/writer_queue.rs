@@ -60,7 +60,7 @@ type WriteJob = Box<dyn FnOnce(&Connection, Result<(), StoreError>) + Send>;
 enum StoreCommand {
     CommitTx {
         sheet_id: SheetId,
-        tx: EditTransaction,
+        tx: Box<EditTransaction>,
         now_secs: i64,
         reply: mpsc::Sender<Result<DurableReceipt, StoreError>>,
         track_failure: bool,
@@ -452,7 +452,7 @@ impl WriterStore {
         self.tx
             .send(StoreCommand::CommitTx {
                 sheet_id,
-                tx,
+                tx: Box::new(tx),
                 now_secs,
                 reply,
                 track_failure,

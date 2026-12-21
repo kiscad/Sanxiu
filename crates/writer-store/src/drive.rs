@@ -273,7 +273,7 @@ impl VaultBundle {
     /// database from a verified bundle. Never trust a remote search index.
     pub fn title_sample(path: impl AsRef<Path>, max_bytes: u64) -> Result<Vec<String>, StoreError> {
         let dir = staging_dir(&std::env::temp_dir())?;
-        unpack(path.as_ref(), dir.path(), max_bytes)?;
+        unpack(path.as_ref(), dir.path(), max_bytes, Area::Temp)?;
         let db = Connection::open_with_flags(
             dir.path().join("library.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
