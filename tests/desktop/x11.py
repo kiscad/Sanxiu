@@ -31,6 +31,7 @@ def digest(data):
 def profile(root):
     env = {
         "LANG": "C.UTF-8",
+        "SANXIU_PROFILE": "daily",
         "PATH": "/usr/bin:/bin",
         "XDG_SESSION_TYPE": "x11",
         "GDK_BACKEND": "x11",

@@ -583,6 +583,9 @@ impl WriterWorkspace {
                     .mr(px(4.))
                     .child(brand::logo(26., window, cx)),
             )
+            .when(writer_store::profile::Profile::current().is_dev(), |el| {
+                el.child(div().text_xs().text_color(theme.accent).child("DEV"))
+            })
             .child(self.tool(Library, false, cx));
         if width >= 530. {
             group = group.child(self.tool(List, false, cx));

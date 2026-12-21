@@ -1,9 +1,11 @@
 //! Vault-scoped user preferences (`<vault>/preferences.json`) and global Vault bootstrap pointer
 //! (`~/.config/ulysses-rust/vault.json`).
 
+use crate::profile::{Profile, create_private_dir};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 pub const PREFERENCES_FILENAME: &str = "preferences.json";
@@ -88,7 +90,11 @@ impl Default for WriterPreferences {
 impl WriterPreferences {
     /// Path to `<vault_dir>/preferences.json`.
     pub fn file_path(vault_dir: &Path) -> PathBuf {
-        vault_dir.join(PREFERENCES_FILENAME)
+        vault_dir.join(if Profile::current().is_dev() {
+            "preferences.dev.json"
+        } else {
+            PREFERENCES_FILENAME
+        })
     }
 
     /// Load preferences from `<vault_dir>/preferences.json`, falling back to defaults if missing.
@@ -163,10 +169,14 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
     let parent = path
         .parent()
         .ok_or_else(|| io::Error::other("missing preferences directory"))?;
-    fs::create_dir_all(parent)?;
+    create_private_dir(parent)?;
     let tmp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
     let payload = serde_json::to_vec_pretty(value)?;
-    let mut file = fs::File::create_new(&tmp)?;
+    let mut file = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)?;
     let result = (|| {
         file.write_all(&payload)?;
         file.sync_all()?;
@@ -187,37 +197,18 @@ struct VaultBootstrap {
 }
 
 fn bootstrap_config_path() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("ulysses-rust").join("vault.json");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".config")
-            .join("ulysses-rust")
-            .join("vault.json");
-    }
-    PathBuf::from(".").join(".ulysses-rust-vault.json")
+    let profile = Profile::current();
+    profile
+        .config_dir()
+        .map(|dir| dir.join("vault.json"))
+        .unwrap_or_else(|| PathBuf::from(format!(".{}-vault.json", profile.namespace())))
 }
 
-/// Default Vault directory if no `WRITER_DATA_DIR` or bootstrap pointer has been set.
 pub fn default_vault_dir() -> PathBuf {
-    if let Ok(xdg) = std::env::var("XDG_DATA_HOME")
-        && !xdg.trim().is_empty()
-    {
-        return PathBuf::from(xdg).join("ulysses-rust");
-    }
-    if let Ok(home) = std::env::var("HOME")
-        && !home.trim().is_empty()
-    {
-        return PathBuf::from(home)
-            .join(".local/share")
-            .join("ulysses-rust");
-    }
-    PathBuf::from("./ulysses-rust-vault")
+    let profile = Profile::current();
+    profile
+        .data_dir()
+        .unwrap_or_else(|| PathBuf::from(format!("./{}-vault", profile.namespace())))
 }
 
 fn explicit_vault() -> Option<PathBuf> {
@@ -236,7 +227,8 @@ pub fn legacy_vault_dir() -> PathBuf {
 pub fn ambiguous_vaults() -> Option<(PathBuf, PathBuf)> {
     let old = legacy_vault_dir();
     let new = default_vault_dir();
-    (explicit_vault().is_none()
+    (!Profile::current().is_dev()
+        && explicit_vault().is_none()
         && old.join("library.sqlite").is_file()
         && new.join("library.sqlite").is_file()
         && old.canonicalize().ok() != new.canonicalize().ok())
@@ -247,7 +239,10 @@ pub fn resolve_active_vault_dir() -> PathBuf {
     explicit_vault().unwrap_or_else(|| {
         let old = legacy_vault_dir();
         let new = default_vault_dir();
-        if old.join("library.sqlite").is_file() && !new.join("library.sqlite").exists() {
+        if !Profile::current().is_dev()
+            && old.join("library.sqlite").is_file()
+            && !new.join("library.sqlite").exists()
+        {
             old
         } else {
             new
@@ -259,9 +254,6 @@ pub fn resolve_active_vault_dir() -> PathBuf {
 /// open the same Vault automatically.
 pub fn save_active_vault_dir(vault_dir: &Path) -> Result<(), std::io::Error> {
     let cfg = bootstrap_config_path();
-    if let Some(parent) = cfg.parent() {
-        fs::create_dir_all(parent)?;
-    }
     let boot = VaultBootstrap {
         vault_path: vault_dir.canonicalize()?,
     };
@@ -321,7 +313,7 @@ mod tests {
         };
 
         let saved_path = prefs.save_to_vault(dir.path()).unwrap();
-        assert_eq!(saved_path, dir.path().join("preferences.json"));
+        assert_eq!(saved_path, WriterPreferences::file_path(dir.path()));
         let loaded = WriterPreferences::load_from_vault(dir.path());
         assert_eq!(loaded, prefs);
     }

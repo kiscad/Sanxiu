@@ -3,7 +3,7 @@ use super::*;
 type Root = gpui_kit::Stateful<gpui_kit::Div>;
 impl WriterWorkspace {
     pub(super) fn localize_window(&self, w: &mut Window, cx: &mut Context<Self>) {
-        w.set_window_title(self.ui.text(brand::NAME, brand::BILINGUAL_NAME));
+        w.set_window_title(brand::window_name(self.ui.chinese));
         for (input, en, zh) in [
             (
                 &self.quick_open_input,
@@ -152,7 +152,7 @@ impl WriterWorkspace {
                                 .child(
                                     div()
                                         .text_color(muted)
-                                        .child(self.ui.text("All notes, backups, assets, and preferences.json are stored inside your Vault directory.","文库目录内包含笔记、备份、资源和 preferences.json 设置文件。")),
+                                        .child(self.ui.text("Your vault contains notes, backups, assets and profile preferences.","文库目录内包含笔记、备份、资源和当前环境的设置文件。")),
                                 )
                                 .child(
                                     div()

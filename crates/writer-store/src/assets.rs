@@ -35,7 +35,7 @@ impl AssetStore {
 
     pub(crate) fn for_vault(root: impl AsRef<Path>, read_only: bool) -> Result<Self, StoreError> {
         if !read_only {
-            fs::create_dir_all(root.as_ref())?;
+            crate::profile::create_private_dir(root.as_ref())?;
         }
         Ok(Self {
             read_only,

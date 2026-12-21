@@ -5,7 +5,22 @@ use std::{collections::HashMap, sync::Arc};
 #[path = "icon.rs"]
 mod icon;
 
-pub const APP_ID: &str = "io.github.kiscad.Sanxiu";
+pub fn app_id() -> &'static str {
+    if writer_store::profile::Profile::current().is_dev() {
+        "io.github.kiscad.Sanxiu.Dev"
+    } else {
+        "io.github.kiscad.Sanxiu"
+    }
+}
+
+pub fn window_name(chinese: bool) -> &'static str {
+    match (writer_store::profile::Profile::current().is_dev(), chinese) {
+        (true, true) => "散修 Sanxiu · 开发版",
+        (true, false) => "Sanxiu · Dev",
+        (false, true) => BILINGUAL_NAME,
+        (false, false) => NAME,
+    }
+}
 pub const NAME: &str = "Sanxiu";
 pub const NAME_ZH: &str = "散修";
 pub const BILINGUAL_NAME: &str = "散修 Sanxiu";

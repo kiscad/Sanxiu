@@ -35,17 +35,10 @@ struct FileInfo {
 }
 
 pub(super) fn config_dir() -> Result<PathBuf, String> {
-    let path = std::env::var_os("XDG_CONFIG_HOME")
-        .map(PathBuf::from)
-        .filter(|p| p.is_absolute())
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".config"))
-        })
-        .ok_or("No local config directory · 找不到本机配置目录")?;
-    Ok(path.join("ulysses-rust/google-drive"))
+    writer_store::profile::Profile::current()
+        .config_dir()
+        .map(|root| root.join("google-drive"))
+        .ok_or_else(|| "No local config directory · 找不到本机配置目录".into())
 }
 
 pub(super) struct Drive {

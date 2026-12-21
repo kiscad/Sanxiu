@@ -5,6 +5,7 @@ use super::*;
 struct Candidate {
     path: PathBuf,
     details: String,
+    shared: bool,
 }
 
 pub(super) struct Startup {
@@ -21,7 +22,8 @@ impl Startup {
             .into_iter()
             .map(|path| {
                 let db = path.join("library.sqlite");
-                let count = if db.is_file() {
+                let shared = writer_store::profile::needs_confirmation(&path);
+                let count = if !shared && db.is_file() {
                     LibraryRepository::new(&db).inspect_sheet_count().ok()
                 } else {
                     None
@@ -37,7 +39,11 @@ impl Startup {
                     }
                     _ => String::new(),
                 };
-                Candidate { path, details }
+                Candidate {
+                    path,
+                    details,
+                    shared,
+                }
             })
             .collect();
         let mut s = Self {
@@ -48,7 +54,7 @@ impl Startup {
             preview: None,
         };
         w.focus(&s.focus, cx);
-        if s.choices.len() == 1 {
+        if s.choices.len() == 1 && !s.choices[0].shared {
             s.choose(0, w, cx);
         }
         s
@@ -218,7 +224,7 @@ impl Render for Startup {
                     .gap(px(9.))
                     .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .child(brand::logo(36., window, cx))
-                    .child(brand::BILINGUAL_NAME),
+                    .child(brand::window_name(true)),
             )
             .child(if self.choices.len() > 1 {
                 "Choose your library · 选择文库"
@@ -245,7 +251,11 @@ impl Render for Startup {
                         "{}   {}\n{}",
                         i + 1,
                         entry.path.display(),
-                        entry.details
+                        if entry.shared {
+                            "Other users may have access. Select to continue.\n目录可能对其他用户开放，选择后继续。"
+                        } else {
+                            &entry.details
+                        }
                     ))
                     .on_mouse_down(
                         MouseButton::Left,

@@ -37,7 +37,7 @@
 
 ## 在 Linux 上运行
 
-在仓库根目录构建。开发环境和系统依赖见[开发指南](docs/DEVELOPMENT_GUIDE.zh-CN.md#gui)。
+在仓库根目录构建。源码构建默认使用独立的开发环境，即使启用 `--release` 也是如此。工具栏会显示 **DEV**。开发环境和系统依赖见[开发指南](docs/DEVELOPMENT_GUIDE.zh-CN.md#gui)。
 
 ```bash
 cargo build --locked --release -p writer
@@ -51,13 +51,14 @@ demo=$(mktemp -d)
 WRITER_DATA_DIR="$demo/vault" XDG_CONFIG_HOME="$demo/config" target/release/writer
 ```
 
-为兼容已有文库和脚本，继续使用 `writer` 命令、`WRITER_DATA_DIR` 环境变量、`writer-local://` 链接和原有的 `ulysses-rust`、`writer` 数据目录。改名无需移动文库。
+日用版使用 `--features daily` 构建，沿用已选择的目录和原有的 `ulysses-rust`、`writer` 数据目录。开发版使用 `sanxiu-dev`，有独立的文库指针、同步绑定、Drive 凭据、偏好和缓存。可用 `SANXIU_PROFILE=dev` 或 `SANXIU_PROFILE=daily` 为单次启动选择环境。两个环境都接受 `WRITER_DATA_DIR` 显式指定文库，指向同一路径时会操作同一份笔记、附件与备份。已有目录允许其他用户访问时，先确认权限。详见[环境隔离与验证](docs/acceptance/profiles.zh-CN.md)。
 
 ### 安装桌面入口
 
 以下命令将程序和图标安装到当前用户的目录。桌面会话的 `PATH` 需要包含 `$HOME/.local/bin`。桌面入口直接启动应用，命令行用法见 `writer --help`。
 
 ```bash
+cargo build --locked --release -p writer --features daily
 install -Dm755 target/release/writer "$HOME/.local/bin/writer"
 data="${XDG_DATA_HOME:-$HOME/.local/share}"
 id=io.github.kiscad.Sanxiu

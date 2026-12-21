@@ -1,0 +1,12 @@
+[Desktop Entry]
+Type=Application
+Name=Sanxiu Dev
+Name[zh_CN]=散修 Sanxiu 开发版
+Comment=Write and test in a separate development profile
+Comment[zh_CN]=在独立的开发环境中写作和测试
+Exec=env SANXIU_PROFILE=dev writer-dev
+Icon=io.github.kiscad.Sanxiu
+StartupWMClass=io.github.kiscad.Sanxiu.Dev
+Terminal=false
+Categories=Office;WordProcessor;
+StartupNotify=true

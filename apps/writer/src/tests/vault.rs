@@ -14,6 +14,7 @@ fn run_isolated(name: &str) -> bool {
         "--test-threads=1",
     ])
     .env("WRITER_VAULT_TEST_CHILD", "1")
+    .env("SANXIU_PROFILE", "daily")
     .env("WRITER_REVIEW_ROOT", &root.0)
     .env_remove("WRITER_DATA_DIR");
     for (k, d) in [

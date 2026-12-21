@@ -27,3 +27,4 @@ rusqlite.workspace = true
 
 [features]
 frame-metrics = ["gpui-kit/profiler"]
+daily = ["writer-store/daily"]

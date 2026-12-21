@@ -571,7 +571,7 @@ fn startup_opt_in_is_scoped_and_legacy_settings_can_disable_it() {
 fn unrelated_cache_and_corrupt_receipt_cannot_authorize_an_import() {
     let (remote, mut a, b, root) = pair();
     let dir = b.store.db_path().parent().unwrap();
-    let cache = dir.join(".sync-cache");
+    let cache = dir.join(writer_store::profile::Profile::current().cache_name());
     fs::create_dir_all(&cache).unwrap();
     let precious = cache.join("1".repeat(64));
     fs::write(&precious, b"leave intact").unwrap();
@@ -729,4 +729,63 @@ fn group_rename_and_concurrent_note_edit_publish_one_merged_snapshot() {
             .any(|g| g.id.0 == "inbox" && g.name == "Reading")
     );
     assert_eq!(remote.list().unwrap().len(), 3);
+}
+
+#[test]
+fn development_does_not_inherit_credentials_or_background_permissions_for_the_same_vault() {
+    use writer_store::{preferences::WriterPreferences, profile::Profile};
+    if let Some(dir) = std::env::var_os("SANXIU_TEST_PROFILES") {
+        let root = PathBuf::from(dir);
+        let vault = root.join("vault");
+        let profile = Profile::current();
+        let settings = Settings::path(&vault).unwrap();
+        let token = crate::drive::config_dir().unwrap().join("rclone.conf");
+        let cache = vault.join(profile.cache_name());
+        let prefs = WriterPreferences::file_path(&vault);
+        if profile == Profile::Daily {
+            let mut cfg = Settings::load(&settings).unwrap();
+            let mut peer = Peer::new();
+            peer.edit("fixture");
+            let tip = peer.sync(&Folder::new(), Some(Choice::Local));
+            cfg.record(&tip);
+            cfg.save(&settings).unwrap();
+            fs::create_dir_all(token.parent().unwrap()).unwrap();
+            fs::write(&token, "[sanxiu]\ntype = drive\nscope = drive.file\ntoken = {\"refresh_token\":\"fake\"}\n").unwrap();
+            fs::create_dir(&cache).unwrap();
+            WriterPreferences::default().save_to_vault(&vault).unwrap();
+            writer_store::preferences::save_active_vault_dir(&vault).unwrap();
+        }
+        let drive = Drive::new(Arc::new(AtomicBool::new(false))).unwrap();
+        assert_eq!(drive.connected(), !profile.is_dev());
+        assert_eq!(
+            Settings::load(&settings).unwrap().background_allowed(true),
+            !profile.is_dev()
+        );
+        for path in [settings, token, cache, prefs] {
+            assert_eq!(path.exists(), !profile.is_dev());
+        }
+        assert_eq!(
+            writer_store::preferences::resolve_active_vault_dir() == vault,
+            !profile.is_dev()
+        );
+        return;
+    }
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    drop(WriterStore::open(root.join("vault")).unwrap());
+    for profile in ["daily", "dev"] {
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "sync::protocol::tests::development_does_not_inherit_credentials_or_background_permissions_for_the_same_vault"])
+            .current_dir(root)
+            .env_clear()
+            .env("HOME", root)
+            .env("SANXIU_TEST_PROFILES", root)
+            .env("SANXIU_PROFILE", profile)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+    }
 }

@@ -8,6 +8,7 @@ pub mod drive;
 pub mod library;
 pub mod m04_ops;
 pub mod preferences;
+pub mod profile;
 pub mod schema;
 pub mod sync_privacy;
 mod vault_lock;

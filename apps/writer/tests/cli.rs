@@ -47,6 +47,7 @@ impl Profile {
             .current_dir(self.root.path())
             .args(args)
             .env_clear()
+            .env("SANXIU_PROFILE", "daily")
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());

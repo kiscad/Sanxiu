@@ -269,6 +269,7 @@ struct WriterWorkspace {
     font_search_input: Entity<InputState>,
     vault_path_input: Entity<InputState>,
     prefs_notice: String,
+    confirm_shared_vault: Option<PathBuf>,
     /// Debounced background task that refreshes sidebar summaries & workspace state after rapid typing pauses.
     sidebar_sync_task: Option<gpui_kit::Task<()>>,
     /// B08: Persistent durability error banner (never overwritten by transient status messages).
@@ -545,6 +546,7 @@ impl WriterWorkspace {
             font_search_input,
             vault_path_input,
             prefs_notice: String::new(),
+            confirm_shared_vault: None,
             sidebar_sync_task: None,
             save_error: None,
             status_banner: initial_error,
@@ -3093,6 +3095,10 @@ fn handle_cli_args(repo: &LibraryRepository) -> Option<i32> {
 }
 
 fn main() {
+    if let Err(error) = writer_store::profile::Profile::from_env() {
+        eprintln!("{error}");
+        std::process::exit(2);
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .with_env_filter(
@@ -3169,6 +3175,16 @@ fn main() {
         std::process::exit(agent::read_note(&data_dir().join("library.sqlite")));
     }
     if command.is_some() {
+        if command.as_deref() == Some(std::ffi::OsStr::new("new-sheet"))
+            && writer_store::profile::needs_confirmation(&data_dir())
+            && std::env::var_os("SANXIU_ALLOW_SHARED_VAULT").as_deref()
+                != Some(std::ffi::OsStr::new("1"))
+        {
+            eprintln!(
+                "Other users may access this vault. Review its permissions first or set SANXIU_ALLOW_SHARED_VAULT=1 for this invocation."
+            );
+            std::process::exit(2);
+        }
         let repo = LibraryRepository::read_only(data_dir().join("library.sqlite"));
         std::process::exit(handle_cli_args(&repo).unwrap_or(2));
     }
@@ -3179,20 +3195,20 @@ fn main() {
     gpui_kit::application()
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
-            cx.set_app_identity(brand::APP_ID, brand::NAME);
+            cx.set_app_identity(brand::app_id(), brand::window_name(false));
             gpui_kit::init(cx);
             fonts::init(cx);
             writer_ui::editor_element::init_editor_keybindings(cx);
             let bounds = Bounds::centered(None, size(px(1360.0), px(840.0)), cx);
             let window_opts = WindowOptions {
-                app_id: Some(brand::APP_ID.into()),
+                app_id: Some(brand::app_id().into()),
                 icon: Some(brand::window_icon()),
                 window_bounds: Some(WindowBounds::Windowed(bounds)),
                 ..Default::default()
             };
 
             gpui_kit::open_window(window_opts, cx, move |window, cx| {
-                window.set_window_title(brand::BILINGUAL_NAME);
+                window.set_window_title(brand::window_name(true));
                 cx.new(|cx| startup::Startup::new(paths, window, cx))
             })
             .detach();

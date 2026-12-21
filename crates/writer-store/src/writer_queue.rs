@@ -112,7 +112,7 @@ impl WriterStore {
     }
 
     fn open_inner(root: &Path, independent: bool) -> Result<Self, StoreError> {
-        std::fs::create_dir_all(root)?;
+        crate::profile::create_private_dir(root)?;
         let lease = crate::vault_lock::acquire(root, independent)?;
         let root = root.canonicalize()?;
         let db_path = root.join("library.sqlite");

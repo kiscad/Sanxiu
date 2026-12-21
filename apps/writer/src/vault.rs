@@ -94,6 +94,7 @@ impl WriterWorkspace {
     }
 
     pub(super) fn open_preferences_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.confirm_shared_vault = None;
         self.enter_overlay(OverlayMode::PreferencesDialog, window, cx);
         self.vault_path_input.update(cx, |v, cx| {
             v.set_value(self.data_root.display().to_string(), window, cx)
@@ -146,11 +147,27 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
+        let confirmed = self.confirm_shared_vault.take();
+        if path.is_absolute()
+            && writer_store::profile::needs_confirmation(&path)
+            && confirmed.as_ref() != Some(&path)
+        {
+            self.confirm_shared_vault = Some(path);
+            self.prefs_notice = self
+                .ui
+                .text(
+                    "Other users may access this directory. Select Use vault again to continue.",
+                    "其他用户可能访问此目录。再次点击「使用此文库」继续。",
+                )
+                .into();
+            cx.notify();
+            return;
+        }
         let prepare = || -> Result<_, String> {
             if !path.is_absolute() {
                 return Err("Enter an absolute vault path".to_string());
             }
-            std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+            writer_store::profile::create_private_dir(&path).map_err(|e| e.to_string())?;
             let path = path.canonicalize().map_err(|e| e.to_string())?;
             WriterPreferences::try_load_from_vault(&path).map_err(|e| e.to_string())?;
             let store = Arc::new(WriterStore::open_exclusive(&path).map_err(|e| e.to_string())?);

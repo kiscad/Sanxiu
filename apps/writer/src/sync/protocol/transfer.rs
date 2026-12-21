@@ -24,7 +24,10 @@ fn read_block(path: &Path, len: usize) -> Option<Vec<u8>> {
 struct Cache(PathBuf);
 impl Cache {
     fn new(store: &WriterStore) -> Option<Self> {
-        let path = store.db_path().parent()?.join(".sync-cache");
+        let path = store
+            .db_path()
+            .parent()?
+            .join(writer_store::profile::Profile::current().cache_name());
         let marker = path.join("sanxiu-v2.cache");
         if fs::DirBuilder::new().mode(0o700).create(&path).is_ok() {
             File::create_new(&marker).ok()?;
