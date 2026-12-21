@@ -25,3 +25,17 @@ Ubuntu 合成桌面 SHA-256 为 `59d9150e5b4035914c65c6342536820e102cc79c9af4fd5
 所有变更以写入后的文库逻辑摘要为准。编辑队列另有逐批回执，正文在最后一次回执后等待 5 秒。其他修改在后台核对本地摘要后计时。没有变化时沿用同一 SQLite 连接上的 `data_version` 缓存。正常自动交接每 15 分钟复查，临时网络错误每 30 秒重试，不读取操作系统网络配置。
 
 复跑命令为 `python3 -B tests/desktop/sync_after_save.py target/release/writer`。应用测试 147 项通过，2 项独立重型实验另跑。
+
+## T16、T18　退出、切库和两端交接
+
+同一台 Ubuntu x86_64 上的两个独立用户目录，各有一份临时文库、设置和本机凭据。使用真实桌面进程、Xvfb、lavapipe、隔离的 SSH shell 与 rclone 命令替身。桌面程序 SHA-256 为 `f193f7f643f404505c68e68316c2450fa6f5c418dba082094c72d0f38d4f0443`。没有使用用户账号、网络或已有仓库。
+
+| 验证 | SSH | rclone |
+| --- | --- | --- |
+| A 创建，写完即关，B 加入并立即写回，A 启动断网再恢复，丢失回执，离线退出，重开补传 | [通过](handoff/ssh_leave.json) | [通过](handoff/drive_leave.json) |
+| 真实闲置 302 秒，不改系统时钟，移动鼠标后接收且没有重复发布 | [通过](handoff/ssh_resume.json) | [通过](handoff/resume.json) |
+
+- [最后一次写入成功但回执丢失](handoff/ssh_leave-unconfirmed.png)时，重试前后均有 4 个版本。随后断网按 L 离开，本机保留 `firstxyzq`，重开补传后两边正文相同，远端共 5 个版本。SSH 全程不开 10 秒轮询。
+- 同构建复跑 `ssh_sync.py`、`drive.py`、`sync_after_save.py`、`sync_branches.py` 和 `sync_conflicts.py`。覆盖 Esc 取消、关闭自动同步后重启、明确恢复传输、退出本机 Drive 登录、保留另一个配置、三端分歧和两篇不同选择。普通 SSH 由系统管理身份，没有应用账号退出步骤。
+- GPUI 测试 `pending_handoff_may_cancel_or_switch_without_crossing_vaults` 使用已暂停的绑定。先取消，继续原稿，随后选择仅存本机切库。相同 ID 的两篇正文分别为 `XYAlpha` 和 `Bravo`。旧会话的延迟任务有单独的代际回归。等待编辑队列和子编辑器结束才允许离开。
+- 按[复跑说明](../SYNC_REPOSITORY.zh-CN.md#复现实验)执行 [sync_leave.py](../../tests/desktop/sync_leave.py) 及 [sync_resume.py](../../tests/desktop/sync_resume.py)。后者默认依次跑两个后端，可用 `--case ssh_resume` 或 `--case resume` 分别运行。真正的主机休眠、凭据与 Tailscale 网络见 T22、T26、T32–T34。

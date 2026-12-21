@@ -1,0 +1,296 @@
+{
+  "started": "2026-12-21T16:40:59.379692+00:00",
+  "cases": [
+    {
+      "case": "drive_leave",
+      "checks": [
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "ec71d6392dcbdefe36c2cf992a6b21035d46251077088e8764f6de39943476a7",
+          "actual_sha256": "ec71d6392dcbdefe36c2cf992a6b21035d46251077088e8764f6de39943476a7",
+          "ok": true
+        },
+        {
+          "step": "a-signed-in",
+          "ok": true
+        },
+        {
+          "step": "created",
+          "ok": true
+        },
+        {
+          "step": "sent-before-exit",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "d4d3a8c688ad93a52cb0a7b130cb54d5090c1d45fc3c6c51a656e1e5ab3925a8",
+          "actual_sha256": "d4d3a8c688ad93a52cb0a7b130cb54d5090c1d45fc3c6c51a656e1e5ab3925a8",
+          "ok": true
+        },
+        {
+          "step": "b-signed-in",
+          "ok": true
+        },
+        {
+          "step": "joined-still-local",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "d4d3a8c688ad93a52cb0a7b130cb54d5090c1d45fc3c6c51a656e1e5ab3925a8",
+          "actual_sha256": "d4d3a8c688ad93a52cb0a7b130cb54d5090c1d45fc3c6c51a656e1e5ab3925a8",
+          "ok": true
+        },
+        {
+          "step": "joined-received",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "actual_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "ok": true
+        },
+        {
+          "step": "joined-locked-backup",
+          "ok": true
+        },
+        {
+          "step": "quick-handoff",
+          "ok": true
+        },
+        {
+          "step": "offline-start",
+          "ok": true
+        },
+        {
+          "step": "old-draft-kept",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "actual_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "ok": true
+        },
+        {
+          "step": "retried-received",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "477f4a0ad510d75210a0a5b3ccdfbcd46d470a077bd79aa70cfc3b0297b2cf57",
+          "actual_sha256": "477f4a0ad510d75210a0a5b3ccdfbcd46d470a077bd79aa70cfc3b0297b2cf57",
+          "ok": true
+        },
+        {
+          "step": "lost-ack",
+          "ok": true
+        },
+        {
+          "step": "unreachable",
+          "ok": true
+        },
+        {
+          "step": "local-after-close",
+          "head_revs": [
+            4
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "007a37fbefe488eff77b4ffe08a6ee523fc7a1282edc3973b9697cf66501765e",
+          "actual_sha256": "007a37fbefe488eff77b4ffe08a6ee523fc7a1282edc3973b9697cf66501765e",
+          "ok": true
+        },
+        {
+          "step": "restart-shipped-pending-copy",
+          "ok": true
+        },
+        {
+          "step": "received-all",
+          "head_revs": [
+            4
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "007a37fbefe488eff77b4ffe08a6ee523fc7a1282edc3973b9697cf66501765e",
+          "actual_sha256": "007a37fbefe488eff77b4ffe08a6ee523fc7a1282edc3973b9697cf66501765e",
+          "ok": true
+        }
+      ],
+      "screenshots": [
+        {
+          "step": "a-offline",
+          "file": "drive_leave-a-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "8e38db134fbb1b43c482ca1f8a1507fd5e0953270e7b617ff2a49204774d2fbd"
+        },
+        {
+          "step": "a-connected",
+          "file": "drive_leave-a-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "13b4772f71b99028f3df2619d588f1587d16af31a4ccaba230dc884d0b46c32b"
+        },
+        {
+          "step": "empty-join",
+          "file": "drive_leave-empty-join.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "4a34c2840e871d019a6064e5e2c56c64d5a07d165ce1c06c74d1191612b297ef"
+        },
+        {
+          "step": "a-review",
+          "file": "drive_leave-a-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "8ad00e76641a47791b66b4c6c8f97bfb973c4eb17b53452c5fad1f5a7bd54a3f"
+        },
+        {
+          "step": "created",
+          "file": "drive_leave-created.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "af0494bd91ed673221936aafcbaf99ad4c229b2a9787315423d80782ceb29a22"
+        },
+        {
+          "step": "b-offline",
+          "file": "drive_leave-b-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f781792c1696f0a74acc2f93d07b7c77dc5059755d24d7c5e20c4953e231719e"
+        },
+        {
+          "step": "b-connected",
+          "file": "drive_leave-b-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "a8d134f7ddcd4eba1cb331ed6a313045c2214201c11bacc583ed73ec33f46112"
+        },
+        {
+          "step": "b-refuse-create",
+          "file": "drive_leave-b-refuse-create.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "cf27d80ce0cb809d3b524c8beda44a3baa988191072d3cd22c7b086f922183c1"
+        },
+        {
+          "step": "b-review",
+          "file": "drive_leave-b-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "d3e5ed5797be0a1d1c9b3a39b7074e0a6fb1c482a580ff7c94e7330a1c972084"
+        },
+        {
+          "step": "joined-confirm",
+          "file": "drive_leave-joined-confirm.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "19839b2b12f8a73e33df399019222f9a4254850a22a9030adf48f25c7c533da1"
+        },
+        {
+          "step": "joined-result",
+          "file": "drive_leave-joined-result.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f8bdbd8ad1ed6b966d2051c8f49bf7351021a6c62427b11f9cd8e92da90b4322"
+        },
+        {
+          "step": "unconfirmed",
+          "file": "drive_leave-unconfirmed.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "b2b7a5a57c1c594c8acecf8810c8e6a42b557f14ab2021c5dead133481c2ae99"
+        },
+        {
+          "step": "stay-local",
+          "file": "drive_leave-stay-local.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "97aaa1c28cc52966fff0fcffa6adec51df19b6b701e5817118c4c18aa59e7cbb"
+        }
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "status": "passed"
+    }
+  ],
+  "writer_sha256": "f193f7f643f404505c68e68316c2450fa6f5c418dba082094c72d0f38d4f0443",
+  "server": "Xvfb 1600x1000x24",
+  "icd": "lvp_icd.json",
+  "script_sha256": "7bb723292450d0246e8bfeee7e5a60f8d492a4d9568003b7933fcfdd70ecffa6"
+}

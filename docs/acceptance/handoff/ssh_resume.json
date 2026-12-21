@@ -1,0 +1,122 @@
+{
+  "started": "2026-12-21T16:40:58.182684+00:00",
+  "cases": [
+    {
+      "case": "ssh_resume",
+      "checks": [
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "ec71d6392dcbdefe36c2cf992a6b21035d46251077088e8764f6de39943476a7",
+          "actual_sha256": "ec71d6392dcbdefe36c2cf992a6b21035d46251077088e8764f6de39943476a7",
+          "ok": true
+        },
+        {
+          "step": "created",
+          "ok": true
+        },
+        {
+          "step": "sent-before-exit",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "d4d3a8c688ad93a52cb0a7b130cb54d5090c1d45fc3c6c51a656e1e5ab3925a8",
+          "actual_sha256": "d4d3a8c688ad93a52cb0a7b130cb54d5090c1d45fc3c6c51a656e1e5ab3925a8",
+          "ok": true
+        },
+        {
+          "step": "joined",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "actual_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "ok": true
+        },
+        {
+          "step": "quick-handoff",
+          "ok": true
+        },
+        {
+          "step": "original-at-launch",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "actual_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "ok": true
+        },
+        {
+          "step": "no-early-sync",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "actual_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "ok": true
+        },
+        {
+          "step": "still-idle",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "actual_sha256": "698c187c5083aec901c8ab55eaf7cf14b8ef5cf981c63a2a0c5bffb9aa0b6965",
+          "ok": true
+        },
+        {
+          "step": "received-on-return",
+          "head_revs": [
+            2
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "477f4a0ad510d75210a0a5b3ccdfbcd46d470a077bd79aa70cfc3b0297b2cf57",
+          "actual_sha256": "477f4a0ad510d75210a0a5b3ccdfbcd46d470a077bd79aa70cfc3b0297b2cf57",
+          "ok": true
+        }
+      ],
+      "screenshots": [
+        {
+          "step": "received-on-return",
+          "file": "ssh_resume-received-on-return.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "560af215731104354b826b837cc647e0daba75e7c6061ee2229cb88127ba55ef"
+        }
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0
+      ],
+      "status": "passed"
+    }
+  ],
+  "writer_sha256": "f193f7f643f404505c68e68316c2450fa6f5c418dba082094c72d0f38d4f0443",
+  "server": "Xvfb 1600x1000x24",
+  "icd": "lvp_icd.json",
+  "script_sha256": "7bb723292450d0246e8bfeee7e5a60f8d492a4d9568003b7933fcfdd70ecffa6"
+}

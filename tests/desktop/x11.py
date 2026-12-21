@@ -216,7 +216,7 @@ class Case:
         """Allow a desktop integration to finish its handshake before synthetic focus."""
 
     @contextmanager
-    def open(self):
+    def open(self, *, on_close=None):
         log = self.root / "console.log"
         log_start = log.stat().st_size if log.exists() else 0
         with process([self.binary], self.env, self.root) as writer:
@@ -236,7 +236,9 @@ class Case:
             try:
                 yield
                 self.key("ctrl+w")
-                status = writer.wait(timeout=8)
+                if on_close:
+                    on_close()
+                status = writer.wait(timeout=12)
                 self.record["exit_codes"].append(status)
                 require(status == 0, "Writer did not close cleanly")
             except Exception:
