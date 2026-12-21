@@ -12,6 +12,8 @@ mod branches;
 mod conflicts;
 mod protocol;
 mod schedule;
+mod status;
+use status::{Observation, Problem};
 mod view;
 
 type Shell = gpui_kit::Stateful<gpui_kit::Div>;
@@ -69,6 +71,7 @@ struct Running {
 pub(super) struct Panel {
     settings: Settings,
     device: Option<String>,
+    observation: Observation,
     // Selection and unsaved fields never affect a background job.
     ssh: bool,
     endpoint: Entity<InputState>,
@@ -109,6 +112,7 @@ impl Panel {
             channel: input(settings.channel.clone(), "main"),
             connected: connected(),
             device: settings.device_label(vault),
+            observation: Observation::default(),
             settings,
             task: None,
             timer: None,
@@ -133,14 +137,12 @@ impl Panel {
     pub(super) fn busy(&self) -> bool {
         self.task.is_some()
     }
-    pub(super) fn waiting_for_server(&self) -> bool {
-        self.retry_at.is_some() && self.auto_enabled()
-    }
     pub(super) fn blocking(&self) -> bool {
         self.task.as_ref().is_some_and(|t| t.applying || t.closing)
     }
     pub(super) fn edited(&mut self) {
         self.last_edit = Instant::now();
+        self.observation.invalidate();
     }
     fn auto_enabled(&self) -> bool {
         self.settings.background_allowed(self.connected) && !self.paused
@@ -340,7 +342,7 @@ impl WriterWorkspace {
 
     pub(super) fn start_sync_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync.timer = None;
-        if !self.sync.auto_enabled() || self.store.is_read_only() {
+        if self.sync.settings.base().is_none() || self.store.is_read_only() {
             return;
         }
         self.sync.timer = Some(cx.spawn_in(window, async move |this, cx| {
@@ -353,8 +355,12 @@ impl WriterWorkspace {
                 let keep = cx
                     .update(|w, cx| {
                         this.update(cx, |s, cx| {
-                            if !s.sync.auto_enabled() {
+                            if s.sync.settings.base().is_none() {
                                 return false;
+                            }
+                            s.inspect_local(cx);
+                            if !s.sync.auto_enabled() {
+                                return true;
                             }
                             let due = s.sync.schedule.due(
                                 !s.sync.settings.disable_on_return,
@@ -568,7 +574,13 @@ impl WriterWorkspace {
                     && run.target == self.sync.settings
                     && !run.cancel.load(Ordering::Acquire)
                 {
-                    if vps::retryable(&e) || drive::retryable(&e) || protocol::retryable(&e) {
+                    let offline = vps::retryable(&e) || drive::retryable(&e);
+                    self.sync.observation.problem = Some(if offline {
+                        Problem::Offline
+                    } else {
+                        Problem::Failed
+                    });
+                    if offline || protocol::retryable(&e) {
                         if auto {
                             self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
                             e.push_str(self.ui.text(" · Retrying in 30s", " · 30 秒后重试"));
@@ -617,6 +629,7 @@ impl WriterWorkspace {
             }
             Ok(Reply::Transfer(Outcome::Review(review))) => {
                 self.sync.retry_at = None;
+                self.sync.observation.problem = Some(Problem::Conflict);
                 self.sync.warning = !review.first || review.heads.len() > 1;
                 self.sync.paused = true;
                 self.sync.review = Some(review);
@@ -726,8 +739,11 @@ impl WriterWorkspace {
                     if run.closing {
                         self.focus_editor(w, cx);
                     }
+                    self.sync.observation.problem = Some(Problem::Failed);
                     self.sync_error(format!("{text} · {e}"), cx);
                 } else {
+                    self.sync.observation.reset_after_transfer();
+                    self.inspect_local(cx);
                     if previous != self.sync.settings
                         && previous.same_destination(&self.sync.settings)
                     {

@@ -640,25 +640,7 @@ impl WriterWorkspace {
             .and_then(|id| self.sheets.iter().find(|r| r.id == id))
             .map(|r| self.ui.note_title(&r.title))
             .unwrap_or_else(|| self.ui.text("No note selected", "未选择笔记"));
-        let text = if self.save_error.is_some() {
-            self.ui.text("Unsaved", "未保存")
-        } else if self.saves.pending() {
-            self.ui.text("Saving…", "保存中…")
-        } else if self.store.is_read_only() {
-            self.ui.text("Read only", "只读")
-        } else if self.sync.busy() {
-            self.ui.text("Sync in progress…", "正在同步…")
-        } else if self.sync.waiting_for_server() {
-            self.ui.text(
-                "Saved locally · retrying sync",
-                "已保存在本机 · 等待重试同步",
-            )
-        } else if self.sync.paused() {
-            self.ui
-                .text("Sync paused · Ctrl+Shift+S", "同步已暂停 · Ctrl+Shift+S")
-        } else {
-            title
-        };
+        let status = self.delivery_label();
         div()
             .id("writer-titlebar")
             .role(Role::Toolbar)
@@ -696,8 +678,27 @@ impl WriterWorkspace {
                     .child(
                         div()
                             .truncate()
-                            .child(writer_ui::preview::link_labels(text).0),
+                            .child(writer_ui::preview::link_labels(title).0),
                     ),
+            )
+            .child(
+                div()
+                    .id("delivery-status")
+                    .role(Role::Button)
+                    .aria_label(status)
+                    .text_xs()
+                    .text_color(theme.fg_muted)
+                    .cursor_pointer()
+                    .px(px(5.))
+                    .rounded(px(5.))
+                    .hover(move |style| style.bg(theme.bg_button_hover))
+                    .on_click(cx.listener(|s, _, w, cx| {
+                        cx.stop_propagation();
+                        if !s.sync.blocking() && s.overlay == OverlayMode::None {
+                            s.open_sync(w, cx);
+                        }
+                    }))
+                    .child(status),
             )
             .child(actions)
     }

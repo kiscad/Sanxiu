@@ -9,3 +9,11 @@ Ubuntu x86_64，Xvfb 与 lavapipe，桌面程序 SHA-256 为 `90744e46873c128c6d
 - 协议专项 31 项通过，1 项重型实验另跑。错误入口、伪造首次本机发布选择、取消、重新使用旧目标、确认前本地与远端变化均不能授权上传或替换。新机看见多个分支时要求先用已绑定设备处理。加入前后均核对版本，预览与确认会各读取一次完整远端快照。
 
 复跑使用 `cargo test --locked -p writer --bin writer sync::protocol::tests` 和[合成桌面说明](../SYNC_REPOSITORY.zh-CN.md#复现实验)中的 `drive.py`、`ssh_sync.py`。真实账号、跨机器 SSH 和系统休眠另行验证。
+
+## T14　交接状态与设备标识
+
+Ubuntu 合成桌面 SHA-256 为 `59d9150e5b4035914c65c6342536820e102cc79c9af4fd5fc7ecc79ce0a65d85`。应用测试 142 项通过，2 项重型实验单独运行。相同构建在 SSH 和 rclone 合成桌面流程均通过。
+
+- [接收后又写了一段](handoff/status-pending.png)时可同时看到本机待上传、上次确认的版本、时间和另一台设备的标识。[SSH 断网](handoff/status-offline.png)保留本地稿并标记离线。标题栏状态可以直接打开同步设置。
+- 只核对已经落盘的逻辑内容，不把输入、工作区布局或旧任务返回的结果当作本次写作已发布的证据。关闭自动传输时，仍可在本机核对摘要。
+- `optional_device_labels_survive_archiving_but_cannot_change_a_review` 检查旧版本、重复标识、档案校验和版本比较。来源标识可被有仓库写入权的人改动，仅供区分设备，不能证明真实身份。

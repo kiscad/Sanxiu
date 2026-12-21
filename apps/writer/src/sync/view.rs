@@ -406,6 +406,8 @@ impl WriterWorkspace {
                     "sync-check",
                     if unbound {
                         tr("Join repository", "加入已有仓库")
+                    } else if s.observation.problem.is_some() || s.paused {
+                        tr("Retry sync", "重试同步")
                     } else {
                         tr("Sync now", "立即同步")
                     },
@@ -523,8 +525,8 @@ impl WriterWorkspace {
                 )));
             } else if s.auto_enabled() && s.inputs(cx) != s.settings {
                 body = body.child(muted().child(tr(
-                    "Sync still uses the saved destination. Choose Sync now to change it.",
-                    "后台同步仍使用原目标，点击「立即同步」切换目标。",
+                    "Automatic sync keeps using the previous destination until setup succeeds.",
+                    "确认并成功绑定新仓库前，后台同步仍使用原目标。",
                 )));
             }
             if !s.message.is_empty() {
