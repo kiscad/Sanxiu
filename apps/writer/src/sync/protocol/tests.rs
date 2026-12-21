@@ -709,3 +709,24 @@ fn joins_and_conflicts_are_protected_but_fast_forwards_rotate() {
             .any(|m| m.source == BackupSource::BeforeConflict && m.is_protected())
     );
 }
+
+#[test]
+fn group_rename_and_concurrent_note_edit_publish_one_merged_snapshot() {
+    use writer_store::library::LibraryRepository;
+    let (remote, mut a, mut b, _) = pair();
+    let repo = LibraryRepository::new(a.store.db_path());
+    repo.rename_group(&GroupId("inbox".into()), "Reading")
+        .unwrap();
+    b.add_text("中文", "B");
+    a.sync(&remote, None);
+    let merged = b.sync(&remote, None);
+    assert_eq!(a.sync(&remote, None), merged);
+    assert_eq!(a.body("中文"), "B中文");
+    assert!(
+        repo.list_groups()
+            .unwrap()
+            .iter()
+            .any(|g| g.id.0 == "inbox" && g.name == "Reading")
+    );
+    assert_eq!(remote.list().unwrap().len(), 3);
+}

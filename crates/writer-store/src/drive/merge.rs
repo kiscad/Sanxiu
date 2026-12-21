@@ -246,7 +246,12 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
     db.execute_batch(
         "CREATE TEMP TABLE plan(
             id TEXT PRIMARY KEY, l INTEGER DEFAULT 0, r INTEGER DEFAULT 0,
-            different INTEGER DEFAULT 0, take_remote INTEGER DEFAULT 0
+            different INTEGER DEFAULT 0, take_remote INTEGER DEFAULT 0,
+            l_content INTEGER DEFAULT 0, r_content INTEGER DEFAULT 0,
+            l_tags INTEGER DEFAULT 0, r_tags INTEGER DEFAULT 0,
+            l_pins INTEGER DEFAULT 0, r_pins INTEGER DEFAULT 0,
+            l_other INTEGER DEFAULT 0, r_other INTEGER DEFAULT 0,
+            organizer TEXT
          ) WITHOUT ROWID;
          INSERT INTO plan(id)
             SELECT id FROM ancestor.sheets UNION SELECT id FROM ours.sheets UNION SELECT id FROM theirs.sheets;",
@@ -259,11 +264,22 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
             ("r", "theirs", "ancestor"),
             ("different", "ours", "theirs"),
         ] {
+            // Qualify only *pure* organizational edits for composition
+            // with an editor's payload. Unknown metadata stays indivisible.
+            let mark = match (flag, table) {
+                ("different", _) | (_, "sheets") => String::new(),
+                (_, "sheet_keywords") => format!(", {flag}_tags=1"),
+                (_, "sheet_pins") => format!(", {flag}_pins=1"),
+                (_, "changes" | "checkpoints" | "versions" | "objects" | "asset_refs") => {
+                    format!(", {flag}_content=1")
+                }
+                _ => format!(", {flag}_other=1"),
+            };
             // Both directions matter for deletions and moved object IDs.
             for (left, right) in [(x, y), (y, x)] {
                 db.execute(
                     &format!(
-                        "UPDATE plan SET {flag}=1 WHERE id IN (
+                        "UPDATE plan SET {flag}=1{mark} WHERE id IN (
                        SELECT a.{owner} FROM {left}.{table} a
                        WHERE NOT EXISTS (SELECT 1 FROM {right}.{table} b WHERE {equal})
                      )"
@@ -272,6 +288,25 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
                 )?;
             }
         }
+    }
+    // Only the organizer may change placement, its group-local pin, or tags.
+    // The other side must have advanced normal editing history in place.
+    // Head changes are independently validated against the transaction chain.
+    for (org, o, editor, e) in [("ours", "l", "theirs", "r"), ("theirs", "r", "ours", "l")] {
+        db.execute(&format!(
+            "UPDATE plan SET organizer='{org}'
+             FROM ancestor.sheets b JOIN {org}.sheets a ON a.id=b.id
+             JOIN {editor}.sheets c ON c.id=b.id
+             WHERE plan.id=b.id AND plan.l AND plan.r AND plan.different
+               AND NOT plan.l_other AND NOT plan.r_other
+               AND NOT plan.{o}_content AND a.head_rev=b.head_rev
+               AND (a.group_id<>b.group_id OR (plan.{o}_tags AND NOT plan.{o}_pins))
+               AND NOT plan.{e}_tags AND NOT plan.{e}_pins AND c.head_rev>b.head_rev
+               AND c.group_id=b.group_id AND c.manual_order=b.manual_order
+               AND b.deleted=0 AND a.deleted=0 AND c.deleted=0
+               AND (a.markup,a.material,a.favorite,a.created_at) IS (b.markup,b.material,b.favorite,b.created_at)
+               AND (c.markup,c.material,c.favorite,c.created_at) IS (b.markup,b.material,b.favorite,b.created_at)"
+        ), [])?;
     }
     let (local_changes, remote_changes) = db.query_row(
         "SELECT count(*) FILTER (WHERE l), count(*) FILTER (WHERE r) FROM plan",
@@ -291,7 +326,7 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
          LEFT JOIN theirs.checkpoints rc ON rc.sheet_id=r.id AND rc.rev=r.head_rev
          LEFT JOIN ancestor.sheets b ON b.id=p.id
          LEFT JOIN ancestor.checkpoints bc ON bc.sheet_id=b.id AND bc.rev=b.head_rev
-         WHERE p.l AND p.r AND p.different ORDER BY p.id",
+         WHERE p.l AND p.r AND p.different AND p.organizer IS NULL ORDER BY p.id",
         )?
         .query_map([], conflict)?
         .collect::<Result<_, _>>()?;
@@ -306,14 +341,19 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
 
 fn independent(db: &Connection) -> Result<bool, StoreError> {
     // Cross-sheet operations cannot be split safely. Existing structure and
-    // order must stay fixed. New independent groups, tags and filters are fine.
+    // order must stay fixed, except for renames and append-only moves.
+    // New independent groups, tags and filters are fine.
     for (branch, dirty) in [("ours", "l"), ("theirs", "r")] {
         for &(table, _, columns) in TABLES {
             if matches!(
                 table,
                 "nodes" | "spaces" | "glue_members" | "keywords" | "filters"
             ) {
-                let equal = equality(columns);
+                let equal = if table == "nodes" {
+                    equality(&columns.replace(",name,", ","))
+                } else {
+                    equality(columns)
+                };
                 if db
                     .prepare(&format!(
                         "SELECT 1 FROM ancestor.{table} a WHERE NOT EXISTS
@@ -354,7 +394,12 @@ fn independent(db: &Connection) -> Result<bool, StoreError> {
         // transaction. Combining just one half could duplicate or lose content.
         if db.prepare(&format!(
             "SELECT 1 FROM {branch}.sheets s JOIN ancestor.sheets b ON b.id=s.id
-             WHERE s.group_id<>b.group_id OR s.manual_order<>b.manual_order
+             WHERE (s.group_id=b.group_id AND s.manual_order<>b.manual_order)
+                OR (s.group_id<>b.group_id AND (
+                    s.deleted<>0 OR b.deleted<>0 OR NOT EXISTS(
+                        SELECT 1 FROM {branch}.nodes n WHERE n.id=s.group_id AND n.deleted=0 AND n.archived=0)
+                    OR EXISTS(SELECT 1 FROM ancestor.sheets t
+                              WHERE t.group_id=s.group_id AND t.manual_order>=s.manual_order)))
                 OR s.head_rev-b.head_rev<>(SELECT count(*) FROM {branch}.changes c
                     WHERE c.sheet_id=s.id AND c.rev>b.head_rev AND c.rev<=s.head_rev
                       AND c.base_rev=c.rev-1 AND EXISTS (
@@ -389,7 +434,8 @@ fn compose(
 ) -> Result<(), StoreError> {
     clear(db)?;
     db.execute(
-        "UPDATE plan SET take_remote=r AND (NOT l OR (different AND ?1))",
+        "UPDATE plan SET take_remote=CASE WHEN organizer IS NOT NULL THEN organizer='ours'
+         ELSE r AND (NOT l OR (different AND ?1)) END",
         [policy == MergePolicy::PreferRemote],
     )?;
     if policy == MergePolicy::KeepBoth {
@@ -407,15 +453,34 @@ fn compose(
     for &(table, _, columns) in TABLES {
         if let Some(owner) = owner(table)? {
             let dest = if table == "sheet_pins" { "pins" } else { table };
+            let selector = if matches!(table, "sheet_keywords" | "sheet_pins") {
+                "coalesce(organizer='theirs',take_remote)"
+            } else {
+                "take_remote"
+            };
             for (src, take_remote) in [("ours", false), ("theirs", true)] {
                 db.execute(
                     &format!(
                         "INSERT INTO {dest}({columns}) SELECT {columns} FROM {src}.{table}
-                     WHERE {owner} IN (SELECT id FROM plan WHERE take_remote=?1)"
+                     WHERE {owner} IN (SELECT id FROM plan WHERE {selector}=?1)"
                     ),
                     [take_remote],
                 )?;
             }
+        } else if table == "nodes" {
+            // Each changed definition wins over its unchanged ancestor. Two
+            // different renames of one ID collide on the primary key.
+            db.execute(
+                &format!(
+                    "INSERT INTO main.nodes({columns})
+                 SELECT {columns} FROM ours.nodes n WHERE NOT EXISTS (
+                    SELECT 1 FROM ancestor.nodes b JOIN theirs.nodes t ON t.id=b.id
+                    WHERE b.id=n.id AND b.name=n.name AND t.name<>b.name)
+                 UNION SELECT {columns} FROM theirs.nodes n WHERE NOT EXISTS (
+                    SELECT 1 FROM ancestor.nodes b WHERE b.id=n.id AND b.name=n.name)"
+                ),
+                [],
+            )?;
         } else if !matches!(table, "assets" | "keywords") {
             // A shared identifier with divergent definitions fails the primary
             // key or uniqueness constraint instead of overwriting either side.
@@ -427,6 +492,30 @@ fn compose(
                 [],
             )?;
         }
+    }
+    for src in ["ours", "theirs"] {
+        db.execute(
+            &format!(
+                "UPDATE main.sheets SET group_id=s.group_id,manual_order=s.manual_order,
+                updated_at=max(sheets.updated_at,s.updated_at)
+             FROM {src}.sheets s JOIN plan p ON p.id=s.id
+             WHERE sheets.id=s.id AND p.organizer='{src}'"
+            ),
+            [],
+        )?;
+    }
+    // Concurrent moves can append to exactly the same slot. Reordering
+    // existing notes would invent intent, so ask for whole-vault review.
+    if db
+        .prepare(
+            "SELECT 1 FROM main.sheets s JOIN ancestor.sheets b ON b.id=s.id
+         WHERE s.group_id<>b.group_id AND EXISTS (
+             SELECT 1 FROM main.sheets t WHERE t.id<>s.id
+               AND t.group_id=s.group_id AND t.manual_order=s.manual_order)",
+        )?
+        .exists([])?
+    {
+        return Err(invalid("ambiguous move order"));
     }
     let mut copies = Vec::new();
     if policy == MergePolicy::KeepBoth {

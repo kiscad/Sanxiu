@@ -673,3 +673,142 @@ fn conflict_copy_is_unpinned_even_when_the_original_occupies_the_last_slot() {
         );
     }
 }
+
+#[test]
+fn organization_and_body_edits_preserve_both_sides_in_either_order() {
+    let target = GroupId("target".into());
+    for case in ["rename", "tag", "untag", "move", "combined"] {
+        let p = Pair::new(|s| {
+            repo(s)
+                .create_group(target.clone(), "Reading", None)
+                .unwrap();
+            repo(s)
+                .add_keyword_to_sheet("notes", &id("one"), "old", "#112233")
+                .unwrap();
+            repo(s)
+                .set_sheet_pinned(&inbox(), &id("one"), true)
+                .unwrap();
+        });
+        let a = repo(&p.a);
+        let rename = matches!(case, "rename" | "combined");
+        let moved = matches!(case, "move" | "combined");
+        let tagged = matches!(case, "tag" | "combined");
+        if rename {
+            a.rename_group(&inbox(), "Reading").unwrap(); // Same name, distinct IDs.
+        }
+        if moved {
+            a.transfer_sheet_between_groups(&id("one"), &target, 31)
+                .unwrap();
+        }
+        if tagged {
+            a.add_keyword_to_sheet("notes", &id("one"), "new", "#112233")
+                .unwrap();
+        }
+        if matches!(case, "untag" | "combined") {
+            a.remove_keyword_from_sheet(&id("one"), "old").unwrap();
+        }
+        insert(&p.b, "one", "正文 ");
+        p.b.create_version(&id("one"), "revised", 26).unwrap();
+        let hash = attachment(&p.b, "one", b"attachment");
+        p.freeze();
+        let review = p.merge("merged", MergePolicy::Auto);
+        assert!(
+            !review.structural_conflict && review.conflicts.is_empty(),
+            "{case}: {review:?}"
+        );
+        let reverse = VaultBundle::merge(
+            &p.file("base"),
+            &p.file("b"),
+            &p.file("a"),
+            &p.file("reverse"),
+            40,
+            MergePolicy::Auto,
+        )
+        .unwrap();
+        assert_eq!(
+            review.merged.as_ref().unwrap(),
+            reverse.merged.as_ref().unwrap(),
+            "{case}"
+        );
+        let m = p.load("merged");
+        let mr = repo(&m);
+        let sheet = m.load_sheet(&id("one")).unwrap();
+        assert_eq!(sheet.text_string(), "正文 one");
+        assert_eq!(sheet.group_id, if moved { target.clone() } else { inbox() });
+        assert_eq!(mr.sheet_summary(&id("one")).unwrap().pinned, !moved);
+        assert_eq!(
+            mr.keywords_for_sheet(&id("one")).unwrap(),
+            a.keywords_for_sheet(&id("one")).unwrap()
+        );
+        assert_eq!(mr.list_versions(&id("one")).unwrap()[0].2, "revised");
+        assert!(m.assets().verify_blob(&hash).unwrap());
+        if rename {
+            assert_eq!(
+                mr.list_groups()
+                    .unwrap()
+                    .iter()
+                    .filter(|g| g.name == "Reading")
+                    .count(),
+                2
+            );
+        }
+        insert(&m, "one", "新 ");
+        assert_eq!(
+            m.load_sheet(&id("one")).unwrap().text_string(),
+            "新 正文 one"
+        );
+    }
+}
+
+#[test]
+fn movement_does_not_hide_deletion_reordering_glue_or_conflicting_histories() {
+    let target = GroupId("target".into());
+    for case in [
+        "deleted",
+        "reordered",
+        "glued",
+        "double_edit",
+        "two_moves",
+        "history",
+    ] {
+        let p = Pair::new(|s| {
+            repo(s)
+                .create_group(target.clone(), "Reading", None)
+                .unwrap();
+        });
+        if case == "reordered" {
+            repo(&p.a)
+                .reorder_sheets(&inbox(), &[id("two"), id("one"), id("three")])
+                .unwrap();
+        } else {
+            repo(&p.a)
+                .transfer_sheet_between_groups(&id("one"), &target, 23)
+                .unwrap();
+        }
+        match case {
+            "deleted" => repo(&p.b).delete_group(&target, 24).unwrap(),
+            "glued" => {
+                p.b.glue_sheets(&[id("one"), id("two")]).unwrap();
+            }
+            "double_edit" => insert(&p.a, "one", "also changed "),
+            "two_moves" => {
+                repo(&p.b)
+                    .transfer_sheet_between_groups(&id("two"), &target, 22)
+                    .unwrap();
+            }
+            "history" => {
+                p.a.create_version(&id("one"), "preserve", 26).unwrap();
+            }
+            _ => {}
+        }
+        insert(&p.b, "one", "body ");
+        p.freeze();
+        let review = p.merge("blocked", MergePolicy::Auto);
+        assert!(review.merged.is_none(), "{case}");
+        if matches!(case, "double_edit" | "history") {
+            assert_eq!(review.conflicts.len(), 1, "{case}");
+        } else {
+            assert!(review.structural_conflict, "{case}");
+        }
+    }
+}
