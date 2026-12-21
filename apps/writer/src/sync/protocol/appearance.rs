@@ -228,9 +228,7 @@ pub(super) fn exchange(
     let space = cfg.namespace();
     let names = remote.list()?;
     if (cfg.ssh && cfg.endpoint.trim().starts_with("age+"))
-        || names
-            .iter()
-            .any(|n| n.starts_with("04-") || n.starts_with("05-"))
+        || names.iter().any(|n| sealed::reserved(n))
     {
         return Err(ENCRYPTED.into());
     }

@@ -17,3 +17,7 @@ Linux 上仅使用临时配置、合成笔记和临时远端目录。未访问�
 - `cargo test --offline --locked -j 3 -p writer --bin writer -- sync::protocol::tests::contract`。临时目录、SSH shell 及 rclone 模拟服务分别交接两条偏好，核对短码、顺序和后续笔记合并。
 - 另行执行该套件中两个显式启用的测试。真实 rclone 使用隔离的本地 alias，OpenSSH 使用 `tests/sync/ssh_loopback.py` 的回环服务、临时密钥和独立配置，均通过。
 - 实体 macOS／Omarchy 跨机互通、不同字体环境和同步面板显示仍需实机验收。
+
+## 与加密归档互通
+
+`sync::protocol::tests::encryption::preference_objects_round_trip_without_publishing_time_buckets_or_enabling_handoff` 使用两个不同时间分组的合成主题记录，经普通仓库归档、迁入加密仓、加密归档和离线解密，逐字节核对所有对象并对照短码及时间。加密仓中验证偏好收发被拒绝、笔记仍可写入和拉取，未暴露偏好分组标记。旧格式可能有额外分组标记，仍可离线核验和恢复。具体操作见[加密仓库说明](../ENCRYPTED_REPOSITORY.zh-CN.md)。

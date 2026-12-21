@@ -128,8 +128,11 @@ impl<R: Remote> Remote for Sealed<R> {
         if !markers.contains(&self.space) {
             return Err(MISSING.into());
         }
+        // A preferences record is an object in its own time bucket. Only
+        // note namespaces have public markers. Names of all objects have
+        // already passed authenticated decryption and syntax validation.
         for name in &names {
-            if !markers.contains(names::validate(name)?) {
+            if !name.ends_with(".object") && !markers.contains(names::validate(name)?) {
                 return Err(INVALID.into());
             }
         }

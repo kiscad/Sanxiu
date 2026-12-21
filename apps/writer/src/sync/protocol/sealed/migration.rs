@@ -115,6 +115,7 @@ fn decode(key: &Key, source: &Path, plain: &Path, archive_required: bool) -> Res
     let cancel = AtomicBool::default();
     let mut markers = BTreeSet::new();
     let mut spaces = BTreeSet::new();
+    let mut required = BTreeSet::new();
     for wire in files.keys().filter(|n| n.as_str() != SEAL) {
         let input = open(&source.join(wire))?;
         if wire.starts_with("04-") {
@@ -125,13 +126,19 @@ fn decode(key: &Key, source: &Path, plain: &Path, archive_required: bool) -> Res
             key.check_marker(wire, input, &cancel)?;
         } else {
             let name = key.logical_name(wire)?;
-            spaces.insert(names::validate(&name)?.to_owned());
+            let ns = names::validate(&name)?;
+            spaces.insert(ns.to_owned());
+            if !name.ends_with(".object") {
+                required.insert(ns.to_owned());
+            }
             output(plain, &name, |file| {
                 key.decrypt(&name, input, file, MAX_BUNDLE_BYTES, &cancel)
             })?;
         }
     }
-    if spaces != markers || markers.is_empty() {
+    // Previously issued archives can also contain authenticated markers
+    // for object-only namespaces. Accept them without requiring them.
+    if !required.is_subset(&markers) || !markers.is_subset(&spaces) || markers.is_empty() {
         return Err(MISSING.into());
     }
     let inventory = archive::verified(plain, false)?;
@@ -168,7 +175,11 @@ fn encode(
 ) -> Result<()> {
     let mut spaces = BTreeSet::new();
     for name in inventory.files.keys() {
-        spaces.insert(names::validate(name)?.to_owned());
+        // Never disclose the five-minute timestamp embedded in the
+        // preference object's namespace by making it a public marker.
+        if !name.ends_with(".object") {
+            spaces.insert(names::validate(name)?.to_owned());
+        }
         checkpoint.put(key, name, &plain.join(name), dir, cancel)?;
     }
     for ns in spaces {

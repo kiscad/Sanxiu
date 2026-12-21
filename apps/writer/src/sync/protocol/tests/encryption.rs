@@ -313,3 +313,114 @@ fn new_machine_recovers_every_channel_head_origin_and_attachment_then_rotates() 
     assert!(offline_command("decrypt-repository", &[&recovery, &copy, &failed]).is_err());
     assert!(!failed.exists());
 }
+
+#[test]
+fn preference_objects_round_trip_without_publishing_time_buckets_or_enabling_handoff() {
+    use crate::sync::protocol::appearance::{self as prefs, Fields, Record, Request, Response};
+    use writer_store::preferences::WriterPreferences;
+    let (plain, mut a, mut b, tip) = pair();
+    let cancel = AtomicBool::default();
+    super::appearance::handoff(&plain, &a.cfg, &b.cfg);
+    let records = plain
+        .list()
+        .unwrap()
+        .into_iter()
+        .filter(|name| name.ends_with(".object"))
+        .collect::<Vec<_>>();
+    assert_eq!(records.len(), 2);
+    let list = |repo: &dyn Remote, cfg: &Settings| {
+        let Response::Recent(items) = prefs::exchange(cfg, repo, Request::List, &cancel).unwrap()
+        else {
+            panic!("expected handoff records");
+        };
+        items
+            .into_iter()
+            .map(|e| (e.code, e.record.when))
+            .collect::<Vec<_>>()
+    };
+    let expected = list(&plain, &a.cfg);
+    let original = a.cfg.clone();
+    let root = tempfile::tempdir().unwrap();
+    let key_file = root.path().join("identity");
+    let key = Key::generate(&key_file).unwrap();
+    let archive = root.path().join("archive");
+    let live = root.path().join("encrypted");
+    let backup = root.path().join("backup");
+    let restored = root.path().join("restored");
+    offline_command("archive-repository", &[plain.0.path(), &archive]).unwrap();
+    offline_command("encrypt-repository", &[&key_file, &archive, &live]).unwrap();
+    let folder = Folder::new();
+    for entry in fs::read_dir(&live).unwrap().flatten() {
+        let name = entry.file_name().into_string().unwrap();
+        let data = fs::read(entry.path()).unwrap();
+        for record in &records {
+            let bucket = record.split('-').nth(1).unwrap();
+            let raw = fs::read(plain.path(record)).unwrap();
+            assert!(
+                !name.contains(bucket),
+                "exposed preference timestamp bucket"
+            );
+            assert!(!data.windows(raw.len()).any(|w| w == raw));
+        }
+        folder.upload(&entry.path(), &name).unwrap();
+    }
+    assert_eq!(
+        folder
+            .list()
+            .unwrap()
+            .iter()
+            .filter(|n| n.starts_with("04-"))
+            .count(),
+        1
+    );
+    let endpoint = format!("age+{}+alias:/private", key.id);
+    let encrypted = Sealed::new(folder, key, a.cfg.namespace(), Arc::default());
+    for peer in [&mut a, &mut b] {
+        peer.cfg.ssh = true;
+        peer.cfg.endpoint = endpoint.clone();
+        peer.cfg.record(&tip);
+    }
+    let record = Record::capture(
+        &WriterPreferences::default(),
+        Fields {
+            theme: true,
+            ..Default::default()
+        },
+        None,
+        1201,
+    )
+    .unwrap();
+    let count = encrypted.inner.list().unwrap().len();
+    for request in [Request::List, Request::Send(record)] {
+        assert!(prefs::exchange(&a.cfg, &encrypted, request, &cancel).is_err());
+    }
+    assert_eq!(encrypted.inner.list().unwrap().len(), count);
+    a.edit("notes still sync");
+    let next = a.sync(&encrypted, None);
+    assert_eq!(next, b.sync(&encrypted, None));
+
+    offline_command("archive-encrypted-repository", &[&key_file, &live, &backup]).unwrap();
+    offline_command("decrypt-repository", &[&key_file, &backup, &restored]).unwrap();
+    offline_command("compare-repository", &[&archive, &restored]).unwrap();
+    let recovered = Folder::new();
+    for name in plain.list().unwrap() {
+        assert_eq!(
+            fs::read(restored.join(&name)).unwrap(),
+            fs::read(plain.path(&name)).unwrap()
+        );
+        recovered.upload(&restored.join(&name), &name).unwrap();
+    }
+    assert_eq!(list(&recovered, &original), expected);
+
+    // Archives written by the first migration implementation included a
+    // marker even for object-only namespaces. They must remain recoverable.
+    let bucket = records[0].split('-').nth(1).unwrap();
+    let marker = encrypted.key.marker(bucket);
+    let mut payload = Vec::new();
+    encrypted
+        .key
+        .encrypt(&marker, marker.as_bytes(), &mut payload, &cancel)
+        .unwrap();
+    fs::write(live.join(&marker), payload).unwrap();
+    offline_command("verify-encrypted-repository", &[&key_file, &live]).unwrap();
+}
