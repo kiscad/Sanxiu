@@ -99,7 +99,7 @@ impl Startup {
         };
         match open() {
             Ok((store, repo, backups)) => {
-                w.set_window_title(brand::BILINGUAL_NAME);
+                w.set_window_title(brand::window_name(true));
                 self.workspace =
                     Some(cx.new(|cx| WriterWorkspace::new(store, repo, backups, path, w, cx)));
             }
