@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from time import monotonic, sleep
 
+from sync_fixture import attach
 from x11 import Case, main, profile, require
 
 # Only the fake remote is shared between the two profiles.
@@ -128,6 +129,7 @@ class DriveCase(Case):
 
         self.select("a")
         self.seed("from A")
+        attachment, data = attach(self)
         with self.open():
             self.connect("a")
             self.click(944, 295)
@@ -150,15 +152,42 @@ class DriveCase(Case):
 
         self.select("a")
         with self.open():
+            self.expect("startup-download", ["from Ab"])
+            sleep(0.35)
             self.key("ctrl+End", "a")
-            self.expect("independent-local-edit", ["from Aa"])
+            self.expect("independent-local-edit", ["from Aba"])
             self.key("ctrl+shift+s")
-            sleep(0.2)
+            sleep(0.3)
             self.shot("restarted")
-            self.click(398, 250)
-            sleep(0.6)
+            self.click(610, 250)
+            sleep(1.3)
+            self.shot("verified")
+            self.key("Escape")
+        # Both devices now hold a different, unsubmitted edit of the same note.
+        self.select("b")
+        with self.open():
+            self.key("ctrl+End", "c")
+            self.expect("peer-edit", ["from Abc"])
+            self.key("ctrl+shift+s")
+            sleep(0.25)
+            self.upload("peer-published", 250)
+        self.select("a")
+        with self.open():
+            sleep(1.1)
+            self.expect("conflict-never-overwrites", ["from Aba"])
+            self.key("ctrl+shift+s")
+            sleep(0.4)
             self.shot("conflict")
-            self.accept("conflict", "from Aa", "from Ab")
+            self.click(420, 383)
+            self.shot("conflict-confirm")
+            self.expect("before-confirm", ["from Aba"])
+            self.click(420, 325)
+            self.wait(
+                "conflict-preserved",
+                lambda: sorted(r[2] for r in self.rows()) == ["from Aba", "from Abc"],
+            )
+            sleep(0.5)
+            self.shot("merged")
             self.click(495, 250)
             self.wait(
                 "local-signout",
@@ -166,10 +195,20 @@ class DriveCase(Case):
             )
             self.shot("signed-out")
             self.key("Escape")
-        require(len(self.bundles()) == 2, "logout or conflict changed the remote")
+        require(len(self.bundles()) == 4, "logout or conflict changed the remote")
         recovered = self.root / "recovered"
         self.run(self.binary, "restore-bundle", initial, recovered)
-        self.expect("active-vault-untouched", ["from Ab"])
+        self.wait(
+            "active-vault-untouched",
+            lambda: sorted(r[2] for r in self.rows()) == ["from Aba", "from Abc"],
+        )
+        self.wait(
+            "no-duplicate-asset",
+            lambda: len(list(self.remote.glob("Sanxiu/*.object"))) == 5,
+        )
+        self.wait(
+            "restored-attachment", lambda: (recovered / attachment).read_bytes() == data
+        )
         self.db = recovered / "library.sqlite"
         self.expect("recovered-previous-snapshot", ["from A"])
         require(

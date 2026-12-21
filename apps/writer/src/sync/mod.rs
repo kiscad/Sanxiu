@@ -1,4 +1,4 @@
-//! Manual Drive sync and opt-in periodic SSH handoff. The UI can keep
+//! Sync on startup and return, with optional periodic SSH handoff. The UI can keep
 //! accepting edits during background transfers. Only a verified, still
 //! applicable incoming snapshot briefly takes exclusive control of the UI.
 use super::*;
@@ -8,6 +8,7 @@ use std::{
     time::{Duration, Instant},
 };
 mod protocol;
+mod schedule;
 mod view;
 
 type Shell = gpui_kit::Stateful<gpui_kit::Div>;
@@ -21,25 +22,30 @@ enum Action {
     Logout,
     Check,
     Local,
+    KeepBoth,
     Remote(usize),
     Confirm,
     Back,
     Cancel,
     Auto,
+    OnReturn,
+    Verify,
     Setup,
 }
 
 enum Job {
     Login,
+    Verify,
     Logout,
     BeforeClose,
-    Check(Option<Decision>),
+    Check(Option<Box<Decision>>),
 }
 enum Reply {
     Auth,
     UnchangedOnClose,
     Transfer(Outcome),
-    Applied(Tip),
+    Applied(Tip, bool),
+    Verified(usize, usize),
 }
 
 struct Running {
@@ -47,6 +53,7 @@ struct Running {
     applying: bool,
     auto: bool,
     closing: bool,
+    sync_job: bool,
 }
 
 pub(super) struct Panel {
@@ -64,6 +71,8 @@ pub(super) struct Panel {
     warning: bool,
     paused: bool,
     retry_at: Option<Instant>,
+    pub(super) schedule: schedule::Schedule,
+    _activation: gpui_kit::Subscription,
     last_edit: Instant,
 }
 
@@ -94,11 +103,20 @@ impl Panel {
             warning,
             paused: false,
             retry_at: None,
-            last_edit: Instant::now(),
+            last_edit: Instant::now() - Duration::from_secs(2),
+            schedule: schedule::Schedule::new(),
+            _activation: cx.observe_window_activation(w, |s, w, _| {
+                if w.is_window_active() {
+                    s.sync.schedule.activity();
+                }
+            }),
         }
     }
     pub(super) fn busy(&self) -> bool {
         self.task.is_some()
+    }
+    pub(super) fn waiting_for_server(&self) -> bool {
+        self.retry_at.is_some() && self.auto_enabled()
     }
     pub(super) fn blocking(&self) -> bool {
         self.task.as_ref().is_some_and(|t| t.applying || t.closing)
@@ -107,10 +125,7 @@ impl Panel {
         self.last_edit = Instant::now();
     }
     fn auto_enabled(&self) -> bool {
-        self.settings.automatic
-            && self.settings.ssh
-            && self.settings.base().is_some()
-            && !self.paused
+        self.settings.background_allowed(self.connected) && !self.paused
     }
     fn reset(&mut self) {
         self.review = None;
@@ -130,7 +145,7 @@ impl Panel {
         }
     }
     pub(super) fn paused(&self) -> bool {
-        self.paused && self.settings.automatic
+        self.paused && self.settings.background_allowed(self.connected)
     }
     fn inputs(&self, cx: &Context<WriterWorkspace>) -> Settings {
         let mut next = self.settings.clone();
@@ -226,29 +241,33 @@ impl WriterWorkspace {
             }
             Action::Connect => self.start_job(Job::Login, false, w, cx),
             Action::Logout => self.start_job(Job::Logout, false, w, cx),
+            Action::Back if self.sync.pending.is_some() => self.sync.pending = None,
             Action::Back => self.sync.reset(),
+            Action::KeepBoth => self.sync.pending = Some(Choice::KeepBoth),
             Action::Local => self.sync.pending = Some(Choice::Local),
             Action::Remote(i) => self.sync.pending = Some(Choice::Cloud(i)),
-            Action::Auto => {
+            Action::Verify => self.start_job(Job::Verify, false, w, cx),
+            Action::Auto | Action::OnReturn => {
                 let mut prefs = self.sync.settings.clone();
-                if !prefs.automatic
-                    && (self.sync.inputs(cx) != prefs || !prefs.ssh || prefs.base().is_none())
+                if self.sync.inputs(cx) != prefs
+                    || prefs.base().is_none()
+                    || (matches!(action, Action::Auto) && !prefs.ssh)
                 {
                     self.sync_error(
                         self.ui
-                            .text(
-                                "Sync this SSH destination first",
-                                "请先手动同步一次此 SSH 目录",
-                            )
+                            .text("Sync this destination first", "请先手动同步一次此目标")
                             .into(),
                         cx,
                     );
                     return;
                 }
-                prefs.automatic = !prefs.automatic;
+                if matches!(action, Action::Auto) {
+                    prefs.automatic = !prefs.automatic;
+                } else {
+                    prefs.disable_on_return = !prefs.disable_on_return;
+                }
                 match self.sync.store_settings(&self.data_root, prefs) {
                     Ok(()) => {
-                        self.sync.paused = false;
                         self.sync.retry_at = None;
                         self.sync.reset();
                         self.start_sync_timer(w, cx);
@@ -263,7 +282,7 @@ impl WriterWorkspace {
                     else {
                         return;
                     };
-                    Some(Decision(review, choice))
+                    Some(Box::new(Decision(review, choice)))
                 } else {
                     None
                 };
@@ -291,18 +310,24 @@ impl WriterWorkspace {
             return;
         }
         self.sync.timer = Some(cx.spawn_in(window, async move |this, cx| {
+            let mut initial = true;
             loop {
-                cx.background_executor().timer(INTERVAL).await;
+                if !initial {
+                    cx.background_executor().timer(schedule::TICK).await;
+                }
+                initial = false;
                 let keep = cx
                     .update(|w, cx| {
                         this.update(cx, |s, cx| {
                             if !s.sync.auto_enabled() {
                                 return false;
                             }
-                            if !s.sync.busy()
-                                && s.sync_idle(cx)
-                                && s.sync.retry_at.is_none_or(|at| Instant::now() >= at)
-                            {
+                            let due = s.sync.schedule.due(
+                                !s.sync.settings.disable_on_return,
+                                s.sync.settings.automatic,
+                                s.sync.retry_at,
+                            );
+                            if due && !s.sync.busy() && s.sync_idle(cx) {
                                 s.start_job(Job::Check(None), true, w, cx);
                             }
                             true
@@ -336,6 +361,7 @@ impl WriterWorkspace {
     // failed final upload leaves the window open and allows an offline exit.
     pub(super) fn finish_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.sync.auto_enabled()
+            && self.sync.settings.automatic
             && !self.store.is_read_only()
             && !self.dashboard.editing_keyword()
             && self.renaming_group.is_none()
@@ -370,6 +396,10 @@ impl WriterWorkspace {
             );
             return;
         }
+        if matches!(job, Job::Check(_) | Job::BeforeClose) {
+            self.sync.schedule.checked();
+            self.sync.retry_at = None;
+        }
         let cancel = Arc::new(AtomicBool::new(false));
         if auto {
             // A background conflict must show the destination that was
@@ -382,8 +412,13 @@ impl WriterWorkspace {
             applying: false,
             auto,
             closing: matches!(job, Job::BeforeClose),
+            sync_job: matches!(job, Job::Verify | Job::Check(_)),
         });
         self.sync.message = match job {
+            Job::Verify => self.ui.text(
+                "Checking this vault and remote data…",
+                "正在校验本机文库和远端数据…",
+            ),
             Job::Login => self.ui.text(
                 "Finish signing in with your browser…",
                 "请在浏览器中完成 Google 授权…",
@@ -404,6 +439,13 @@ impl WriterWorkspace {
         let generation = self.generation;
         let task = cx.background_spawn(async move {
             match job {
+                Job::Verify => {
+                    if Settings::load(&Settings::path(&root)?)? != settings {
+                        return Err("Sync settings changed · 同步设置已改变".into());
+                    }
+                    let (local, heads) = protocol::audit(&store, &settings, cancel)?;
+                    Ok(Reply::Verified(local, heads))
+                }
                 Job::Login => drive::Drive::new(cancel)?.connect().map(|_| Reply::Auth),
                 Job::Logout => drive::Drive::new(cancel)?.disconnect().map(|_| Reply::Auth),
                 Job::Check(_) | Job::BeforeClose => {
@@ -412,7 +454,7 @@ impl WriterWorkspace {
                         return Err("Reopen the vault · 请重新打开文库".into());
                     }
                     let decision = if let Job::Check(decision) = job {
-                        decision
+                        decision.map(|d| *d)
                     } else {
                         let local = writer_store::drive::VaultBundle::logical_digest(&store)
                             .map_err(err)?;
@@ -473,10 +515,12 @@ impl WriterWorkspace {
                 } else if auto && run.applying {
                     self.focus_editor(w, cx);
                 }
-                if auto && !run.closing && !run.cancel.load(Ordering::Acquire) {
-                    if vps::retryable(&e) {
-                        self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
-                        e.push_str(self.ui.text(" · Retrying in 30s", " · 30 秒后重试"));
+                if run.sync_job && !run.closing && !run.cancel.load(Ordering::Acquire) {
+                    if vps::retryable(&e) || drive::retryable(&e) || protocol::retryable(&e) {
+                        if auto {
+                            self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+                            e.push_str(self.ui.text(" · Retrying in 30s", " · 30 秒后重试"));
+                        }
                     } else {
                         self.sync.paused = true;
                     }
@@ -488,8 +532,17 @@ impl WriterWorkspace {
                 w.remove_window();
                 return;
             }
+            Ok(Reply::Verified(local, heads)) => {
+                self.sync.message = format!(
+                    "{} · {} {local} · {} {heads}",
+                    self.ui.text("Integrity verified", "完整性校验通过"),
+                    self.ui.text("Local assets", "本机附件"),
+                    self.ui.text("Remote versions checked", "已校验远端版本数")
+                );
+            }
             Ok(Reply::Auth) => {
                 self.sync.connected = connected();
+                self.start_sync_timer(w, cx);
                 self.sync.message = if self.sync.connected {
                     self.ui.text("Connected on this computer", "已在本机登录")
                 } else {
@@ -519,13 +572,16 @@ impl WriterWorkspace {
             }
             Ok(Reply::Transfer(Outcome::Incoming(incoming))) => {
                 if run.cancel.load(Ordering::Acquire)
-                    || (auto && !self.sync_idle(cx))
+                    || (auto && !run.closing && !self.sync_idle(cx))
                     || self.has_child(cx)
                     || self.dashboard.editing_keyword()
                     || self.renaming_group.is_some()
                     || self.backup_busy
                     || !self.saved(cx)
                 {
+                    if auto && !run.cancel.load(Ordering::Acquire) {
+                        self.sync.schedule.request();
+                    }
                     self.sync.message = self
                         .ui
                         .text("Download postponed while editing", "正在编辑，本次下载暂缓")
@@ -547,8 +603,12 @@ impl WriterWorkspace {
                 self.save_state(cx);
                 w.focus(&self.shell_focus, cx);
                 let store = self.store.clone();
-                let task =
-                    cx.background_spawn(async move { incoming.apply(&store).map(Reply::Applied) });
+                let merged = incoming.merged;
+                let task = cx.background_spawn(async move {
+                    incoming
+                        .apply(&store)
+                        .map(|tip| Reply::Applied(tip, merged))
+                });
                 cx.spawn_in(w, async move |this, cx| {
                     let result = task.await;
                     let _ = cx.update(|w, cx| this.update(cx, |s, cx| s.finish_job(result, w, cx)));
@@ -569,20 +629,28 @@ impl WriterWorkspace {
                         self.ui
                             .text("Uploaded a verified snapshot", "已上传文库快照"),
                     ),
-                    Reply::Applied(t) => {
+                    Reply::Applied(t, merged) => {
                         reload = true;
                         (
                             t,
-                            self.ui.text(
-                                "Updated from remote · local backup saved",
-                                "已应用远端版本，原文库已备份",
-                            ),
+                            if merged {
+                                self.ui.text(
+                                    "Notes merged · local backup saved",
+                                    "已合并笔记，原文库已备份",
+                                )
+                            } else {
+                                self.ui.text(
+                                    "Updated from remote · local backup saved",
+                                    "已应用远端版本，原文库已备份",
+                                )
+                            },
                         )
                     }
                     _ => unreachable!(),
                 };
                 self.sync.message = text.into();
-                let mut cfg = self.sync.settings.clone();
+                let previous = self.sync.settings.clone();
+                let mut cfg = previous.clone();
                 // Avoid writing local settings on every unchanged polling cycle.
                 if cfg.base().is_none_or(|base| base.revision != tip.id()) {
                     cfg.record(&tip);
@@ -593,12 +661,18 @@ impl WriterWorkspace {
                         self.focus_editor(w, cx);
                     }
                     self.sync_error(format!("{text} · {e}"), cx);
-                } else if run.closing {
-                    w.remove_window();
-                    return;
-                } else if self.sync.paused {
-                    self.sync.paused = false;
-                    self.start_sync_timer(w, cx);
+                } else {
+                    if previous != self.sync.settings {
+                        protocol::acknowledged(&self.store, &previous);
+                    }
+                    if run.closing {
+                        w.remove_window();
+                        return;
+                    }
+                    if self.sync.paused || self.sync.timer.is_none() {
+                        self.sync.paused = false;
+                        self.start_sync_timer(w, cx);
+                    }
                 }
             }
         }
@@ -622,6 +696,7 @@ impl WriterWorkspace {
             next.sync.message = message;
             next.sync.warning = failed;
             next.sync.paused = failed;
+            next.sync.schedule.checked();
             if !auto {
                 next.open_sync(w, cx);
             }
@@ -656,4 +731,44 @@ impl WriterWorkspace {
                 ),
         )
     }
+}
+
+// Offline commands run before any application state or active vault is opened.
+pub(super) fn recovery_command(command: &str, args: &[std::ffi::OsString]) -> Result<()> {
+    use protocol::offline;
+    match (command, args) {
+        ("restore-bundle", [file, dir]) => {
+            let db = offline::restore(Path::new(file), Path::new(dir))?;
+            println!("Restored · {}", db.display());
+        }
+        ("export-bundle", [file, out]) => offline::export(Path::new(file), Path::new(out))?,
+        ("verify-vault", [dir]) => {
+            let n = WriterStore::verify_integrity_at(dir).map_err(err)?;
+            println!("Verified · {n} assets");
+        }
+        ("recover-assets", [vault, backup]) => {
+            let backup = Path::new(backup);
+            let id = backup
+                .file_name()
+                .and_then(|s| s.to_str())
+                .ok_or("Invalid backup directory")?;
+            let source =
+                BackupManager::for_vault(backup.parent().ok_or("Invalid backup directory")?, true)
+                    .map_err(err)?;
+            let count = source.recover_vault_assets(id, vault).map_err(err)?;
+            println!("Recovered · {count} assets");
+        }
+        ("verify-repository" | "list-repository", [dir, name]) => {
+            let entries = offline::inspect(
+                Path::new(dir),
+                name.to_str().ok_or("Invalid sync name")?,
+                command == "verify-repository",
+            )?;
+            for entry in entries {
+                println!("{entry}");
+            }
+        }
+        _ => return Err("Invalid recovery arguments. See writer --help".into()),
+    }
+    Ok(())
 }

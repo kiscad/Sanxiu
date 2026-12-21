@@ -44,6 +44,26 @@ impl Peer {
         let sheet = SheetSnapshot::new(SheetId(name.into()), GroupId("inbox".into()), name);
         self.store.create_sheet(sheet, 100).unwrap();
     }
+    fn add_text(&self, name: &str, s: &str) {
+        use writer_core::{ByteOffset, EditTransaction, Selection, TextEdit};
+        let id = SheetId(name.to_owned());
+        let b = self.store.load_sheet(&id).unwrap();
+        let txn = EditTransaction::simple_text(
+            b.rev,
+            TextEdit::replace(ByteOffset(0), ByteOffset(0), s),
+            Selection::caret(ByteOffset(0)),
+            Selection::caret(ByteOffset(s.len())),
+            false,
+            "sync test",
+        );
+        self.store.commit_transaction(id, txn, 101).unwrap();
+    }
+    fn body(&self, name: &str) -> String {
+        self.store
+            .load_sheet(&SheetId(name.into()))
+            .unwrap()
+            .text_string()
+    }
     fn digest(&self) -> String {
         VaultBundle::logical_digest(&self.store).unwrap()
     }
@@ -109,12 +129,12 @@ fn two_machines_resume_from_persisted_bases_without_republishing() {
 #[test]
 fn review_rejects_changes_to_either_side_and_apply_rechecks_the_writer() {
     let (remote, mut a, b, _) = pair();
-    a.edit("a");
+    a.add_text("中文", "a");
     a.sync(&remote, None);
     let Ok(Outcome::Incoming(pending)) = b.check(&remote, None) else {
         panic!("expected pull")
     };
-    b.edit("b");
+    b.add_text("中文", "b");
     assert!(pending.apply(&b.store).is_err());
     let review = b.review(&remote);
     assert!(!review.first);
@@ -131,7 +151,7 @@ fn review_rejects_changes_to_either_side_and_apply_rechecks_the_writer() {
 }
 
 #[test]
-fn concurrent_publications_require_an_explicit_choice_and_preserve_both_files() {
+fn concurrent_independent_publications_merge_and_preserve_both_files() {
     let (remote, mut a, mut b, root) = pair();
     // Isolate the listings until both uploads have committed on the same parent.
     let other = Folder::new();
@@ -143,13 +163,13 @@ fn concurrent_publications_require_an_explicit_choice_and_preserve_both_files() 
     remote
         .upload(&other.path(&right.name), &right.name)
         .unwrap();
-    let review = a.review(&remote);
-    assert_eq!(review.heads.len(), 2);
-    let selected = review.heads.iter().position(|t| t == &right).unwrap();
-    let merge = a.sync(&remote, Some(Choice::Cloud(selected)));
-    assert_eq!(merge.digest, right.digest);
+    let merge = a.sync(&remote, None);
+    assert_ne!(merge.digest, right.digest);
+    assert_eq!(a.body("alpha"), "alpha");
+    assert_eq!(a.body("beta"), "beta");
     assert!(merge.parents.contains(&left.id()) && merge.parents.contains(&right.id()));
-    assert!(matches!(b.check(&remote, None), Ok(Outcome::Current(t)) if t == merge));
+    assert_eq!(b.sync(&remote, None), merge);
+    assert_eq!(b.body("alpha"), "alpha");
     assert_eq!(remote.list().unwrap().len(), 4);
     for t in [root, left, right, merge] {
         assert_eq!(t.sha, hash(fs::read(remote.path(&t.name)).unwrap()));
@@ -250,4 +270,372 @@ fn lost_intermediate_revision_blocks_sync_even_when_the_base_is_present() {
     a.sync(&remote, None);
     fs::remove_file(remote.path(&middle.name)).unwrap();
     assert_eq!(b.check(&remote, None).err().as_deref(), Some(DAMAGED));
+}
+
+#[test]
+fn independent_offline_edits_continue_on_a_third_machine_and_lost_ack_is_safe() {
+    let (remote, mut a, mut b, _) = pair();
+    let mut c = Peer::new();
+    c.sync(&remote, Some(Choice::Cloud(0)));
+    a.add_text("中文", "independent edit ");
+    b.edit("B");
+    a.sync(&remote, None);
+    // Publication succeeded but the editor became busy before applying.
+    let Outcome::Incoming(pending) = b.check(&remote, None).unwrap() else {
+        panic!()
+    };
+    let merged = pending.tip.clone();
+    assert!(pending.merged);
+    drop(pending);
+    assert_eq!(c.sync(&remote, None), merged);
+    assert_eq!(c.body("中文"), "independent edit 中文");
+    assert_eq!(c.body("B"), "B");
+    c.add_text("B", "new ");
+    let next = c.sync(&remote, None);
+    // The third computer has already advanced the newly merged head.
+    assert_eq!(b.sync(&remote, None), next);
+    assert_eq!(b.body("B"), "new B");
+    assert_eq!(a.sync(&remote, None), next);
+    assert_eq!(remote.list().unwrap().len(), 4);
+}
+
+#[test]
+fn both_copies_survive_review_reconnect_and_retry() {
+    let (remote, mut a, mut b, _) = pair();
+    a.add_text("中文", "from A ");
+    b.add_text("中文", "from B ");
+    b.edit("B");
+    a.edit("A");
+    a.sync(&remote, None);
+    let review = b.review(&remote);
+    let m = review.merge.as_ref().unwrap();
+    assert_eq!(m.conflicts.len(), 1);
+    assert_eq!(m.conflicts[0].sheet_id, "中文");
+    assert!(!m.structural_conflict);
+    assert_eq!(b.body("中文"), "from B 中文");
+    let decision = Decision(review, Choice::KeepBoth);
+    let Outcome::Incoming(pending) = b.check(&remote, Some(decision.clone())).unwrap() else {
+        panic!()
+    };
+    let merged = pending.tip.clone();
+    drop(pending);
+    assert_eq!(
+        b.check(&remote, Some(decision)).err().as_deref(),
+        Some(CHANGED)
+    );
+    assert_eq!(b.sync(&remote, None), merged);
+    assert_eq!(a.sync(&remote, None), merged);
+    for peer in [&a, &b] {
+        assert_eq!(peer.body("A"), "A");
+        assert_eq!(peer.body("B"), "B");
+        assert_eq!(peer.body("中文"), "from B 中文");
+        let db = rusqlite::Connection::open(peer.store.db_path()).unwrap();
+        let count:i64=db.query_row("SELECT COUNT(*) FROM sheets s JOIN checkpoints c ON s.id=c.sheet_id AND s.head_rev=c.rev WHERE c.source='from A 中文'",[],|r|r.get(0)).unwrap();
+        assert_eq!(count, 1);
+        assert!(matches!(peer.check(&remote, None), Ok(Outcome::Current(_))));
+    }
+    assert_eq!(remote.list().unwrap().len(), 3);
+}
+
+#[test]
+fn manual_audit_reads_even_an_unchanged_remote_snapshot() {
+    let (remote, a, _b, root) = pair();
+    let cancel = AtomicBool::new(false);
+    assert_eq!(
+        audit_remote(&a.store, &a.cfg, &remote, &cancel).unwrap(),
+        (0, 1)
+    );
+    fs::write(remote.path(&root.name), b"same-name-corrupt").unwrap();
+    assert!(audit_remote(&a.store, &a.cfg, &remote, &cancel).is_err());
+    assert_eq!(a.digest(), root.digest);
+}
+
+#[test]
+fn return_sync_requires_a_bound_target_and_respects_log_out_and_opt_out() {
+    let (_remote, mut a, _, _) = pair();
+    assert!(a.cfg.background_allowed(true));
+    assert!(!a.cfg.background_allowed(false));
+    a.cfg.disable_on_return = true;
+    assert!(!a.cfg.background_allowed(true));
+    a.cfg.disable_on_return = false;
+    a.cfg.ssh = true;
+    a.cfg.endpoint = "test:/sanxiu".into();
+    assert!(!a.cfg.background_allowed(true));
+    let base = a.cfg.bases.values().next().unwrap().clone();
+    a.cfg.bases.insert(a.cfg.key(), base);
+    assert!(a.cfg.background_allowed(false));
+    a.cfg.disable_on_return = true;
+    assert!(!a.cfg.background_allowed(false));
+    a.cfg.automatic = true;
+    assert!(a.cfg.background_allowed(false));
+    a.cfg.channel = "other".into();
+    assert!(!a.cfg.background_allowed(false));
+}
+
+#[test]
+fn move_repository_with_reused_attachments_then_export_and_restore_offline() {
+    let (remote, mut a, mut b, first) = pair();
+    let raw = (0..(4 * 1024 * 1024 + 1500))
+        .map(|i| (i % 251) as u8)
+        .collect::<Vec<_>>();
+    let asset = a.dir.path().join("fixture.bin");
+    fs::write(&asset, &raw).unwrap();
+    let sha = a
+        .store
+        .import_asset_for_sheet(
+            &SheetId("中文".into()),
+            &asset,
+            "application/octet-stream",
+            "attachment",
+            101,
+        )
+        .unwrap()
+        .0;
+    let first_split = a.sync(&remote, None);
+    assert!(!first.indexed && first_split.indexed);
+    assert_eq!(first_split.parents, [first.id()]);
+    assert_eq!(b.sync(&remote, None), first_split);
+    assert_eq!(fs::read(b.store.assets().path_for(&sha)).unwrap(), raw);
+    let old = remote.list().unwrap();
+    a.add_text("中文", "A");
+    let head = a.sync(&remote, None);
+    let added: u64 = remote
+        .list()
+        .unwrap()
+        .iter()
+        .filter(|n| !old.contains(n))
+        .map(|n| remote.path(n).metadata().unwrap().len())
+        .sum();
+    assert!(added < 64 * 1024, "retransmitted an attachment: {added}");
+    assert_eq!(b.sync(&remote, None), head);
+    let moved = Folder::new();
+    for name in remote.list().unwrap() {
+        moved.upload(&remote.path(&name), &name).unwrap();
+    }
+    let original = moved.path(&head.name);
+    assert_eq!(
+        offline::inspect(moved.0.path(), "main", true)
+            .unwrap()
+            .len(),
+        3
+    );
+    let output = a.dir.path().join("archive.bundle");
+    offline::export(&original, &output).unwrap();
+    assert!(offline::export(&original, &output).is_err());
+    let full = VaultBundle::verify(&output, MAX_BUNDLE_BYTES).unwrap();
+    assert_eq!(full.digest, head.digest);
+    let target = a.dir.path().join("recovered");
+    offline::restore(&original, &target).unwrap();
+    assert_eq!(WriterStore::verify_integrity_at(&target).unwrap(), 1);
+    assert!(offline::restore(&original, &target).is_err());
+    for peer in [&mut a, &mut b] {
+        peer.cfg.ssh = true;
+        peer.cfg.endpoint = "replacement:/new".into();
+        assert!(peer.cfg.base().is_none());
+        let Outcome::Current(t) = peer.check(&moved, None).unwrap() else {
+            panic!()
+        };
+        peer.cfg.record(&t);
+    }
+    b.add_text("中文", "B");
+    let next = b.sync(&moved, None);
+    assert_eq!(next.parents, [head.id()]);
+    assert_eq!(a.sync(&moved, None), next);
+    assert_eq!(a.body("中文"), "BA中文");
+    let object = moved
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|n| moved.path(n).metadata().unwrap().len() == 4 * 1024 * 1024)
+        .unwrap();
+    fs::write(moved.path(&object), b"wrong").unwrap();
+    assert!(offline::inspect(moved.0.path(), "main", true).is_err());
+    assert!(audit_remote(&b.store, &b.cfg, &moved, &AtomicBool::new(false)).is_err());
+    a.add_text("中文", "C");
+    assert!(a.check(&moved, None).is_err());
+    assert_eq!(
+        History::read(&moved, &a.cfg.namespace()).unwrap().heads,
+        [next]
+    );
+    // A fully exported file no longer depends on the repository.
+    offline::restore(&output, &b.dir.path().join("standalone")).unwrap();
+}
+
+#[test]
+fn failed_object_transfer_is_resumable_and_cannot_publish_partial_content() {
+    use std::cell::Cell;
+    struct FailSecond<'a>(&'a Folder, Cell<usize>);
+    impl Remote for FailSecond<'_> {
+        fn list(&self) -> Result<Vec<String>> {
+            self.0.list()
+        }
+        fn upload(&self, path: &Path, name: &str) -> Result<()> {
+            self.1.set(self.1.get() + 1);
+            if self.1.get() == 2 {
+                return Err("offline".into());
+            }
+            self.0.upload(path, name)
+        }
+        fn download(&self, name: &str, path: &Path, max: u64) -> Result<()> {
+            self.0.download(name, path, max)
+        }
+    }
+    let (remote, mut a, mut b, root) = pair();
+    let asset = a.dir.path().join("fixture.bin");
+    fs::write(&asset, vec![7u8; 500_000]).unwrap();
+    a.store
+        .import_asset_for_sheet(
+            &SheetId("中文".into()),
+            &asset,
+            "application/octet-stream",
+            "attachment",
+            123,
+        )
+        .unwrap();
+    let flaky = FailSecond(&remote, Cell::new(0));
+    assert_eq!(
+        exchange(&a.store, &a.cfg, &flaky, None, &AtomicBool::new(false))
+            .err()
+            .as_deref(),
+        Some("offline")
+    );
+    assert!(matches!(b.check(&remote,None),Ok(Outcome::Current(t)) if t==root));
+    assert_eq!(remote.list().unwrap().len(), 2);
+    let tip = a.sync(&remote, None);
+    assert_eq!(b.sync(&remote, None), tip);
+    assert_eq!(remote.list().unwrap().len(), 4);
+}
+
+#[test]
+fn choosing_a_version_with_three_concurrent_heads_retains_and_verifies_the_entire_history() {
+    let (remote, mut a, mut b, root) = pair();
+    let mut c = Peer::new();
+    c.sync(&remote, Some(Choice::Cloud(0)));
+    let mut tips = vec![];
+    for (device, text) in [(&mut a, "A"), (&mut b, "B"), (&mut c, "C")] {
+        let branch = Folder::new();
+        branch.upload(&remote.path(&root.name), &root.name).unwrap();
+        device.add_text("中文", text);
+        let tip = device.sync(&branch, None);
+        remote.upload(&branch.path(&tip.name), &tip.name).unwrap();
+        tips.push(tip);
+    }
+    let review = a.review(&remote);
+    assert_eq!(review.heads.len(), 3);
+    let index = review.heads.iter().position(|t| t == &tips[1]).unwrap();
+    // Even a non-selected branch must still be recoverable.
+    let path = remote.path(&tips[2].name);
+    let old = fs::read(&path).unwrap();
+    fs::write(&path, b"incomplete").unwrap();
+    assert!(
+        a.check(&remote, Some(Decision(review, Choice::Cloud(index))))
+            .is_err()
+    );
+    assert_eq!(remote.list().unwrap().len(), 4);
+    fs::write(&path, old).unwrap();
+    let merged = a.sync(&remote, Some(Choice::Cloud(index)));
+    assert_eq!(a.body("中文"), "B中文");
+    let graph = History::read(&remote, &a.cfg.namespace()).unwrap();
+    assert_eq!(graph.heads, [merged]);
+    for tip in tips {
+        assert!(graph.descends_from(&tip.id()));
+    }
+    assert_eq!(
+        offline::inspect(remote.0.path(), "main", true)
+            .unwrap()
+            .len(),
+        6
+    );
+}
+
+#[test]
+fn startup_opt_in_is_scoped_and_legacy_settings_can_disable_it() {
+    let (_folder, peer, _, _) = pair();
+    let p = peer.dir.path().join("settings.json");
+    let mut raw = serde_json::to_value(&peer.cfg).unwrap();
+    raw.as_object_mut().unwrap().remove("disable_on_return");
+    fs::write(&p, serde_json::to_vec(&raw).unwrap()).unwrap();
+    let mut cfg = Settings::load(&p).unwrap();
+    assert!(cfg.background_allowed(true));
+    cfg.disable_on_return = true;
+    cfg.save(&p).unwrap();
+    assert!(!Settings::load(&p).unwrap().background_allowed(true));
+    assert!(
+        !Settings::load(&peer.dir.path().join("unbound"))
+            .unwrap()
+            .background_allowed(true)
+    );
+}
+
+#[test]
+fn unrelated_cache_and_corrupt_receipt_cannot_authorize_an_import() {
+    let (remote, mut a, b, root) = pair();
+    let dir = b.store.db_path().parent().unwrap();
+    let cache = dir.join(".sync-cache");
+    fs::create_dir_all(&cache).unwrap();
+    let precious = cache.join("1".repeat(64));
+    fs::write(&precious, b"leave intact").unwrap();
+    let asset = a.dir.path().join("image");
+    fs::write(&asset, b"test bytes").unwrap();
+    a.store
+        .import_asset_for_sheet(
+            &SheetId("中文".into()),
+            asset,
+            "application/octet-stream",
+            "attachment",
+            119,
+        )
+        .unwrap();
+    a.add_text("中文", "A");
+    b.add_text("中文", "B");
+    let tip = a.sync(&remote, None);
+    let receipt = dir.join(format!(
+        "test-receipt.{}.{}.pending",
+        hash(b.cfg.key()),
+        root.id()
+    ));
+    recovery::record(&b.store, &b.cfg, &b.digest(), &tip).unwrap();
+    assert!(receipt.exists());
+    fs::write(&receipt, b"bad receipt").unwrap();
+    assert_eq!(b.review(&remote).merge.unwrap().conflicts.len(), 1);
+    assert_eq!(b.body("中文"), "B中文");
+    assert_eq!(fs::read(&precious).unwrap(), b"leave intact");
+    assert_eq!(fs::read_dir(cache).unwrap().count(), 1);
+    acknowledged(&b.store, &b.cfg);
+    assert!(!receipt.exists());
+}
+
+#[test]
+fn third_computer_can_reconcile_two_independent_publications_from_its_exact_base() {
+    for conflict in [false, true] {
+        let (remote, mut a, mut b, root) = pair();
+        let mut c = Peer::new();
+        c.sync(&remote, Some(Choice::Cloud(0)));
+        let branch = Folder::new();
+        branch.upload(&remote.path(&root.name), &root.name).unwrap();
+        a.add_text("中文", "A");
+        if conflict {
+            b.add_text("中文", "B");
+        } else {
+            b.edit("second");
+        }
+        let left = a.sync(&remote, None);
+        let right = b.sync(&branch, None);
+        remote
+            .upload(&branch.path(&right.name), &right.name)
+            .unwrap();
+        if conflict {
+            let review = c.review(&remote);
+            assert!(review.merge.is_none() && review.heads.len() == 2);
+            assert_eq!(c.digest(), root.digest);
+            assert_eq!(remote.list().unwrap().len(), 3);
+        } else {
+            let tip = c.sync(&remote, None);
+            assert!(tip.parents.contains(&left.id()) && tip.parents.contains(&right.id()));
+            assert_eq!(c.body("中文"), "A中文");
+            assert_eq!(c.body("second"), "second");
+            assert_eq!(a.sync(&remote, None), tip);
+            assert_eq!(b.sync(&remote, None), tip);
+        }
+    }
 }

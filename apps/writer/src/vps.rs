@@ -1,8 +1,14 @@
-//! Immutable snapshots on a Linux VPS. OpenSSH handles key selection, the
+//! Immutable files on a Unix SSH host. OpenSSH handles key selection, the
 //! agent and jump hosts. No password or private key passes through Sanxiu.
+use crate::drive::transport::{
+    BAD_OBJECT, Diagnostics, check_name, object_digest, spawn, valid_name,
+};
 use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{self, Read, Seek, Write};
+use std::os::fd::OwnedFd;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
@@ -17,6 +23,31 @@ const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CANCELLED: &str = "SSH sync cancelled · 已取消 SSH 同步";
 const TIMED_OUT: &str = "SSH timed out · SSH 同步超时";
 const UNAVAILABLE: &str = "SSH failed. Check host key, SSH agent and permissions · SSH 失败，请检查主机密钥、SSH 代理及权限";
+const INVALID_LIST: &str =
+    "Invalid SSH listing. Check shell startup output · SSH 列表不完整，请检查登录脚本的额外输出";
+const NO_HASH: &str =
+    "SSH needs sha256sum, shasum, sha256 or openssl · 远端缺少可用的 SHA-256 工具";
+const NO_LINK: &str =
+    "SSH folder cannot publish hard links · 远端目录无法创建硬链接，请检查文件系统和权限";
+const EXISTS: &str = "Remote file already exists · 远端同名文件已存在，请重新同步";
+const HOST_KEY: &str = "Verify the SSH host key in a terminal · 请在终端核对 SSH 主机密钥";
+const AUTH: &str =
+    "SSH key rejected. Check the account and agent · 远端未接受 SSH 密钥，请检查账号和代理";
+const SHELL: &str =
+    "SSH requires remote shell commands · 远端需支持执行 shell 命令，仅 SFTP 不可用";
+
+// These checks make no changes. Probe actual link creation only when an upload
+// is approved, since even a temporary test file would violate read-only polling.
+const DIGEST_TOOL: &str = r#"command -v wc >/dev/null || exit 27
+if command -v sha256sum >/dev/null; then digest() { sha256sum; }
+elif command -v shasum >/dev/null; then digest() { shasum -a 256; }
+elif command -v sha256 >/dev/null; then digest() { sha256 -q; }
+elif command -v openssl >/dev/null; then digest() { openssl dgst -sha256 -r; }
+else exit 28
+fi"#;
+const UPLOAD_TOOLS: &str = r#"for tool in mkdir mktemp cat ln rm rmdir; do
+    command -v "$tool" >/dev/null || exit 27
+done"#;
 
 pub(super) fn retryable(message: &str) -> bool {
     matches!(message, TIMED_OUT | UNAVAILABLE)
@@ -62,24 +93,93 @@ impl Vps {
     /// files (including names containing newlines) from fabricating a snapshot.
     pub(crate) fn list(&self) -> Result<Vec<String>, String> {
         let script = format!(
-            r#"if [ ! -e {dir} ] && [ ! -L {dir} ]; then exit 0; fi
-cd {dir} || exit 21
-find . -maxdepth 1 -type f -name "*.bundle" -printf "%f\0""#,
+            r#"command -v find >/dev/null || exit 29
+if [ ! -e {dir} ] && [ ! -L {dir} ]; then
+    {UPLOAD_TOOLS}
+    {DIGEST_TOOL}
+    parent={dir}
+    while [ ! -e "$parent" ] && [ ! -L "$parent" ]; do
+        parent=${{parent%/*}}
+        parent=${{parent:-/}}
+    done
+    [ -d "$parent" ] && [ -x "$parent" ] && [ -w "$parent" ] || exit 21
+    exit 0
+fi
+[ ! -L {dir} ] && cd {dir} && [ -r . ] && [ -x . ] || exit 21
+find . ! -name . -prune -type f \( -name "*.bundle" -o -name "*.object" \) -print0 || exit 29"#,
             dir = self.path
         );
         let mut bytes = Vec::new();
-        self.run(&script, Stdio::null(), &mut bytes, MAX_LIST, LIST_TIMEOUT)?;
-        if !bytes.is_empty() && bytes.last() != Some(&0) {
-            return Err("Invalid SSH file listing · 远端文件列表不完整".into());
+        let result = self.run(&script, Stdio::null(), &mut bytes, MAX_LIST, LIST_TIMEOUT);
+        // OpenSSH internal-sftp can print this refusal on stdout.
+        if bytes.starts_with(b"This service allows sftp connections only.") {
+            return Err(SHELL.into());
         }
-        let mut names: Vec<String> = bytes
+        result?;
+        if bytes.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut names = Vec::new();
+        for entry in bytes
+            .strip_suffix(&[0])
+            .ok_or(INVALID_LIST)?
             .split(|b| *b == 0)
-            .filter_map(|s| std::str::from_utf8(s).ok())
-            .filter(|name| valid_name(name))
-            .map(str::to_owned)
-            .collect();
+        {
+            // find prints "./" followed by the actual file name, even on BSD.
+            let name = entry.strip_prefix(b"./").ok_or(INVALID_LIST)?;
+            if let Ok(name) = std::str::from_utf8(name)
+                && valid_name(name)
+            {
+                names.push(name.to_owned());
+            }
+        }
         names.sort_unstable();
         Ok(names)
+    }
+
+    /// Check a whole batch on the host. Only the count goes in argv, and a
+    /// truncated stdin or a forced command that ignores it cannot report success.
+    pub(crate) fn verify_objects(&self, expected: &BTreeMap<String, u64>) -> Result<(), String> {
+        if expected.is_empty() {
+            return Ok(());
+        }
+        self.check_cancel()?;
+        let mut batch = io::BufWriter::new(tempfile::tempfile().map_err(local_error)?);
+        for (name, &size) in expected {
+            let hash = object_digest(name, size)?;
+            let namespace = &name[3..19]; // validated ASCII above
+            writeln!(batch, "{namespace} {hash} {size}").map_err(local_error)?;
+        }
+        batch.rewind().map_err(local_error)?;
+        let batch = batch
+            .into_inner()
+            .map_err(|e| local_error(e.into_error()))?;
+        let script = format!(
+            r#"{DIGEST_TOOL}
+[ ! -L {dir} ] && cd {dir} || exit 21
+count=0
+while read -r namespace hash size extra; do
+    case "$namespace$hash" in *[!0-9a-f]*) exit 31;; esac
+    case "$size" in ''|*[!0-9]*) exit 31;; esac
+    [ "${{#namespace}}" = 16 ] && [ "${{#hash}}" = 64 ] && [ -z "$extra" ] || exit 31
+    file="02-$namespace-$hash.object"
+    [ ! -L "$file" ] && [ -f "$file" ] || exit 31
+    n=$(wc -c < "$file") && [ "$n" -eq "$size" ] || exit 31
+    actual=$(digest < "$file") || exit 28
+    [ "${{actual%% *}}" = "$hash" ] || exit 31
+    count=$((count+1))
+done
+[ "$count" -eq {count} ] || exit 31
+printf 'checked\n'"#,
+            dir = self.path,
+            count = expected.len(),
+        );
+        let mut reply = Vec::new();
+        self.run(&script, batch.into(), &mut reply, 8, TRANSFER_TIMEOUT)?;
+        if reply != b"checked\n" {
+            return Err(BAD_OBJECT.into());
+        }
+        Ok(())
     }
 
     /// Stream the same opened file that was hashed. The remote shell keeps
@@ -87,6 +187,9 @@ find . -maxdepth 1 -type f -name "*.bundle" -printf "%f\0""#,
     /// in the same directory. Concurrent publishers cannot replace a name.
     pub(crate) fn upload(&self, source: &Path, name: &str) -> Result<(), String> {
         check_name(name)?;
+        if !source.symlink_metadata().map_err(local_error)?.is_file() {
+            return Err("Invalid upload source · 待上传内容必须是普通文件".into());
+        }
         let mut input = File::open(source).map_err(local_error)?;
         let metadata = input.metadata().map_err(local_error)?;
         if !metadata.is_file() || !(1..=MAX_BYTES).contains(&metadata.len()) {
@@ -103,15 +206,26 @@ find . -maxdepth 1 -type f -name "*.bundle" -printf "%f\0""#,
             hash.update(&buf[..n]);
         }
         input.rewind().map_err(local_error)?;
+        // Give the staging file its final basename. POSIX ln source . calls
+        // link(2) with ./<basename> as the target, so even a competing symlink
+        // to a directory cannot redirect the publication into that directory.
         let script = format!(
-            r#"umask 077
-mkdir -p -- {dir} && cd {dir} || exit 21
-tmp=$(mktemp .sanxiu-XXXXXXXXXX) || exit 22
-trap 'rm -f -- "$tmp"' EXIT
-cat > "$tmp" || exit 22
-actual=$(sha256sum < "$tmp") || exit 23
+            r#"{UPLOAD_TOOLS}
+{DIGEST_TOOL}
+umask 077
+[ ! -L {dir} ] && mkdir -p {dir} && [ ! -L {dir} ] && cd {dir} || exit 21
+[ ! -e {name} ] && [ ! -L {name} ] || exit 24
+tmp=$(mktemp -d ./.sanxiu-XXXXXXXXXX) || exit 22
+file="$tmp/{name}"
+trap 'rm -f "$file"; rmdir "$tmp"' 0
+trap 'exit 22' HUP INT TERM
+cat > "$file" || exit 22
+actual=$(digest < "$file") || exit 28
 [ "${{actual%% *}}" = "{hash:x}" ] || exit 23
-ln -T -- "$tmp" {name} || exit 24"#,
+if ! ln "$file" .; then
+    if [ -e {name} ] || [ -L {name} ]; then exit 24; fi
+    exit 30
+fi"#,
             dir = self.path,
             hash = hash.finalize()
         );
@@ -123,7 +237,7 @@ ln -T -- "$tmp" {name} || exit 24"#,
     /// independently even if the remote file grows or the server is faulty.
     pub(crate) fn download(&self, name: &str, dest: &Path, limit: u64) -> Result<(), String> {
         check_name(name)?;
-        if !(1..=MAX_BYTES).contains(&limit) || dest.exists() {
+        if !(1..=MAX_BYTES).contains(&limit) || dest.try_exists().map_err(local_error)? {
             return Err("Invalid download destination or limit · 下载目标已存在或上限无效".into());
         }
         let parent = dest
@@ -132,10 +246,11 @@ ln -T -- "$tmp" {name} || exit 24"#,
             .unwrap_or(Path::new("."));
         let mut file = tempfile::NamedTempFile::new_in(parent).map_err(local_error)?;
         let script = format!(
-            r#"cd {dir} || exit 21
+            r#"[ ! -L {dir} ] && cd {dir} || exit 21
+command -v wc >/dev/null && command -v cat >/dev/null || exit 27
 [ -f {name} ] && [ ! -L {name} ] || exit 25
 n=$(wc -c < {name}) && [ "$n" -gt 0 ] && [ "$n" -le {limit} ] || exit 26
-cat -- {name}"#,
+cat < {name} || exit 25"#,
             dir = self.path
         );
         let bytes = self.run(
@@ -166,91 +281,116 @@ cat -- {name}"#,
         &self,
         script: &str,
         input: Stdio,
-        output: &mut (impl Write + Send),
+        output: &mut impl Write,
         limit: u64,
         timeout: Duration,
     ) -> Result<u64, String> {
         self.check_cancel()?;
-        let mut child = Command::new(&self.binary)
-            .args([
-                "-T",
-                "-a",
-                "-x",
-                "-oBatchMode=yes",
-                "-oStrictHostKeyChecking=yes",
-                "-oUpdateHostKeys=no",
-                "-oPreferredAuthentications=publickey",
-                "-oConnectTimeout=8",
-                "-oServerAliveInterval=5",
-                "-oServerAliveCountMax=2",
-                "-oClearAllForwardings=yes",
-                "-oPermitLocalCommand=no",
-                "-oControlPath=none",
-                "-oStdinNull=no",
-                "-oForkAfterAuthentication=no",
-                "--",
-                &self.host,
-            ])
-            // The user's login shell sees only a single quoted sh script.
-            .arg(format!("sh -c '{}'", script.replace('\'', "'\\''")))
-            .stdin(input)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|e| format!("Cannot start OpenSSH · 无法启动 ssh · {e}"))?;
-        let stdout = child.stdout.take().expect("piped SSH output");
+        let (mut diagnostics, stderr) = Diagnostics::pair().map_err(local_error)?;
+        // A proxy may inherit stdout beyond SSH's lifetime. Poll both streams
+        // without waiting indefinitely for the last writer to close.
+        let (mut stdout, writer) = UnixStream::pair().map_err(local_error)?;
+        stdout.set_nonblocking(true).map_err(local_error)?;
+        let mut child = spawn(
+            Command::new(&self.binary)
+                .env("LC_ALL", "C")
+                .args([
+                    "-T",
+                    "-a",
+                    "-x",
+                    "-oBatchMode=yes",
+                    "-oStrictHostKeyChecking=yes",
+                    "-oUpdateHostKeys=no",
+                    "-oPreferredAuthentications=publickey",
+                    "-oConnectTimeout=8",
+                    "-oServerAliveInterval=5",
+                    "-oServerAliveCountMax=2",
+                    "-oClearAllForwardings=yes",
+                    "-oPermitLocalCommand=no",
+                    "-oControlPath=none",
+                    "-oStdinNull=no",
+                    "-oForkAfterAuthentication=no",
+                    "--",
+                    &self.host,
+                ])
+                // The user's login shell sees only a single quoted sh script.
+                .arg(format!(
+                    "sh -c 'unset CDPATH; LC_ALL=C; export LC_ALL; {}'",
+                    script.replace('\'', "'\\''")
+                ))
+                .stdin(input)
+                .stdout(Stdio::from(OwnedFd::from(writer)))
+                .stderr(stderr),
+        )
+        .map_err(|e| format!("Cannot start OpenSSH · 无法启动 ssh · {e}"))?;
         let started = Instant::now();
-        thread::scope(|scope| {
-            let reader = scope.spawn(move || copy_bounded(stdout, output, limit));
-            let status = loop {
-                if let Err(e) = self.check_cancel() {
-                    break Err(e);
-                }
-                if started.elapsed() >= timeout {
-                    break Err(TIMED_OUT.into());
-                }
-                match child.try_wait() {
-                    Ok(Some(status)) => break Ok(status),
-                    Ok(None) => thread::sleep(Duration::from_millis(40)),
-                    Err(e) => break Err(local_error(e)),
-                }
-            };
-            if status.is_err() {
-                let _ = child.kill();
-                let _ = child.wait();
+        let mut bytes = 0u64;
+        let mut buf = [0u8; 64 * 1024];
+        let status = loop {
+            diagnostics.poll();
+            if let Err(e) = self.check_cancel() {
+                break Err(e);
             }
-            let copied = reader
-                .join()
-                .map_err(|_| "SSH reader failed · 读取 SSH 数据失败")?;
-            let status = status?;
-            let bytes = copied.map_err(local_error)?;
-            if !status.success() {
-                return Err(match status.code() {
-                    Some(21) => "Check VPS directory access · 请检查 VPS 目录权限",
-                    Some(22) => "VPS write failed · 请检查 VPS 磁盘空间及写入权限",
-                    Some(23) => "VPS SHA-256 verification failed · 远端快照校验失败",
-                    Some(24) => {
-                        "Snapshot exists or hard linking failed · 快照已存在或无法创建硬链接"
+            if started.elapsed() >= timeout {
+                break Err(TIMED_OUT.into());
+            }
+            match stdout.read(&mut buf) {
+                Ok(0) => match child.try_wait() {
+                    Ok(Some(status)) => {
+                        diagnostics.poll();
+                        break Ok(status);
                     }
-                    Some(25) => "Remote snapshot unavailable · 远端快照不可用",
-                    Some(26) => "Invalid remote snapshot size · 远端快照大小无效",
+                    Ok(None) => thread::sleep(Duration::from_millis(15)),
+                    Err(e) => break Err(local_error(e)),
+                },
+                Ok(n) => {
+                    let take = (n as u64).min(limit - bytes) as usize;
+                    if let Err(e) = output.write_all(&buf[..take]) {
+                        break Err(local_error(e));
+                    }
+                    if take != n {
+                        break Err("SSH response too large · SSH 返回的数据超出上限".into());
+                    }
+                    bytes += n as u64;
+                }
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(2))
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(local_error(e)),
+            }
+        };
+        if status.is_err() {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+        let status = status?;
+        if !status.success() {
+            return Err(match status.code() {
+                    Some(21) => "Check SSH folder and permissions · 请检查远端目录和访问权限，不能使用符号链接作为仓库目录",
+                    Some(22) => "SSH write failed · 请检查远端磁盘空间、mktemp 和写入权限",
+                    Some(23) => "SSH SHA-256 mismatch · 远端文件校验失败",
+                    Some(24) => EXISTS,
+                    Some(25) => "Remote file unavailable · 远端文件不可用",
+                    Some(26) => "Invalid remote file size · 远端文件大小无效",
+                    Some(27) => "Check remote tools · 请检查远端的 mkdir、mktemp、cat、ln、rm、rmdir 和 wc",
+                    Some(28) => NO_HASH,
+                    Some(29) => "SSH listing failed · 请检查目录读取权限及远端 find -print0 支持",
+                    Some(30) => NO_LINK,
+                    Some(31) => BAD_OBJECT,
+                    Some(126 | 127) => SHELL,
+                    _ if diagnostics.contains("host key verification failed")
+                        || diagnostics.contains("remote host identification has changed") => HOST_KEY,
+                    _ if diagnostics.contains("permission denied (publickey")
+                        || diagnostics.contains("sign_and_send_pubkey: signing failed") => AUTH,
+                    _ if diagnostics.contains("sftp connections only")
+                        || diagnostics.contains("exec request failed") => SHELL,
                     _ => UNAVAILABLE,
                 }
                 .into());
-            }
-            Ok(bytes)
-        })
+        }
+        Ok(bytes)
     }
-}
-
-fn copy_bounded(mut input: impl Read, output: &mut impl Write, limit: u64) -> io::Result<u64> {
-    let size = io::copy(&mut input.by_ref().take(limit), output)?;
-    if input.read(&mut [0; 1])? != 0 {
-        return Err(io::Error::other(
-            "SSH response too large · SSH 返回的数据超出上限",
-        ));
-    }
-    Ok(size)
 }
 
 fn local_error(e: io::Error) -> String {
@@ -264,33 +404,79 @@ fn safe_component(s: &str) -> bool {
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
-fn valid_name(name: &str) -> bool {
-    name.strip_suffix(".bundle").is_some_and(|stem| {
-        !stem.is_empty()
-            && stem.len() <= 240
-            && !stem.starts_with('-')
-            && !stem.ends_with('-')
-            && !stem.contains("--")
-            && stem
-                .bytes()
-                .all(|c| c.is_ascii_digit() || (b'a'..=b'f').contains(&c) || c == b'-')
-    })
-}
-
-fn check_name(name: &str) -> Result<(), String> {
-    if valid_name(name) {
-        Ok(())
-    } else {
-        Err("Invalid snapshot name · 无效的文库快照名称".into())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use std::os::unix::fs::{PermissionsExt, symlink};
 
     fn endpoint(value: &str) -> Result<Vps, String> {
         Vps::new(value, Arc::new(AtomicBool::new(false)))
+    }
+
+    fn executable(path: &Path, script: &str) {
+        let mut temp = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+        writeln!(temp, "#!/bin/sh\nset -eu\n{script}").unwrap();
+        let path_to_publish = temp.into_temp_path();
+        fs::set_permissions(&path_to_publish, fs::Permissions::from_mode(0o700)).unwrap();
+        path_to_publish.persist(path).unwrap();
+    }
+
+    fn local_ssh(root: &Path, script: &str) -> Vps {
+        let mut vps = endpoint(&format!("alias:{}/snapshots", root.display())).unwrap();
+        vps.binary = root.join("local-ssh");
+        executable(&vps.binary, script);
+        vps
+    }
+
+    // This isolated command path deliberately excludes GNU checksum tools.
+    // The wrappers enforce the BSD command forms used by macOS and emulate
+    // wc's padded output. The underlying tools process real files.
+    fn bsd_ssh(root: &Path) -> Vps {
+        let bin = root.join("bsd-bin");
+        fs::create_dir(&bin).unwrap();
+        for command in ["mkdir", "mktemp", "rm", "rmdir", "sh", "cat"] {
+            let program = ["/usr/bin", "/bin"]
+                .into_iter()
+                .map(|p| Path::new(p).join(command))
+                .find(|p| p.exists())
+                .unwrap();
+            symlink(program, bin.join(command)).unwrap();
+        }
+        executable(
+            &bin.join("find"),
+            r#"
+case " $* " in *" -printf "*|*" -maxdepth "*) exit 2;; esac
+PATH=/usr/bin:/bin exec find "$@""#,
+        );
+        executable(
+            &bin.join("ln"),
+            r#"
+test "$#" = 2 && test "$2" = . || exit 2
+PATH=/usr/bin:/bin exec ln "$@""#,
+        );
+        executable(
+            &bin.join("wc"),
+            r#"
+test "$1" = -c
+printf '  %10d\n' "$(PATH=/usr/bin:/bin wc -c)""#,
+        );
+        executable(
+            &bin.join("shasum"),
+            r#"
+test "$*" = "-a 256"
+PATH=/usr/bin:/bin
+if command -v shasum >/dev/null; then exec shasum "$@"; fi
+exec sha256sum"#,
+        );
+        local_ssh(
+            root,
+            r#"
+for arg do :; done
+PATH=${0%/*}/bsd-bin
+export PATH
+exec sh -c "$arg""#,
+        )
     }
 
     #[test]
@@ -321,6 +507,7 @@ mod tests {
     #[test]
     fn accepts_only_protocol_names() {
         assert!(valid_name("0123-a0b0.bundle"));
+        assert!(valid_name("02-a0b0.object"));
         for invalid in [
             ".bundle",
             "../a.bundle",
@@ -329,6 +516,10 @@ mod tests {
             "a.bundle.tmp",
             "-a.bundle",
             "aa\n00.bundle",
+            "../a.object",
+            "a.snapshot",
+            "a.object.tmp",
+            "a;uname.object",
         ] {
             assert!(!valid_name(invalid), "{invalid}");
         }
@@ -337,7 +528,13 @@ mod tests {
     #[test]
     fn output_limit_is_enforced_before_writing_and_cancel_stops_before_ssh() {
         let mut bytes = Vec::new();
-        assert!(copy_bounded(b"abcdef".as_slice(), &mut bytes, 3).is_err());
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let ssh = local_ssh(temp.path(), "printf abcdef");
+        assert!(
+            ssh.run(":", Stdio::null(), &mut bytes, 3, LIST_TIMEOUT)
+                .unwrap_err()
+                .contains("超出上限")
+        );
         assert_eq!(&bytes, b"abc");
         let vps = endpoint("alias:/notes").unwrap();
         vps.cancel.store(true, Ordering::Relaxed);
@@ -345,22 +542,30 @@ mod tests {
     }
 
     #[test]
+    fn helper_inheriting_stdout_cannot_hold_a_timed_out_job_open() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let vps = local_ssh(temp.path(), "sleep 3 &\nexit 0");
+        let start = Instant::now();
+        let err = vps
+            .run(
+                ":",
+                Stdio::null(),
+                &mut io::sink(),
+                0,
+                Duration::from_millis(125),
+            )
+            .unwrap_err();
+        assert_eq!(err, TIMED_OUT);
+        assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
     fn shell_protocol_round_trip_and_atomic_publication() {
-        use std::fs;
-        use std::os::unix::fs::{PermissionsExt, symlink};
         // Execute the server-side commands against a disposable directory.
         // This test never opens a socket or consults the user's SSH config.
         let temp = tempfile::tempdir_in("/tmp").unwrap();
-        let script = temp.path().join("local-ssh");
-        fs::write(
-            &script,
-            "#!/bin/sh\nfor arg do :; done\nexec sh -c \"$arg\"\n",
-        )
-        .unwrap();
-        fs::set_permissions(&script, fs::Permissions::from_mode(0o700)).unwrap();
         let dir = temp.path().join("snapshots");
-        let mut vps = endpoint(&format!("alias:{}", dir.display())).unwrap();
-        vps.binary = script;
+        let vps = local_ssh(temp.path(), "for arg do :; done\nexec sh -c \"$arg\"");
         assert!(vps.list().unwrap().is_empty());
         assert!(!dir.exists());
 
@@ -386,5 +591,205 @@ mod tests {
         vps.download(name, &output, content.len() as u64).unwrap();
         assert!(vps.download(name, &output, MAX_BYTES).is_err());
         assert_eq!(fs::read(output).unwrap(), content);
+    }
+
+    #[test]
+    fn macos_style_shell_round_trips_objects_without_gnu_options() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let vps = bsd_ssh(root);
+        let dir = root.join("snapshots");
+        assert!(vps.list().unwrap().is_empty());
+        assert!(!dir.exists());
+        let src = root.join("src");
+        let content = [0, 0xfe, 0xff, 0x80, 0x0a].repeat(265_000);
+        fs::write(&src, &content).unwrap();
+        for name in ["01-001-abcdef.bundle", "01-001-abcd.object"] {
+            vps.upload(&src, name).unwrap();
+            let dest = root.join(name);
+            vps.download(name, &dest, content.len() as u64).unwrap();
+            assert_eq!(fs::read(&dest).unwrap(), content);
+        }
+        fs::create_dir(dir.join("aaa.bundle")).unwrap();
+        fs::write(dir.join("aaa.bundle/00.object"), "nested").unwrap();
+        fs::write(dir.join("a\n00.object"), "unrelated").unwrap();
+        symlink(root, dir.join("abc.object")).unwrap();
+        assert_eq!(vps.upload(&src, "abc.object").unwrap_err(), EXISTS);
+        assert!(!root.join("abc.object").exists());
+        assert_eq!(vps.upload(&src, "aaa.bundle").unwrap_err(), EXISTS);
+        assert_eq!(
+            vps.list().unwrap(),
+            ["01-001-abcd.object", "01-001-abcdef.bundle"]
+        );
+        assert!(
+            vps.download("abc.object", &root.join("out"), MAX_BYTES)
+                .is_err()
+        );
+        assert!(
+            vps.download("01-001-abcd.object", &root.join("out"), 8)
+                .is_err()
+        );
+        assert!(!root.join("out").exists());
+    }
+
+    #[test]
+    fn simultaneous_publishers_never_replace_the_winner_or_leave_staging_files() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let vps = bsd_ssh(root);
+        let left = root.join("left");
+        let right = root.join("right");
+        fs::write(&left, "left").unwrap();
+        fs::write(&right, "right").unwrap();
+        let name = "face.object";
+        thread::scope(|scope| {
+            let a = scope.spawn(|| vps.upload(&left, name));
+            let b = scope.spawn(|| vps.upload(&right, name));
+            let bytes = match (a.join().unwrap(), b.join().unwrap()) {
+                (Ok(()), Err(e)) if e == EXISTS => "left",
+                (Err(e), Ok(())) if e == EXISTS => "right",
+                result => panic!("expected exactly one successful publication: {result:?}"),
+            };
+            assert_eq!(
+                fs::read_to_string(root.join("snapshots").join(name)).unwrap(),
+                bytes
+            );
+        });
+        assert_eq!(fs::read_dir(root.join("snapshots")).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn missing_tools_and_failed_publication_are_actionable_and_non_destructive() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let vps = bsd_ssh(root);
+        let file = root.join("in");
+        fs::write(&file, "one").unwrap();
+        let bin = root.join("bsd-bin");
+        let dir = root.join("snapshots");
+        fs::remove_file(bin.join("shasum")).unwrap();
+        assert_eq!(vps.list().unwrap_err(), NO_HASH);
+        assert_eq!(vps.upload(&file, "a.object").unwrap_err(), NO_HASH);
+        assert!(!dir.exists());
+        executable(
+            &bin.join("sha256"),
+            "test \"$1\" = -q\nprintf 'wrong-hash\\n'",
+        );
+        assert!(
+            vps.upload(&file, "a.object")
+                .unwrap_err()
+                .contains("校验失败")
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        executable(
+            &bin.join("sha256"),
+            r#"
+test "$1" = -q
+PATH=/usr/bin:/bin
+if command -v shasum >/dev/null; then shasum -a 256 | cut -d' ' -f1; else sha256sum | cut -d' ' -f1; fi"#,
+        );
+        executable(&bin.join("ln"), "exit 1");
+        assert_eq!(vps.upload(&file, "a.object").unwrap_err(), NO_LINK);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        executable(&bin.join("cat"), "exit 1");
+        assert!(
+            vps.upload(&file, "a.object")
+                .unwrap_err()
+                .contains("写入权限")
+        );
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 0);
+        executable(&bin.join("find"), "exit 1");
+        assert!(vps.list().unwrap_err().contains("find -print0"));
+    }
+
+    #[test]
+    fn ssh_errors_are_redacted_and_only_transient_failures_retry() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        for (diagnostic, expected) in [
+            ("Host key verification failed.", HOST_KEY),
+            ("Permission denied (publickey).", AUTH),
+            ("exec request failed on channel 0", SHELL),
+            ("Connection refused", UNAVAILABLE),
+        ] {
+            let script = format!("echo 'private-host:/private-path {diagnostic}' >&2\nexit 255");
+            let vps = local_ssh(temp.path(), &script);
+            let err = vps.list().unwrap_err();
+            assert_eq!(err, expected);
+            assert_eq!(retryable(&err), expected == UNAVAILABLE);
+        }
+        let vps = local_ssh(
+            temp.path(),
+            "echo 'This service allows sftp connections only.'\nexit 1",
+        );
+        assert_eq!(vps.list().unwrap_err(), SHELL);
+        let vps = local_ssh(temp.path(), r#"printf 'Login banner\n./abc.bundle\0'"#);
+        assert_eq!(vps.list().unwrap_err(), INVALID_LIST);
+        let vps = local_ssh(temp.path(), r#"printf './abc.bundle\0./123.object'"#);
+        assert_eq!(vps.list().unwrap_err(), INVALID_LIST);
+    }
+
+    #[test]
+    fn verify_batch_checks_remote_content_and_rejects_unsafe_or_missing_objects() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let vps = bsd_ssh(root);
+        let dir = root.join("snapshots");
+        fs::create_dir(&dir).unwrap();
+        let mut expected = BTreeMap::new();
+        for bytes in [b"left".as_slice(), b"right"] {
+            let name = format!("02-aba0123456789def-{:x}.object", Sha256::digest(bytes));
+            fs::write(dir.join(&name), bytes).unwrap();
+            expected.insert(name, bytes.len() as u64);
+        }
+        vps.verify_objects(&expected).unwrap();
+        let (name, &size) = expected.first_key_value().unwrap();
+        let path = dir.join(name);
+        let mut wrong_size = expected.clone();
+        wrong_size.insert(name.clone(), size + 1);
+        assert_eq!(vps.verify_objects(&wrong_size).unwrap_err(), BAD_OBJECT);
+        let original = root.join("original");
+        fs::rename(&path, &original).unwrap();
+        assert_eq!(vps.verify_objects(&expected).unwrap_err(), BAD_OBJECT);
+        symlink(&original, &path).unwrap();
+        assert_eq!(vps.verify_objects(&expected).unwrap_err(), BAD_OBJECT);
+        fs::remove_file(&path).unwrap();
+        fs::write(&path, vec![b'x'; size as usize]).unwrap();
+        assert_eq!(vps.verify_objects(&expected).unwrap_err(), BAD_OBJECT);
+        for invalid in [
+            "../a.object",
+            "a.object",
+            "02-123-456.bundle",
+            "02-a;id-x.object",
+        ] {
+            assert_eq!(
+                vps.verify_objects(&BTreeMap::from([(invalid.into(), size)]))
+                    .unwrap_err(),
+                BAD_OBJECT
+            );
+        }
+        let no_script = local_ssh(root, "exit 0");
+        assert_eq!(no_script.verify_objects(&expected).unwrap_err(), BAD_OBJECT);
+        fs::remove_file(&no_script.binary).unwrap();
+        no_script.verify_objects(&BTreeMap::new()).unwrap();
+    }
+
+    #[test]
+    fn large_verification_manifest_is_stdin_for_a_single_ssh_session() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let root = temp.path();
+        let vps = local_ssh(
+            root,
+            r#"
+test "${#*}" -lt 4096
+case "$*" in *"aba0123456789def"*) exit 1;; esac
+printf 'session\n' >> "${0%/*}/calls"
+test "$(wc -l)" -eq 5000
+printf 'checked\n'"#,
+        );
+        let expected = (0..5000)
+            .map(|i| (format!("02-aba0123456789def-{i:064x}.object"), 17))
+            .collect();
+        vps.verify_objects(&expected).unwrap();
+        assert_eq!(fs::read_to_string(root.join("calls")).unwrap(), "session\n");
     }
 }

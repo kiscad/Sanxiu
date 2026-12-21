@@ -1,10 +1,17 @@
-//! Google Drive transport. Each manual job owns a Drive and, on first use, a
+//! Google Drive transport. Each sync job owns a Drive and, on first use, a
 //! process lock protecting this installation's OAuth token from account changes.
 //! Do not use rclone's default config, pass secrets in argv, or forward its logs.
+mod errors;
+pub(crate) mod transport;
+
+pub(crate) use errors::retryable;
+use errors::{AUTH_ERROR, TRANSFER_ERROR};
 use serde_json::Value;
-use std::cell::OnceCell;
+use sha2::{Digest, Sha256};
+use std::cell::{OnceCell, Ref, RefCell};
+use std::collections::BTreeMap;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -12,15 +19,20 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 use tempfile::NamedTempFile;
+use transport::{BAD_OBJECT, Diagnostics, check_name, object_digest, valid_name};
 use writer_store::drive::MAX_BUNDLE_BYTES;
 
 const ROOT: &str = "sanxiu:";
 const FOLDER: &str = "sanxiu:Sanxiu";
 const LIST_LIMIT: u64 = 16 << 20;
 const CONFIG_LIMIT: u64 = 128 << 10;
-const AUTH_ERROR: &str = "Authorization failed. Check the browser and client_secret.json (Desktop OAuth). · 授权失败，请检查浏览器与桌面 OAuth 客户端文件 client_secret.json。";
-const TRANSFER_ERROR: &str = "Drive request failed. Check the network, storage and authorization. · Google Drive 请求失败，请检查网络、空间和授权。";
 const CANCELLED: &str = "Operation cancelled · 操作已取消";
+type FileIndex = BTreeMap<String, FileInfo>;
+
+struct FileInfo {
+    size: Option<u64>,
+    sha256: Option<String>,
+}
 
 pub(super) fn config_dir() -> Result<PathBuf, String> {
     let path = std::env::var_os("XDG_CONFIG_HOME")
@@ -41,6 +53,19 @@ pub(super) struct Drive {
     config: PathBuf,
     binary: PathBuf,
     lock: OnceCell<File>,
+    // One Drive lives for one exchange. Only immutable objects may reuse this
+    // index. A list or a commit always goes back to the server.
+    files: RefCell<Option<FileIndex>>,
+}
+
+impl Drop for Drive {
+    fn drop(&mut self) {
+        // A concurrently spawning process may still have a copy of the file
+        // descriptor until exec. Release the lock when this exchange ends.
+        if let Some(file) = self.lock.get() {
+            let _ = file.unlock();
+        }
+    }
 }
 
 #[derive(serde::Deserialize)]
@@ -49,30 +74,17 @@ struct Item {
     name: String,
     is_dir: bool,
     size: Option<i64>,
+    hashes: Option<Hashes>,
+}
+
+#[derive(serde::Deserialize)]
+struct Hashes {
+    #[serde(alias = "SHA-256", alias = "SHA256", alias = "sha-256")]
+    sha256: Option<String>,
 }
 
 fn local(e: impl std::fmt::Display) -> String {
     format!("Drive local I/O · 本地读写失败 · {e}")
-}
-
-fn valid_name(name: &str) -> bool {
-    name.strip_suffix(".bundle").is_some_and(|stem| {
-        (1..=240).contains(&stem.len())
-            && stem.split('-').all(|part| {
-                !part.is_empty()
-                    && part
-                        .bytes()
-                        .all(|c| c.is_ascii_digit() || matches!(c, b'a'..=b'f'))
-            })
-    })
-}
-
-fn check_name(name: &str) -> Result<(), String> {
-    if valid_name(name) {
-        Ok(())
-    } else {
-        Err("Invalid snapshot name · 无效的快照名称".into())
-    }
 }
 
 // Only private regular files are accepted. Never follow a symlink to a user's
@@ -136,6 +148,7 @@ impl Drive {
             config: config_dir()?.join("rclone.conf"),
             binary,
             lock: OnceCell::new(),
+            files: RefCell::default(),
         })
     }
 
@@ -191,9 +204,17 @@ impl Drive {
             .map_err(local)?;
         writeln!(file, "[sanxiu]\ntype = drive\nscope = drive.file").map_err(local)?;
         let client = dir.join("client_secret.json");
-        if client.try_exists().map_err(local)? {
-            let raw = read_private(&client)?;
-            let data: Value = serde_json::from_str(&raw).map_err(|_| AUTH_ERROR)?;
+        let has_client = match client.symlink_metadata() {
+            Ok(_) => true,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+            Err(_) => return Err(errors::CLIENT_FILE.into()),
+        };
+        if has_client {
+            let raw = read_private(&client).map_err(|_| errors::CLIENT_FILE)?;
+            let data: Value = serde_json::from_str(&raw).map_err(|_| errors::CLIENT_FILE)?;
+            if !data["installed"].is_object() {
+                return Err(errors::DESKTOP_CLIENT.into());
+            }
             for key in ["client_id", "client_secret"] {
                 let value = data["installed"][key]
                     .as_str()
@@ -202,7 +223,7 @@ impl Drive {
                             && v.bytes()
                                 .all(|c| c.is_ascii_alphanumeric() || b"-._".contains(&c))
                     })
-                    .ok_or(AUTH_ERROR)?;
+                    .ok_or(errors::CLIENT_FILE)?;
                 writeln!(file, "{key} = {value}").map_err(local)?;
             }
         }
@@ -218,20 +239,32 @@ impl Drive {
                 "--no-output",
             ],
             None,
-        )?;
+        )
+        .map_err(|err| {
+            if !has_client && (err == AUTH_ERROR || err == errors::CLIENT_REJECTED) {
+                errors::NO_CLIENT.to_owned()
+            } else {
+                err
+            }
+        })?;
         if !authorized(&profile) {
-            return Err(AUTH_ERROR.into());
+            return Err(errors::MISSING_TOKEN.into());
         }
         File::open(&profile)
             .and_then(|f| f.sync_all())
             .map_err(local)?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
         fs::rename(profile, &self.config).map_err(local)?;
+        self.files.take();
         File::open(dir).and_then(|f| f.sync_all()).map_err(local)
     }
 
     /// Forget this device. Neither cloud files nor other devices are affected.
     pub(super) fn disconnect(&self) -> Result<(), String> {
         self.lock()?;
+        self.files.take();
         match fs::remove_file(&self.config) {
             Ok(()) => File::open(self.config.parent().unwrap())
                 .and_then(|f| f.sync_all())
@@ -243,19 +276,28 @@ impl Drive {
 
     fn entries(&self, remote: &str) -> Result<Vec<Item>, String> {
         let mut output = tempfile::tempfile().map_err(local)?;
-        self.run(
-            &self.config,
-            &[
-                "lsjson",
-                remote,
-                "--max-depth",
-                "1",
-                "--no-modtime",
-                "--no-mimetype",
-            ],
-            Some((&output, LIST_LIMIT)),
-        )?;
-        use std::io::Seek;
+        let mut args = vec![
+            "lsjson",
+            remote,
+            "--max-depth",
+            "1",
+            "--no-modtime",
+            "--no-mimetype",
+        ];
+        if remote == FOLDER {
+            // Modern Drive backends already receive the digest in the file
+            // listing. Older rclone versions can expose only MD5.
+            args.extend(["--hash", "--hash-type", "SHA-256"]);
+        }
+        if let Err(err) = self.run(&self.config, &args, Some((&output, LIST_LIMIT))) {
+            if remote != FOLDER || err != errors::HASH_UNSUPPORTED {
+                return Err(err);
+            }
+            args.truncate(args.len() - 2);
+            output.set_len(0).map_err(local)?;
+            output.rewind().map_err(local)?;
+            self.run(&self.config, &args, Some((&output, LIST_LIMIT)))?;
+        }
         output.rewind().map_err(local)?;
         serde_json::from_reader(io::BufReader::new(output.take(LIST_LIMIT)))
             .map_err(|_| "Invalid Drive listing · Google Drive 返回的列表无效".into())
@@ -275,41 +317,119 @@ impl Drive {
         }
     }
 
-    fn snapshots(&self) -> Result<Vec<Item>, String> {
-        let mut items = self.entries(FOLDER)?;
-        items.retain(|entry| valid_name(&entry.name));
-        items.sort_by(|a, b| a.name.cmp(&b.name));
-        if items.iter().any(|i| i.is_dir) || items.windows(2).any(|ab| ab[0].name == ab[1].name) {
-            return Err("Duplicate snapshot names in Drive · 云端存在重名快照".into());
+    fn refresh(&self, create: bool) -> Result<(), String> {
+        self.files.take();
+        if !self.has_folder()? {
+            if !create {
+                return Ok(());
+            }
+            self.run(&self.config, &["mkdir", FOLDER], None)?;
+            if !self.has_folder()? {
+                return Err(TRANSFER_ERROR.into());
+            }
         }
-        Ok(items)
+        let mut files = FileIndex::new();
+        for item in self.entries(FOLDER)? {
+            if !valid_name(&item.name) {
+                continue;
+            }
+            let info = FileInfo {
+                size: item.size.and_then(|n| u64::try_from(n).ok()),
+                sha256: item.hashes.and_then(|h| h.sha256).filter(|s| !s.is_empty()),
+            };
+            if item.is_dir || files.insert(item.name, info).is_some() {
+                return Err("Ambiguous Drive file · 云端存在重名文件或同名目录".into());
+            }
+        }
+        self.files.replace(Some(files));
+        Ok(())
+    }
+
+    fn files_for(&self, name: &str, create: bool) -> Result<Ref<'_, FileIndex>, String> {
+        if !name.ends_with(".object") || self.files.borrow().is_none() {
+            self.refresh(create)?;
+        }
+        Ref::filter_map(self.files.borrow(), Option::as_ref)
+            .map_err(|_| "Missing Drive folder · 找不到云端目录".into())
     }
 
     pub(super) fn list(&self) -> Result<Vec<String>, String> {
-        if !self.has_folder()? {
-            return Ok(Vec::new());
+        self.refresh(false)?;
+        Ok(self
+            .files
+            .borrow()
+            .iter()
+            .flat_map(|files| files.keys().cloned())
+            .collect())
+    }
+
+    /// Publication calls this immediately after the final pre-commit list.
+    /// Require a positive, exact length and a digest. With an older backend,
+    /// read back only the objects for which Drive did not supply SHA-256.
+    pub(crate) fn verify_objects(&self, expected: &BTreeMap<String, u64>) -> Result<(), String> {
+        if expected.is_empty() {
+            return Ok(());
         }
-        Ok(self.snapshots()?.into_iter().map(|i| i.name).collect())
+        self.lock()?;
+        if self.files.borrow().is_none() {
+            self.refresh(false)?;
+        }
+        let index = self.files.borrow();
+        let files = index.as_ref().ok_or(BAD_OBJECT)?;
+        for (name, &size) in expected {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(CANCELLED.into());
+            }
+            let hash = object_digest(name, size)?;
+            let file = files.get(name).ok_or(BAD_OBJECT)?;
+            if file.size != Some(size) {
+                return Err(BAD_OBJECT.into());
+            }
+            if let Some(sha) = &file.sha256 {
+                if !sha.eq_ignore_ascii_case(hash) {
+                    return Err(BAD_OBJECT.into());
+                }
+            } else {
+                self.verify_readback(name, size, hash)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_readback(&self, name: &str, size: u64, hash: &str) -> Result<(), String> {
+        let mut tmp = tempfile::tempfile().map_err(local)?;
+        self.read_remote(name, &tmp, size, Some(size))?;
+        tmp.rewind().map_err(local)?;
+        let mut digest = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            if self.cancel.load(Ordering::Acquire) {
+                return Err(CANCELLED.into());
+            }
+            let n = tmp.read(&mut buf).map_err(local)?;
+            if n == 0 {
+                break;
+            }
+            digest.update(&buf[..n]);
+        }
+        if format!("{:x}", digest.finalize()) != hash {
+            return Err(BAD_OBJECT.into());
+        }
+        Ok(())
     }
 
     pub(super) fn upload(&self, source: &Path, name: &str) -> Result<(), String> {
         check_name(name)?;
         let meta = source.symlink_metadata().map_err(local)?;
-        if !meta.is_file() || meta.len() > MAX_BUNDLE_BYTES {
+        if !meta.is_file() || !(1..=MAX_BUNDLE_BYTES).contains(&meta.len()) {
             return Err("Invalid or oversized snapshot · 快照无效或过大".into());
         }
         let absolute = source.canonicalize().map_err(local)?;
         let path = absolute
             .to_str()
             .ok_or("Invalid snapshot path · 快照路径无效")?;
-        if !self.has_folder()? {
-            self.run(&self.config, &["mkdir", FOLDER], None)?;
-            if !self.has_folder()? {
-                return Err(TRANSFER_ERROR.into());
-            }
-        }
-        if self.snapshots()?.iter().any(|i| i.name == name) {
-            return Err("Snapshot already exists · 云端已存在此快照".into());
+        if self.files_for(name, true)?.contains_key(name) {
+            return Err("Remote file already exists · 云端已存在同名文件，请重新同步".into());
         }
         self.run(
             &self.config,
@@ -321,7 +441,17 @@ impl Drive {
                 "--checksum",
             ],
             None,
-        )
+        )?;
+        if let Some(files) = self.files.borrow_mut().as_mut() {
+            files.insert(
+                name.into(),
+                FileInfo {
+                    size: Some(meta.len()),
+                    sha256: None,
+                },
+            );
+        }
+        Ok(())
     }
 
     pub(super) fn download(&self, name: &str, dest: &Path, max_bytes: u64) -> Result<(), String> {
@@ -332,20 +462,37 @@ impl Drive {
                 "Invalid download destination or limit · 下载目标已存在或大小限制无效".into(),
             );
         }
-        if !self.has_folder()? {
-            return Err("Missing Drive folder · 找不到云端目录".into());
-        }
-        let item = self
-            .snapshots()?
-            .into_iter()
-            .find(|i| i.name == name)
-            .ok_or("Missing Drive snapshot · 找不到云端快照")?;
-        let expected = item.size.and_then(|n| u64::try_from(n).ok());
+        let expected = self
+            .files_for(name, false)?
+            .get(name)
+            .ok_or("Missing Drive file · 找不到云端文件")?
+            .size;
         if expected.is_some_and(|n| n > limit) {
             return Err("Snapshot too large · 快照过大".into());
         }
         let mut output =
             NamedTempFile::new_in(dest.parent().unwrap_or(Path::new("."))).map_err(local)?;
+        self.read_remote(name, output.as_file(), limit, expected)?;
+        output
+            .flush()
+            .and_then(|_| output.as_file().sync_all())
+            .map_err(local)?;
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(CANCELLED.into());
+        }
+        output.persist_noclobber(dest).map_err(|e| local(e.error))?;
+        Ok(())
+    }
+
+    fn read_remote(
+        &self,
+        name: &str,
+        output: &File,
+        limit: u64,
+        expected: Option<u64>,
+    ) -> Result<(), String> {
+        // Request one extra byte to detect growth since the listing. The
+        // child and the final file must stay within the original budget.
         self.run(
             &self.config,
             &[
@@ -354,23 +501,17 @@ impl Drive {
                 "--count",
                 &(limit + 1).to_string(),
             ],
-            Some((output.as_file(), limit)),
+            Some((output, limit)),
         )?;
-        let actual = output.as_file().metadata().map_err(local)?.len();
+        let actual = output.metadata().map_err(local)?.len();
         if actual == 0 || expected.is_some_and(|n| n != actual) {
             return Err("Incomplete download · 云端快照下载不完整".into());
         }
-        output
-            .flush()
-            .and_then(|_| output.as_file().sync_all())
-            .map_err(local)?;
-        output.persist_noclobber(dest).map_err(|e| local(e.error))?;
         Ok(())
     }
 
-    // Direct stdout to a bounded scratch file instead of a pipe that might
-    // deadlock while the GUI is polling for cancellation. Discard stderr:
-    // rclone can print OAuth URLs, raw configuration, or private file names.
+    // Only fixed messages may reach the GUI. rclone can print OAuth URLs,
+    // raw configuration and private file names, even during a normal login.
     fn run(
         &self,
         profile: &Path,
@@ -390,8 +531,8 @@ impl Drive {
             Some((file, _)) => Stdio::from(file.try_clone().map_err(local)?),
             None => Stdio::null(),
         };
-        let mut child = cmd
-            .arg("--config")
+        let (mut diagnostics, stderr) = Diagnostics::pair().map_err(local)?;
+        cmd.arg("--config")
             .arg(profile)
             .args(args)
             .args([
@@ -405,22 +546,23 @@ impl Drive {
             ])
             .stdin(Stdio::null())
             .stdout(stdout)
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|_| "Install rclone in PATH or ~/.local/bin · 请安装 rclone 并放入 PATH 或 ~/.local/bin")?;
+            .stderr(stderr);
+        let mut child = transport::spawn(&mut cmd).map_err(|e| match e.kind() {
+            io::ErrorKind::NotFound => errors::MISSING_RCLONE,
+            io::ErrorKind::PermissionDenied => errors::RCLONE_PERMISSIONS,
+            _ => errors::START_RCLONE,
+        })?;
         let auth = args.first() == Some(&"config");
         let deadline = Instant::now() + Duration::from_secs(if auth { 300 } else { 1800 });
         let reason = loop {
             if self.cancel.load(Ordering::Relaxed) {
                 break CANCELLED;
             }
-            if Instant::now() > deadline {
-                break "Drive request timed out · Google Drive 请求超时";
-            }
             // Check the file after try_wait so the last chunk is counted too.
             let Ok(status) = child.try_wait() else {
                 break TRANSFER_ERROR;
             };
+            diagnostics.poll();
             if let Some((file, limit)) = output
                 && !file.metadata().is_ok_and(|m| m.len() <= limit)
             {
@@ -430,7 +572,19 @@ impl Drive {
                 if status.success() {
                     return Ok(());
                 }
-                return Err(if auth { AUTH_ERROR } else { TRANSFER_ERROR }.into());
+                return Err(errors::classify(&diagnostics, auth).into());
+            }
+            // When opening the browser fails rclone keeps waiting for a code
+            // at a sensitive URL which we deliberately do not display.
+            if auth && diagnostics.contains("failed to open browser automatically") {
+                break errors::BROWSER;
+            }
+            if Instant::now() > deadline {
+                break if auth {
+                    errors::AUTH_TIMEOUT
+                } else {
+                    errors::REQUEST_TIMEOUT
+                };
             }
             std::thread::sleep(Duration::from_millis(45));
         };
@@ -441,146 +595,4 @@ impl Drive {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn fake(root: &Path) -> Drive {
-        let binary = root.join("rclone");
-        if !binary.exists() {
-            fs::write(
-                &binary,
-                r#"#!/bin/sh
-set -eu
-test "$1" = --config
-profile=$2
-cd "$(dirname "$0")"
-shift 2
-case " $* " in *--non-interactive*|*dummy-secret*) exit 9;; esac
-case "$1" in
-config)
-    grep -q '^scope = drive.file' "$profile"
-    grep -q '^client_secret = dummy-secret$' "$profile"
-    printf 'token = {"refresh_token":"abc"}\n' >> "$profile"
-    ;;
-lsjson)
-    if test -f fail; then
-        printf 'dummy-secret' >&2
-        exit 9
-    fi
-    if test "$2" = "sanxiu:"; then
-        if test -d Sanxiu; then echo '[{"Name":"Sanxiu","IsDir":true}]'; else echo '[]'; fi
-    elif test -f duplicate; then
-        echo '[{"Name":"ab.bundle","IsDir":false},{"Name":"ab.bundle","IsDir":false}]'
-    elif test -f Sanxiu/ab.bundle; then
-        echo '[{"Name":"ab.bundle","IsDir":false,"Size":6}]'
-    else echo '[]'; fi
-    ;;
-mkdir) mkdir Sanxiu;;
-copyto)
-    test "$3" = sanxiu:Sanxiu/ab.bundle
-    test "$4" = --immutable
-    cp "$2" Sanxiu/ab.bundle;;
-cat)
-    test "$3" = --count
-    if test -f overflow; then printf 'oversize'; else head -c "$4" Sanxiu/ab.bundle; fi;;
-*) exit 8;;
-esac
-"#,
-            )
-            .unwrap();
-            fs::set_permissions(&binary, fs::Permissions::from_mode(0o700)).unwrap();
-        }
-        Drive {
-            config: root.join("private/rclone.conf"),
-            binary,
-            lock: OnceCell::new(),
-            cancel: Arc::new(AtomicBool::new(false)),
-        }
-    }
-
-    #[test]
-    fn names_are_flat_lowercase_hex_and_bounded() {
-        assert!(valid_name("a1-27-eff.bundle"));
-        assert!(valid_name(&format!("{}.bundle", "a".repeat(240))));
-        assert!(!valid_name(&format!("{}.bundle", "a".repeat(241))));
-        for bad in [
-            "../a.bundle",
-            "a--b.bundle",
-            "A.bundle",
-            "-a.bundle",
-            ".bundle",
-            "a.bundle.tmp",
-        ] {
-            assert!(!valid_name(bad));
-        }
-    }
-
-    #[test]
-    fn persistent_login_immutable_bundles_and_local_disconnect() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        fs::create_dir(root.join("private")).unwrap();
-        fs::write(root.join("private/client_secret.json"), r#"{"installed":{"client_id":"id.apps.googleusercontent.com","client_secret":"dummy-secret"}}"#).unwrap();
-        let a = fake(root);
-        assert!(!a.connected());
-        a.connect().unwrap();
-        assert!(a.connected());
-        assert_eq!(
-            root.join("private")
-                .metadata()
-                .unwrap()
-                .permissions()
-                .mode()
-                & 0o777,
-            0o700
-        );
-        assert_eq!(
-            a.config.metadata().unwrap().permissions().mode() & 0o777,
-            0o600
-        );
-        let b = fake(root);
-        assert!(b.connected());
-        assert!(b.disconnect().is_err());
-        drop(a);
-        assert!(b.list().unwrap().is_empty());
-        let input = root.join("input");
-        let output = root.join("result");
-        fs::write(&input, b"sample").unwrap();
-        b.upload(&input, "ab.bundle").unwrap();
-        assert_eq!(b.list().unwrap(), ["ab.bundle"]);
-        assert!(b.upload(&input, "ab.bundle").is_err());
-        assert!(b.download("ab.bundle", &output, 5).is_err());
-        assert!(!output.exists());
-        b.download("ab.bundle", &output, 6).unwrap();
-        assert_eq!(fs::read(&output).unwrap(), b"sample");
-        assert!(b.download("ab.bundle", &output, 6).is_err());
-        fs::write(root.join("overflow"), "").unwrap();
-        let oversized = root.join("oversized");
-        assert!(b.download("ab.bundle", &oversized, 6).is_err());
-        assert!(!oversized.exists());
-        fs::write(root.join("duplicate"), "").unwrap();
-        assert!(b.list().is_err());
-        fs::write(root.join("fail"), "").unwrap();
-        assert_eq!(b.list().unwrap_err(), TRANSFER_ERROR);
-        b.disconnect().unwrap();
-        assert!(!b.connected());
-        assert!(root.join("Sanxiu/ab.bundle").is_file());
-    }
-
-    #[test]
-    fn cancellation_and_invalid_credentials_never_publish_a_session() {
-        let tmp = tempfile::tempdir().unwrap();
-        let root = tmp.path();
-        let drive = fake(root);
-        fs::create_dir(root.join("private")).unwrap();
-        fs::write(
-            root.join("private/client_secret.json"),
-            r#"{"installed":{"client_id":"id","client_secret":"bad\nvalue"}}"#,
-        )
-        .unwrap();
-        assert_eq!(drive.connect().unwrap_err(), AUTH_ERROR);
-        assert!(!drive.config.exists());
-        drive.cancel.store(true, Ordering::Relaxed);
-        assert_eq!(drive.connect().unwrap_err(), CANCELLED);
-    }
-}
+mod tests;

@@ -1,7 +1,11 @@
 //! Every published name is a commit. A listing is sufficient to detect
 //! divergent copies, even if two machines publish at the same instant.
 //! No mutable "latest" pointer, clock ordering, remote deletion or live WAL.
+pub(super) mod offline;
+mod recovery;
+mod transfer;
 use crate::{drive::Drive, now_secs, vps::Vps};
+pub(super) use recovery::acknowledged;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -14,8 +18,9 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+use transfer::Transfer;
 use writer_store::{
-    drive::{BundleManifest, MAX_BUNDLE_BYTES, VaultBundle},
+    drive::{BundleManifest, MAX_BUNDLE_BYTES, MergePolicy, MergeReport, VaultBundle},
     writer_queue::WriterStore,
 };
 
@@ -34,6 +39,9 @@ pub(super) struct Settings {
     pub endpoint: String,
     pub channel: String,
     pub automatic: bool,
+    // A saved baseline authorizes startup/resume only on this machine.
+    #[serde(default)]
+    pub disable_on_return: bool,
     pub bases: BTreeMap<String, Base>,
 }
 
@@ -118,6 +126,11 @@ impl Settings {
             self.namespace()
         )
     }
+    pub fn background_allowed(&self, connected: bool) -> bool {
+        self.base().is_some()
+            && (self.ssh || connected)
+            && (!self.disable_on_return || (self.ssh && self.automatic))
+    }
     pub fn base(&self) -> Option<&Base> {
         self.bases.get(&self.key())
     }
@@ -151,6 +164,18 @@ pub(super) fn err(e: impl std::fmt::Display) -> String {
 
 pub(super) trait Remote {
     fn list(&self) -> Result<Vec<String>>;
+    fn verify_objects(&self, expected: &BTreeMap<String, u64>) -> Result<()> {
+        let temp = tempfile::tempdir().map_err(err)?;
+        for (name, len) in expected {
+            let path = temp.path().join(name);
+            self.download(name, &path, *len)?;
+            let bytes = fs::read(path).map_err(err)?;
+            if bytes.len() as u64 != *len || !name.ends_with(&format!("-{}.object", hash(bytes))) {
+                return Err(DAMAGED.into());
+            }
+        }
+        Ok(())
+    }
     fn upload(&self, path: &Path, name: &str) -> Result<()>;
     fn download(&self, name: &str, path: &Path, limit: u64) -> Result<()>;
 }
@@ -159,6 +184,9 @@ macro_rules! transport {
         impl Remote for $ty {
             fn list(&self) -> Result<Vec<String>> {
                 self.list()
+            }
+            fn verify_objects(&self, expected: &BTreeMap<String, u64>) -> Result<()> {
+                self.verify_objects(expected)
             }
             fn upload(&self, path: &Path, name: &str) -> Result<()> {
                 self.upload(path, name)
@@ -178,6 +206,7 @@ pub(super) struct Tip {
     parents: Vec<String>,
     pub digest: String,
     sha: String,
+    indexed: bool,
     pub when: i64,
     pub sheets: u64,
 }
@@ -188,8 +217,16 @@ impl Tip {
     fn parse(name: &str, space: &str) -> Result<Self> {
         let stem = name.strip_suffix(".bundle").ok_or(DAMAGED)?;
         let parts = stem.split('-').collect::<Vec<_>>();
-        let ["01", ns, parents, digest, sha, time, count] = parts.as_slice() else {
-            return Err(DAMAGED.into());
+        // Keep the v1 prefix. Older clients must reject an unknown index
+        // rather than mistake this repository for an empty one.
+        let (indexed, ns, parents, digest, sha, time, count) = match parts.as_slice() {
+            ["01", ns, parents, digest, sha, time, count] => {
+                (false, ns, parents, digest, sha, time, count)
+            }
+            ["01", ns, "02", parents, digest, sha, time, count] => {
+                (true, ns, parents, digest, sha, time, count)
+            }
+            _ => return Err(DAMAGED.into()),
         };
         if *ns != space
             || stem.len() > 240
@@ -212,6 +249,7 @@ impl Tip {
         };
         Ok(Self {
             name: name.into(),
+            indexed,
             parents,
             digest: digest.to_string(),
             sha: sha.to_string(),
@@ -219,7 +257,7 @@ impl Tip {
             sheets: u64::from_str_radix(count, 16).map_err(|_| DAMAGED)?,
         })
     }
-    fn build(space: &str, meta: &BundleManifest, parents: &[Self]) -> Result<Self> {
+    fn build(space: &str, meta: &BundleManifest, parents: &[Self], indexed: bool) -> Result<Self> {
         let links = if parents.is_empty() {
             "0".into()
         } else {
@@ -227,8 +265,12 @@ impl Tip {
         };
         Self::parse(
             &format!(
-                "01-{space}-{links}-{}-{}-{:x}-{:x}.bundle",
-                meta.digest, meta.sha256, meta.created_at_secs, meta.sheets
+                "01-{space}-{}{links}-{}-{}-{:x}-{:x}.bundle",
+                if indexed { "02-" } else { "" },
+                meta.digest,
+                meta.sha256,
+                meta.created_at_secs,
+                meta.sheets
             ),
             space,
         )
@@ -236,6 +278,7 @@ impl Tip {
 }
 
 struct History {
+    objects: HashSet<String>,
     revisions: BTreeMap<String, Tip>,
     heads: Vec<Tip>,
 }
@@ -244,7 +287,15 @@ impl History {
         let prefix = format!("01-{space}-");
         let mut revisions = BTreeMap::new();
         let mut parents = HashSet::new();
+        let mut objects = HashSet::new();
+        let object_prefix = format!("02-{space}-");
         for name in remote.list()? {
+            if name.starts_with(&object_prefix) && name.ends_with(".object") {
+                if !objects.insert(name) {
+                    return Err(DAMAGED.into());
+                }
+                continue;
+            }
             if !name.starts_with(&prefix) {
                 continue;
             }
@@ -265,7 +316,37 @@ impl History {
         {
             return Err(DAMAGED.into());
         }
-        Ok(Self { revisions, heads })
+        Ok(Self {
+            revisions,
+            heads,
+            objects,
+        })
+    }
+    // Only a unique lowest common ancestor is safe for a three-way merge.
+    fn common(&self, a: &Tip, b: &Tip) -> Option<&Tip> {
+        let ancestors = |head: &Tip| {
+            let mut seen = HashSet::new();
+            let mut stack = vec![head.id()];
+            while let Some(id) = stack.pop() {
+                if seen.insert(id.clone()) {
+                    stack.extend(self.revisions[&id].parents.iter().cloned());
+                }
+            }
+            seen
+        };
+        let mut both = ancestors(a);
+        let right = ancestors(b);
+        both.retain(|id| right.contains(id));
+        let mut candidates = both.clone();
+        for id in &both {
+            for parent in &self.revisions[id].parents {
+                candidates.remove(parent);
+            }
+        }
+        if candidates.len() != 1 {
+            return None;
+        }
+        self.revisions.get(candidates.iter().next()?)
     }
     fn descends_from(&self, id: &str) -> bool {
         let mut seen = HashSet::new();
@@ -291,11 +372,14 @@ pub(super) struct Review {
     pub heads: Vec<Tip>,
     pub first: bool,
     pub key: String,
+    pub merge: Option<MergeReport>,
+    pub other: Option<usize>,
 }
 #[derive(Clone, Debug)]
 pub(super) enum Choice {
     Local,
     Cloud(usize),
+    KeepBoth,
 }
 #[derive(Clone, Debug)]
 pub(super) struct Decision(pub Review, pub Choice);
@@ -307,6 +391,7 @@ pub(super) enum Outcome {
     Review(Review),
 }
 pub(super) struct Incoming {
+    pub merged: bool,
     staging: tempfile::TempDir,
     pub tip: Tip,
     expected: String,
@@ -324,17 +409,62 @@ impl Incoming {
     }
 }
 
+pub(super) fn retryable(e: &str) -> bool {
+    e == CHANGED || e == RACE
+}
+const RACE: &str = "Concurrent uploads retained. Sync again · 已保留并发版本，请再次同步";
+fn connect(settings: &Settings, cancel: Arc<AtomicBool>) -> Result<Box<dyn Remote>> {
+    settings.validate()?;
+    if settings.ssh {
+        Ok(Box::new(Vps::new(&settings.endpoint, cancel)?))
+    } else {
+        Ok(Box::new(Drive::new(cancel)?))
+    }
+}
+pub(super) fn audit(
+    store: &WriterStore,
+    settings: &Settings,
+    cancel: Arc<AtomicBool>,
+) -> Result<(usize, usize)> {
+    let remote = connect(settings, cancel.clone())?;
+    audit_remote(store, settings, &*remote, &cancel)
+}
+fn audit_remote(
+    store: &WriterStore,
+    settings: &Settings,
+    remote: &dyn Remote,
+    cancel: &AtomicBool,
+) -> Result<(usize, usize)> {
+    let local = store.verify_integrity().map_err(err)?;
+    let space = settings.namespace();
+    let history = History::read(remote, &space)?;
+    let tx = Transfer {
+        store,
+        history: &history,
+        space: &space,
+        remote,
+        cancel,
+    };
+    let base = settings.base().ok_or(CHANGED)?;
+    if !history.descends_from(&base.revision)
+        || history.revisions[&base.revision].digest != base.digest
+    {
+        return Err(DAMAGED.into());
+    }
+    for head in &history.heads {
+        let dir = tempfile::tempdir().map_err(err)?;
+        tx.download(head, &dir.path().join("snapshot"), true)?;
+    }
+    tx.unchanged()?;
+    Ok((local, history.heads.len()))
+}
 pub(super) fn run(
     store: &WriterStore,
     settings: &Settings,
     decision: Option<Decision>,
     cancel: Arc<AtomicBool>,
 ) -> Result<Outcome> {
-    let remote: Box<dyn Remote> = if settings.ssh {
-        Box::new(Vps::new(&settings.endpoint, cancel.clone())?)
-    } else {
-        Box::new(Drive::new(cancel.clone())?)
-    };
+    let remote = connect(settings, cancel.clone())?;
     exchange(store, settings, &*remote, decision, &cancel)
 }
 
@@ -349,24 +479,28 @@ fn exchange(
         return Err("Read-only vault · 文库只读".into());
     }
     settings.validate()?;
-    let check = || {
-        if cancel.load(Ordering::Acquire) {
-            Err(CANCELLED.to_owned())
-        } else {
-            Ok(())
-        }
-    };
-    check()?;
+    if cancel.load(Ordering::Acquire) {
+        return Err(CANCELLED.into());
+    }
     let space = settings.namespace();
     let history = History::read(remote, &space)?;
     let (local, sheets) = VaultBundle::local_summary(store).map_err(err)?;
     let base = settings.base();
-    let review = Review {
+    let transfer = Transfer {
+        remote,
+        history: &history,
+        space: &space,
+        store,
+        cancel,
+    };
+    let mut review = Review {
         local: local.clone(),
         sheets,
         heads: history.heads.clone(),
         first: base.is_none(),
         key: settings.key(),
+        merge: None,
+        other: None,
     };
     if let Some(base) = base
         && (!history.descends_from(&base.revision)
@@ -377,15 +511,174 @@ fn exchange(
     {
         return Err("Last snapshot missing. Check account, folder or sync name · 上次同步的版本不可见，请检查账号、目录或同步名称".into());
     }
-    let choice = if let Some(Decision(expected, choice)) = decision {
-        if review != expected {
+    let approved = decision.as_ref().map(|Decision(_, choice)| choice.clone());
+    if let Some(Decision(expected, _)) = &decision
+        && (expected.local != local
+            || expected.heads != review.heads
+            || expected.key != review.key
+            || expected.first != review.first)
+    {
+        return Err(CHANGED.into());
+    }
+    transfer.check()?;
+    let dir = tempfile::tempdir().map_err(err)?;
+    let file = dir.path().join("snapshot");
+    let incoming = |tip: Tip, merged: bool| {
+        Outcome::Incoming(Incoming {
+            staging: dir,
+            expected: local.clone(),
+            tip,
+            merged,
+        })
+    };
+    if let [head] = history.heads.as_slice() {
+        if head.digest == local && approved.is_none() {
+            // Never bind an unfamiliar repository solely on a filename.
+            if base.is_none_or(|b| b.revision != head.id()) {
+                store.verify_integrity().map_err(err)?;
+                transfer.download(head, &file, true)?;
+                transfer.unchanged()?;
+            }
+            return Ok(Outcome::Current(head.clone()));
+        }
+        // A successful merge can outlive the upload process or UI. When the
+        // original local state is unchanged, finish that exact import once.
+        if let Some(base) = base
+            && approved.is_none()
+            && recovery::matches(store, settings, base, &local, &history)?
+        {
+            transfer.download(head, &file, false)?;
+            transfer.unchanged()?;
+            return Ok(incoming(head.clone(), true));
+        }
+    }
+    // A third device can see a race before either writer does. If it
+    // still holds the exact common base, safely combine independent heads.
+    // Never label either remote branch as this device's own conflict copy.
+    if let (Some(base), [a, b]) = (base, history.heads.as_slice())
+        && base.digest == local
+        && a.digest != local
+        && b.digest != local
+        && decision.is_none()
+        && let Some(parent) = history.common(a, b)
+        && parent.id() == base.revision
+    {
+        let ancestor = file.with_file_name("ancestor");
+        let left = file.with_file_name("left");
+        let right = file.with_file_name("right");
+        transfer.download(parent, &ancestor, false)?;
+        transfer.download(a, &left, false)?;
+        transfer.download(b, &right, false)?;
+        let plan = VaultBundle::merge(
+            &ancestor,
+            &left,
+            &right,
+            &file,
+            now_secs(),
+            MergePolicy::Auto,
+        )
+        .map_err(err)?;
+        if let Some(meta) = plan.merged {
+            let tip = transfer.publish(&file, &meta, &history.heads, &local, |tip| {
+                recovery::record(store, settings, &local, tip)
+            })?;
+            return Ok(incoming(tip, true));
+        }
+        transfer.unchanged()?;
+        return Ok(Outcome::Review(review));
+    }
+    // A single published descendant vs. offline edits, or two concurrent
+    // publications where this machine already holds one complete branch.
+    let pair = match (base, history.heads.as_slice()) {
+        (Some(b), [r]) if b.revision != r.id() && b.digest != local && local != r.digest => {
+            Some((&history.revisions[&b.revision], 0))
+        }
+        (Some(_), [a, b]) if a.digest == local || b.digest == local => history
+            .common(a, b)
+            .map(|ancestor| (ancestor, usize::from(a.digest == local))),
+        _ => None,
+    };
+    if let Some((ancestor, other)) = pair {
+        let parent = file.with_file_name("ancestor");
+        let ours = file.with_file_name("ours");
+        let theirs = file.with_file_name("theirs");
+        let tip = &history.heads[other];
+        transfer.download(ancestor, &parent, false)?;
+        transfer.download(tip, &theirs, false)?;
+        if history.heads.len() == 2 {
+            transfer.download(
+                &history.heads[1 - other],
+                &file.with_file_name("matched"),
+                true,
+            )?;
+        }
+        let m = VaultBundle::create(store, &ours, now_secs()).map_err(err)?;
+        if m.digest != local {
             return Err(CHANGED.into());
         }
-        choice
-    } else if let [head] = review.heads.as_slice()
-        && head.digest == local
+        transfer.check()?;
+        let whole = decision
+            .as_ref()
+            .and_then(|d| d.0.merge.as_ref())
+            .is_some_and(|m| m.structural_conflict);
+        let policy = match approved {
+            _ if whole => MergePolicy::Auto,
+            None => MergePolicy::Auto,
+            Some(Choice::Local) => MergePolicy::PreferLocal,
+            Some(Choice::Cloud(i)) if i == other => MergePolicy::PreferRemote,
+            Some(Choice::KeepBoth) => MergePolicy::KeepBoth,
+            _ => MergePolicy::Auto,
+        };
+        let mut report =
+            VaultBundle::merge(&parent, &ours, &theirs, &file, now_secs(), policy).map_err(err)?;
+        if approved.is_some() && report.structural_conflict && !whole {
+            return Err(
+                "Linked changes prevent this merge · 关联结构无法安全合并，已保留双方原稿".into(),
+            );
+        }
+        let merged = report.merged.take();
+        review.other = Some(other);
+        review.merge = Some(report);
+        if let Some(Decision(expected, _)) = &decision
+            && *expected != review
+        {
+            return Err(CHANGED.into());
+        }
+        if let Some(meta) = merged {
+            let parents = &history.heads;
+            let tip = if parents.len() == 1 && meta.digest == tip.digest {
+                transfer.unchanged()?;
+                tip.clone()
+            } else {
+                transfer.publish(&file, &meta, parents, &local, |tip| {
+                    recovery::record(store, settings, &local, tip)
+                })?
+            };
+            if meta.digest == local {
+                return Ok(Outcome::Published(tip));
+            }
+            return Ok(incoming(tip, true));
+        }
+        if approved.is_none() {
+            transfer.unchanged()?;
+            return Ok(Outcome::Review(review));
+        }
+        if !review.merge.as_ref().is_some_and(|r| r.structural_conflict)
+            || matches!(approved, Some(Choice::KeepBoth))
+        {
+            return Err(
+                "Cannot safely copy this conflict · 无法安全生成冲突副本，请保留两端并手动处理"
+                    .into(),
+            );
+        }
+    }
+    if let Some(Decision(expected, _)) = &decision
+        && *expected != review
     {
-        return Ok(Outcome::Current(head.clone()));
+        return Err(CHANGED.into());
+    }
+    let choice = if let Some(choice) = approved {
+        choice
     } else if let (Some(base), [head]) = (base, review.heads.as_slice()) {
         if head.id() == base.revision {
             Choice::Local
@@ -397,10 +690,9 @@ fn exchange(
     } else {
         return Ok(Outcome::Review(review));
     };
-    check()?;
-    let dir = tempfile::tempdir().map_err(err)?;
-    let file = dir.path().join("snapshot");
+    transfer.check()?;
     let (meta, selected) = match choice {
+        Choice::KeepBoth => return Err(CHANGED.into()),
         Choice::Local => {
             let m = VaultBundle::create(store, &file, now_secs()).map_err(err)?;
             if m.digest != local {
@@ -410,55 +702,43 @@ fn exchange(
         }
         Choice::Cloud(i) => {
             let tip = review.heads.get(i).ok_or(CHANGED)?;
-            remote.download(&tip.name, &file, MAX_BUNDLE_BYTES)?;
-            check()?;
-            let m = VaultBundle::verify(&file, MAX_BUNDLE_BYTES).map_err(err)?;
-            if m.sha256 != tip.sha
-                || m.digest != tip.digest
-                || m.sheets != tip.sheets
-                || m.created_at_secs != tip.when
-            {
-                return Err("Snapshot integrity check failed · 快照校验失败".into());
-            }
-            (m, Some(tip.clone()))
+            (transfer.download(tip, &file, false)?, Some(tip.clone()))
         }
     };
-    check()?;
-    if History::read(remote, &space)?.heads != review.heads {
-        return Err(CHANGED.into());
-    }
     let tip = if let Some(selected) = selected
         && review.heads.len() == 1
     {
+        transfer.unchanged()?;
         selected
     } else {
-        // Merge at most two branches per publication to stay below NAME_MAX.
-        // More simultaneous writers get another explicit review on the next pass.
         let mut parents = review.heads;
         if let Choice::Cloud(i) = choice {
             parents.swap(0, i);
         }
-        parents.truncate(2);
-        parents.sort_by_key(Tip::id);
-        let tip = Tip::build(&space, &meta, &parents)?;
-        check()?;
-        remote.upload(&file, &tip.name)?;
-        let latest = History::read(remote, &space)?;
-        if latest.heads != [tip.clone()] {
-            return Err("Concurrent uploads retained. Sync again to choose a version · 已保留并发版本，请再次同步并选择".into());
+        // Verify the losing versions before incorporating them. In the
+        // normal fast path the sole parent is our established base.
+        if decision.is_some() {
+            for (i, head) in parents.iter().enumerate() {
+                if i == 0 && matches!(choice, Choice::Cloud(_)) {
+                    continue;
+                }
+                let tmp = tempfile::tempdir().map_err(err)?;
+                transfer.download(head, &tmp.path().join("retained"), true)?;
+            }
         }
-        tip
+        transfer.publish(&file, &meta, &parents, &local, |tip| {
+            if meta.digest != local && base.is_some() {
+                recovery::record(store, settings, &local, tip)?;
+            }
+            Ok(())
+        })?
     };
-    check()?;
     if matches!(choice, Choice::Cloud(_)) && tip.digest != local {
-        Ok(Outcome::Incoming(Incoming {
-            staging: dir,
-            tip,
-            expected: local,
-        }))
+        Ok(incoming(tip, false))
     } else {
         Ok(Outcome::Published(tip))
     }
 }
+
 #[cfg(test)]
 mod tests;

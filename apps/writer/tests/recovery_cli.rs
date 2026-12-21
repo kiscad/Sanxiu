@@ -1,0 +1,200 @@
+//! Exercise offline recovery through the real binary, isolated from the active profile.
+use rusqlite::Connection;
+use std::{fs, path::Path, process::Command};
+use writer_core::{GroupId, SheetId, SheetSnapshot};
+use writer_store::{backup::BackupManager, drive::VaultBundle, writer_queue::WriterStore};
+
+fn cli(root: &Path, command: &str, args: &[&Path], code: i32) -> String {
+    let active = root.join("unrelated-active-vault");
+    let out = Command::new(env!("CARGO_BIN_EXE_writer"))
+        .current_dir(root)
+        .env_clear()
+        .env("HOME", root)
+        .env("WRITER_DATA_DIR", &active)
+        .arg(command)
+        .args(args)
+        .output()
+        .unwrap();
+    assert!(!active.exists(), "recovery opened the active vault");
+    assert_eq!(out.status.code(), Some(code), "{out:?}");
+    let (message, empty) = if code == 0 {
+        (out.stdout, out.stderr)
+    } else {
+        (out.stderr, out.stdout)
+    };
+    assert!(empty.is_empty(), "{empty:?}");
+    let message = String::from_utf8(message).unwrap();
+    assert!(!message.trim().is_empty());
+    message
+}
+
+fn note(store: &WriterStore, id: &str) -> SheetId {
+    let sheet = SheetId(id.into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(sheet.clone(), GroupId("inbox".into()), id),
+            1,
+        )
+        .unwrap();
+    sheet
+}
+
+fn attachment(store: &WriterStore, bytes: &[u8]) -> std::path::PathBuf {
+    let source = store.db_path().with_file_name("import.bin");
+    fs::write(&source, bytes).unwrap();
+    let hash = store
+        .import_asset_for_sheet(
+            &SheetId("first".into()),
+            &source,
+            "application/octet-stream",
+            "attachment",
+            2,
+        )
+        .unwrap();
+    fs::remove_file(source).unwrap();
+    store.assets().path_for(&hash.0)
+}
+
+#[test]
+fn verify_recover_verify_preserves_newer_local_notes_and_is_idempotent() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let vault = root.join("本地 文库");
+    let backups = root.join("离线 备份");
+    let store = WriterStore::open(&vault).unwrap();
+    note(&store, "first");
+    let blob = attachment(&store, b"original");
+    let manager = BackupManager::new(&backups).unwrap();
+    let saved = manager.create_backup(&store, 10, true).unwrap();
+    let backup = backups.join(&saved.id);
+    let local = note(&store, "only on this computer");
+    let digest = VaultBundle::logical_digest(&store).unwrap();
+    drop(store);
+
+    fs::remove_file(&blob).unwrap();
+    let error = cli(root, "verify-vault", &[&vault], 1);
+    assert!(error.contains(&saved.assets[0]), "{error}");
+    assert!(!blob.exists(), "diagnosis must not recover files");
+    cli(root, "recover-assets", &[&vault, &backups], 1);
+    assert!(!blob.exists(), "must require an individual backup");
+    assert!(cli(root, "recover-assets", &[&vault, &backup], 0).contains("1 asset"));
+    assert_eq!(fs::read(&blob).unwrap(), b"original");
+    assert!(cli(root, "verify-vault", &[&vault], 0).contains("1 asset"));
+    assert!(cli(root, "recover-assets", &[&vault, &backup], 0).contains("0 assets"));
+
+    let repaired = WriterStore::open(&vault).unwrap();
+    assert_eq!(VaultBundle::logical_digest(&repaired).unwrap(), digest);
+    assert_eq!(repaired.load_sheet(&local).unwrap().text_string(), local.0);
+    assert_eq!(
+        manager.verify_backup(&saved.id).unwrap().db_sha256,
+        saved.db_sha256
+    );
+}
+
+#[test]
+fn incomplete_and_corrupt_backups_fail_without_discarding_local_bytes() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let vault = root.join("vault");
+    let backups = root.join("backups");
+    let manager = BackupManager::new(&backups).unwrap();
+    let store = WriterStore::open(&vault).unwrap();
+    note(&store, "first");
+    let first = attachment(&store, b"first asset");
+    let partial = backups.join(manager.create_backup(&store, 10, true).unwrap().id);
+    let second = attachment(&store, b"second asset");
+    let complete = backups.join(manager.create_backup(&store, 11, true).unwrap().id);
+    let corrupt = backups.join(manager.create_backup(&store, 12, true).unwrap().id);
+    drop(store);
+
+    fs::remove_file(&first).unwrap();
+    fs::write(&second, b"damaged local bytes").unwrap();
+    fs::write(
+        corrupt.join(second.strip_prefix(&vault).unwrap()),
+        b"corrupt backup",
+    )
+    .unwrap();
+    cli(root, "recover-assets", &[&vault, &corrupt], 1);
+    assert!(
+        !first.exists(),
+        "verify the whole source before installing any files"
+    );
+    assert_eq!(fs::read(&second).unwrap(), b"damaged local bytes");
+
+    let error = cli(root, "recover-assets", &[&vault, &partial], 1);
+    assert!(error.contains("1 still missing"), "{error}");
+    assert_eq!(fs::read(&first).unwrap(), b"first asset");
+    assert_eq!(fs::read(&second).unwrap(), b"damaged local bytes");
+    cli(root, "verify-vault", &[&vault], 1);
+    assert!(cli(root, "recover-assets", &[&vault, &complete], 0).contains("1 asset"));
+    assert!(cli(root, "verify-vault", &[&vault], 0).contains("2 assets"));
+    assert_eq!(fs::read(&second).unwrap(), b"second asset");
+    let preserved = fs::read_dir(second.parent().unwrap())
+        .unwrap()
+        .any(|entry| {
+            let path = entry.unwrap().path().join(second.file_name().unwrap());
+            fs::read(path).is_ok_and(|bytes| bytes == b"damaged local bytes")
+        });
+    assert!(preserved, "damaged original must be retained locally");
+}
+
+#[test]
+fn invalid_arguments_and_missing_paths_never_create_a_library() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let missing = root.join("missing");
+    cli(root, "verify-vault", &[], 2);
+    cli(root, "verify-vault", &[&missing, &missing], 2);
+    cli(root, "recover-assets", &[&missing], 2);
+    cli(root, "verify-vault", &[&missing], 1);
+    cli(
+        root,
+        "recover-assets",
+        &[&missing, &missing.join("bk-1")],
+        1,
+    );
+    assert!(!missing.exists());
+}
+
+#[test]
+fn verify_reports_a_missing_binding_without_auto_repairing_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let vault = root.join("vault");
+    let store = WriterStore::open(&vault).unwrap();
+    note(&store, "first");
+    let blob = attachment(&store, b"intact bytes");
+    let hash = blob.file_name().unwrap().to_str().unwrap();
+    store
+        .create_sheet(
+            SheetSnapshot::new(
+                SheetId("second".into()),
+                GroupId("inbox".into()),
+                &format!("![photo](asset://{hash}.png)"),
+            ),
+            3,
+        )
+        .unwrap();
+    let backups = root.join("backups");
+    let manager = BackupManager::new(&backups).unwrap();
+    let backup = backups.join(manager.create_backup(&store, 4, true).unwrap().id);
+    let db = Connection::open(store.db_path()).unwrap();
+    drop(store);
+    assert_eq!(
+        db.execute("DELETE FROM asset_refs WHERE owner_id='second'", [])
+            .unwrap(),
+        1
+    );
+    let generation = || {
+        db.query_row("PRAGMA data_version", [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    let before = generation();
+    let error = cli(root, "verify-vault", &[&vault], 1);
+    assert!(error.contains(hash), "{error}");
+    assert_eq!(generation(), before, "diagnostic modified the database");
+    assert_eq!(fs::read(&blob).unwrap(), b"intact bytes");
+    cli(root, "recover-assets", &[&vault, &backup], 0);
+    assert!(cli(root, "verify-vault", &[&vault], 0).contains("1 asset"));
+    assert_eq!(fs::read(blob).unwrap(), b"intact bytes");
+}

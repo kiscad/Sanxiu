@@ -2256,8 +2256,14 @@ impl Render for WriterWorkspace {
         let mut root = div()
             .id("writer-workspace-shell")
             .track_focus(&self.shell_focus)
+            .capture_key_down(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
+            .capture_any_mouse_down(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
+            .on_scroll(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
             .on_key_down(cx.listener(Self::handle_shell_key_down))
-            .on_mouse_move(cx.listener(Self::handle_shell_mouse_move))
+            .on_mouse_move(cx.listener(|s, event, w, cx| {
+                s.sync.schedule.activity();
+                s.handle_shell_mouse_move(event, w, cx);
+            }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_shell_mouse_up))
             .flex()
             .flex_col()
@@ -3112,6 +3118,19 @@ fn main() {
         println!(
             "  writer restore-bundle FILE DIR     Verify and restore a sync snapshot to an empty directory"
         );
+        println!("  writer export-bundle FILE OUTPUT   Export a self-contained recovery bundle");
+        println!(
+            "  writer verify-vault DIR            Check a local vault without opening it for editing"
+        );
+        println!(
+            "  writer recover-assets DIR BACKUP   Repair attachments from one verified backup directory"
+        );
+        println!(
+            "  writer list-repository DIR NAME    List snapshots for a sync name in an offline copy"
+        );
+        println!(
+            "  writer verify-repository DIR NAME  Fully verify each snapshot in an offline copy"
+        );
         println!(
             "  writer read-note <ID> [--json]     Read one saved note as Markdown or JSON (read-only)"
         );
@@ -3119,19 +3138,19 @@ fn main() {
         return;
     }
     // Recovery must never open the active vault or inherit its sync settings.
-    if command.as_deref() == Some(std::ffi::OsStr::new("restore-bundle")) {
-        use writer_store::drive::{MAX_BUNDLE_BYTES, VaultBundle};
+    if let Some(
+        cmd @ ("restore-bundle" | "export-bundle" | "verify-vault" | "recover-assets"
+        | "list-repository" | "verify-repository"),
+    ) = command.as_deref().and_then(|s| s.to_str())
+    {
         let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        let [file, target] = args.as_slice() else {
-            eprintln!("usage: writer restore-bundle FILE EMPTY_DIRECTORY");
+        if args.len() != if cmd == "verify-vault" { 1 } else { 2 } {
+            eprintln!("Invalid recovery arguments. See writer --help");
             std::process::exit(2);
-        };
-        match VaultBundle::restore(file, target, MAX_BUNDLE_BYTES) {
-            Ok(store) => println!("Restored · {}", store.db_path().display()),
-            Err(e) => {
-                eprintln!("Could not restore snapshot · {e}");
-                std::process::exit(1);
-            }
+        }
+        if let Err(e) = sync::recovery_command(cmd, &args) {
+            eprintln!("Recovery failed · {e}");
+            std::process::exit(1);
         }
         return;
     }

@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 from time import monotonic, sleep
 
+from sync_fixture import attach
 from x11 import Case, main, require
 
 
@@ -56,6 +57,7 @@ exec sh -c "$script"
     def ssh_sync(self):
         self.setup()
         self.seed("First note")
+        attachment, data = attach(self)
         first = self.vault
         with self.open():
             self.connect()
@@ -86,6 +88,9 @@ exec sh -c "$script"
             sleep(0.8)
             self.shot("applied")
             self.expect("download", ["First notex"])
+            require(
+                (self.vault / attachment).read_bytes() == data, "attachment missing"
+            )
             self.key("Escape", "ctrl+End", "y")
             self.expect("handoff", ["First notexy"])
             self.key("ctrl+shift+s")
@@ -98,11 +103,12 @@ exec sh -c "$script"
         self.vault = first
         self.env["WRITER_DATA_DIR"] = str(first)
         self.db = self.vault / "library.sqlite"
+        tmp = Path(self.env["TMPDIR"])
+        offline = tmp / "offline"
+        offline.touch()
         with self.open():
-            tmp = Path(self.env["TMPDIR"])
-            offline = tmp / "offline"
-            offline.touch()
-            self.check("temporary-network-failure", (tmp / "retry").exists, 15)
+            self.check("temporary-network-failure-on-launch", (tmp / "retry").exists, 5)
+            self.expect("offline-still-local", ["First notex"])
             offline.unlink()
             sleep(0.5)
             self.shot("offline")
@@ -126,9 +132,47 @@ exec sh -c "$script"
             sleep(0.3)
             self.click(510, 324)
             self.check("disable", lambda: self.automatic() == 0)
+            self.click(415, 366)
+            self.check(
+                "disable-return",
+                lambda: any(
+                    json.loads(p.read_text()).get("disable_on_return")
+                    for p in self.config.glob("*.json")
+                ),
+            )
             self.key("Escape")
+        # The locally saved 'q' must stay local across a restart after opt-out.
+        (tmp / "retry").unlink()
+        offline.touch()
+        with self.open():
+            sleep(1.5)
+            self.expect("restart-after-opt-out", ["First notexyzq"])
+            require(not (tmp / "retry").exists(), "Opt-out still contacted SSH")
+        offline.unlink()
         require(len(self.snapshots()) == 4, "Unexpected republish")
+        self.check(
+            "no-duplicate-asset", lambda: len(list(self.remote.glob("*.object"))) == 5
+        )
+        result = self.run(self.binary, "verify-repository", self.remote, "main")
+        entries = self.run(self.binary, "list-repository", self.remote, "main")
+        require(
+            entries == result and len(entries.splitlines()) == 4, "history mismatch"
+        )
+        (head,) = [
+            line.split()[-1] for line in entries.splitlines() if line.startswith("HEAD")
+        ]
+        archive = self.root / "export.bundle"
+        self.run(self.binary, "export-bundle", self.remote / head, archive)
+        restored = self.root / "restored"
+        self.run(self.binary, "restore-bundle", archive, restored)
+        self.run(self.binary, "verify-vault", restored)
+        self.check(
+            "standalone-attachment",
+            lambda: (restored / attachment).read_bytes() == data,
+        )
+        self.db = restored / "library.sqlite"
+        self.expect("restored-last-published", ["First notexyz"])
 
 
 if __name__ == "__main__":
-    main(SshCase, ("ssh_sync",))
+    raise SystemExit(main(SshCase, ("ssh_sync",)))

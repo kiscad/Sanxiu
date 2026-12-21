@@ -65,7 +65,7 @@ impl WriterWorkspace {
                 "First sync · choose a starting version",
                 "首次同步 · 选择起始版本",
             )
-        } else if self.sync.settings.automatic {
+        } else if self.sync.settings.background_allowed(self.sync.connected) {
             tr(
                 "Conflicting edits · automatic sync paused",
                 "两端内容有分歧 · 已暂停自动同步",
@@ -82,8 +82,24 @@ impl WriterWorkspace {
                 .text_sm()
                 .child(title),
         );
+        let by_note = review
+            .merge
+            .as_ref()
+            .is_some_and(|m| !m.structural_conflict);
         if let Some(choice) = &self.sync.pending {
             let msg = match choice {
+                Choice::KeepBoth => tr(
+                    "Keep both versions of each conflicting note and merge the other edits? A backup will be saved.",
+                    "为每篇冲突笔记保留两份，合并其余修改？应用前将备份本机文库。",
+                ),
+                Choice::Local if by_note => tr(
+                    "Keep local edits for conflicting notes and merge all independent edits? Older remote versions remain available.",
+                    "冲突笔记以本机为准，合并其余修改？远端旧版本仍可恢复。",
+                ),
+                Choice::Cloud(_) if by_note => tr(
+                    "Keep remote edits for conflicting notes and merge all independent edits? Your original vault will be backed up.",
+                    "冲突笔记以远端为准，合并其余修改？应用前将备份本机文库。",
+                ),
                 Choice::Local if review.heads.is_empty() => tr(
                     "Upload the vault including attachments, history and Trash?",
                     "将当前文库连同附件、历史和废纸篓上传到远端？",
@@ -107,7 +123,9 @@ impl WriterWorkspace {
                 row()
                     .child(self.sync_button(
                         "sync-confirm",
-                        if matches!(choice, Choice::Local) {
+                        if by_note {
+                            tr("Confirm merge", "确认合并")
+                        } else if matches!(choice, Choice::Local) {
                             tr("Confirm upload", "确认上传")
                         } else {
                             tr("Back up and replace", "备份并替换")
@@ -124,6 +142,99 @@ impl WriterWorkspace {
                         cx,
                     )),
             );
+        }
+        if let Some(m) = &review.merge {
+            content = content.child(format!(
+                "{} {}  ·  {} {}  ·  {} {}",
+                tr("Changed locally", "本机改动"),
+                m.local_changes,
+                tr("Changed remotely", "远端改动"),
+                m.remote_changes,
+                tr("Conflicts", "冲突笔记"),
+                m.conflicts.len()
+            ));
+            if m.structural_conflict {
+                content = content.child(div().text_color(t.danger).child(tr(
+                    "Linked changes require a whole-vault choice. Review both copies before proceeding.",
+                    "分组、排序或关联内容无法独立合并。请先检查双方副本，再选择整库版本。",
+                )));
+            } else {
+                let title = |name: &Option<String>| {
+                    name.as_deref()
+                        .unwrap_or(tr("Deleted", "已删除"))
+                        .chars()
+                        .take(26)
+                        .collect::<String>()
+                };
+                let mut details = div().flex().flex_col().gap(px(6.)).flex_shrink_0();
+                for (i, c) in m.conflicts.iter().enumerate() {
+                    let heading = div().text_color(t.fg_muted).child(format!(
+                        "{}  ↔  {}",
+                        title(&c.local_title),
+                        title(&c.remote_title)
+                    ));
+                    if i == 0 {
+                        content = content.child(heading);
+                    } else {
+                        details = details.child(heading);
+                    }
+                    if c.local_preview.is_none() && c.remote_preview.is_none() {
+                        details = details.child(tr(
+                            "The text matches. Check attachments, properties or history.",
+                            "正文相同，请核对附件、属性或历史。",
+                        ));
+                    } else {
+                        for (label, preview) in [
+                            (tr("Local", "本机"), &c.local_preview),
+                            (tr("Remote", "远端"), &c.remote_preview),
+                        ] {
+                            let text = match preview.as_deref() {
+                                None => tr("Deleted", "已删除"),
+                                Some("") => tr("Empty note", "空白笔记"),
+                                Some(text) => text,
+                            };
+                            details = details.child(format!("{label}   ·   {text}"));
+                        }
+                    }
+                }
+                return content
+                    .child(tr(
+                        "Independent edits will be merged. One choice applies to all conflicts.",
+                        "独立修改将自动合并。以下选择适用于全部冲突笔记。",
+                    ))
+                    .child(
+                        row()
+                            .child(self.sync_button(
+                                "sync-both",
+                                tr("Keep both", "两份都保留"),
+                                Action::KeepBoth,
+                                true,
+                                cx,
+                            ))
+                            .child(self.sync_button(
+                                "sync-local",
+                                tr("Prefer local", "以本机为准"),
+                                Action::Local,
+                                false,
+                                cx,
+                            ))
+                            .child(self.sync_button(
+                                "sync-remote-0",
+                                tr("Prefer remote", "以远端为准"),
+                                Action::Remote(review.other.unwrap_or(0)),
+                                false,
+                                cx,
+                            ))
+                            .child(self.sync_button(
+                                "sync-back",
+                                tr("Later", "稍后处理"),
+                                Action::Back,
+                                false,
+                                cx,
+                            )),
+                    )
+                    .child(details);
+            }
         }
         let notes = |n| tr(if n == 1 { "note" } else { "notes" }, "篇笔记");
         let count = review.sheets;
@@ -169,8 +280,8 @@ impl WriterWorkspace {
             row()
                 .child(self.sync_button("sync-back", tr("Cancel", "取消"), Action::Back, false, cx))
                 .child(div().text_color(t.fg_muted).child(tr(
-                    "One whole version will be used. No automatic merge.",
-                    "将使用一份完整文库，不会自动合并两边的笔记。",
+                    "This choice applies to the entire vault.",
+                    "本次选择会应用于整个文库。",
                 ))),
         )
     }
@@ -186,7 +297,7 @@ impl WriterWorkspace {
         let mut buttons = row();
         for (id, label, ssh) in [
             ("sync-drive", "Google Drive", false),
-            ("sync-vps", "VPS / SSH", true),
+            ("sync-vps", tr("SSH repository", "SSH 文件仓库"), true),
         ] {
             if !frozen || s.ssh == ssh {
                 buttons = buttons.child(self.sync_button(
@@ -312,16 +423,50 @@ impl WriterWorkspace {
                     actions = actions.child(self.sync_button(
                         "sync-auto",
                         if s.settings.automatic {
-                            tr("Turn off SSH auto sync", "关闭 SSH 自动同步")
+                            tr("Turn off periodic SSH sync", "关闭 SSH 定时同步")
                         } else {
-                            tr("Enable SSH auto sync · 10s", "启用 SSH 自动同步 · 10 秒")
+                            tr("Enable SSH polling · 10s", "启用 SSH 定时同步 · 10 秒")
                         },
                         Action::Auto,
                         false,
                         cx,
                     ));
                 }
+                if s.inputs(cx) == s.settings && s.settings.base().is_some() {
+                    actions = actions.child(self.sync_button(
+                        "sync-verify",
+                        tr("Verify integrity", "完整性校验"),
+                        Action::Verify,
+                        false,
+                        cx,
+                    ));
+                }
                 body = body.child(actions);
+                if s.inputs(cx) == s.settings && s.settings.base().is_some() {
+                    body = body.child(
+                        row()
+                            .flex_wrap()
+                            .child(self.sync_button(
+                                "sync-on-return",
+                                if s.settings.disable_on_return {
+                                    tr("Enable on return", "开启启动与返回同步")
+                                } else {
+                                    tr("Disable on return", "关闭启动与返回同步")
+                                },
+                                Action::OnReturn,
+                                false,
+                                cx,
+                            ))
+                            .child(muted().child(if s.settings.disable_on_return {
+                                tr("Startup and return sync is off", "启动与返回同步已关闭")
+                            } else {
+                                tr(
+                                    "Sync on launch and after 5 min away",
+                                    "启动时及闲置 5 分钟后返回时同步",
+                                )
+                            })),
+                    );
+                }
                 if s.inputs(cx) == s.settings
                     && let Some(base) = s.settings.base()
                 {
@@ -332,22 +477,32 @@ impl WriterWorkspace {
                         history::timestamp(base.when)
                     )));
                 }
-                if s.ssh && !s.settings.automatic && s.settings.base().is_none() {
+                if !s.ssh && s.inputs(cx).base().is_none() && !s.settings.disable_on_return {
                     body = body.child(muted().child(tr(
-                        "Automatic sync is available after the first manual sync.",
-                        "首次手动同步成功后可开启自动同步。",
+                        "Sync on launch and return starts after the first sync.",
+                        "首次同步后默认在启动及久置返回时同步。",
+                    )));
+                }
+                if s.ssh
+                    && !s.settings.automatic
+                    && s.settings.base().is_none()
+                    && !s.settings.disable_on_return
+                {
+                    body = body.child(muted().child(tr(
+                        "After setup, sync runs on launch and return. Periodic SSH checks are optional.",
+                        "首次同步后默认在启动及久置返回时同步。可另外开启 SSH 定时检查。",
                     )));
                 }
             }
             if s.paused() {
                 body = body.child(div().text_color(t.danger).child(tr(
-                    "SSH auto sync paused · sync manually to resume",
-                    "SSH 自动同步已暂停，手动同步成功后恢复。",
+                    "Sync paused · sync manually to resume",
+                    "自动同步已暂停，手动同步成功后恢复。",
                 )));
-            } else if s.settings.automatic && s.inputs(cx) != s.settings {
+            } else if s.auto_enabled() && s.inputs(cx) != s.settings {
                 body = body.child(muted().child(tr(
-                    "SSH auto sync will keep using the previous destination until you sync here.",
-                    "当前仍使用原 SSH 目录自动同步，点击「立即同步」切换目标。",
+                    "Sync still uses the saved destination. Choose Sync now to change it.",
+                    "后台同步仍使用原目标，点击「立即同步」切换目标。",
                 )));
             }
             if !s.message.is_empty() {
@@ -361,13 +516,13 @@ impl WriterWorkspace {
             }
         }
         let privacy = tr(
-            "Full snapshots include attachments, history and Trash. Preferences and credentials stay here. Use a private destination. Snapshots are not end-to-end encrypted.",
-            "完整快照包含附件、历史和废纸篓。偏好设置和凭据保留在本机。快照未做端到端加密，请使用私人目录。",
+            "The repository includes attachments, history and Trash. Settings and credentials stay here. Use private storage. No end-to-end encryption.",
+            "仓库包含附件、历史和废纸篓。偏好设置和凭据保留在本机。仓库未做端到端加密，请使用私人目录。",
         );
-        if s.ssh && s.review.is_none() && !s.busy() {
+        if ready && s.review.is_none() && !s.busy() {
             let retention = tr(
-                "Each change sent keeps a full snapshot. Pulls keep local backups. Check free space and sync before switching computers.",
-                "每次上传会保留完整快照，接收时会在本机备份。请留意两端空间，换机前建议先手动同步。",
+                "New versions reuse unchanged blocks. Keep all repository files together. Check local backup space regularly.",
+                "新版会复用未变的数据块，请完整保留仓库文件并定期检查本机备份空间。",
             );
             body = body.child(muted().child(retention));
         }

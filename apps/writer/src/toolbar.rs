@@ -621,11 +621,16 @@ impl WriterWorkspace {
             self.ui.text("Saving…", "保存中…")
         } else if self.store.is_read_only() {
             self.ui.text("Read only", "只读")
-        } else if self.sync.paused() {
+        } else if self.sync.busy() {
+            self.ui.text("Sync in progress…", "正在同步…")
+        } else if self.sync.waiting_for_server() {
             self.ui.text(
-                "SSH sync paused · Ctrl+Shift+S",
-                "SSH 同步已暂停 · Ctrl+Shift+S",
+                "Saved locally · retrying sync",
+                "已保存在本机 · 等待重试同步",
             )
+        } else if self.sync.paused() {
+            self.ui
+                .text("Sync paused · Ctrl+Shift+S", "同步已暂停 · Ctrl+Shift+S")
         } else {
             title
         };
