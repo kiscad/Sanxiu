@@ -681,3 +681,31 @@ fn keep_both_matches_preview_with_two_or_three_pinned_notes() {
         );
     }
 }
+
+#[test]
+fn joins_and_conflicts_are_protected_but_fast_forwards_rotate() {
+    use writer_store::backup::BackupManager;
+    let (remote, mut a, mut b, _) = pair();
+    let backups = BackupManager::new(b.dir.path().join("vault/backups")).unwrap();
+    let first = backups.list_backups().unwrap().pop().unwrap();
+    assert_eq!(first.source, BackupSource::BeforeJoin);
+    assert!(first.is_protected());
+    a.add_text("中文", "a");
+    a.sync(&remote, None);
+    b.sync(&remote, None);
+    a.add_text("中文", "a2");
+    b.add_text("中文", "b2");
+    a.sync(&remote, None);
+    b.sync(&remote, Some(Choice::Cloud(0)));
+    let entries = backups.list_backups().unwrap();
+    assert!(
+        entries
+            .iter()
+            .any(|m| m.source == BackupSource::Sync && !m.is_protected())
+    );
+    assert!(
+        entries
+            .iter()
+            .any(|m| m.source == BackupSource::BeforeConflict && m.is_protected())
+    );
+}

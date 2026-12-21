@@ -12,14 +12,44 @@ use writer_core::{GroupId, SheetId, SheetSnapshot};
 
 mod recovery;
 
+/// Automatic retention is opt-in. Old and unknown manifests stay protected.
+/// Keep writing the legacy lock bit so older readers also respect protection.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Eq, PartialEq)]
+#[serde(rename_all = "snake_case")]
+pub enum BackupSource {
+    Manual,
+    BeforeUpgrade,
+    BeforeJoin,
+    BeforeConflict,
+    Sync,
+    Scheduled,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
+impl BackupSource {
+    fn protected(self) -> bool {
+        !matches!(self, Self::Scheduled | Self::Sync)
+    }
+}
+
 /// Manifest stored inside every atomic backup snapshot directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BackupManifest {
     pub id: String,
     pub created_at_secs: i64,
     pub manual_locked: bool,
+    #[serde(default)]
+    pub source: BackupSource,
     pub db_sha256: String,
     pub assets: Vec<String>,
+}
+
+impl BackupManifest {
+    pub fn is_protected(&self) -> bool {
+        self.manual_locked || self.source.protected()
+    }
 }
 
 /// B02/B03 backup manager using SQLite Online Backup API + asset lease + bucket rotation.
@@ -57,15 +87,22 @@ impl BackupManager {
             return Err(StoreError::ReadOnly);
         }
         store.flush()?;
-        let manifest = self.snapshot(store.db_path(), store.assets(), now_secs, manual_locked)?;
-        self.rotate_backups()?;
+        let source = if manual_locked {
+            BackupSource::Manual
+        } else {
+            BackupSource::Scheduled
+        };
+        let manifest = self.snapshot(store.db_path(), store.assets(), now_secs, source)?;
+        if !manifest.is_protected() {
+            self.rotate_backups()?;
+        }
         Ok(manifest)
     }
 
     /// The upgrader or sync transaction holds BEGIN IMMEDIATE and has made no changes yet.
     /// An independent reader can back up exactly the last committed state.
     /// Never rotate other backups during replacement.
-    pub(crate) fn before_replacement(db: &Path) -> Result<(), StoreError> {
+    pub(crate) fn before_replacement(db: &Path, source: BackupSource) -> Result<(), StoreError> {
         let root = db
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -76,7 +113,7 @@ impl BackupManager {
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
             .as_secs() as i64;
-        manager.snapshot(db, &assets, now_secs, true)?;
+        manager.snapshot(db, &assets, now_secs, source)?;
         sync_dir(root)
     }
 
@@ -85,7 +122,7 @@ impl BackupManager {
         db: &Path,
         assets: &AssetStore,
         now_secs: i64,
-        manual_locked: bool,
+        source: BackupSource,
     ) -> Result<BackupManifest, StoreError> {
         let src = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         if crate::schema::has_newer_schema(&src)? {
@@ -130,7 +167,8 @@ impl BackupManager {
         let manifest = BackupManifest {
             id: backup_id,
             created_at_secs: now_secs,
-            manual_locked,
+            manual_locked: source.protected(),
+            source,
             db_sha256,
             assets: asset_hashes,
         };
@@ -197,7 +235,7 @@ impl BackupManager {
         let mut monthly_buckets: HashSet<i64> = HashSet::new();
 
         for m in &desc {
-            if m.manual_locked {
+            if m.is_protected() {
                 keep_ids.insert(m.id.clone());
                 continue;
             }

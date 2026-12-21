@@ -20,6 +20,7 @@ use std::{
 };
 use transfer::Transfer;
 use writer_store::{
+    backup::BackupSource,
     drive::{BundleManifest, MAX_BUNDLE_BYTES, MergePolicy, MergeReport, VaultBundle},
     writer_queue::WriterStore,
 };
@@ -392,17 +393,19 @@ pub(super) enum Outcome {
 }
 pub(super) struct Incoming {
     pub merged: bool,
+    backup_source: BackupSource,
     staging: tempfile::TempDir,
     pub tip: Tip,
     expected: String,
 }
 impl Incoming {
     pub fn apply(self, store: &WriterStore) -> Result<Tip> {
-        VaultBundle::apply(
+        VaultBundle::apply_with_source(
             store,
             self.staging.path().join("snapshot"),
             &self.expected,
             MAX_BUNDLE_BYTES,
+            self.backup_source,
         )
         .map_err(err)?;
         Ok(self.tip)
@@ -523,10 +526,19 @@ fn exchange(
     transfer.check()?;
     let dir = tempfile::tempdir().map_err(err)?;
     let file = dir.path().join("snapshot");
-    let incoming = |tip: Tip, merged: bool| {
+    let incoming = |tip: Tip, merged: bool, replayed: bool| {
         Outcome::Incoming(Incoming {
             staging: dir,
             expected: local.clone(),
+            backup_source: if base.is_none() {
+                BackupSource::BeforeJoin
+            } else if decision.is_some() || replayed {
+                // A previously published merge may be replayed after a crash.
+                // We cannot prove that no conflict was resolved on that path.
+                BackupSource::BeforeConflict
+            } else {
+                BackupSource::Sync
+            },
             tip,
             merged,
         })
@@ -549,7 +561,7 @@ fn exchange(
         {
             transfer.download(head, &file, false)?;
             transfer.unchanged()?;
-            return Ok(incoming(head.clone(), true));
+            return Ok(incoming(head.clone(), true, true));
         }
     }
     // A third device can see a race before either writer does. If it
@@ -582,7 +594,7 @@ fn exchange(
             let tip = transfer.publish(&file, &meta, &history.heads, &local, |tip| {
                 recovery::record(store, settings, &local, tip)
             })?;
-            return Ok(incoming(tip, true));
+            return Ok(incoming(tip, true, false));
         }
         transfer.unchanged()?;
         return Ok(Outcome::Review(review));
@@ -657,7 +669,7 @@ fn exchange(
             if meta.digest == local {
                 return Ok(Outcome::Published(tip));
             }
-            return Ok(incoming(tip, true));
+            return Ok(incoming(tip, true, false));
         }
         if approved.is_none() {
             transfer.unchanged()?;
@@ -734,7 +746,7 @@ fn exchange(
         })?
     };
     if matches!(choice, Choice::Cloud(_)) && tip.digest != local {
-        Ok(incoming(tip, false))
+        Ok(incoming(tip, false, false))
     } else {
         Ok(Outcome::Published(tip))
     }

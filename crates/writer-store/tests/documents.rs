@@ -108,6 +108,10 @@ fn v1_upgrades_once_with_verified_locked_backup_without_changing_editor_bytes() 
     assert_eq!(list.len(), 1);
     let old = backups.verify_backup(&list[0].id).unwrap();
     assert!(old.manual_locked);
+    assert_eq!(
+        old.source,
+        writer_store::backup::BackupSource::BeforeUpgrade
+    );
     assert_eq!(old.assets, vec![image.0]);
     let backup_db = dir
         .path()
@@ -203,6 +207,9 @@ fn migration_rolls_back_ddl_and_projection_if_backfill_fails_after_backup() {
     conn.execute("UPDATE sheets SET head_rev=0 WHERE id='a'", [])
         .unwrap();
     let upgraded = WriterStore::open(dir.path()).unwrap();
+    assert_eq!(backups.rotate_backups().unwrap(), 0);
+    assert_eq!(backups.list_backups().unwrap().len(), 2);
+    assert!(backups.verify_backup(&list[0].id).unwrap().is_protected());
     assert_eq!(
         read_document(upgraded.db_path(), &id).unwrap().title,
         "初稿"
@@ -414,6 +421,10 @@ fn old_projection_is_rebuilt_from_source_once_even_with_two_editors() {
     assert_eq!(backups.len(), 1);
     let old = manager.verify_backup(&backups[0].id).unwrap();
     assert!(old.manual_locked);
+    assert_eq!(
+        old.source,
+        writer_store::backup::BackupSource::BeforeUpgrade
+    );
     let path = dir
         .path()
         .join("backups")

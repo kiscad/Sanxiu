@@ -200,7 +200,8 @@ fn apply_checks_baseline_under_lock_and_takes_verified_safety_backup() {
     let saved = backups.list_backups().unwrap();
     assert_eq!(saved.len(), 2);
     for entry in saved {
-        assert!(entry.manual_locked);
+        assert!(!entry.is_protected());
+        assert_eq!(entry.source, writer_store::backup::BackupSource::Sync);
         backups.verify_backup(&entry.id).unwrap();
         let copy = backups
             .restore_sheet_as_copy(&entry.id, &id, GroupId("inbox".into()))

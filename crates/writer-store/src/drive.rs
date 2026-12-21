@@ -5,7 +5,7 @@ mod merge;
 pub mod repository;
 pub use merge::{MergeConflict, MergePolicy, MergeReport};
 
-use crate::backup::{BackupManager, copy_blob, snapshot_assets};
+use crate::backup::{BackupManager, BackupSource, copy_blob, snapshot_assets};
 use crate::schema::{self, StoreError};
 use crate::writer_queue::WriterStore;
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
@@ -294,8 +294,31 @@ impl VaultBundle {
         expected_local_digest: &str,
         max_bytes: u64,
     ) -> Result<BundleManifest, StoreError> {
+        Self::apply_with_source(
+            store,
+            path,
+            expected_local_digest,
+            max_bytes,
+            BackupSource::Sync,
+        )
+    }
+
+    /// Explicit replacement and conflict decisions retain protected backups.
+    pub fn apply_with_source(
+        store: &WriterStore,
+        path: impl AsRef<Path>,
+        expected_local_digest: &str,
+        max_bytes: u64,
+        source: BackupSource,
+    ) -> Result<BundleManifest, StoreError> {
         if store.is_read_only() {
             return Err(StoreError::ReadOnly);
+        }
+        if !matches!(
+            source,
+            BackupSource::Sync | BackupSource::BeforeJoin | BackupSource::BeforeConflict
+        ) {
+            return Err(invalid("invalid sync backup source"));
         }
         let dir = staging_dir(parent(store.db_path()))?;
         let manifest = unpack(path.as_ref(), dir.path(), max_bytes)?;
@@ -310,7 +333,7 @@ impl VaultBundle {
             }
             // Already holding BEGIN IMMEDIATE. As for schema upgrades, snapshot
             // the previous committed state with a separate reader and no rotation.
-            BackupManager::before_replacement(&db)?;
+            BackupManager::before_replacement(&db, source)?;
             let src = Connection::open_with_flags(
                 dir.path().join("library.sqlite"),
                 OpenFlags::SQLITE_OPEN_READ_ONLY,

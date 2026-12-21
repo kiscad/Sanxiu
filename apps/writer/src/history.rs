@@ -2,7 +2,7 @@
 //! Restoration imports a separate note into Inbox.
 use super::*;
 use gpui_kit::Role;
-use writer_store::backup::BackupManifest;
+use writer_store::backup::{BackupManifest, BackupSource};
 
 pub(super) fn timestamp(seconds: i64) -> String {
     // Decompose days since Unix epoch into a Gregorian 400-year cycle.
@@ -445,10 +445,18 @@ impl WriterWorkspace {
             let time = backup.created_at_secs;
             let label = format!(
                 "{}  ·  {} {}",
-                if backup.manual_locked {
-                    text("Locked backup", "已锁定备份")
-                } else {
-                    text("Automatic backup", "自动备份")
+                match backup.source {
+                    BackupSource::Manual => text("Manual · locked", "手动 · 已锁定"),
+                    BackupSource::BeforeUpgrade =>
+                        text("Before upgrade · locked", "升级前 · 已锁定"),
+                    BackupSource::BeforeJoin => text("Before join · locked", "加入前 · 已锁定"),
+                    BackupSource::BeforeConflict =>
+                        text("Before merge · locked", "合并或冲突前 · 已锁定"),
+                    BackupSource::Unknown =>
+                        text("Unknown source · protected", "来源未知 · 已保护"),
+                    _ if backup.is_protected() => text("Locked backup", "已锁定备份"),
+                    BackupSource::Sync => text("Sync", "日常同步"),
+                    BackupSource::Scheduled => text("Automatic backup", "自动备份"),
                 },
                 backup.assets.len(),
                 text("assets", "个资源")

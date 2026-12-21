@@ -150,7 +150,10 @@ pub(crate) fn init_schema_with_status(
         let path = db.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
             StoreError::IntegrityFailed("a file-backed vault is required for upgrade".into())
         })?;
-        if let Err(error) = crate::backup::BackupManager::before_replacement(path) {
+        if let Err(error) = crate::backup::BackupManager::before_replacement(
+            path,
+            crate::backup::BackupSource::BeforeUpgrade,
+        ) {
             // Do not strand old notes when their attachments were removed by
             // legacy GC. No DDL or journal-mode changes before a good backup.
             if assets_need_recovery(&transaction)? {
