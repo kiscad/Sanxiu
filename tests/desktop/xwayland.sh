@@ -92,17 +92,26 @@ x11() {
 }
 focus_state() {
     private_x
-    swaymsg -t get_tree -r >tree.json
     python3 - "$app" "$inner" "$1" "$2" <<'PY'
-import json,os,pathlib,sys
+import json,os,pathlib,subprocess,sys,time
 pid,display,label,focused=sys.argv[1:]
 def windows(node):
     if node.get('pid') == int(pid):
         yield node
     for child in node['nodes']+node['floating_nodes']:
         yield from windows(child)
-nodes=list(windows(json.loads(pathlib.Path('tree.json').read_text())))
-assert len(nodes)==1,label
+# X reports a visible window before the compositor necessarily maps and
+# focuses it. Only allow this startup transition on the two initial checks.
+deadline=time.monotonic()+(10 if label in ('first','restart') else 0)
+while True:
+    tree=subprocess.check_output(['swaymsg','-t','get_tree','-r'],timeout=3)
+    nodes=list(windows(json.loads(tree)))
+    if len(nodes)>1 or (nodes and nodes[0]['focused']==bool(int(focused))):
+        break
+    if time.monotonic()>=deadline:
+        break
+    time.sleep(.1)
+assert len(nodes)==1,(label,len(nodes))
 node=nodes[0]
 assert node['shell']=='xwayland' and node['focused']==bool(int(focused)),label
 env=dict(k.split('=',1) for k in pathlib.Path(f'/proc/{pid}/environ').read_bytes().decode().split('\0') if '=' in k)
@@ -125,7 +134,6 @@ launch_writer() {
         GDK_BACKEND=x11 ./writer >writer.log 2>&1 &
     app=$!
     timeout 15 env DISPLAY="$inner" xdotool search --sync --onlyvisible --pid "$app" >/dev/null
-    sleep .75
     focus_state "$1" 1
 }
 close_writer() {
