@@ -4,9 +4,12 @@
 import argparse
 import ctypes
 import datetime
+import hashlib
 import json
 import os
 import platform
+import plistlib
+import re
 import subprocess
 import sys
 from pathlib import Path
@@ -14,7 +17,10 @@ from pathlib import Path
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packaging"))
 from candidate import digest, parse_version, require
-from mac_check import native_target
+from mac_bundle import identity as bundle_identity
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sync"))
+from machine_trial import platform_record, verify_platform
 
 COMMON = {
     "physical": "确认是实体目标机，应用使用真实 GPU，记录渲染器和验证方法",
@@ -48,7 +54,26 @@ ENTRIES = {"omarchy": ("terminal", "launcher"), "mac": ("terminal", "finder")}
 
 
 def run(*args):
-    return subprocess.check_output(args, text=True, timeout=12).strip()
+    env = {k: v for k, v in os.environ.items() if k != "SANXIU_PROFILE"}
+    return subprocess.check_output(args, text=True, timeout=12, env=env).strip()
+
+
+def process_record(pid, directory):
+    # Bind observations to a single test directory and OS boot without sharing
+    # its path, a persistent machine identifier, a process list or raw PIDs.
+    boot = (
+        run("/usr/sbin/sysctl", "-n", "kern.bootsessionuuid")
+        if sys.platform == "darwin"
+        else Path("/proc/sys/kernel/random/boot_id").read_text().strip()
+    )
+    require(boot, "Missing boot session")
+    info = directory.stat()
+    scope = (boot, os.getuid(), str(directory.resolve()), info.st_dev, info.st_ino)
+    session = hashlib.sha256(repr(scope).encode()).hexdigest()[:32]
+    # PID reuse during one boot may require a fresh run, but never count an
+    # unchanged process under two entry labels.
+    launch = hashlib.sha256(f"{session}:{pid}".encode()).hexdigest()[:32]
+    return {"session": session, "launch": launch}
 
 
 def hyprland(pid, clients, monitors):
@@ -60,6 +85,7 @@ def hyprland(pid, clients, monitors):
     window = windows[0]
     x = window.get("xwayland")
     require(type(x) is bool, "No compositor backend evidence")
+    require(type(window.get("monitor")) is int, "Missing window monitor")
     current = next(
         (row for row in monitors if row.get("id") == window.get("monitor")), None
     )
@@ -75,11 +101,7 @@ def hyprland(pid, clients, monitors):
 
 
 def linux(pid, writer, meta):
-    require(
-        platform.system() == "Linux"
-        and meta["target"] == f"{platform.machine()}-unknown-linux-gnu",
-        "Expected a native Linux candidate",
-    )
+    require(platform.system() == "Linux", "Expected a native Linux candidate")
     require(
         os.path.samefile(f"/proc/{pid}/exe", writer),
         "Running process and CLI are different",
@@ -103,7 +125,7 @@ def linux(pid, writer, meta):
 
 
 def mac(pid, writer, meta):
-    require(meta["target"] == native_target(), "Expected a native Mac candidate")
+    require(platform.system() == "Darwin", "Expected a native Mac candidate")
     buf = ctypes.create_string_buffer(4096)
     proc = ctypes.CDLL("/usr/lib/libproc.dylib")
     proc.proc_pidpath.argtypes = [ctypes.c_int, ctypes.c_void_p, ctypes.c_uint32]
@@ -113,29 +135,43 @@ def mac(pid, writer, meta):
         and os.path.samefile(os.fsdecode(buf.value), writer),
         "Running process and CLI are different",
     )
-    app = writer.parents[2]
-    require(
-        app.suffix == ".app"
-        and writer.relative_to(app) == Path("Contents/MacOS/writer"),
-        "Use the bundle CLI",
-    )
-    run("/usr/bin/codesign", "--verify", "--strict", app)
+    verify_bundle(writer, meta)
     return {"backend": "AppKit", "bundle_verified": True}
 
 
-def capture(writer, pid, entry):
+def verify_bundle(writer, meta):
+    app = writer.parent.parent.parent
+    require(
+        app.suffix == ".app" and writer == app / "Contents/MacOS/writer",
+        "Use the bundle CLI",
+    )
+    run("/usr/bin/codesign", "--verify", "--strict", app)
+    with (app / "Contents/Info.plist").open("rb") as plist:
+        info = plistlib.load(plist)
+    require(
+        isinstance(info, dict)
+        and all(info.get(k) == value for k, value in bundle_identity(meta).items()),
+        "App metadata and writer version are different",
+    )
+
+
+def capture(writer, pid, entry, directory):
     target = "mac" if platform.system() == "Darwin" else "omarchy"
     require(entry in ENTRIES[target], "Use the native entry type")
     require(0 < pid < 2**31, "Invalid PID")
     writer = writer.resolve(strict=True)
-    version = run(writer, "--version")
-    meta = parse_version(version)
     before = digest(writer)
+    meta = parse_version(run(writer, "--version"))
+    host = platform_record()
+    verify_platform(host, "macos" if target == "mac" else "omarchy", meta["target"])
+    process = process_record(pid, directory)
     details = (mac if target == "mac" else linux)(pid, writer, meta)
     require(before == digest(writer), "Binary changed during capture")
     checks = {**COMMON, **EXTRA[target]}
     return {
-        "format": 1,
+        "format": 2,
+        "host": host,
+        **process,
         "target": target,
         "entry": entry,
         "captured_at": datetime.datetime.now().astimezone().isoformat(),
@@ -154,22 +190,70 @@ def compare(reports):
     require(len(reports) >= 2, "Supply both launch paths")
     target = reports[0]["target"]
     require(target in ENTRIES, "Unknown target")
+    processes, captured = {}, set()
     for report in reports:
-        require(report["format"] == 1 and report["target"] == target, "Mixed targets")
-        require(report["entry"] in ENTRIES[target], "Unknown launch path")
+        require(
+            report["format"] == 2 and report["target"] == target,
+            "Mixed targets or obsolete report",
+        )
+        entry = report["entry"]
+        require(entry in ENTRIES[target], "Unknown launch path")
+        require(
+            all(
+                re.fullmatch("[a-f0-9]{32}", report[field])
+                for field in ("session", "launch")
+            )
+            and all(
+                report[field] == reports[0][field] for field in ("session", "host", "os")
+            ),
+            "Mixed devices, boots or trial directories",
+        )
+        require(
+            processes.setdefault(report["launch"], entry) == entry,
+            "One process cannot prove both launch paths",
+        )
+        when = datetime.datetime.fromisoformat(report["captured_at"])
+        require(
+            when.tzinfo is not None and when not in captured,
+            "Invalid or repeated capture time",
+        )
+        captured.add(when)
+        meta = report["version"]
+        expected = parse_version(
+            "Sanxiu {version} · {profile} · {target} · release\nsource {source}\nbuild {build} · {compiler}\n{formats}".format(
+                **meta
+            )
+        )
+        require(
+            meta == expected and re.fullmatch("[a-f0-9]{64}", report["binary"]),
+            "Invalid build metadata",
+        )
+        verify_platform(
+            report["host"], "macos" if target == "mac" else "omarchy", meta["target"]
+        )
+        if target == "mac":
+            require(
+                report["display"].get("bundle_verified") is True,
+                "Missing bundle verification",
+            )
+        for name, task in {**COMMON, **EXTRA[target]}.items():
+            check = report["checks"][name]
+            require(
+                check["task"] == task
+                and isinstance(check["evidence"], str)
+                and check["result"] in ("pending", "pass"),
+                f"Failed or invalid check · {entry}/{name}",
+            )
         require(
             report["binary"] == reports[0]["binary"]
             and report["version"] == reports[0]["version"],
             "Different candidates",
         )
         require(
-            report["display"]["backend"]
-            == ("AppKit" if target == "mac" else "Wayland"),
+            report["display"]["backend"] == ("AppKit" if target == "mac" else "Wayland"),
             "Keep XWayland observations separate from native results",
         )
-    require(
-        {r["entry"] for r in reports} == set(ENTRIES[target]), "Missing launch path"
-    )
+    require({r["entry"] for r in reports} == set(ENTRIES[target]), "Missing launch path")
     if target == "omarchy":
         scales = {r["display"].get("scale") for r in reports}
         require(
@@ -188,16 +272,14 @@ def compare(reports):
                 # One capture per factor, with evidence attached to that exact scale.
                 rows = [r for r in reports if r["display"]["scale"] == int(name) / 100]
             results = [r["checks"][name] for r in rows]
-            if any(row["result"] == "fail" for row in results) or not any(
+            if not any(
                 row["result"] == "pass" and row["evidence"].strip() for row in results
             ):
                 label = "scale" if name in {"125", "150", "200"} else entry
                 missing.append(f"{label}/{name}")
             if name in {"125", "150", "200"}:
                 break
-    require(
-        not missing, "Pending, failed or undocumented checks · " + ", ".join(missing)
-    )
+    require(not missing, "Pending, failed or undocumented checks · " + ", ".join(missing))
     return target
 
 
@@ -219,7 +301,7 @@ def main():
     actions.add_parser("check").add_argument("reports", type=Path, nargs="+")
     args = parser.parse_args()
     if args.action == "capture":
-        data = capture(args.writer, args.pid, args.entry)
+        data = capture(args.writer, args.pid, args.entry, args.output.parent)
         fd = os.open(args.output, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         with os.fdopen(fd, "w") as file:
             json.dump(data, file, ensure_ascii=False, indent=2)
@@ -235,6 +317,7 @@ if __name__ == "__main__":
         main()
     except (
         OSError,
+        plistlib.InvalidFileException,
         ValueError,
         KeyError,
         TypeError,
