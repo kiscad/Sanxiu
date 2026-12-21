@@ -168,6 +168,20 @@ impl ReadStats {
 pub struct LibraryRepository {
     db_path: std::path::PathBuf,
     stats: Arc<ReadStats>,
+    read_only: bool,
+}
+
+// Hold the same lease through the last SQLite operation, even for callers
+// that use a standalone repository rather than an editor's store.
+pub(crate) struct RepoConnection {
+    db: Connection,
+    _lease: Option<Arc<std::fs::File>>,
+}
+impl std::ops::Deref for RepoConnection {
+    type Target = Connection;
+    fn deref(&self) -> &Connection {
+        &self.db
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,6 +196,7 @@ impl LibraryRepository {
         Self {
             db_path: db_path.as_ref().to_path_buf(),
             stats: Arc::new(ReadStats::default()),
+            read_only: false,
         }
     }
 
@@ -195,10 +210,34 @@ impl LibraryRepository {
         &self.db_path
     }
 
-    pub(crate) fn open_conn(&self) -> Result<Connection, StoreError> {
-        let conn = Connection::open(&self.db_path)?;
-        crate::schema::configure_connection(&conn)?;
-        Ok(conn)
+    pub fn read_only(db: impl AsRef<Path>) -> Self {
+        Self {
+            read_only: true,
+            ..Self::new(db)
+        }
+    }
+
+    pub(crate) fn open_conn(&self) -> Result<RepoConnection, StoreError> {
+        if self.read_only {
+            let db = Connection::open_with_flags(
+                &self.db_path,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+            )?;
+            db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
+            return Ok(RepoConnection { db, _lease: None });
+        }
+        let root = self
+            .db_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(Path::new("."));
+        let lease = crate::vault_lock::acquire(root, false)?;
+        let db = Connection::open(&self.db_path)?;
+        crate::schema::configure_connection(&db)?;
+        Ok(RepoConnection {
+            db,
+            _lease: Some(lease),
+        })
     }
 
     /// List all non-deleted groups ordered by `manual_order`, including active sheet counts.
@@ -896,7 +935,7 @@ impl LibraryRepository {
     }
 
     pub fn save_workspace_state(&self, state: &WorkspaceState) -> Result<(), StoreError> {
-        persist_workspace(&self.open_conn()?, state, None)
+        persist_workspace(&*self.open_conn()?, state, None)
     }
 
     pub fn save_workspace_with_extras(
@@ -904,7 +943,7 @@ impl LibraryRepository {
         state: &WorkspaceState,
         extras: &WorkspaceExtras,
     ) -> Result<(), StoreError> {
-        persist_workspace(&self.open_conn()?, state, Some(extras.clone()))
+        persist_workspace(&*self.open_conn()?, state, Some(extras.clone()))
     }
 
     pub fn load_workspace_state(&self) -> Result<WorkspaceState, StoreError> {

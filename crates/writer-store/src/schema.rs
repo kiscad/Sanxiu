@@ -17,6 +17,8 @@ pub enum StoreError {
         "database schema version {found} is newer than supported {supported}; opened read-only"
     )]
     NewerSchemaReadOnly { found: i64, supported: i64 },
+    #[error("Vault already open · 文库已在另一个窗口打开，请在那里编辑")]
+    VaultBusy,
     #[error("store is read-only")]
     ReadOnly,
     #[error("injected fault at stage '{0}'")]

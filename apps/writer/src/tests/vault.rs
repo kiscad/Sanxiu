@@ -105,9 +105,8 @@ fn normal_separate_notifications_keep_writes_scoped(cx: &mut TestAppContext) {
     }
     cx.update(gpui_kit::init);
     let (a, b, store, repo, backups) = setup();
-    let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
-    });
+    let (ws, v) =
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
     v.update(|_, c| ws.update(c, |s, c| edit(s, "X", c)));
     v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));
     v.update(|_, c| ws.update(c, |s, c| edit(s, "Y", c)));
@@ -376,4 +375,32 @@ fn quick_open_never_reuses_a_page_across_vaults(cx: &mut TestAppContext) {
         v.simulate_keystrokes("escape");
         v.run_until_parked();
     }
+}
+
+#[gpui_kit::test]
+fn occupied_destination_preserves_source_and_its_lease(cx: &mut TestAppContext) {
+    if run_isolated("occupied_destination_preserves_source_and_its_lease") {
+        return;
+    }
+    cx.update(gpui_kit::init);
+    let (a, b, store, repo, backups) = setup();
+    let owner = WriterStore::open_exclusive(&b).unwrap();
+    let (ws, v) =
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+    v.update(|w, c| {
+        ws.update(c, |s, c| {
+            switch(s, &b, w, c);
+            assert_eq!(s.data_root, a);
+            assert!(s.prefs_notice.contains("already open"));
+            assert!(WriterStore::open_exclusive(&a).is_err());
+            edit(s, "X", c);
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, c| assert_eq!(body(&ws.read(c).store), "XAlpha"));
+    assert_eq!(body(&owner), "Bravo");
+    drop(owner);
+    v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));
+    v.update(|_, c| assert_eq!(body(&ws.read(c).store), "Bravo"));
+    assert_eq!(body(&WriterStore::open_exclusive(&a).unwrap()), "XAlpha");
 }

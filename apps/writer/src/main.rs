@@ -2998,7 +2998,7 @@ fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot 
     snap
 }
 
-fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32> {
+fn handle_cli_args(repo: &LibraryRepository) -> Option<i32> {
     let args: Vec<String> = std::env::args().skip(1).collect();
     let first = args.first()?.as_str();
     match first {
@@ -3016,7 +3016,9 @@ fn handle_cli_args(store: &WriterStore, repo: &LibraryRepository) -> Option<i32>
             }
             let sid = SheetId::generate();
             let snap = SheetSnapshot::new(sid.clone(), group_id, &body);
-            match store.create_sheet_at_start(snap, now_secs()) {
+            match WriterStore::open_exclusive(data_dir())
+                .and_then(|store| store.create_sheet_at_start(snap, now_secs()))
+            {
                 Ok(_) => {
                     println!("{}", sid.0);
                     Some(0)
@@ -3167,12 +3169,8 @@ fn main() {
         std::process::exit(agent::read_note(&data_dir().join("library.sqlite")));
     }
     if command.is_some() {
-        let store = WriterStore::open(data_dir()).unwrap_or_else(|e| {
-            eprintln!("Could not open library · {e}");
-            std::process::exit(1)
-        });
-        let repo = LibraryRepository::new(store.db_path());
-        std::process::exit(handle_cli_args(&store, &repo).unwrap_or(2));
+        let repo = LibraryRepository::read_only(data_dir().join("library.sqlite"));
+        std::process::exit(handle_cli_args(&repo).unwrap_or(2));
     }
     let paths = choice.map_or_else(|| vec![data_dir()], |(a, b)| vec![a, b]);
 

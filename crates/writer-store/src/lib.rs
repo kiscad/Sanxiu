@@ -10,4 +10,5 @@ pub mod m04_ops;
 pub mod preferences;
 pub mod schema;
 pub mod sync_privacy;
+mod vault_lock;
 pub mod writer_queue;

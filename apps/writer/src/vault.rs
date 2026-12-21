@@ -153,7 +153,7 @@ impl WriterWorkspace {
             std::fs::create_dir_all(&path).map_err(|e| e.to_string())?;
             let path = path.canonicalize().map_err(|e| e.to_string())?;
             WriterPreferences::try_load_from_vault(&path).map_err(|e| e.to_string())?;
-            let store = Arc::new(WriterStore::open(&path).map_err(|e| e.to_string())?);
+            let store = Arc::new(WriterStore::open_exclusive(&path).map_err(|e| e.to_string())?);
             let repo = LibraryRepository::new(store.db_path());
             let backups = BackupManager::for_vault(path.join("backups"), store.is_read_only())
                 .map_err(|e| e.to_string())?;

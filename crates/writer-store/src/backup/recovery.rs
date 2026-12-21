@@ -19,6 +19,7 @@ impl BackupManager {
     ) -> Result<usize, StoreError> {
         let backup = self.verify_backup(backup_id)?;
         let root = root_dir.as_ref();
+        let _lease = crate::vault_lock::acquire(root, false)?;
         let db = root.join("library.sqlite");
         let source = self.backup_root.join(&backup.id);
         if !db.symlink_metadata()?.is_file() || source.canonicalize()? == root.canonicalize()? {

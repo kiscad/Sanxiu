@@ -98,12 +98,23 @@ pub struct WriterStore {
     read_only: bool,
     new_library: bool,
     worker: Option<thread::JoinHandle<()>>,
+    _vault_lease: Arc<std::fs::File>,
 }
 
 impl WriterStore {
     pub fn open(root_dir: impl AsRef<Path>) -> Result<Self, StoreError> {
-        let root = root_dir.as_ref();
+        Self::open_inner(root_dir.as_ref(), false)
+    }
+
+    /// A top-level window or writing CLI must own its own exclusive lease.
+    pub fn open_exclusive(root: impl AsRef<Path>) -> Result<Self, StoreError> {
+        Self::open_inner(root.as_ref(), true)
+    }
+
+    fn open_inner(root: &Path, independent: bool) -> Result<Self, StoreError> {
         std::fs::create_dir_all(root)?;
+        let lease = crate::vault_lock::acquire(root, independent)?;
+        let root = root.canonicalize()?;
         let db_path = root.join("library.sqlite");
         let conn = Connection::open(&db_path)?;
         let (read_only, new_library) = init_schema_with_status(&conn, Some(&db_path))?;
@@ -179,6 +190,7 @@ impl WriterStore {
             read_only,
             new_library,
             worker: Some(worker),
+            _vault_lease: lease,
         })
     }
 

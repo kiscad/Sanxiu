@@ -12,6 +12,7 @@ pub(super) struct Startup {
     error: String,
     focus: FocusHandle,
     workspace: Option<Entity<WriterWorkspace>>,
+    preview: Option<Preview>,
 }
 
 impl Startup {
@@ -44,6 +45,7 @@ impl Startup {
             error: String::new(),
             focus: cx.focus_handle(),
             workspace: None,
+            preview: None,
         };
         w.focus(&s.focus, cx);
         if s.choices.len() == 1 {
@@ -51,13 +53,35 @@ impl Startup {
         }
         s
     }
+    fn navigate(&mut self, offset: isize, cx: &mut Context<Self>) {
+        if let Some(p) = &mut self.preview {
+            p.select(p.selected.saturating_add_signed(offset));
+            cx.notify();
+        }
+    }
+
     fn choose(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         let Some(candidate) = self.choices.get(i) else {
             return;
         };
         let path = candidate.path.clone();
+        let selected = self.preview.take().map_or(0, |p| p.selected);
+        let store = match WriterStore::open_exclusive(&path) {
+            Ok(store) => Arc::new(store),
+            Err(writer_store::schema::StoreError::VaultBusy) => {
+                self.preview = Some(Preview::open(i, path.join("library.sqlite"), selected));
+                w.set_window_title("Sanxiu · Read only · 已打开文库的只读预览");
+                w.focus(&self.focus, cx);
+                cx.notify();
+                return;
+            }
+            Err(e) => {
+                self.error = format!("Could not open library · {e}");
+                cx.notify();
+                return;
+            }
+        };
         let open = || -> Result<_, String> {
-            let store = Arc::new(WriterStore::open(&path).map_err(|e| e.to_string())?);
             let repo = LibraryRepository::new(store.db_path());
             repo.list_groups().map_err(|e| e.to_string())?;
             let backups = BackupManager::for_vault(path.join("backups"), store.is_read_only())
@@ -69,6 +93,7 @@ impl Startup {
         };
         match open() {
             Ok((store, repo, backups)) => {
+                w.set_window_title(brand::BILINGUAL_NAME);
                 self.workspace =
                     Some(cx.new(|cx| WriterWorkspace::new(store, repo, backups, path, w, cx)));
             }
@@ -83,6 +108,99 @@ impl Render for Startup {
             return ws.clone().into_any_element();
         }
         let theme = WriterTheme::for_mode(false);
+        if let Some(preview) = &self.preview {
+            let i = preview.candidate;
+            let title = preview
+                .notes
+                .get(preview.selected)
+                .map(|row| row.title.clone())
+                .unwrap_or_default();
+            return div()
+                .id("busy-preview")
+                .track_focus(&self.focus)
+                .size_full()
+                .flex()
+                .flex_col()
+                .p(px(18.))
+                .gap(px(12.))
+                .bg(theme.bg_library)
+                .text_color(theme.fg_primary)
+                .child("Read only · 此文库已在其他窗口打开。这里只显示已保存的内容。")
+                .child(
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap(px(15.))
+                        .child(
+                            div()
+                                .id("prev")
+                                .cursor_pointer()
+                                .child("← Previous · 上一篇")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|s, _, _, cx| s.navigate(-1, cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("next")
+                                .cursor_pointer()
+                                .child("Next · 下一篇 →")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|s, _, _, cx| s.navigate(1, cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("retry")
+                                .cursor_pointer()
+                                .child("Enter · 重新打开")
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(move |s, _, w, cx| s.choose(i, w, cx)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .id("close")
+                                .cursor_pointer()
+                                .child("Esc · 关闭预览")
+                                .on_mouse_down(MouseButton::Left, |_, w, _| w.remove_window()),
+                        ),
+                )
+                .child(format!(
+                    "{} / {}   {}",
+                    (preview.selected + 1).min(preview.notes.len()),
+                    preview.notes.len(),
+                    title
+                ))
+                .child(
+                    div()
+                        .id(("preview-body", preview.selected))
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_y_scroll()
+                        .bg(theme.bg_popover)
+                        .p(px(14.))
+                        .child(preview.body.clone()),
+                )
+                .on_key_down(cx.listener(move |s, ev: &KeyDownEvent, w, cx| {
+                    match ev.keystroke.key.as_str() {
+                        "left" => s.navigate(-1, cx),
+                        "right" => s.navigate(1, cx),
+                        "enter" => s.choose(i, w, cx),
+                        "escape" => w.remove_window(),
+                        "w" if ev.keystroke.modifiers.control
+                            || ev.keystroke.modifiers.platform =>
+                        {
+                            w.remove_window()
+                        }
+                        _ => {}
+                    }
+                }))
+                .into_any_element();
+        }
         let mut panel = div()
             .w(px(490.))
             .max_w_full()
@@ -162,5 +280,46 @@ impl Render for Startup {
                 ),
             )
             .into_any_element()
+    }
+}
+
+// No editing workspace, sync timer, saved layout or writable SQLite connection
+// is constructed for a duplicate launch. Retry acquires a new lease first.
+struct Preview {
+    candidate: usize,
+    db: PathBuf,
+    notes: Vec<SheetSummary>,
+    selected: usize,
+    body: String,
+}
+
+impl Preview {
+    fn open(candidate: usize, db: PathBuf, selected: usize) -> Self {
+        let mut preview = Self {
+            candidate,
+            db,
+            notes: Vec::new(),
+            selected: 0,
+            body: String::new(),
+        };
+        match LibraryRepository::read_only(&preview.db).list_all_sheet_summaries() {
+            Ok(notes) => {
+                preview.notes = notes;
+                preview.select(selected);
+            }
+            Err(e) => preview.body = format!("Preview unavailable · 预览暂不可用，请重试 · {e}"),
+        }
+        preview
+    }
+
+    fn select(&mut self, index: usize) {
+        self.selected = index.min(self.notes.len().saturating_sub(1));
+        if let Some(note) = self.notes.get(self.selected) {
+            self.body = writer_store::documents::read_document(&self.db, &note.id)
+                .map(|doc| doc.markdown)
+                .unwrap_or_else(|e| format!("Cannot read note · 无法预览 · {e}"));
+        } else if self.body.is_empty() {
+            self.body = "No saved notes · 暂无已保存的笔记".into();
+        }
     }
 }
