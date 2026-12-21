@@ -1,5 +1,6 @@
 //! A library backup can be inspected without changing the open note.
 //! Restoration imports a separate note into Inbox.
+mod cleanup;
 use super::*;
 use gpui_kit::Role;
 use writer_store::backup::{BackupManifest, BackupSource};
@@ -94,6 +95,7 @@ pub(super) struct BackupPanel {
     selected: Option<usize>,
     preview: Option<gpui_kit::SharedString>,
     scroll: gpui_kit::ScrollHandle,
+    cleanup: Option<writer_store::backup::BackupPreview>,
 }
 
 impl WriterWorkspace {
@@ -314,7 +316,19 @@ impl WriterWorkspace {
         if self.backup_busy {
             return self.backup_panel.preview.is_some() || key != "escape";
         }
+        if self.backup_panel.cleanup.is_some() {
+            match key {
+                "escape" => self.finish_cleanup(cx),
+                "1" => self.show_usage(256 << 20, cx),
+                "2" => self.show_usage(1024 << 20, cx),
+                "3" => self.show_usage(2048 << 20, cx),
+                "c" => self.confirm_cleanup(cx),
+                _ => (),
+            }
+            return true;
+        }
         match key {
+            "u" => self.show_usage(2048 << 20, cx),
             "n" => self.start_backup(cx),
             "enter" if self.backup_panel.preview.is_some() => self.restore_backup_copy(window, cx),
             "up" | "down" | "enter" => {
@@ -343,6 +357,9 @@ impl WriterWorkspace {
         let restore_label = text("Restore copy to Inbox", "将副本恢复到收件箱");
         let width = (f32::from(window.viewport_size().width) - 40.).clamp(280., 640.);
         let height = (f32::from(window.viewport_size().height) - 64.).clamp(230., 480.);
+        if let Some(plan) = &self.backup_panel.cleanup {
+            return self.render_cleanup(plan, width, height, cx);
+        }
         let compact = width <= 620. || height < 440.;
         let button = |active: bool| {
             div()
@@ -397,6 +414,20 @@ impl WriterWorkspace {
                         format!("Backups · {count}")
                     }),
             );
+        if !self.backup_busy {
+            controls = controls.child(
+                button(false)
+                    .id("backup-usage")
+                    .role(Role::Button)
+                    .aria_label(text("Storage and cleanup", "备份用量与清理"))
+                    .aria_keyshortcuts("U")
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|s, _, _, cx| s.show_usage(2048 << 20, cx)),
+                    )
+                    .child(text("Storage", "用量")),
+            );
+        }
         if !self.backup_busy && !self.store.is_read_only() {
             controls = controls.child(
                 button(false)
@@ -700,6 +731,44 @@ mod tests {
                 format!("x{original}")
             );
             assert_eq!(s.sheets.len(), 4);
+        });
+    }
+
+    #[gpui_kit::test]
+    fn cleanup_preview_has_no_side_effects_and_escape_returns_to_backups(cx: &mut TestAppContext) {
+        let (workspace, view, _vault) = crate::tests::interaction::setup(cx);
+        view.update(|window, app| workspace.update(app, |s, cx| s.open_backups(window, cx)));
+        view.simulate_keystrokes("n");
+        view.run_until_parked();
+        view.simulate_keystrokes("u");
+        view.run_until_parked();
+        view.update(|_, app| {
+            let s = workspace.read(app);
+            let plan = s.backup_panel.cleanup.as_ref().unwrap();
+            assert!(!plan.can_clean());
+            assert!(plan.by_source[&BackupSource::Manual] > 0);
+        });
+        view.simulate_keystrokes("1");
+        view.run_until_parked();
+        view.update(|_, app| {
+            let s = workspace.read(app);
+            assert_eq!(
+                s.backup_panel
+                    .cleanup
+                    .as_ref()
+                    .unwrap()
+                    .policy
+                    .max_auto_bytes,
+                256 << 20
+            );
+        });
+        view.simulate_keystrokes("c escape");
+        view.run_until_parked();
+        view.update(|_, app| {
+            let s = workspace.read(app);
+            assert_eq!(s.overlay, OverlayMode::LibraryBackups);
+            assert!(s.backup_panel.cleanup.is_none());
+            assert_eq!(s.backup_panel.backups.len(), 1);
         });
     }
 

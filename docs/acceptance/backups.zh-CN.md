@@ -33,3 +33,5 @@ v2 使用正式分块器统计，未计网络协议开销。另运行 `cargo tes
 - `cargo test --locked -p writer-store` 通过 106 项，另有 2 个规模实验默认跳过。`cargo clippy --locked -p writer-store --all-targets --no-deps -- -D warnings` 通过。
 - 复跑 T09 的 release 实验，7/7 恢复后将模拟预算压到 0，保留 1 个恢复点和共享附件。预览与实测均释放 9,898,011 字节，分配块减少 9,940,992 字节。清单包含实际生成时间，字节数可能略有波动。
 - `backup_policy` 对照缺失清单、损坏的最新恢复点、过期预览、原子移入回收目录后中断、重复清理和共享附件仍被引用等情况。测试仅在临时目录删除合成数据。
+
+备份面板选择「用量」或按 U 可查看各来源、共享附件和同步缓存占用。按 1、2、3 临时选择 256 MiB、1 GiB、2 GiB 三档清理预算，列表逐个显示拟移除版本和预计回收量。按 C 确认，Esc 返回。自动轮换始终执行默认预算，临时选择不会改变它。`cargo test --locked -p writer --bin writer history::tests` 通过 4 项 GPUI／比较测试，包括无可清理项目时禁止执行、切换预算和取消预览。
