@@ -7,6 +7,7 @@
 //! - Note sidebar (`Ctrl+4`) with outline, annotations, elements, tags and counts
 //! - Export Preview & Save to Disk (Markdown / Text / HTML / RTF / EPUB 3) + library backups
 mod agent;
+mod attachments;
 mod brand;
 mod build_info;
 mod cli;
@@ -197,6 +198,7 @@ struct WriterWorkspace {
     ui: toolbar::Chrome,
     keyword_undo: Option<(SheetId, String, bool)>,
     backup_panel: history::BackupPanel,
+    attachments: attachments::Attachments,
     project_layouts: HashMap<GroupId, writer_store::m04_ops::ProjectLayout>,
     prior_focus: Option<FocusHandle>,
 
@@ -445,6 +447,7 @@ impl WriterWorkspace {
             let _ = prefs.save_to_vault(&data_root);
         }
 
+        cx.subscribe(&editor_session, Self::paste_images).detach();
         cx.observe(&editor_session, Self::observe_edits).detach();
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
@@ -465,6 +468,7 @@ impl WriterWorkspace {
         });
 
         let mut ws = Self {
+            attachments: Default::default(),
             generation: 0,
             trace: Default::default(),
             barrier_seq: 0,
@@ -1053,6 +1057,7 @@ impl WriterWorkspace {
                     }));
             });
         }
+        cx.subscribe(&sec_session, Self::paste_images).detach();
         cx.observe(&sec_session, Self::observe_edits).detach();
         self.secondary_id = Some(sec_session.read(cx).snapshot.id.clone());
         self.secondary_session = Some(sec_session);

@@ -17,6 +17,10 @@ use writer_core::{
     clamp_to_grapheme_boundary, next_grapheme_boundary, prev_grapheme_boundary, utf16_to_byte,
 };
 
+/// A workspace, not the editor, owns persistence and validation of image data.
+pub struct PasteImages(pub std::sync::Arc<gpui_kit::ClipboardItem>);
+impl gpui_kit::EventEmitter<PasteImages> for EditorSession {}
+
 struct LocalFragment {
     scope: String,
     token: String,
@@ -1136,6 +1140,17 @@ impl EditorSession {
         let Some(item) = cx.read_from_clipboard() else {
             return false;
         };
+        if !plain
+            && !self.child_active()
+            && self.ime_state.is_none()
+            && item
+                .entries()
+                .iter()
+                .any(|e| matches!(e, gpui_kit::ClipboardEntry::Image(_)))
+        {
+            cx.emit(PasteImages(std::sync::Arc::new(item)));
+            return true;
+        }
         self.paste_item(
             &item,
             if plain {

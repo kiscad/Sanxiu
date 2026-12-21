@@ -20,6 +20,13 @@ impl PendingAsset {
     pub fn hash(&self) -> &str {
         &self.hash
     }
+    /// Reject a batch before changing the editor if Markdown context would
+    /// turn one of its links into a code sample rather than a real reference.
+    pub fn all_referenced(sheet: &SheetSnapshot, assets: &[Self]) -> bool {
+        let refs = references::collect(&sheet.text_string(), &sheet.objects);
+        assets.iter().all(|a| refs.contains_key(a.hash()))
+    }
+
     pub(crate) fn check_vault(&self, assets: &AssetStore) -> Result<(), StoreError> {
         if assets.root() != self.root {
             return Err(StoreError::IntegrityFailed(

@@ -8,6 +8,7 @@ struct Write {
     tx: EditTransaction,
     pane: EditorPaneSide,
     receipt: Option<PendingCommit>,
+    assets: Vec<writer_store::assets::PendingAsset>,
 }
 
 #[derive(Default)]
@@ -41,6 +42,7 @@ impl Saves {
         store: &WriterStore,
         sid: SheetId,
         tx: EditTransaction,
+        assets: Vec<writer_store::assets::PendingAsset>,
     ) -> Result<(), String> {
         let queue = self.by_sheet.entry(sid.clone()).or_default();
         let blocked = queue.front().is_some_and(|w| w.receipt.is_none());
@@ -48,12 +50,18 @@ impl Saves {
             tx,
             pane,
             receipt: None,
+            assets,
         });
         if !blocked {
             let write = queue.back_mut().unwrap();
             write.receipt = Some(
                 store
-                    .commit_transaction_async(sid, write.tx.clone(), now_secs())
+                    .commit_transaction_with_assets_async(
+                        sid,
+                        write.tx.clone(),
+                        now_secs(),
+                        write.assets.clone(),
+                    )
                     .map_err(|e| e.to_string())?,
             );
         }
@@ -130,7 +138,12 @@ impl Saves {
             for w in queue.iter_mut().filter(|w| w.receipt.is_none()) {
                 w.receipt = Some(
                     store
-                        .commit_transaction_async(sid.clone(), w.tx.clone(), now_secs())
+                        .commit_transaction_with_assets_async(
+                            sid.clone(),
+                            w.tx.clone(),
+                            now_secs(),
+                            w.assets.clone(),
+                        )
                         .map_err(|e| e.to_string())?,
                 );
             }
@@ -194,7 +207,8 @@ impl WriterWorkspace {
                 tx.base_rev.0,
                 Some(&tx.id.0),
             );
-            if let Err(err) = self.saves.submit(pane, &self.store, id, tx) {
+            let assets = self.attachments.pending.remove(&tx.id).unwrap_or_default();
+            if let Err(err) = self.saves.submit(pane, &self.store, id, tx, assets) {
                 self.block_save(err);
             }
         }
@@ -492,6 +506,17 @@ impl WriterWorkspace {
 
     pub(super) fn close_window(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.waiting_for_save {
+            return;
+        }
+        if self.importing_attachments() {
+            self.status_banner = self
+                .ui
+                .text(
+                    "Wait for the attachment import to finish",
+                    "请等待附件导入完成",
+                )
+                .into();
+            cx.notify();
             return;
         }
         if self.sync.busy() {
