@@ -7,7 +7,15 @@ root=$(cd "$here/../../.." && pwd)
 work=$(mktemp -d "${TMPDIR:-/tmp}/sanxiu-readiness.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
 cd "$root"
-cp -R Cargo.toml Cargo.lock apps crates xtask vendor "$work/"
+# These assertions intentionally describe the old bugs. Never run them
+# against a checkout with fixes or mixed source files from a dirty tree.
+baseline=6c63e0fdb73ffb35e2061dc886f753106f5f2da7
+if ! git cat-file -e "$baseline^{commit}" 2>/dev/null; then
+    echo "Baseline $baseline is absent. Run in a repository with that history." >&2
+    exit 1
+fi
+git archive "$baseline" Cargo.toml Cargo.lock apps crates xtask vendor docs/research | tar xf - -C "$work"
+here="$work/docs/research/readiness"
 cd "$work"
 export TMPDIR="$work" XDG_CONFIG_HOME="$work/config" WRITER_DATA_DIR="$work/isolated"
 suite=crates/writer-store/tests/readiness
