@@ -105,9 +105,10 @@ enum Tool {
     Contrast,
     Diagnostics,
     FileLinks,
+    AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 17] = [
+const MENU: [Tool; 18] = [
     New,
     List,
     Back,
@@ -121,10 +122,11 @@ const MENU: [Tool; 17] = [
     Dashboard,
     Prefs,
     Hide,
+    FileLinks,
+    AssetCenter,
     Language,
     Contrast,
     Diagnostics,
-    FileLinks,
 ];
 
 impl WriterWorkspace {
@@ -295,6 +297,7 @@ impl WriterWorkspace {
             }),
             Export => self.after_save(w, cx, Self::open_export),
             Sync => self.open_sync(w, cx),
+            AssetCenter => self.after_save(w, cx, Self::open_asset_center),
             FileLinks => self.after_save(w, cx, Self::open_file_links),
             Backups => self.after_save(w, cx, Self::open_backups),
             Dashboard => self.show_pane(Pane::Dashboard, true, w, cx),
@@ -397,6 +400,14 @@ impl WriterWorkspace {
                 "refresh-cw",
                 "Vault sync · Ctrl+Shift+S",
                 "文库同步 · Ctrl+Shift+S",
+                false,
+                true,
+            ),
+            AssetCenter => (
+                "attachment-center",
+                "paperclip",
+                "Attachment manager",
+                "附件管理中心",
                 false,
                 true,
             ),

@@ -5,7 +5,9 @@ type Shell = Stateful<Div>;
 
 impl WriterWorkspace {
     pub(crate) fn attachment_modal(&self) -> bool {
-        self.attachments.drop_files.is_some() || self.attachments.links.is_some()
+        self.attachments.drop_files.is_some()
+            || self.attachments.links.is_some()
+            || self.attachments.catalog.is_some()
     }
 
     pub(crate) fn attachment_key(
@@ -16,6 +18,12 @@ impl WriterWorkspace {
     ) -> bool {
         if !self.attachment_modal() {
             return false;
+        }
+        if self.attachments.catalog.is_some() {
+            if e.keystroke.key == "escape" {
+                self.close_asset_center(cx);
+            }
+            return true;
         }
         if self.attachments.links.is_some() {
             if e.keystroke.key == "escape" {
@@ -69,6 +77,9 @@ impl WriterWorkspace {
         w: &Window,
         cx: &mut Context<Self>,
     ) -> Shell {
+        if let Some(panel) = &self.attachments.catalog {
+            return self.render_asset_center(root, panel, w, cx);
+        }
         if let Some(panel) = &self.attachments.links {
             return self.render_link_check(root, panel, w, cx);
         }

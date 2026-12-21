@@ -326,3 +326,95 @@ fn link_relocation_via_picker_then_copy_preserves_text_and_undo(cx: &mut TestApp
         )
     });
 }
+
+#[gpui_kit::test]
+fn attachment_center_checks_repairs_previews_cancels_and_locates(cx: &mut TestAppContext) {
+    let (workspace, view, _root) = crate::tests::interaction::setup(cx);
+    view.update(|_, app| app.write_to_clipboard(ClipboardItem::new_image(&screenshot())));
+    view.simulate_keystrokes("ctrl-v");
+    view.run_until_parked();
+    let (id, hash, orphan) = view.update(|_, app| {
+        let s = workspace.read(app);
+        let good = s.backups.create_backup(&s.store, 60, true).unwrap();
+        let hash = good.assets[0].clone();
+        std::fs::remove_file(s.store.assets().path_for(&hash)).unwrap();
+        let orphan = s.store.assets().write_blob(b"loose").unwrap().0;
+        (s.active_sheet_id.clone().unwrap(), hash, orphan)
+    });
+    view.simulate_keystrokes("f10 up up up up enter");
+    view.run_until_parked();
+    let click = |v: &mut gpui_kit::VisualTestContext, name: &'static str| {
+        let bounds = v.debug_bounds(name).expect(name);
+        v.simulate_click(bounds.center(), Default::default());
+        v.run_until_parked();
+    };
+    click(view, "assets-verify");
+    view.update(|_, app| {
+        assert_eq!(
+            workspace
+                .read(app)
+                .attachments
+                .catalog
+                .as_ref()
+                .unwrap()
+                .rows[0]
+                .verified,
+            Some(false)
+        )
+    });
+    click(view, "asset-repair-0");
+    view.update(|_, app| {
+        assert!(
+            workspace
+                .read(app)
+                .store
+                .assets()
+                .verify_blob(&hash)
+                .unwrap()
+        )
+    });
+    click(view, "assets-preview");
+    view.update(|_, app| {
+        assert_eq!(
+            workspace
+                .read(app)
+                .attachments
+                .catalog
+                .as_ref()
+                .unwrap()
+                .preview
+                .as_ref()
+                .unwrap()
+                .files
+                .len(),
+            1
+        )
+    });
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    view.update(|_, app| {
+        assert!(
+            workspace
+                .read(app)
+                .store
+                .assets()
+                .verify_blob(&orphan)
+                .unwrap()
+        )
+    });
+    click(view, "assets-preview");
+    click(view, "assets-clean");
+    view.update(|_, app| {
+        let s = workspace.read(app);
+        assert!(!s.store.assets().verify_blob(&orphan).unwrap());
+        assert_eq!(s.store.verify_integrity().unwrap(), 1);
+    });
+    click(view, "asset-locate-0-0");
+    view.update(|_, app| {
+        let s = workspace.read(app);
+        assert!(s.attachments.catalog.is_none());
+        assert_eq!(s.active_sheet_id.as_ref(), Some(&id));
+        let e = s.editor_session.read(app);
+        assert!(e.snapshot.text_string()[e.selection.head.0..].starts_with("asset://"));
+    });
+}

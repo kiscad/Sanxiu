@@ -5,6 +5,7 @@ use gpui_kit::ClipboardEntry;
 use writer_store::assets::PendingAsset;
 use writer_ui::editor_session::PasteImages;
 
+mod catalog;
 mod drop_files;
 mod links;
 mod view;
@@ -18,6 +19,7 @@ pub(super) struct Attachments {
     busy: bool,
     drop_files: Option<drop_files::Batch>,
     links: Option<links::Panel>,
+    catalog: Option<catalog::Panel>,
 }
 
 #[derive(Clone)]
