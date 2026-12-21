@@ -229,7 +229,7 @@ impl WriterWorkspace {
                         .id(gpui_kit::ElementId::Name(
                             format!("asset-locate-{i}-{j}").into(),
                         ))
-                        .debug_selector(move || format!("asset-locate-{i}-{j}").into())
+                        .debug_selector(move || format!("asset-locate-{i}-{j}"))
                         .on_click(cx.listener(move |s, _, w, cx| {
                             s.locate_attachment(&location, &hash, w, cx)
                         })),
@@ -246,7 +246,7 @@ impl WriterWorkspace {
             item = item.child(
                 self.file_button(t("Recover from backup", "从备份补回"), true)
                     .id(("asset-repair", i))
-                    .debug_selector(move || format!("asset-repair-{i}").into())
+                    .debug_selector(move || format!("asset-repair-{i}"))
                     .on_click(
                         cx.listener(move |s, _, _, cx| s.asset_job(Job::Restore(hash.clone()), cx)),
                     ),
