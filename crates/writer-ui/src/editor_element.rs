@@ -847,7 +847,7 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) {
         let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control;
+        let ctrl = crate::shortcuts::primary(event.keystroke.modifiers, cx);
         let shift = event.keystroke.modifiers.shift;
         let alt = event.keystroke.modifiers.alt;
 
@@ -963,6 +963,17 @@ impl EditorView {
             }
         }
 
+        if cx.platform_info().is_mac()
+            && crate::shortcuts::mac_text_motion(event, &self.session, cx)
+        {
+            cx.stop_propagation();
+            return;
+        }
+        // Never turn an OS shortcut into an editor action or a plain Delete.
+        if event.keystroke.modifiers.platform && !ctrl {
+            return;
+        }
+
         if self.outline_key(event, cx) {
             cx.stop_propagation();
             return;
@@ -980,15 +991,12 @@ impl EditorView {
             return;
         }
 
-        // Exact-modifier editor shortcuts (B12: never fire Ctrl+B when Shift is held for Ctrl+Shift+B Split!)
-        if ctrl && !alt && key == "z" {
+        if let Some(command) = crate::shortcuts::command(event, cx)
+            && command.is_editor()
+        {
             cx.stop_propagation();
-            self.session.update(cx, |sess, cx| {
-                if shift {
-                    sess.redo();
-                } else {
-                    sess.undo();
-                }
+            self.session.update(cx, |session, cx| {
+                crate::shortcuts::apply_editor(command, session);
                 cx.notify();
             });
             return;
@@ -999,31 +1007,6 @@ impl EditorView {
             self.session.update(cx, |sess, cx| {
                 let len = sess.snapshot.len_bytes();
                 sess.set_selection(Selection::range(ByteOffset(0), ByteOffset(len)));
-                cx.notify();
-            });
-            return;
-        }
-
-        if ctrl && !shift && !alt && key == "b" {
-            cx.stop_propagation();
-            self.session.update(cx, |sess, cx| {
-                sess.toggle_inline_wrapper("**", "**", "toggle bold");
-                cx.notify();
-            });
-            return;
-        }
-        if ctrl && !shift && !alt && key == "i" {
-            cx.stop_propagation();
-            self.session.update(cx, |sess, cx| {
-                sess.toggle_inline_wrapper("_", "_", "toggle emphasis");
-                cx.notify();
-            });
-            return;
-        }
-        if ctrl && !shift && !alt && key == "k" {
-            cx.stop_propagation();
-            self.session.update(cx, |sess, cx| {
-                sess.insert_link();
                 cx.notify();
             });
             return;
@@ -1228,7 +1211,7 @@ impl EditorView {
             return;
         }
         let shift = event.modifiers.shift;
-        let ctrl = event.modifiers.control;
+        let ctrl = crate::shortcuts::primary(event.modifiers, cx);
         let click_count = event.click_count;
         let pos = event.position;
         let mut started_drag = false;

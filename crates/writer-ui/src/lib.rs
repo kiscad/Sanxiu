@@ -7,5 +7,6 @@ pub mod editor_session;
 mod outline;
 pub mod preview;
 pub mod projection;
+pub mod shortcuts;
 pub mod split_view;
 pub mod theme;

@@ -554,6 +554,7 @@ impl EditorView {
         }
 
         let writable = !session.read_only && session.ime_state.is_none();
+        let mac = cx.platform_info().is_mac();
         let button = |id: &'static str,
                       label: &'static str,
                       title: &'static str,
@@ -561,6 +562,7 @@ impl EditorView {
                       enabled: bool,
                       action: fn(&mut EditorSession)| {
             let is_save = id == "tbl-save";
+            let shortcut = crate::shortcuts::display(shortcut, mac);
             let tip = format!("{title} · {shortcut}");
             div()
                 .id(id)
@@ -738,7 +740,7 @@ impl EditorView {
                 div()
                     .flex_shrink_0()
                     .text_color(theme.fg_secondary)
-                    .child(if writable && table.at_last_cell() {
+                    .child(crate::shortcuts::display(if writable && table.at_last_cell() {
                         self.tr(
                             "Tab: append row · Shift+Tab: previous cell · Ctrl+Enter: save · Esc: cancel",
                             "Tab 追加一行 · Shift+Tab 上一格 · Ctrl+Enter 保存 · Esc 取消",
@@ -748,7 +750,7 @@ impl EditorView {
                             "Tab / Shift+Tab: change cell · Arrows: move cursor · Ctrl+Enter: save · Esc: cancel",
                             "Tab / Shift+Tab 切换单元格 · 方向键移动光标 · Ctrl+Enter 保存 · Esc 取消",
                         )
-                    }),
+                    },mac)),
             );
         // Fit to the application window, even when sidebars leave a narrow
         // writing pane. Keep the top stable when a row wraps while typing.

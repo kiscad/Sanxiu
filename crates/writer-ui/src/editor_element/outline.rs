@@ -208,7 +208,7 @@ impl EditorView {
     pub(super) fn outline_key(&mut self, event: &KeyDownEvent, cx: &mut Context<Self>) -> bool {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
-        let (ctrl, alt, shift) = (mods.control, mods.alt, mods.shift);
+        let (ctrl, alt, shift) = (crate::shortcuts::primary(mods, cx), mods.alt, mods.shift);
         if self.outline_drag.is_some() && key == "escape" {
             self.outline_drag = None;
             cx.notify();
