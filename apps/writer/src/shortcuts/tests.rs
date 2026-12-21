@@ -91,7 +91,10 @@ fn shortcut_editor_records_conflicts_resets_and_round_trips_through_pickers(
     let temp = tempfile::tempdir().unwrap();
     let local = temp.path().join("profile/keys.json");
     let exported = temp.path().join("export.json");
-    v.update(|_, cx| panel::load(local.clone(), cx));
+    v.update(|_, cx| {
+        panel::load(local.clone(), cx);
+        ws.update(cx, |s, _| s.ui.chinese = false);
+    });
     v.simulate_keystrokes("ctrl-/");
     v.run_until_parked();
     v.simulate_input("快速打开");
@@ -101,7 +104,10 @@ fn shortcut_editor_records_conflicts_resets_and_round_trips_through_pickers(
     v.simulate_keystrokes("enter ctrl-s");
     v.run_until_parked();
     v.update(|_, cx| {
-        assert!(ws.read(cx).shortcuts.notice.contains("Conflict"));
+        assert_eq!(
+            ws.read(cx).shortcuts.notice,
+            "Ctrl+S is already assigned to Save. Try another shortcut."
+        );
         assert_eq!(ws.read(cx).shortcuts.recording, Some(Cmd::Quick));
         assert_eq!(keys::label(Cmd::Save, cx), "Ctrl+S");
         assert!(!local.exists());
@@ -177,7 +183,10 @@ fn mac_recording_reserves_system_chords_and_never_reaches_child_editors(cx: &mut
     let (ws, v, _vault) = setup_platform(cx, "beta".into(), OperatingSystem::Mac);
     let temp = tempfile::tempdir().unwrap();
     let path = temp.path().join("mac/shortcuts.json");
-    v.update(|_, cx| panel::load(path.clone(), cx));
+    v.update(|_, cx| {
+        panel::load(path.clone(), cx);
+        ws.update(cx, |s, _| s.ui.chinese = true);
+    });
     v.simulate_keystrokes("cmd-/");
     v.run_until_parked();
     v.simulate_input("quick");
@@ -185,7 +194,20 @@ fn mac_recording_reserves_system_chords_and_never_reaches_child_editors(cx: &mut
     v.simulate_keystrokes("enter cmd-h");
     v.run_until_parked();
     v.update(|_, cx| {
-        assert!(ws.read(cx).shortcuts.notice.contains("reserved"));
+        assert_eq!(
+            ws.read(cx).shortcuts.notice,
+            "⌘H 无效或被系统保留，请换一个组合键。"
+        );
+        assert_eq!(keys::label(Cmd::Quick, cx), "⌘O");
+        assert!(!path.exists());
+    });
+    v.simulate_keystrokes("cmd-s");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert_eq!(
+            ws.read(cx).shortcuts.notice,
+            "⌘S 已用于「保存」，请换一个组合键。"
+        );
         assert_eq!(keys::label(Cmd::Quick, cx), "⌘O");
         assert!(!path.exists());
     });

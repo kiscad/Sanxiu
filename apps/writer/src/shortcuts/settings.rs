@@ -19,7 +19,7 @@ struct File {
     overrides: BTreeMap<String, String>,
 }
 
-fn valid_chord(chord: &str, mac: bool) -> bool {
+pub(super) fn valid_chord(chord: &str, mac: bool) -> bool {
     if chord.is_empty() {
         return true;
     }

@@ -75,6 +75,29 @@ impl Panel {
     }
 }
 
+// Explain the attempted key in platform notation without changing the map.
+// Full validation also runs on installation, including for imported maps.
+fn recording_problem(cmd: Cmd, chord: &str, chinese: bool, cx: &App) -> Option<String> {
+    let mac = cx.platform_info().is_mac();
+    let key = keys::display(chord, mac);
+    if !settings::valid_chord(chord, mac) {
+        return Some(if chinese {
+            format!("{key} 无效或被系统保留，请换一个组合键。")
+        } else {
+            format!("{key} is unsupported or reserved. Try another shortcut.")
+        });
+    }
+    let owner = keys::current(cx)
+        .command(chord)
+        .filter(|owner| *owner != cmd)?;
+    let action = owner.label(chinese);
+    Some(if chinese {
+        format!("{key} 已用于「{action}」，请换一个组合键。")
+    } else {
+        format!("{key} is already assigned to {action}. Try another shortcut.")
+    })
+}
+
 impl WriterWorkspace {
     pub(crate) fn open_shortcut_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.shortcuts.cancel();
@@ -183,6 +206,11 @@ impl WriterWorkspace {
                     }
                 },
             };
+            if let Some(message) = recording_problem(cmd, &chord, self.ui.chinese, cx) {
+                self.shortcuts.notice = message;
+                cx.notify();
+                return true;
+            }
             let mut map = keys::current(cx).clone();
             map.rebind(cmd.id(), &chord);
             self.install_shortcuts(map, false, cx);
