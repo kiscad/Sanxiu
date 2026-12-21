@@ -20,6 +20,8 @@ python3 -B apps/writer/packaging/candidate.py verify "$out/mac"
 
 ## T24　Finder 应用和命令行
 
+计划在同一台 Mac 上持续升级与回退时，建议从首次安装就按[受控升级说明](updates.zh-CN.md#安装升级与回退)运行 `release.py apply`，它会自动创建 Finder 和命令行入口。下面的 `mac_bundle.py` 适合单独检查本机构建。两种方式共用默认命令名，已用 `--link-cli` 做过单独检查时，先确认链接和应用的归属，另存原有入口后再开始受控安装。
+
 在通过上面原生检查的 Mac 上，使用本机生成且来源可信的候选包。运行下列命令会在新的目标目录生成 App，可选择建立指向包内同一可执行文件的 CLI 链接。省略 `--link-cli` 即可保留已有 CLI。目标应用、命令或悬空链接已存在时不会覆盖。以下验收仅在独立测试账号与临时文库进行。
 
 ```bash

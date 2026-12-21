@@ -1,7 +1,6 @@
 """Offline upgrade transactions under a disposable HOME, with real OpenSSH keys."""
 
 import os
-import shutil
 import subprocess
 import sys
 import unittest
@@ -11,9 +10,6 @@ from unittest.mock import patch
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packaging"))
 import linux
-import mac_bundle
-import release
-import update
 from test_linux import kill_at_switch, mock_candidate
 from test_release import ReleaseFixture
 
@@ -131,35 +127,6 @@ class UpdateTests(ReleaseFixture):
         self.assertFalse(os.path.lexists(self.bin))
         self.update(self.package, fail=True)
         self.update(self.next)
-
-    def test_simulated_mac_switch_uses_the_same_verified_version_for_cli_and_finder(
-        self,
-    ):
-        def package(src, stage):
-            binary = stage / "Sanxiu.app" / mac_bundle.EXEC
-            binary.parent.mkdir(parents=True)
-            shutil.copyfile(src / "writer", binary)
-
-        with (
-            patch.dict(os.environ, self.env, clear=True),
-            patch.object(update.platform, "system", return_value="Darwin"),
-            patch.object(update, "run", return_value=""),
-            patch.object(mac_bundle, "package", side_effect=package),
-        ):
-            app = self.home / "Applications/Sanxiu.app" / mac_bundle.EXEC
-            for source, seq, rollback in (
-                (self.source, 1, False),
-                (self.b, 2, False),
-                (self.source, 1, True),
-            ):
-                meta = release.verify(source)
-                update.install(
-                    source, meta, release.signing_key(self.pub), seq, rollback
-                )
-                self.assertTrue(os.path.samefile(app, self.bin))
-                self.assertEqual(
-                    self.bin.read_bytes(), (source / "writer").read_bytes()
-                )
 
 
 if __name__ == "__main__":

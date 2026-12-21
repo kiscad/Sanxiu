@@ -42,6 +42,11 @@ class MacInstaller(Installer):
         )
         app = folder / self.app
         require(app.is_dir() and not app.is_symlink(), "Invalid Mac app")
+        binary = app / mac_bundle.EXEC
+        require(
+            binary.is_file() and not binary.is_symlink() and os.access(binary, os.X_OK),
+            "Missing or invalid Mac executable",
+        )
         run("/usr/bin/codesign", "--verify", "--strict", app)
         return json.loads((folder / "release.json").read_text())
 
