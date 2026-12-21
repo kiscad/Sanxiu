@@ -7,6 +7,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+mod branches;
 mod conflicts;
 mod protocol;
 mod schedule;
@@ -25,6 +26,8 @@ enum Action {
     Local,
     KeepBoth,
     Notes(conflicts::Edit),
+    InspectBranch(usize),
+    ExportBranch(usize),
     Remote(usize),
     Confirm,
     Back,
@@ -70,6 +73,7 @@ pub(super) struct Panel {
     review: Option<Review>,
     pending: Option<Choice>,
     notes: conflicts::Editor,
+    branches: branches::Inspector,
     message: String,
     warning: bool,
     paused: bool,
@@ -103,6 +107,7 @@ impl Panel {
             review: None,
             pending: None,
             notes: Default::default(),
+            branches: Default::default(),
             message,
             warning,
             paused: false,
@@ -135,6 +140,7 @@ impl Panel {
         self.review = None;
         self.pending = None;
         self.notes = Default::default();
+        self.branches = Default::default();
         self.warning = false;
         self.message.clear();
     }
@@ -249,6 +255,8 @@ impl WriterWorkspace {
             Action::Back if self.sync.pending.is_some() => self.sync.pending = None,
             Action::Back => self.sync.reset(),
             Action::Notes(edit) => self.sync.edit_conflicts(edit),
+            Action::InspectBranch(index) => self.inspect_branch(index, None, cx),
+            Action::ExportBranch(index) => self.export_branch(index, cx),
             Action::KeepBoth => self.sync.pending = Some(Choice::KeepBoth),
             Action::Local => self.sync.pending = Some(Choice::Local),
             Action::Remote(i) => self.sync.pending = Some(Choice::Cloud(i)),

@@ -168,7 +168,13 @@ impl WriterWorkspace {
                     "分组、排序或关联内容无法独立合并。请先检查双方副本，再选择整库版本。",
                 )));
             } else {
-                return self.note_review(content, m, review.other.unwrap_or(0), cx);
+                content = self.note_review(content, m, review.other.unwrap_or(0), cx);
+                if review.heads.len() > 1 {
+                    for i in 0..review.heads.len() {
+                        content = content.child(self.branch_row(review, i, false, cx));
+                    }
+                }
+                return content;
             }
         }
         let notes = |n| tr(if n == 1 { "note" } else { "notes" }, "篇笔记");
@@ -190,7 +196,17 @@ impl WriterWorkspace {
                     cx,
                 )),
         );
+        if review.heads.len() > 1 {
+            content = content.child(tr(
+                "Export any branch before choosing. Times are for reference only.",
+                "可先导出任一分支。时间仅供参考，请核对标题和摘要再选择。",
+            ));
+        }
         for (i, tip) in review.heads.iter().enumerate() {
+            if review.heads.len() > 1 {
+                content = content.child(self.branch_row(review, i, true, cx));
+                continue;
+            }
             content = content.child(
                 row()
                     .justify_between()

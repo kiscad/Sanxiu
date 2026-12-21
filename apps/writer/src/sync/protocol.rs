@@ -1,7 +1,7 @@
 //! Every published name is a commit. A listing is sufficient to detect
 //! divergent copies, even if two machines publish at the same instant.
 //! No mutable "latest" pointer, clock ordering, remote deletion or live WAL.
-mod branches;
+pub(super) mod branches;
 pub(super) mod offline;
 mod recovery;
 mod transfer;

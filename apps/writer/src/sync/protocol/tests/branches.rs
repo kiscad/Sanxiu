@@ -47,7 +47,7 @@ fn three_heads_and_a_third_computers_offline_draft_merge_only_when_independent()
         let final_tip = c.sync(&remote, None);
         assert_eq!(final_tip.sheets, 4);
         let history = History::read(&remote, &c.cfg.namespace()).unwrap();
-        assert_eq!(history.heads, [final_tip.clone()]);
+        assert_eq!(history.heads.as_slice(), std::slice::from_ref(&final_tip));
         for original in originals {
             assert!(history.descends_from(&original.id()));
         }
@@ -105,4 +105,114 @@ fn distinct_pairwise_forks_or_a_late_conflict_never_publish_a_partial_result() {
                 .all(|tip| history.descends_from(&tip.id()))
         );
     }
+}
+
+#[test]
+fn independently_export_unselected_branch_and_recover_after_removing_the_repository() {
+    use std::os::unix::fs::PermissionsExt;
+    let (remote, mut a, mut b, root) = pair();
+    let mut c = Peer::new();
+    c.sync(&remote, Some(Choice::Cloud(0)));
+    a.add_text("中文", "local ");
+    b.add_text("中文", "chosen ");
+    c.add_text("中文", "exported ");
+    let file = c.dir.path().join("image.png");
+    fs::write(&file, b"portable attachment").unwrap();
+    let hash = c
+        .store
+        .import_asset_for_sheet(&SheetId("中文".into()), &file, "image/png", "image", 42)
+        .unwrap()
+        .0;
+    publish_to(&mut a, &remote, &root);
+    publish_to(&mut b, &remote, &root);
+    let branch = fork(&remote, &root);
+    let export_tip = c.sync(&branch, None);
+    for name in branch.list().unwrap() {
+        if !remote.path(&name).exists() {
+            remote.upload(&branch.path(&name), &name).unwrap();
+        }
+    }
+    let review = a.review(&remote);
+    let index = review.heads.iter().position(|h| h == &export_tip).unwrap();
+    let selected = review
+        .heads
+        .iter()
+        .position(|h| h.digest == b.digest())
+        .unwrap();
+    let before = (a.digest(), remote.list().unwrap().len());
+    let read = |output: Option<&Path>, cancelled| {
+        super::super::branches::read_branch(
+            &a.store,
+            &a.cfg,
+            &remote,
+            &review,
+            index,
+            output,
+            &AtomicBool::new(cancelled),
+        )
+    };
+    let sample = read(None, false).unwrap();
+    assert_eq!(sample.assets, 1);
+    assert_eq!(sample.titles, ["exported 中文"]);
+    let output = a.dir.path().join("exported.bundle");
+    assert!(read(Some(&output), true).is_err());
+    assert!(!output.exists());
+    assert!(
+        read(
+            Some(&a.store.db_path().with_file_name("inside.bundle")),
+            false
+        )
+        .is_err()
+    );
+    let absent = remote
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|n| {
+            n.ends_with(".object") && fs::read(remote.path(n)).unwrap() == b"portable attachment"
+        })
+        .unwrap();
+    fs::remove_file(remote.path(&absent)).unwrap();
+    assert!(read(Some(&output), false).is_err());
+    assert!(!output.exists());
+    remote.upload(&branch.path(&absent), &absent).unwrap();
+    read(Some(&output), false).unwrap();
+    assert_eq!(
+        output.metadata().unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    assert!(read(Some(&output), false).is_err());
+    assert_eq!((a.digest(), remote.list().unwrap().len()), before);
+    a.sync(&remote, Some(Choice::Cloud(selected)));
+    assert_eq!(a.body("中文"), "chosen 中文");
+    let stale = a.dir.path().join("stale.bundle");
+    assert!(
+        super::super::branches::read_branch(
+            &a.store,
+            &a.cfg,
+            &remote,
+            &review,
+            index,
+            Some(&stale),
+            &AtomicBool::new(false)
+        )
+        .is_err()
+    );
+    assert!(!stale.exists());
+    drop(remote);
+    drop(branch);
+    let restored =
+        VaultBundle::restore(&output, a.dir.path().join("independent"), MAX_BUNDLE_BYTES).unwrap();
+    assert_eq!(
+        VaultBundle::logical_digest(&restored).unwrap(),
+        export_tip.digest
+    );
+    assert_eq!(
+        restored
+            .load_sheet(&SheetId("中文".into()))
+            .unwrap()
+            .text_string(),
+        "exported 中文"
+    );
+    assert!(restored.assets().verify_blob(&hash).unwrap());
 }

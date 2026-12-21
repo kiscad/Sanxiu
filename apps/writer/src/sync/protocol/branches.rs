@@ -72,3 +72,97 @@ pub(super) fn reconcile(
     }
     Err(DAMAGED.into())
 }
+
+impl Tip {
+    pub(in crate::sync) fn parent_labels(&self) -> Vec<&str> {
+        self.parents.iter().map(|id| &id[..8]).collect()
+    }
+}
+
+/// No Debug implementation: these verified titles can contain private text.
+pub(in crate::sync) struct Sample {
+    pub assets: u64,
+    pub titles: Vec<String>,
+}
+
+pub(in crate::sync) fn inspect(
+    store: &WriterStore,
+    settings: &Settings,
+    review: &Review,
+    index: usize,
+    output: Option<&Path>,
+    cancel: Arc<AtomicBool>,
+) -> Result<Sample> {
+    let remote = connect(settings, cancel.clone())?;
+    read_branch(store, settings, &*remote, review, index, output, &cancel)
+}
+
+pub(super) fn read_branch(
+    store: &WriterStore,
+    settings: &Settings,
+    remote: &dyn Remote,
+    review: &Review,
+    index: usize,
+    output: Option<&Path>,
+    cancel: &AtomicBool,
+) -> Result<Sample> {
+    settings.validate()?;
+    if settings.key() != review.key {
+        return Err(CHANGED.into());
+    }
+    let space = settings.namespace();
+    let history = History::read(remote, &space)?;
+    if history.heads != review.heads {
+        return Err(CHANGED.into());
+    }
+    let tip = history.heads.get(index).ok_or(CHANGED)?;
+    let transfer = Transfer {
+        store,
+        remote,
+        history: &history,
+        space: &space,
+        cancel,
+    };
+    transfer.check()?;
+    let stage = if let Some(path) = output {
+        let dir = path.parent().ok_or(DAMAGED)?;
+        if path.try_exists().map_err(err)? {
+            return Err("Choose a new filename · 请选择不存在的文件名".into());
+        }
+        if dir.canonicalize().map_err(err)?.starts_with(
+            store
+                .db_path()
+                .parent()
+                .ok_or(DAMAGED)?
+                .canonicalize()
+                .map_err(err)?,
+        ) {
+            return Err("Save outside the active vault · 请将独立包保存在当前文库之外".into());
+        }
+        tempfile::tempdir_in(dir).map_err(err)?
+    } else {
+        tempfile::tempdir().map_err(err)?
+    };
+    let full = stage.path().join("standalone");
+    // Verify the data at the repository itself. A local dedup cache must not
+    // make a damaged, otherwise unselected branch appear recoverable.
+    let meta = transfer.download(tip, &full, true)?;
+    let titles = VaultBundle::title_sample(&full, MAX_BUNDLE_BYTES).map_err(err)?;
+    transfer.unchanged()?;
+    if let Some(path) = output {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&full, fs::Permissions::from_mode(0o600)).map_err(err)?;
+        File::open(&full).and_then(|f| f.sync_all()).map_err(err)?;
+        transfer.check()?;
+        // Same-volume no-clobber publication even if another process
+        // populated the picked destination during the download.
+        fs::hard_link(&full, path).map_err(err)?;
+        File::open(stage.path().parent().ok_or(DAMAGED)?)
+            .and_then(|d| d.sync_all())
+            .map_err(err)?;
+    }
+    Ok(Sample {
+        assets: meta.assets,
+        titles,
+    })
+}
