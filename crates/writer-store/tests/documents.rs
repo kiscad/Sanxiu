@@ -3,8 +3,8 @@ use rusqlite::{Connection, OpenFlags};
 use std::{fs, path::Path};
 use tempfile::TempDir;
 use writer_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
-    SheetId, SheetSnapshot, SubDocument, TableCell, TextEdit,
+    ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Selection, SheetId,
+    SheetSnapshot, SubDocument, TableCell, TextEdit,
 };
 use writer_store::{
     assets::AssetStore,
@@ -39,9 +39,9 @@ fn add(store: &WriterStore, name: &str, text: &str) -> SheetId {
     id
 }
 
-fn insert(text: &str) -> EditTransaction {
+fn insert(sheet: &SheetSnapshot, text: &str) -> EditTransaction {
     EditTransaction::simple_text(
-        Revision(0),
+        sheet,
         TextEdit::insert(ByteOffset(0), text),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(text.len())),
@@ -78,7 +78,7 @@ fn v1_upgrades_once_with_verified_locked_backup_without_changing_editor_bytes() 
     let id = add(&store, "one", "# 电路🙂\n中文(fn)\n++私人评论++");
     let original = store.load_sheet(&id).unwrap();
     let version = store.create_version(&id, "original", 2).unwrap();
-    let tx = insert("前言\n");
+    let tx = insert(&store.load_sheet(&id).unwrap(), "前言\n");
     store.commit_transaction(id.clone(), tx, 3).unwrap();
     let current = store.load_sheet(&id).unwrap();
     let image = store.assets().write_blob(b"test image").unwrap();
@@ -271,7 +271,7 @@ fn rollback_and_retry_keep_document_and_editor_in_one_commit() {
     let (_dir, store, repo) = setup();
     let id = add(&store, "fault", "正文");
     let original = read_document(repo.db_path(), &id).unwrap();
-    let tx = insert("更新");
+    let tx = insert(&store.load_sheet(&id).unwrap(), "更新");
     store.set_faults(FaultInjector {
         fail_before_commit: true,
         ..Default::default()
@@ -461,8 +461,7 @@ fn reader_sees_one_committed_revision_during_writes() {
         scope.spawn(|| {
             barrier.wait();
             for rev in 0..32 {
-                let mut tx = insert("测");
-                tx.base_rev = Revision(rev);
+                let tx = insert(&store.load_sheet(&id).unwrap(), "测");
                 store
                     .commit_transaction(id.clone(), tx, rev as i64 + 2)
                     .unwrap();

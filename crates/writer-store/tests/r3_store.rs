@@ -34,9 +34,9 @@ fn add(store: &WriterStore, group: &str, name: &str, body: &str, ts: i64) -> She
     store.create_sheet(s, ts).unwrap();
     id
 }
-fn insert(rev: u64, text: &str) -> EditTransaction {
+fn insert(sheet: &SheetSnapshot, text: &str) -> EditTransaction {
     EditTransaction::simple_text(
-        Revision(rev),
+        sheet,
         TextEdit::insert(ByteOffset(0), text),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(text.len())),
@@ -50,8 +50,10 @@ fn disk_full_blocks_following_writes_until_idempotent_retry() {
     let (dir, store, _) = setup();
     let id = add(&store, "inbox", "a", "ab", 1);
     let other = add(&store, "inbox", "b", "ok", 1);
-    let x = insert(0, "X");
-    let y = insert(1, "Y");
+    let initial = store.load_sheet(&id).unwrap();
+    let x = insert(&initial, "X");
+    let expected = writer_core::apply_transaction(&initial, &x).unwrap().0;
+    let y = insert(&expected, "Y");
     store.set_faults(FaultInjector {
         simulate_disk_full: true,
         ..Default::default()
@@ -73,7 +75,7 @@ fn disk_full_blocks_following_writes_until_idempotent_retry() {
         .commit_transaction_async(id.clone(), y.clone(), 3)
         .unwrap();
     let gap = store
-        .commit_transaction_async(id.clone(), insert(0, "Z"), 4)
+        .commit_transaction_async(id.clone(), insert(&initial, "Z"), 4)
         .unwrap();
     assert!(dependent.wait().is_err());
     assert!(gap.wait().is_err());
@@ -81,7 +83,11 @@ fn disk_full_blocks_following_writes_until_idempotent_retry() {
     assert!(store.merge_sheets(&id, &other, " ", 5).is_err());
     assert_eq!(store.load_sheet(&id).unwrap().text_string(), "ab");
     let success = store
-        .commit_transaction_async(other, insert(0, "!"), 6)
+        .commit_transaction_async(
+            other.clone(),
+            insert(&store.load_sheet(&other).unwrap(), "!"),
+            6,
+        )
         .unwrap();
     assert_eq!(success.wait().unwrap().rev, Revision(1));
     let first = store
@@ -108,7 +114,7 @@ fn backup_and_export_wait_for_queued_transactions() {
     let lock = Connection::open(store.db_path()).unwrap();
     lock.execute_batch("BEGIN IMMEDIATE").unwrap();
     let pending = store
-        .commit_transaction_async(id.clone(), insert(0, "X"), 2)
+        .commit_transaction_async(id.clone(), insert(&store.load_sheet(&id).unwrap(), "X"), 2)
         .unwrap();
     assert!(pending.try_result().is_none());
     let (backup_id, body) = std::thread::scope(|s| {
@@ -138,7 +144,7 @@ fn put_back_after_merge_must_be_editable() {
     let b = add(&store, "chapter", "b", "B(fn)", 2);
     let merged = store.merge_sheets(&a, &b, "\n\n", 3).unwrap();
     let gid = repo.restore_trashed_sheet(&b, 4).unwrap();
-    let edit = store.commit_transaction(b.clone(), insert(0, "X"), 5);
+    let edit = store.commit_transaction(b.clone(), insert(&store.load_sheet(&b).unwrap(), "X"), 5);
     eprintln!("put back to {gid:?}, edit: {edit:?}");
     edit.unwrap();
     assert_eq!(gid.0, "chapter");
@@ -178,7 +184,7 @@ fn copy_to_templates_must_be_editable() {
         .transfer_sheet_between_groups(&a, &p.templates_group_id, 2)
         .unwrap();
     store
-        .commit_transaction(b.clone(), insert(0, "X"), 3)
+        .commit_transaction(b.clone(), insert(&store.load_sheet(&b).unwrap(), "X"), 3)
         .unwrap();
     assert_eq!(store.load_sheet(&b).unwrap().text_string(), "XA(fn)");
     assert_eq!(store.load_sheet(&a).unwrap().text_string(), "A(fn)");
@@ -415,7 +421,11 @@ fn index_is_live_and_rebuilt_for_older_vaults() {
             .is_empty()
     );
     store
-        .commit_transaction(a.clone(), insert(0, "# New Title\n"), 3)
+        .commit_transaction(
+            a.clone(),
+            insert(&store.load_sheet(&a).unwrap(), "# New Title\n"),
+            3,
+        )
         .unwrap();
     assert_eq!(repo.sheet_summary(&a).unwrap().title, "New Title");
     drop(store);
@@ -634,7 +644,7 @@ fn stale_comparison_cannot_replace_newer_work_and_restore_is_reversible() {
     let a = add(&store, "inbox", "a", "A", 1);
     let v = store.create_version(&a, "Original", 2).unwrap();
     store
-        .commit_transaction(a.clone(), insert(0, "X"), 3)
+        .commit_transaction(a.clone(), insert(&store.load_sheet(&a).unwrap(), "X"), 3)
         .unwrap();
     assert!(store.restore_if_current(&a, &v, Revision(0), 4).is_err());
     assert_eq!(repo.list_versions(&a).unwrap().len(), 1);
@@ -688,7 +698,11 @@ fn backup_copy_recovers_missing_asset_and_is_independently_editable() {
             .unwrap()
     );
     store
-        .commit_transaction(copy.id.clone(), insert(0, "X"), 5)
+        .commit_transaction(
+            copy.id.clone(),
+            insert(&store.load_sheet(&copy.id).unwrap(), "X"),
+            5,
+        )
         .unwrap();
     assert_eq!(store.load_sheet(&a).unwrap().text_string(), "A(fn)");
     assert_eq!(store.load_sheet(&copy.id).unwrap().text_string(), "XA(fn)");
@@ -714,7 +728,7 @@ fn structural_commands_reject_stale_revisions_including_queued_edits() {
     let chain = store.glue_sheets(&ids).unwrap();
     // The writer must compare after draining the earlier submission.
     let edit = store
-        .commit_transaction_async(b.clone(), insert(0, "X"), 4)
+        .commit_transaction_async(b.clone(), insert(&store.load_sheet(&b).unwrap(), "X"), 4)
         .unwrap();
     mismatch(store.split_if_current(&b, 0, 1, true, 5).unwrap_err());
     assert_eq!(edit.wait().unwrap().rev, Revision(1));
@@ -790,7 +804,7 @@ fn workspace_extras_are_optional_and_layout_failure_never_blocks_content() {
         (state.clone(), Some(extras.clone()))
     );
     let pending = store
-        .commit_transaction_async(a.clone(), insert(0, "!"), 3)
+        .commit_transaction_async(a.clone(), insert(&store.load_sheet(&a).unwrap(), "!"), 3)
         .unwrap();
     assert_eq!(pending.wait().unwrap().rev, Revision(1));
     conn.execute_batch("DROP TRIGGER reject_workspace").unwrap();
@@ -880,7 +894,11 @@ fn restore_refuses_unwritable_parent_and_preserves_verified_snapshot() {
     let backups = BackupManager::new(dir.path().join("backups")).unwrap();
     let backup = backups.create_backup(&store, 3, true).unwrap();
     store
-        .commit_transaction(sheet.clone(), insert(0, "X"), 4)
+        .commit_transaction(
+            sheet.clone(),
+            insert(&store.load_sheet(&sheet).unwrap(), "X"),
+            4,
+        )
         .unwrap();
     let parent = dir.path().join("protected");
     std::fs::create_dir(&parent).unwrap();
@@ -920,7 +938,11 @@ fn restore_refuses_unwritable_parent_and_preserves_verified_snapshot() {
     assert_eq!(repo.total_sheet_count_including_trash().unwrap(), 1);
     assert_eq!(restored.load_sheet(&sheet).unwrap().objects.len(), 1);
     restored
-        .commit_transaction(sheet.clone(), insert(0, "Y"), 5)
+        .commit_transaction(
+            sheet.clone(),
+            insert(&restored.load_sheet(&sheet).unwrap(), "Y"),
+            5,
+        )
         .unwrap();
     assert_eq!(
         restored.load_sheet(&sheet).unwrap().text_string(),

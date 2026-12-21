@@ -1,7 +1,7 @@
 //! Measure local backup growth when one vault repeatedly receives text-only edits.
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeSet, fs, os::unix::fs::MetadataExt, path::Path};
-use writer_core::{ByteOffset, EditTransaction, Revision, Selection, TextEdit, TransactionId};
+use writer_core::{ByteOffset, EditTransaction, Selection, TextEdit, TransactionId};
 use writer_core::{GroupId, SheetId, SheetSnapshot};
 use writer_store::schema::StoreError;
 use writer_store::{
@@ -36,7 +36,7 @@ pub fn note(i: u64) -> String {
 pub fn edit(store: &WriterStore, rev: u64) -> std::result::Result<(), StoreError> {
     let letter = if rev.is_multiple_of(2) { "乙" } else { "甲" };
     let mut tx = EditTransaction::simple_text(
-        Revision(rev),
+        &store.load_sheet(&SheetId("s0".into()))?,
         TextEdit::replace(ByteOffset(0), ByteOffset(3), letter),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(3)),

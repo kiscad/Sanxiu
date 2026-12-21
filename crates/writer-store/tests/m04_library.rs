@@ -166,7 +166,7 @@ fn t10_projects_templates_copy_duplication_and_archive_readonly() {
     // Archive original project P -> all writes to sheets inside P MUST be rejected with ReadOnly
     repo.set_node_archived(&proj.project_id, true).unwrap();
     let blocked_tx = EditTransaction::simple_text(
-        writer_core::Revision(0),
+        &store.load_sheet(&copied_id).unwrap(),
         TextEdit::insert(ByteOffset(0), "非法写入"),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(12)),

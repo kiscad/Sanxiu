@@ -1086,3 +1086,50 @@ fn group_pins_stay_first_for_every_sort_and_do_not_leak_into_other_views(cx: &mu
         })
     });
 }
+
+#[gpui_kit::test]
+fn replacement_detaches_both_editors_and_invalidates_their_history(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    v.update(|w, cx| {
+        ws.update(cx, |s, cx| {
+            s.toggle_split_editor(cx);
+            let primary = s.editor_session.clone();
+            let peer = s.secondary_session.as_ref().unwrap().clone();
+            primary.update(cx, |ed, cx| {
+                assert!(ed.insert_text_plain("x", "edit"));
+                cx.notify();
+            });
+            assert!(s.saved(cx));
+            assert_eq!(peer.read(cx).history.undo_len(), 1);
+            let generation = s.generation;
+            s.reload_replaced_vault(true, w, cx);
+            assert_ne!(s.generation, generation);
+            assert_ne!(s.editor_session, primary);
+            assert_ne!(s.secondary_session.as_ref(), Some(&peer));
+            assert_eq!(s.editor_session.read(cx).history.undo_len(), 0);
+            // A detached old editor can still notify a queued observer.
+            for stale in [primary, peer] {
+                stale.update(cx, |ed, cx| {
+                    assert!(ed.undo());
+                    cx.notify();
+                });
+                s.observe_edits(stale, cx);
+            }
+            assert!(s.saved(cx));
+            assert_eq!(
+                s.store
+                    .load_sheet(&SheetId("alpha".into()))
+                    .unwrap()
+                    .text_string(),
+                "alphax"
+            );
+        })
+    });
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert_eq!(
+            ws.read(cx).editor_session.read(cx).snapshot.text_string(),
+            "alphax"
+        )
+    });
+}

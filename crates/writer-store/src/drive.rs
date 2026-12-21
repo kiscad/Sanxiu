@@ -3,7 +3,9 @@
 //! Remote data gets bound to statements in a fresh, locally defined schema.
 mod merge;
 pub mod repository;
-pub use merge::{ConflictDetails, MergeConflict, MergePolicy, MergeReport, NoteChoice, NoteChoices};
+pub use merge::{
+    ConflictDetails, MergeConflict, MergePolicy, MergeReport, NoteChoice, NoteChoices,
+};
 
 use crate::backup::{BackupManager, BackupSource, copy_blob, snapshot_assets};
 use crate::schema::{self, StoreError};

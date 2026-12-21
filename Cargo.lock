@@ -9279,6 +9279,8 @@ version = "0.1.0"
 dependencies = [
  "ropey 1.6.1",
  "serde",
+ "serde_json",
+ "sha2 0.10.9",
  "thiserror 2.0.21",
  "unicode-segmentation",
  "uuid",

@@ -49,7 +49,7 @@ impl Peer {
         let id = SheetId(name.to_owned());
         let b = self.store.load_sheet(&id).unwrap();
         let txn = EditTransaction::simple_text(
-            b.rev,
+            &b,
             TextEdit::replace(ByteOffset(0), ByteOffset(0), s),
             Selection::caret(ByteOffset(0)),
             Selection::caret(ByteOffset(s.len())),
@@ -788,4 +788,59 @@ fn development_does_not_inherit_credentials_or_background_permissions_for_the_sa
             "{output:?}"
         );
     }
+}
+
+#[test]
+fn same_revision_replacement_rejects_old_intents_even_after_a_reread() {
+    use writer_core::{ByteOffset, CoreError, EditTransaction, Selection, TextEdit};
+    use writer_store::schema::StoreError;
+    let (remote, mut a, mut b, _) = pair();
+    let id = SheetId("中文".into());
+    a.add_text("中文", "ABCDE");
+    b.add_text("中文", "VWXYZ");
+    // Bypass the desktop launch guard and retain a stale handle intentionally.
+    let second = WriterStore::open(b.store.db_path().parent().unwrap()).unwrap();
+    let shown = second.load_sheet(&id).unwrap();
+    let stale = EditTransaction::simple_text(
+        &shown,
+        TextEdit::replace(ByteOffset(1), ByteOffset(2), "0"),
+        Selection::caret(ByteOffset(1)),
+        Selection::caret(ByteOffset(2)),
+        false,
+        "replace",
+    );
+    a.sync(&remote, None);
+    b.sync(&remote, Some(Choice::Cloud(0)));
+    let count = remote.list().unwrap().len();
+    let now = second.load_sheet(&id).unwrap();
+    assert_eq!(shown.rev, now.rev);
+    assert_eq!(now.text_string(), "ABCDE中文");
+    for writer in [&second, &b.store] {
+        let error = writer
+            .commit_transaction(id.clone(), stale.clone(), 200)
+            .unwrap_err();
+        assert!(matches!(
+            error,
+            StoreError::Core(CoreError::ReplacedContent)
+        ));
+    }
+    let unbound = serde_json::from_slice(&serde_json::to_vec(&stale).unwrap()).unwrap();
+    assert!(second.commit_transaction(id.clone(), unbound, 201).is_err());
+    let queued = second
+        .commit_transaction_async(id.clone(), stale, 202)
+        .unwrap();
+    assert!(matches!(
+        queued.wait(),
+        Err(StoreError::Core(CoreError::ReplacedContent))
+    ));
+    assert!(second.flush().is_err());
+    drop(second);
+    assert_eq!(b.body("中文"), "ABCDE中文");
+    for peer in [&a, &b] {
+        assert!(matches!(peer.check(&remote, None), Ok(Outcome::Current(_))));
+    }
+    assert_eq!(remote.list().unwrap().len(), count);
+    assert_eq!(a.body("中文"), "ABCDE中文");
+    b.add_text("中文", "new ");
+    assert_eq!(b.body("中文"), "new ABCDE中文");
 }

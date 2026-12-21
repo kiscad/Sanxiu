@@ -875,6 +875,11 @@ fn handle_commit_tx(
     check_write_faults(faults)?;
     let txn = crate::schema::write_transaction(conn)?;
     ensure_sheet_writable(&txn, sheet_id)?;
+    // An unbound historical transaction is valid only for read-side replay.
+    // Never infer the user's editing base from a freshly loaded database row.
+    if tx.base_content.is_none() {
+        return Err(writer_core::CoreError::ReplacedContent.into());
+    }
     let tx_json = serde_json::to_string(tx)?;
     if let Some((id, rev, payload)) = txn
         .query_row(

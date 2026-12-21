@@ -38,7 +38,7 @@ fn t18_split_editor_sync_independent_carets_and_hide_interface_restore(cx: &mut 
     cx.update(|cx| {
         let updated = primary.update(cx, |s, _| {
             let tx = EditTransaction::simple_text(
-                s.snapshot.rev,
+                &s.snapshot,
                 TextEdit::insert(ByteOffset(0), "标题："),
                 s.selection,
                 Selection::caret(ByteOffset("标题：".len())),

@@ -53,7 +53,7 @@ fn large_text_edits_reuse_unaffected_blocks_and_restore_to_an_empty_vault() {
     .unwrap();
     assert!(objects.len() >= 5);
     let tx = EditTransaction::simple_text(
-        writer_core::Revision(0),
+        &store.load_sheet(&SheetId("a".into())).unwrap(),
         TextEdit::insert(ByteOffset(0), "a longer prefix "),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(16)),

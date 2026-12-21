@@ -256,6 +256,7 @@ pub fn replacement_transaction(
     let mut tx = EditTransaction {
         id: TransactionId::generate(),
         base_rev: snapshot.rev,
+        base_content: Some(snapshot.content_id()),
         edits: vec![],
         object_ops: vec![],
         selection_before: selection,
@@ -300,6 +301,7 @@ pub fn replacement_transaction(
         let sub_tx = EditTransaction {
             id: TransactionId::generate(),
             base_rev: draft.rev,
+            base_content: Some(draft.content_id()),
             edits,
             object_ops: vec![],
             selection_before: Selection::default(),

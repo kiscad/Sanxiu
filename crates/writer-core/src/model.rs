@@ -259,6 +259,27 @@ impl SheetSnapshot {
         }
     }
 
+    /// Identify the exact content an editing intent refers to. Do not include
+    /// presentation metadata (pin, favorite, group) or the separate revision
+    /// counter: undo can legitimately return to identical text at a later rev.
+    pub fn content_id(&self) -> [u8; 32] {
+        use sha2::{Digest, Sha256};
+        let mut hash = Sha256::new();
+        hash.update(b"sanxiu/edit-base/v1");
+        for bytes in [self.id.0.as_bytes(), self.markup.as_bytes()] {
+            hash.update((bytes.len() as u64).to_le_bytes());
+            hash.update(bytes);
+        }
+        hash.update((self.rope.len_bytes() as u64).to_le_bytes());
+        for chunk in self.rope.chunks() {
+            hash.update(chunk.as_bytes());
+        }
+        hash.update(
+            serde_json::to_vec(&self.objects).expect("inline objects contain only JSON values"),
+        );
+        hash.finalize().into()
+    }
+
     pub fn len_bytes(&self) -> usize {
         self.rope.len_bytes()
     }

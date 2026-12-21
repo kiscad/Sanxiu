@@ -25,6 +25,8 @@ pub enum CoreError {
         expected: Revision,
         actual: Revision,
     },
+    #[error("Note content was replaced · 正文已被替换，请先另存这份草稿")]
+    ReplacedContent,
     #[error("edit range {start}..{end} out of bounds for length {len}")]
     OutOfBounds {
         start: usize,
@@ -95,6 +97,11 @@ pub enum ObjectOp {
 pub struct EditTransaction {
     pub id: TransactionId,
     pub base_rev: Revision,
+    /// Only live editing intents carry this precondition. Historical journal
+    /// entries (including re-keyed conflict copies) remain replayable, but may
+    /// never be resubmitted to the writer as fresh edits.
+    #[serde(skip)]
+    pub base_content: Option<[u8; 32]>,
     pub edits: Vec<TextEdit>,
     pub object_ops: Vec<ObjectOp>,
     pub selection_before: Selection,
@@ -105,7 +112,7 @@ pub struct EditTransaction {
 
 impl EditTransaction {
     pub fn simple_text(
-        base_rev: Revision,
+        snapshot: &SheetSnapshot,
         edit: TextEdit,
         selection_before: Selection,
         selection_after: Selection,
@@ -114,7 +121,8 @@ impl EditTransaction {
     ) -> Self {
         Self {
             id: TransactionId::generate(),
-            base_rev,
+            base_rev: snapshot.rev,
+            base_content: Some(snapshot.content_id()),
             edits: vec![edit],
             object_ops: Vec::new(),
             selection_before,
@@ -129,6 +137,8 @@ impl EditTransaction {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HistoryEntry {
     pub forward: EditTransaction,
+    #[serde(skip)]
+    pub inverse_base: Option<[u8; 32]>,
     pub inverse_edits: Vec<TextEdit>,
     pub inverse_object_ops: Vec<ObjectOp>,
 }
@@ -152,6 +162,12 @@ pub fn apply_transaction(
         });
     }
 
+    if tx
+        .base_content
+        .is_some_and(|expected| expected != snapshot.content_id())
+    {
+        return Err(CoreError::ReplacedContent);
+    }
     let source = snapshot.text_string();
     let len = source.len();
 
@@ -386,6 +402,7 @@ pub fn apply_transaction(
 
     let entry = HistoryEntry {
         forward: tx.clone(),
+        inverse_base: Some(next_snapshot.content_id()),
         inverse_edits,
         inverse_object_ops,
     };
@@ -428,6 +445,7 @@ impl HistoryStack {
         let undo_tx = EditTransaction {
             id: TransactionId::generate(),
             base_rev: current.rev,
+            base_content: Some(entry.inverse_base.ok_or(CoreError::ReplacedContent)?),
             edits: entry.inverse_edits.clone(),
             object_ops: entry.inverse_object_ops.clone(),
             selection_before: entry.forward.selection_after,
@@ -451,6 +469,7 @@ impl HistoryStack {
         let redo_tx = EditTransaction {
             id: TransactionId::generate(),
             base_rev: current.rev,
+            base_content: Some(entry.inverse_base.ok_or(CoreError::ReplacedContent)?),
             edits: entry.inverse_edits.clone(),
             object_ops: entry.inverse_object_ops.clone(),
             selection_before: entry.forward.selection_after,
@@ -616,7 +635,7 @@ mod tests {
         // ZWJ family emoji cannot be split
         let zwj = SheetSnapshot::new(SheetId("s2".into()), GroupId("g1".into()), "中👩‍👧(fn)尾");
         let bad_tx = EditTransaction::simple_text(
-            zwj.rev,
+            &zwj,
             TextEdit::replace(ByteOffset(3), ByteOffset(7), "X"),
             Selection::caret(ByteOffset(3)),
             Selection::caret(ByteOffset(4)),
@@ -633,7 +652,7 @@ mod tests {
     fn multiple_inserts_can_join_one_cluster_and_failed_history_is_retryable() {
         let snap = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), "👩👧👧");
         let mut tx = EditTransaction::simple_text(
-            snap.rev,
+            &snap,
             TextEdit::insert(ByteOffset(4), "\u{200d}"),
             Selection::caret(ByteOffset(4)),
             Selection::caret(ByteOffset(18)),
@@ -675,7 +694,7 @@ mod tests {
 
         // Insert "大" (3 bytes) at byte 0 -> footnote shifts from [3,7) to [6,10)
         let tx = EditTransaction::simple_text(
-            snap.rev,
+            &snap,
             TextEdit::insert(ByteOffset(0), "大"),
             Selection::caret(ByteOffset(0)),
             Selection::caret(ByteOffset(3)),
@@ -756,5 +775,64 @@ mod tests {
         assert_eq!(merged.merged.objects[0].id, fn_id);
         assert_eq!(merged.merged.objects[0].start, ByteOffset(3));
         assert_eq!(merged.merged.objects[0].end, ByteOffset(7));
+    }
+}
+
+#[cfg(test)]
+mod origin_tests {
+    use super::*;
+    use crate::GroupId;
+
+    #[test]
+    fn equal_revision_different_text_or_inline_content_rejects_edits_undo_and_redo() {
+        let mut base = SheetSnapshot::new(
+            SheetId("id".into()),
+            GroupId("inbox".into()),
+            "from Aba(fn)",
+        );
+        base.objects.push(InlineObject {
+            id: ObjectId("footnote".into()),
+            start: ByteOffset(8),
+            end: ByteOffset(12),
+            kind: ObjectKind::Footnote {
+                body: SubDocument::new("初稿"),
+            },
+        });
+        let tx = EditTransaction::simple_text(
+            &base,
+            TextEdit::insert(ByteOffset(8), "x"),
+            Selection::caret(ByteOffset(8)),
+            Selection::caret(ByteOffset(9)),
+            false,
+            "type",
+        );
+        let mut changed = base.clone();
+        changed.objects[0].kind = ObjectKind::Footnote {
+            body: SubDocument::new("改稿"),
+        };
+        assert!(matches!(
+            apply_transaction(&changed, &tx),
+            Err(CoreError::ReplacedContent)
+        ));
+        let (typed, entry) = apply_transaction(&base, &tx).unwrap();
+        let mut history = HistoryStack::new();
+        history.push(entry);
+        let mut other = typed.clone();
+        other.rope.remove(7..8);
+        other.rope.insert(7, "c");
+        assert!(matches!(
+            history.undo(&other),
+            Err(CoreError::ReplacedContent)
+        ));
+        let (undone, _, _) = history.undo(&typed).unwrap().unwrap();
+        changed.rev = undone.rev;
+        assert!(matches!(
+            history.redo(&changed),
+            Err(CoreError::ReplacedContent)
+        ));
+        assert_eq!(
+            history.redo(&undone).unwrap().unwrap().0.text_string(),
+            "from Abax(fn)"
+        );
     }
 }

@@ -43,7 +43,7 @@ fn m03_full_writing_loop_restart_search_trash_and_backup() {
 
         // Edit Chinese text inside sheet
         let tx = EditTransaction::simple_text(
-            writer_core::Revision(0),
+            &store.load_sheet(&sheet_id).unwrap(),
             TextEdit::insert(ByteOffset(0), ""),
             Selection::caret(ByteOffset(0)),
             Selection::caret(ByteOffset(0)),

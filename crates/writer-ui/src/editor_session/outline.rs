@@ -56,7 +56,7 @@ impl EditorSession {
             inserted.push_str(&newline);
         }
         self.commit_transaction(EditTransaction::simple_text(
-            self.snapshot.rev,
+            &self.snapshot,
             TextEdit::replace(ByteOffset(range.start), ByteOffset(range.end), inserted),
             self.selection,
             Selection::caret(ByteOffset(range.start + offset)),
@@ -198,7 +198,7 @@ impl EditorSession {
         let replacement = format!("{marker} {task}{body}");
         let caret = ByteOffset(start + replacement.len());
         let tx = EditTransaction::simple_text(
-            self.snapshot.rev,
+            &self.snapshot,
             TextEdit::replace(ByteOffset(start), ByteOffset(range.end), replacement),
             self.selection,
             Selection::caret(caret),
@@ -247,7 +247,7 @@ impl EditorSession {
                 newline.push_str(&format!("\n{padding}{}", &fence[..len]));
             }
             return Some(self.commit_transaction(EditTransaction::simple_text(
-                self.snapshot.rev,
+                &self.snapshot,
                 TextEdit::replace(ByteOffset(r.start), ByteOffset(r.end), newline),
                 self.selection,
                 Selection::caret(after),
@@ -301,7 +301,7 @@ impl EditorSession {
                         let inserted = format!("\n{marker}{suffix}");
                         let start = r.start;
                         let mut tx = EditTransaction::simple_text(
-                            self.snapshot.rev,
+                            &self.snapshot,
                             TextEdit::delete(ByteOffset(start), ByteOffset(line.end)),
                             self.selection,
                             Selection::caret(ByteOffset(
@@ -333,7 +333,7 @@ impl EditorSession {
         };
         let after = ByteOffset(caret.unwrap_or(r.start + text.len()));
         let tx = EditTransaction::simple_text(
-            self.snapshot.rev,
+            &self.snapshot,
             TextEdit::replace(ByteOffset(r.start), ByteOffset(r.end), text),
             self.selection,
             Selection::caret(after),
@@ -446,6 +446,7 @@ impl EditorSession {
         let tx = EditTransaction {
             id: TransactionId::generate(),
             base_rev: self.snapshot.rev,
+            base_content: Some(self.snapshot.content_id()),
             edits,
             object_ops: vec![],
             selection_before: self.selection,
@@ -509,7 +510,7 @@ impl EditorSession {
         }
         Some(self.commit_outline(
             EditTransaction::simple_text(
-                self.snapshot.rev,
+                &self.snapshot,
                 TextEdit::delete(ByteOffset(r.start), ByteOffset(r.end)),
                 self.selection,
                 Selection::caret(ByteOffset(r.start)),
@@ -612,7 +613,7 @@ impl EditorSession {
         }
         let caret = ByteOffset(target.start + paste.len());
         let mut tx = EditTransaction::simple_text(
-            self.snapshot.rev,
+            &self.snapshot,
             TextEdit::replace(ByteOffset(target.start), ByteOffset(target.end), paste),
             self.selection,
             Selection::caret(caret),
@@ -649,7 +650,7 @@ impl EditorSession {
             row.start
         };
         Some(self.commit_deletion(EditTransaction::simple_text(
-            self.snapshot.rev,
+            &self.snapshot,
             TextEdit::delete(ByteOffset(start), ByteOffset(pos)),
             self.selection,
             Selection::caret(ByteOffset(start)),
@@ -894,6 +895,7 @@ impl EditorSession {
         let mut tx = EditTransaction {
             id: TransactionId::generate(),
             base_rev: self.snapshot.rev,
+            base_content: Some(self.snapshot.content_id()),
             edits: vec![
                 TextEdit::replace(ByteOffset(left.start), ByteOffset(left.end), new_left),
                 TextEdit::replace(ByteOffset(right.start), ByteOffset(right.end), new_right),

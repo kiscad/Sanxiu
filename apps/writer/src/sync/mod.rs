@@ -677,35 +677,46 @@ impl WriterWorkspace {
             }
         }
         if reload {
-            let generation = self.generation + 1;
-            let message = self.sync.message.clone();
-            let failed = self.sync.warning;
-            self.delivery.cancel();
-            self.sidebar_sync_task = None;
-            let mut next = Self::from_store(
-                self.store.clone(),
-                self.repo.clone(),
-                self.backups.clone(),
-                self.data_root.clone(),
-                false,
-                w,
-                cx,
-            );
-            next.generation = generation;
-            next.sync_continuous_stream(cx);
-            next.sync.message = message;
-            next.sync.warning = failed;
-            next.sync.paused = failed;
-            next.sync.schedule.checked();
-            if !auto {
-                next.open_sync(w, cx);
-            }
-            *self = next;
+            self.reload_replaced_vault(auto, w, cx);
         }
         if auto && notice {
             self.status_banner = self.sync.message.clone();
         }
         cx.notify();
+    }
+
+    // Rebuild both editors, their observers and undo histories even if all
+    // sheet IDs and revision counters happen to match the previous vault.
+    pub(super) fn reload_replaced_vault(
+        &mut self,
+        auto: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let generation = self.generation + 1;
+        let message = self.sync.message.clone();
+        let failed = self.sync.warning;
+        self.delivery.cancel();
+        self.sidebar_sync_task = None;
+        let mut next = Self::from_store(
+            self.store.clone(),
+            self.repo.clone(),
+            self.backups.clone(),
+            self.data_root.clone(),
+            false,
+            w,
+            cx,
+        );
+        next.generation = generation;
+        next.sync_continuous_stream(cx);
+        next.sync.message = message;
+        next.sync.warning = failed;
+        next.sync.paused = failed;
+        next.sync.schedule.checked();
+        if !auto {
+            next.open_sync(w, cx);
+        }
+        *self = next;
     }
 
     pub(super) fn sync_shield(&self, root: Shell) -> Shell {

@@ -46,7 +46,7 @@ fn import(store: &WriterStore, bytes: &[u8], role: &str) -> String {
 fn replace(store: &WriterStore, id: &SheetId, text: &str) {
     let sheet = store.load_sheet(id).unwrap();
     let tx = EditTransaction::simple_text(
-        sheet.rev,
+        &sheet,
         TextEdit::replace(ByteOffset(0), ByteOffset(sheet.len_bytes()), text),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(text.len())),

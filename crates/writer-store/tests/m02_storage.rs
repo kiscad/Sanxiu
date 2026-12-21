@@ -159,7 +159,7 @@ fn t05_durability_fault_injection_and_idempotent_replay() {
         ..Default::default()
     });
     let tx1 = EditTransaction::simple_text(
-        Revision(0),
+        &store.load_sheet(&sheet_id).unwrap(),
         TextEdit::insert(ByteOffset(0), "大"),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(3)),
@@ -202,7 +202,7 @@ fn t05_durability_fault_injection_and_idempotent_replay() {
         ..Default::default()
     });
     let tx2 = EditTransaction::simple_text(
-        Revision(1),
+        &store.load_sheet(&sheet_id).unwrap(),
         TextEdit::insert(ByteOffset(0), "X"),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(1)),
@@ -331,7 +331,7 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
         .create_version(&sheet_id, "v1", 1_700_000_010)
         .unwrap();
     let tx = EditTransaction::simple_text(
-        Revision(0),
+        &store.load_sheet(&sheet_id).unwrap(),
         TextEdit::replace(ByteOffset(0), ByteOffset("第一版正文".len()), "第二版正文"),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset("第二版正文".len())),
@@ -381,7 +381,7 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
     store.create_sheet(copied, 1_700_000_040).unwrap();
     // Edit the restored copy and verify both original and restored copy persist cleanly
     let copy_tx = EditTransaction::simple_text(
-        Revision(0),
+        &store.load_sheet(&copied_id).unwrap(),
         TextEdit::insert(ByteOffset(0), "副本:"),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset("副本:".len())),
@@ -420,7 +420,7 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
     assert_eq!(dup_loaded.objects.len(), 1);
     assert_ne!(dup_loaded.objects[0].id.0, "b06-fn-1");
     let dup_tx = EditTransaction::simple_text(
-        Revision(0),
+        &store.load_sheet(&dup_id).unwrap(),
         TextEdit::insert(ByteOffset(0), "a"),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(1)),

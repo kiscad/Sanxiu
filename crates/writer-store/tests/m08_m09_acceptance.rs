@@ -108,7 +108,7 @@ fn t22_large_document_edit_and_multi_sheet_search_budget() {
 
     let t0 = Instant::now();
     let tx = EditTransaction::simple_text(
-        Revision(0),
+        &store.load_sheet(&big_id).unwrap(),
         TextEdit::insert(ByteOffset(0), "# 百万前奏\n"),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset("# 百万前奏\n".len())),

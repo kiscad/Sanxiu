@@ -37,7 +37,7 @@ fn restore(path: &Path, dest: &Path) -> WriterStore {
 fn insert(s: &WriterStore, name: &str, text: &str) {
     let sheet = s.load_sheet(&id(name)).unwrap();
     let tx = EditTransaction::simple_text(
-        sheet.rev,
+        &sheet,
         TextEdit::insert(ByteOffset(0), text),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(text.len())),
@@ -244,7 +244,7 @@ fn keep_both_rekeys_nested_objects_transactions_versions_and_references() {
         },
     });
     let mut tx = EditTransaction::simple_text(
-        writer_core::Revision(0),
+        &p.b.load_sheet(&id("footnote")).unwrap(),
         TextEdit::insert(ByteOffset(0), "B "),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(2)),
@@ -516,7 +516,7 @@ fn keep_both_restores_images_reachable_only_from_the_cloned_history() {
     p.b.create_version(&id("one"), "original image", 21)
         .unwrap();
     let tx = EditTransaction::simple_text(
-        writer_core::Revision(1),
+        &p.b.load_sheet(&id("one")).unwrap(),
         TextEdit::replace(ByteOffset(0), ByteOffset(markup.len()), "remote "),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(7)),
