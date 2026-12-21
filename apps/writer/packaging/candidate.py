@@ -41,8 +41,8 @@ def require(condition, message):
         raise ValueError(message)
 
 
-def run(*args, cwd=ROOT, **opts):
-    return subprocess.check_output(args, cwd=cwd, text=True, **opts).strip()
+def run(*args, cwd=None, **opts):
+    return subprocess.check_output(args, cwd=cwd or ROOT, text=True, **opts).strip()
 
 
 def digest(path):

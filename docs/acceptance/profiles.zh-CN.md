@@ -36,3 +36,30 @@ export RUST_FONTCONFIG_DLOPEN=1
 cargo test --locked --offline -j 3 -p writer --bin writer --test cli --test profiles --test recovery_cli --test vault_lease
 cargo clippy --locked --offline -j 3 --no-deps -p writer -p writer-store --all-targets -- -D warnings
 ```
+
+## T07　候选构建
+
+在每台目标机器上选择同一份干净 Git 提交，分别运行[候选脚本](../../apps/writer/packaging/candidate.py)。需要预先缓存依赖时可先运行 `cargo fetch --locked`，也可省略下面的 `--offline`。Linux 开发机缺少 fontconfig.pc，测试时仅对构建进程使用了 `RUST_FONTCONFIG_DLOPEN=1`。
+
+```bash
+out=$(mktemp -d)
+python3 -B apps/writer/packaging/candidate.py build "$out/linux" --offline -j 3
+python3 -B apps/writer/packaging/candidate.py verify "$out/linux"
+python3 -B tests/packaging/test_candidate.py
+```
+
+默认产生日用候选。开发版加 `--profile dev`。构建会拒绝未提交的改动和未跟踪文件，从指定提交归档构建所需的工作区源码、锁文件、测试和资源，逐文件比对 Git 清单。独立的源码和最终输出目录避免运行中的开发构建替换候选文件。Cargo 中间缓存可复用，参见 [Cargo 构建缓存配置](https://doc.rust-lang.org/cargo/reference/config.html#buildbuild-dir)。
+
+每份结果包含 `writer`、图标与入口、`source.tar`、`source.SHA256SUMS`、`release.json` 和 `SHA256SUMS`。把三个候选目录同时交给 `verify`，它逐份验文件，核对提交、源码、版本、环境与兼容范围，允许目标架构、编译器和二进制摘要不同。校验和用于检测损坏，不能代替分发签名。请只运行自己构建或来源已确认的文件。
+
+2026-12-21 在 Ubuntu x86_64、Rust 1.100.1 上用独立副本构建两次。该开发副本的提交为 `f67620183689fc1efa91e153292fe3b421f36cc8`，源码归档 999 项，两次输出相同。
+
+| 检查 | 结果 |
+| --- | --- |
+| 源码 ID | `7bb01d106dfa13d06861d44c8ec47eb9b9a8ad679ba903d3b8165ef7d313a4fa` |
+| 构建 ID | `01425f0300a68269c673` |
+| writer SHA-256 | `073c92997cf259def15869c9185cde27e86b02d68e6650de1387dacd04db2617` |
+| 格式保护 | 协议 24 项、r3_store 29 项、repository 2 项通过。新版本数据库禁止写入，未知提交格式会中止发布及离线恢复 |
+| 脚本边界 | 3 项通过，覆盖缺源码、缺资源、缺版本、损坏、工作区有改动、模拟异构目标、源码不一致 |
+
+还需在 Omarchy 及 macOS 原生构建后比较三个同提交候选，验证真实安装、启动和交接。表中结果只对应上述开发副本。
