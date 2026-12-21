@@ -88,6 +88,8 @@ fn exercise(wire: &dyn Remote, directory: &Path) {
     b.cfg.record(&initial.apply(&b.store).unwrap());
     assert_eq!(a.digest(), b.digest());
 
+    super::appearance::handoff(wire, &a.cfg, &b.cfg);
+
     // The second publication enters precisely after the final freshness
     // check. Both heads must survive even if their timestamps match.
     a.edit("alpha");
