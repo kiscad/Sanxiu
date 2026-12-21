@@ -981,11 +981,28 @@ pub fn load_sheet_from_conn(
     conn: &Connection,
     sheet_id: &SheetId,
 ) -> Result<SheetSnapshot, StoreError> {
+    read_snapshot(conn, sheet_id, false)
+}
+
+// Recovery reads the same revision-checked bytes from older snapshots even
+// if the note had already been moved to Trash when the backup was made.
+pub(crate) fn load_snapshot_including_trash(
+    conn: &Connection,
+    sheet_id: &SheetId,
+) -> Result<SheetSnapshot, StoreError> {
+    read_snapshot(conn, sheet_id, true)
+}
+
+fn read_snapshot(
+    conn: &Connection,
+    sheet_id: &SheetId,
+    include_trash: bool,
+) -> Result<SheetSnapshot, StoreError> {
     let row = conn
         .query_row(
             "SELECT group_id, markup, material, favorite, head_rev, checkpoint_rev
-             FROM sheets WHERE id = ?1 AND deleted = 0",
-            [&sheet_id.0],
+             FROM sheets WHERE id = ?1 AND (deleted = 0 OR ?2)",
+            params![sheet_id.0, include_trash],
             |r| {
                 Ok((
                     r.get::<_, String>(0)?,

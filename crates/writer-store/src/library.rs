@@ -1003,7 +1003,7 @@ pub(crate) fn persist_workspace(
 /// - Empty sheet returns `("Untitled", "")` without mutating source.
 /// - Strips leading Markdown heading hashes, inline comments (`++...++`), and code fences.
 /// - Excludes the title line from the body preview so the title is NEVER duplicated in preview.
-fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
+pub(crate) fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
     let src = snap.text_string();
     if src.trim().is_empty() {
         return ("Untitled".to_string(), String::new());

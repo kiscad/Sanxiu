@@ -11,7 +11,9 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 use writer_core::{GroupId, SheetId, SheetSnapshot};
 
+mod notes;
 mod objects;
+pub use notes::{Attachment, BackupNote, NOTES_PER_PAGE, NotePage, NotePreview};
 mod recovery;
 mod retention;
 pub use objects::BackupAssets;
@@ -263,7 +265,7 @@ impl BackupManager {
         let db_path = self.backup_root.join(&manifest.id).join("library.sqlite");
         let conn =
             Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let mut snap = load_sheet_from_conn(&conn, sheet_id)?;
+        let mut snap = crate::writer_queue::load_snapshot_including_trash(&conn, sheet_id)?;
         snap.id = SheetId::generate();
         snap.group_id = target_group;
         snap.rev = writer_core::Revision(0);
@@ -281,6 +283,18 @@ impl BackupManager {
         target: GroupId,
         now_secs: i64,
     ) -> Result<SheetSnapshot, StoreError> {
+        self.import_checked(store, backup_id, id, target, now_secs, None)
+    }
+
+    fn import_checked(
+        &self,
+        store: &WriterStore,
+        backup_id: &str,
+        id: &SheetId,
+        target: GroupId,
+        now_secs: i64,
+        expected: Option<&BackupNote>,
+    ) -> Result<SheetSnapshot, StoreError> {
         if self.read_only || store.is_read_only() {
             return Err(StoreError::ReadOnly);
         }
@@ -288,6 +302,9 @@ impl BackupManager {
             .assets()
             .acquire_lease(uuid::Uuid::new_v4().to_string());
         let manifest = self.verify_backup(backup_id)?;
+        if let Some(hit) = expected {
+            hit.check(&manifest)?;
+        }
         let copy = self.read_sheet_copy(&manifest, id, target)?;
         let dir = self.backup_root.join(backup_id);
         let asset_dir = manifest.assets_root(&dir)?;
