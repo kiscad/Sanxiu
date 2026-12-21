@@ -624,8 +624,18 @@ impl WriterStore {
     /// sheet-scoped asset references. The caller can run this periodically
     /// after the UI's trash retention window has elapsed.
     pub fn purge_trashed_sheets(&self, cutoff_secs: i64) -> Result<usize, StoreError> {
+        let removed = self.expire_trash(cutoff_secs)?;
+        if removed > 0 {
+            self.gc_orphan_assets()?;
+        }
+        Ok(removed)
+    }
+
+    /// Expiry can make files eligible for a later explicit cleanup. Never
+    /// silently sweep unrelated blobs while opening a vault.
+    pub fn expire_trash(&self, cutoff_secs: i64) -> Result<usize, StoreError> {
         let assets = self.assets.clone();
-        let removed = self.write(move |conn| {
+        self.write(move |conn| {
             let mut stmt = conn.prepare(
                 "SELECT t.entity_id FROM trash t JOIN sheets s ON t.entity_id=s.id
                  WHERE t.entity_kind='sheet' AND t.deleted_at <= ?1 AND s.deleted=1",
@@ -646,12 +656,7 @@ impl WriterStore {
                 conn.execute("DELETE FROM sheets WHERE id=?1", [id])?;
             }
             Ok(ids.len())
-        })?;
-        if removed > 0 {
-            let conn = Connection::open(&self.db_path)?;
-            let _ = self.assets.gc_orphans(&conn)?;
-        }
-        Ok(removed)
+        })
     }
 
     pub fn restore_if_current(

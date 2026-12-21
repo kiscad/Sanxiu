@@ -74,3 +74,73 @@ impl BackupManager {
         Ok(count)
     }
 }
+
+impl BackupManager {
+    /// Repair one registered, still-referenced content hash in the open
+    /// vault. Never roll back any note or overwrite a healthy attachment.
+    /// Return the backup ID actually used, or None for a healthy target.
+    pub fn recover_attachment(
+        &self,
+        store: &crate::writer_queue::WriterStore,
+        hash: &str,
+    ) -> Result<Option<String>, StoreError> {
+        if self.read_only || store.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        if !crate::assets::valid_hash(hash) {
+            return Err(StoreError::IntegrityFailed(
+                "invalid attachment hash".into(),
+            ));
+        }
+        store.flush()?;
+        let assets = store.assets();
+        let _lease = assets.acquire_lease("repair one attachment");
+        let db = Connection::open_with_flags(store.db_path(), OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let tx = schema::write_transaction(&db)?;
+        let expected: u64 = tx.query_row(
+            "SELECT byte_len FROM assets a WHERE a.sha256=?1
+            AND EXISTS(SELECT 1 FROM asset_refs r WHERE r.sha256=a.sha256)",
+            [hash],
+            |r| r.get(0),
+        )?;
+        if assets.verify_blob(hash)? {
+            return if assets.path_for(hash).metadata()?.len() == expected {
+                Ok(None)
+            } else {
+                Err(StoreError::IntegrityFailed(
+                    "incorrect attachment size in vault metadata".into(),
+                ))
+            };
+        }
+        let _catalog = self.lock_catalog()?;
+        for listed in self.list_backups()?.into_iter().rev() {
+            if !listed.assets.iter().any(|h| h == hash) {
+                continue;
+            }
+            let Ok(backup) = self.verify_backup(&listed.id) else {
+                continue;
+            };
+            let source = backup
+                .assets_root(&self.backup_root.join(&backup.id))?
+                .join(&hash[..2])
+                .join(hash);
+            if source.metadata()?.len() != expected {
+                continue;
+            }
+            crate::space::require(&[(crate::space::Area::Vault, assets.root(), expected)])?;
+            let staged = assets.stage(hash)?;
+            copy_blob(&source, staged.path(), hash)?;
+            assets.publish(staged, hash)?;
+            if !assets.verify_blob(hash)? {
+                return Err(StoreError::IntegrityFailed(
+                    "attachment verification failed after restore".into(),
+                ));
+            }
+            tx.commit()?;
+            return Ok(Some(backup.id));
+        }
+        Err(StoreError::NotFound(
+            "No valid backup contains this file · 没有包含此文件的可用备份".into(),
+        ))
+    }
+}

@@ -306,8 +306,7 @@ impl WriterWorkspace {
     ) -> Self {
         if !store.is_read_only() {
             let cutoff = now_secs().saturating_sub(30 * 86_400);
-            let _ = store.purge_trashed_sheets(cutoff);
-            let _ = store.gc_orphan_assets();
+            let _ = store.expire_trash(cutoff);
         }
         let (saved, extras) = repo.load_workspace_with_extras().unwrap_or_default();
         let mut groups = repo.list_groups().unwrap_or_default();

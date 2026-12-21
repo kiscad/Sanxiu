@@ -1,7 +1,6 @@
 use crate::schema::StoreError;
 use rusqlite::{Connection, params};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -9,6 +8,8 @@ use std::sync::{Arc, Mutex};
 use tempfile::NamedTempFile;
 use writer_core::AssetHash;
 
+mod catalog;
+pub use catalog::{AssetCleanup, AssetFile, AssetLocation, AssetRecord};
 mod pending;
 mod references;
 pub(crate) use pending::bind_pending;
@@ -250,66 +251,54 @@ impl AssetStore {
     /// both collecting candidates and unlinking them, including other handles
     /// importing assets into the same vault.
     pub fn gc_orphans(&self, conn: &Connection) -> Result<usize, StoreError> {
+        self.run_cleanup(conn, None)
+    }
+
+    fn run_cleanup(
+        &self,
+        conn: &Connection,
+        expected: Option<&AssetCleanup>,
+    ) -> Result<usize, StoreError> {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
+        let leased = || {
+            if expected.is_some() {
+                Err(StoreError::IntegrityFailed(
+                    "Attachments in use · 附件正在使用中".into(),
+                ))
+            } else {
+                Ok(0)
+            }
+        };
         let txn = crate::schema::write_transaction(conn)?;
         let leases = self.leases.lock().unwrap();
         if *leases != 0 {
-            return Ok(0);
+            return leased();
         }
         let directory = self.open_root()?;
         match directory.try_lock() {
             Ok(()) => (),
-            Err(std::fs::TryLockError::WouldBlock) => return Ok(0),
+            Err(std::fs::TryLockError::WouldBlock) => return leased(),
             Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
         }
-        let referenced = txn
-            .prepare("SELECT DISTINCT sha256 FROM asset_refs")?
-            .query_map([], |row| row.get::<_, String>(0))?
-            .collect::<Result<HashSet<_>, _>>()?;
-        let mut candidates = Vec::new();
-        for prefix in fs::read_dir(&self.root)? {
-            let prefix = prefix?;
-            let name = prefix.file_name();
-            let Some(name) = name.to_str() else { continue };
-            if name.len() != 2
-                || !name.bytes().all(|b| b.is_ascii_hexdigit())
-                || !prefix.file_type()?.is_dir()
-            {
-                continue;
-            }
-            for file in fs::read_dir(prefix.path())? {
-                let file = file?;
-                let filename = file.file_name();
-                let Some((hash, suffix)) = filename.to_str().and_then(|s| s.split_at_checked(64))
-                else {
-                    continue;
-                };
-                if valid_hash(hash)
-                    && hash.starts_with(name)
-                    && !referenced.contains(hash)
-                    && (matches!(
-                        suffix,
-                        "" | ".poster.png" | ".preview.gif" | ".preview.thorvg"
-                    ) || suffix.starts_with(".frame-"))
-                    && file.file_type()?.is_file()
-                {
-                    candidates.push(file.path());
-                }
-            }
+        let plan = self.cleanup_plan(&txn)?;
+        if expected.is_some_and(|expected| expected != &plan) {
+            return Err(StoreError::IntegrityFailed(
+                "Attachment list changed. Preview cleanup again. · 附件已变化，请重新预览。".into(),
+            ));
         }
+        let candidates = &plan.files;
         const ORPHANS: &str = "DELETE FROM assets WHERE NOT EXISTS
             (SELECT 1 FROM asset_refs r WHERE r.sha256=assets.sha256)";
         // An empty cleanup still diagnoses lost links. Avoid rehashing the
         // entire media store on a healthy startup with nothing to reclaim.
-        validate_references(&txn)?;
         let metadata = txn.execute(ORPHANS, [])?;
         if !candidates.is_empty() || metadata > 0 {
             self.verify_files(&txn)?;
         }
-        for path in &candidates {
-            fs::remove_file(path)?;
+        for file in candidates {
+            fs::remove_file(&file.path)?;
         }
         txn.commit()?;
         Ok(candidates.len())
