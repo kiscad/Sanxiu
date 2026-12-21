@@ -409,9 +409,18 @@ fn move_repository_with_reused_attachments_then_export_and_restore_offline() {
     assert!(added < 64 * 1024, "retransmitted an attachment: {added}");
     assert_eq!(b.sync(&remote, None), head);
     let moved = Folder::new();
-    for name in remote.list().unwrap() {
-        moved.upload(&remote.path(&name), &name).unwrap();
-    }
+    fs::remove_dir(moved.0.path()).unwrap();
+    let archive = a.dir.path().join("repository-archive");
+    offline::archive::command(
+        "archive-repository",
+        &[remote.0.path().into(), archive.clone().into()],
+    )
+    .unwrap();
+    offline::archive::command(
+        "migrate-repository",
+        &[archive.into(), moved.0.path().into()],
+    )
+    .unwrap();
     let original = moved.path(&head.name);
     assert_eq!(
         offline::inspect(moved.0.path(), "main", true)
@@ -1030,4 +1039,93 @@ fn switching_back_to_an_old_binding_requires_new_approval() {
     assert!(r.first);
     assert_eq!(r.heads[0].digest, r.local);
     assert_eq!(remote.list().unwrap().len(), 1);
+}
+
+#[test]
+fn sealed_repository_preserves_all_channels_and_rejects_missing_leaves_and_bad_blocks() {
+    use offline::archive::command;
+    let (remote, mut a, mut b, root) = pair();
+    a.edit("A");
+    b.edit("B");
+    let left = a.sync(&remote, None);
+    let fork = Folder::new();
+    fork.upload(&remote.path(&root.name), &root.name).unwrap();
+    let right = b.sync(&fork, None);
+    remote.upload(&fork.path(&right.name), &right.name).unwrap();
+    let mut other = Peer::new();
+    other.cfg.channel = "稿件二".into();
+    other.edit("稿件");
+    let source = other.dir.path().join("data");
+    fs::write(&source, vec![42; 100_000]).unwrap();
+    other
+        .store
+        .import_asset_for_sheet(
+            &SheetId("稿件".into()),
+            &source,
+            "application/octet-stream",
+            "attachment",
+            999,
+        )
+        .unwrap();
+    let with_image = other.sync(&remote, Some(Choice::Local));
+    assert!(with_image.indexed);
+    let repo = remote.0.path();
+    let temp = tempfile::tempdir().unwrap();
+    let archive = temp.path().join("archive");
+    let moved = temp.path().join("moved");
+    let run = |op, args: &[&Path]| {
+        command(
+            op,
+            &args
+                .iter()
+                .map(|arg| arg.as_os_str().to_owned())
+                .collect::<Vec<_>>(),
+        )
+    };
+    run("repository-usage", &[repo]).unwrap();
+    assert!(run("archive-repository", &[repo, &repo.join("nested")]).is_err());
+    assert!(
+        run(
+            "archive-repository",
+            &[repo, &a.store.db_path().with_file_name("nested")]
+        )
+        .is_err()
+    );
+    run("archive-repository", &[repo, &archive]).unwrap();
+    assert!(run("archive-repository", &[repo, &archive]).is_err());
+    run("verify-archive", &[&archive]).unwrap();
+    run("migrate-repository", &[&archive, &moved]).unwrap();
+    assert!(run("migrate-repository", &[&archive, &moved]).is_err());
+    run("compare-repository", &[&archive, &moved]).unwrap();
+    assert_eq!(offline::inspect(&moved, "稿件二", true).unwrap().len(), 1);
+    assert_eq!(offline::inspect(&moved, "main", true).unwrap().len(), 3);
+    assert!(moved.join(&left.name).is_file());
+    fs::remove_file(moved.join(&right.name)).unwrap();
+    // The remaining graph is valid and looks like a straight line!
+    assert_eq!(offline::inspect(&moved, "main", true).unwrap().len(), 2);
+    assert!(run("compare-repository", &[&archive, &moved]).is_err());
+    let object = remote
+        .list()
+        .unwrap()
+        .into_iter()
+        .find(|n| n.ends_with(".object"))
+        .unwrap();
+    let block = archive.join(&object);
+    let mut bytes = fs::read(&block).unwrap();
+    bytes[0] ^= 1;
+    fs::write(&block, bytes).unwrap();
+    assert!(run("verify-archive", &[&archive]).is_err());
+    let failed = temp.path().join("failed");
+    assert!(run("migrate-repository", &[&archive, &failed]).is_err());
+    assert!(!failed.exists());
+    fs::remove_file(&block).unwrap();
+    std::os::unix::fs::symlink(remote.path(&object), &block).unwrap();
+    assert!(run("verify-archive", &[&archive]).is_err());
+    fs::remove_file(&block).unwrap();
+    fs::copy(remote.path(&object), &block).unwrap();
+    fs::remove_file(archive.join(&right.name)).unwrap();
+    assert!(run("verify-archive", &[&archive]).is_err());
+    assert!(run("migrate-repository", &[&archive, &failed]).is_err());
+    assert!(!failed.exists());
+    assert_eq!(offline::inspect(repo, "main", true).unwrap().len(), 3);
 }

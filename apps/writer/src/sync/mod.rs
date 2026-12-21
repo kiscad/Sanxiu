@@ -809,6 +809,13 @@ impl WriterWorkspace {
 pub(super) fn recovery_command(command: &str, args: &[std::ffi::OsString]) -> Result<()> {
     use protocol::offline;
     match (command, args) {
+        (
+            "repository-usage" | "archive-repository" | "verify-archive" | "migrate-repository"
+            | "compare-repository",
+            args,
+        ) => {
+            offline::archive::command(command, args)?;
+        }
         ("restore-bundle", [file, dir]) => {
             let db = offline::restore(Path::new(file), Path::new(dir))?;
             println!("Restored · {}", db.display());

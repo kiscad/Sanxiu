@@ -103,6 +103,31 @@ pub(crate) fn require(areas: &[(Area, &Path, u64)]) -> Result<(), StoreError> {
     check_volumes(areas, inspect)
 }
 
+/// Available bytes on the volume containing an existing or proposed path.
+pub fn available_bytes(path: &Path) -> Result<u64, StoreError> {
+    Ok(inspect(path)?.1)
+}
+
+pub fn require_output(path: &Path, bytes: u64) -> Result<(), StoreError> {
+    require(&[(Area::Output, path, bytes)])
+}
+
+/// Publish a fully populated, private staging directory in the same parent.
+/// A competing creator must win, even if their new directory is empty.
+pub fn publish_directory(stage: tempfile::TempDir, target: &Path) -> Result<(), StoreError> {
+    use rustix::fs::{CWD, RenameFlags, renameat_with};
+    fs::File::open(stage.path())?.sync_all()?;
+    renameat_with(CWD, stage.path(), CWD, target, RenameFlags::NOREPLACE)
+        .map_err(io::Error::from)?;
+    let _ = stage.keep();
+    let parent = target
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    fs::File::open(parent)?.sync_all()?;
+    Ok(())
+}
+
 /// V1 names do not include the length. Bound unknown-size downloads by the
 /// actual free space on the temporary volume, leaving room for metadata.
 pub fn download_limit(path: &Path, limit: u64) -> Result<u64, StoreError> {

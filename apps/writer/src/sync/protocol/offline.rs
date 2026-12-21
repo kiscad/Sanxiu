@@ -1,5 +1,6 @@
 //! Recovery from a copied directory must work without SSH, tokens, the
 //! current vault, a matching machine name, or access to settings.
+pub(in crate::sync) mod archive;
 use super::*;
 use std::io::{Read, Write};
 use writer_store::drive::repository::{self, MAX_INDEX, object_name};

@@ -17,7 +17,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use writer_store::drive::MAX_BUNDLE_BYTES as MAX_BYTES;
-const MAX_LIST: u64 = 16 * 1024 * 1024;
+pub(crate) const MAX_LIST: u64 = 16 * 1024 * 1024;
 const LIST_TIMEOUT: Duration = Duration::from_secs(25);
 const TRANSFER_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const CANCELLED: &str = "SSH sync cancelled · 已取消 SSH 同步";

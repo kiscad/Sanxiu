@@ -313,12 +313,15 @@ struct History {
 }
 impl History {
     fn read(remote: &dyn Remote, space: &str) -> Result<Self> {
+        Self::from_names(remote.list()?, space)
+    }
+    fn from_names(names: Vec<String>, space: &str) -> Result<Self> {
         let prefix = format!("01-{space}-");
         let mut revisions = BTreeMap::new();
         let mut parents = HashSet::new();
         let mut objects = HashSet::new();
         let object_prefix = format!("02-{space}-");
-        for name in remote.list()? {
+        for name in names {
             if name.starts_with(&object_prefix) && name.ends_with(".object") {
                 if !objects.insert(name) {
                     return Err(DAMAGED.into());

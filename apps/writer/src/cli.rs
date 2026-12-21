@@ -22,6 +22,11 @@ Usage:
   writer recover-assets DIR BACKUP   Repair attachments from a verified backup
   writer list-repository DIR NAME    List snapshots in an offline copy
   writer verify-repository DIR NAME  Verify snapshots in an offline copy
+  writer repository-usage DIR        Measure repository files and SSH listing size
+  writer archive-repository DIR NEW  Verify and seal all channels in a new directory
+  writer verify-archive ARCHIVE      Check a sealed archive, including all branches
+  writer migrate-repository ARCH NEW Create a new repository from a sealed archive
+  writer compare-repository ARCH DIR Verify a migrated copy against its archive
 
 SANXIU_PROFILE=dev|daily selects the environment. WRITER_DATA_DIR overrides its vault.",
         brand::BILINGUAL_NAME
@@ -63,11 +68,17 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         (
             Some(
                 cmd @ ("restore-drafts" | "restore-bundle" | "export-bundle" | "verify-vault"
-                | "recover-assets" | "list-repository" | "verify-repository"),
+                | "recover-assets" | "list-repository" | "verify-repository"
+                | "repository-usage" | "archive-repository" | "verify-archive"
+                | "migrate-repository" | "compare-repository"),
             ),
             paths,
         ) => {
-            let count = if cmd == "verify-vault" { 1 } else { 2 };
+            let count = if matches!(cmd, "verify-vault" | "repository-usage" | "verify-archive") {
+                1
+            } else {
+                2
+            };
             if paths.len() != count
                 || paths
                     .iter()

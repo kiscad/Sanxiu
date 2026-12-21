@@ -146,7 +146,34 @@ WRITER_DATA_DIR="$HOME/Notes/Recovered" writer
 
 也可直接 `writer restore-bundle "$version" "$HOME/Notes/Recovered"`，省去独立包。导出拒绝覆盖已有文件，恢复目标必须为空或不存在。已导出的独立包可脱离仓库保存。旧文库的单篇找回也可在 F10 的文库备份中预览并恢复为副本。
 
-**更换服务器**时，先逐台处理离线稿并核对版本，关闭两个自动开关或退出所有客户端，停止旧仓库写入。完整复制后，在独立副本上对每个同步名运行 `verify-repository`，核对两端列表与分支，抽查恢复一版。核实新主机指纹后，优先让内容与远端一致的设备手动绑定，再接入其余电脑。用测试笔记往返一次后再启用自动同步。旧仓库先只读保留，避免两台仓库同时接收新稿。
+### 归档、迁移、重新绑定
+
+1. 先让各端完成交接并关闭自动同步，保存各机离线稿，记录每个同步名及分支 ID。退出客户端，旧仓库暂时只读。在写作端将完整仓库复制到空目录。传输失败先重试，特别要核对原有的分支头，避免把缺少最新版本的副本当作完整仓库。
+2. 运行以下命令创建独立归档和新的工作仓库。所有路径均为本地目录。归档和迁移目标必须尚不存在，父目录要已存在。命令处理目录顶层所有同步名的 `.bundle` 和 `.object`，不会带入 SSH 密钥、令牌或其他文件。归档保留每个分支和未引用的有效块，发现损坏或符号链接时停止。
+
+```bash
+work=$(mktemp -d)
+scp -B -o StrictHostKeyChecking=yes -r notes-host:/srv/sanxiu "$work/source"
+writer repository-usage "$work/source"
+writer archive-repository "$work/source" "$work/archive"
+writer verify-archive "$work/archive"
+writer migrate-repository "$work/archive" "$work/new"
+writer compare-repository "$work/archive" "$work/new"
+```
+
+3. 每条命令都成功后，将整个 `archive` 另存到可离线访问的位置，保留 `SANXIU-ARCHIVE-v1.sha256`。这份记录能发现少复制的末端分支。它不能验证写入者身份。归档仅用于保管和恢复，日常写入使用 `new`。如要迁移至普通 SSH 主机，在确认新主机指纹后，使用新建的独占目录。下面要求新主机上的 `/srv/sanxiu-next` **尚不存在**且上级目录可写。逐条执行，任何步骤报错都先停下，不向已存在的目录覆盖上传。
+
+```bash
+ssh -o BatchMode=yes -o StrictHostKeyChecking=yes next-host 'umask 077 && mkdir /srv/sanxiu-next'
+scp -B -o StrictHostKeyChecking=yes -r "$work/new" next-host:/srv/sanxiu-next/
+scp -B -o StrictHostKeyChecking=yes -r next-host:/srv/sanxiu-next/new "$work/readback"
+writer compare-repository "$work/archive" "$work/readback"
+writer list-repository "$work/readback" main
+```
+
+4. 对照旧记录检查各同步名与所有分支，抽查一次离线恢复。先在已与旧仓库一致的写作端打开「文库同步」，填 `next-host:/srv/sanxiu-next/new` 和原同步名并手动同步，校验通过后再接入其他电脑。若提示空仓库或出现意外的整库替换，先取消并核对路径、名称和分支。各端核对版本后再写一篇测试笔记，往返成功后恢复自动同步。保留旧仓库只读副本。
+
+容量报告给出文件逻辑长度、SSH 列表估计和本机可用空间。离线命令无法获知远端余量，会标明未知。SSH 列表达到 16 MiB 上限的 90% 时会提示。移到新目录会完整保留历史，**仍然占用相同的列表空间**。要缩减历史，请先完成归档并实测恢复，确认所有设备一致，再从一致的文库向空目录发布新起点。禁止直接删旧清单或数据块。
 
 ## 存储和隐私
 

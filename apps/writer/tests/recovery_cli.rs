@@ -222,3 +222,42 @@ fn recovery_copy_cli_never_uses_the_active_vault_or_overwrites_a_destination() {
     );
     assert!(restored.verify_integrity().is_ok());
 }
+
+#[test]
+fn migrate_every_revision_and_compare_again_without_opening_a_vault() {
+    use sha2::{Digest, Sha256};
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let source = root.join("source");
+    let vault = root.join("fixture");
+    let store = WriterStore::open(&vault).unwrap();
+    note(&store, "first");
+    fs::create_dir(&source).unwrap();
+    let stage = root.join("first.bundle");
+    let meta = VaultBundle::create(&store, &stage, 3).unwrap();
+    let namespace = format!("{:x}", Sha256::digest(b"main"))[..16].to_owned();
+    let name = format!(
+        "01-{namespace}-0-{}-{}-3-1.bundle",
+        meta.digest, meta.sha256
+    );
+    fs::rename(stage, source.join(&name)).unwrap();
+    let archive = root.join("仓库 快照");
+    let dest = root.join("新仓库");
+    cli(root, "verify-archive", &[], 2);
+    cli(root, "archive-repository", &[&source], 2);
+    assert!(cli(root, "repository-usage", &[&source], 0).contains("远端余量未知"));
+    cli(root, "archive-repository", &[&source, &archive], 0);
+    cli(root, "verify-archive", &[&archive], 0);
+    cli(root, "migrate-repository", &[&archive, &dest], 0);
+    cli(root, "compare-repository", &[&archive, &dest], 0);
+    cli(root, "verify-repository", &[&dest, Path::new("main")], 0);
+    let restored = root.join("restored");
+    cli(root, "restore-bundle", &[&dest.join(&name), &restored], 0);
+    let recovered = WriterStore::open(&restored).unwrap();
+    assert_eq!(
+        VaultBundle::logical_digest(&recovered).unwrap(),
+        meta.digest
+    );
+    fs::remove_file(dest.join(name)).unwrap();
+    cli(root, "compare-repository", &[&archive, &dest], 1);
+}
