@@ -67,7 +67,7 @@ impl Peer {
     fn digest(&self) -> String {
         VaultBundle::logical_digest(&self.store).unwrap()
     }
-    fn check(&self, remote: &Folder, decision: Option<Decision>) -> Result<Outcome> {
+    fn check(&self, remote: &dyn Remote, decision: Option<Decision>) -> Result<Outcome> {
         exchange(
             &self.store,
             &self.cfg,
@@ -76,13 +76,13 @@ impl Peer {
             &AtomicBool::new(false),
         )
     }
-    fn review(&self, remote: &Folder) -> Review {
+    fn review(&self, remote: &dyn Remote) -> Review {
         let Outcome::Review(r) = self.check(remote, None).unwrap() else {
             panic!("expected review")
         };
         r
     }
-    fn sync(&mut self, remote: &Folder, choice: Option<Choice>) -> Tip {
+    fn sync(&mut self, remote: &dyn Remote, choice: Option<Choice>) -> Tip {
         let decision = choice.map(|c| Decision(self.review(remote), c));
         let tip = match self.check(remote, decision).unwrap() {
             Outcome::Published(t) => t,
@@ -967,6 +967,7 @@ fn mixed_decisions_are_scoped_to_exact_versions_and_preserve_independent_edits()
 
 mod branches;
 
+mod encryption;
 mod scale;
 
 #[test]

@@ -10,6 +10,9 @@ Usage:
   writer                             Launch desktop GUI
   writer --version                   Show build and supported formats
   writer doctor                      Inspect the local environment without opening a vault
+  writer generate-repository-key NEW Write a private offline age recovery key and import it
+  writer import-repository-key KEY   Add a recovery key to this local profile
+  writer init-encrypted-ssh KEY NAME HOST:/DIR  Initialize a dedicated empty SSH repository
   writer check-ssh HOST:/DIR         Test SSH and temporary writes in an existing directory
   writer new-sheet [--group ID]      Insert UTF-8 stdin as a new note
   writer list-sheets [--group ID]    List notes (default group: inbox)
@@ -89,17 +92,32 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         }
         (
             Some(
-                cmd @ ("restore-drafts" | "restore-bundle" | "export-bundle" | "verify-vault"
-                | "recover-assets" | "list-repository" | "verify-repository"
-                | "repository-usage" | "archive-repository" | "verify-archive"
-                | "migrate-repository" | "compare-repository"),
+                cmd @ ("restore-drafts"
+                | "restore-bundle"
+                | "export-bundle"
+                | "verify-vault"
+                | "recover-assets"
+                | "list-repository"
+                | "verify-repository"
+                | "repository-usage"
+                | "archive-repository"
+                | "verify-archive"
+                | "migrate-repository"
+                | "compare-repository"
+                | "generate-repository-key"
+                | "import-repository-key"
+                | "init-encrypted-ssh"),
             ),
             paths,
         ) => {
-            let count = if matches!(cmd, "verify-vault" | "repository-usage" | "verify-archive") {
-                1
-            } else {
-                2
+            let count = match cmd {
+                "verify-vault"
+                | "repository-usage"
+                | "verify-archive"
+                | "generate-repository-key"
+                | "import-repository-key" => 1,
+                "init-encrypted-ssh" => 3,
+                _ => 2,
             };
             if paths.len() != count
                 || paths

@@ -1,0 +1,179 @@
+use super::*;
+use sealed::{Key, Sealed};
+use std::os::unix::fs::{PermissionsExt, symlink};
+
+fn key() -> Key {
+    Key::new(age::pq::Identity::generate())
+}
+
+fn setup() -> (Sealed<Folder>, Peer) {
+    let mut a = Peer::new();
+    let key = key();
+    a.cfg.ssh = true;
+    a.cfg.endpoint = format!("age+{}+alias:/private", key.id);
+    let remote = Sealed::new(Folder::new(), key, a.cfg.namespace(), Arc::default());
+    remote.initialize().unwrap();
+    (remote, a)
+}
+
+#[test]
+fn encrypted_sync_preserves_attachments_without_sending_content_or_public_hashes() {
+    let (remote, mut a) = setup();
+    let mut b = Peer::new();
+    b.cfg = a.cfg.clone();
+    a.edit("secret-title-245");
+    let first = a.sync(&remote, Some(Choice::Local));
+    assert_eq!(b.sync(&remote, Some(Choice::Cloud(0))), first);
+    assert!(!first.indexed);
+    let raw = b"private-attachment-782".repeat(9000);
+    let file = a.dir.path().join("sample");
+    fs::write(&file, &raw).unwrap();
+    let sha = a
+        .store
+        .import_asset_for_sheet(
+            &SheetId("secret-title-245".into()),
+            &file,
+            "application/octet-stream",
+            "attachment",
+            101,
+        )
+        .unwrap()
+        .0;
+    let split = a.sync(&remote, None);
+    assert!(split.indexed);
+    assert_eq!(b.sync(&remote, None), split);
+    assert_eq!(fs::read(b.store.assets().path_for(&sha)).unwrap(), raw);
+    let old = remote.inner.list().unwrap();
+    a.add_text("secret-title-245", "private paragraph");
+    let head = a.sync(&remote, None);
+    assert_eq!(b.sync(&remote, None), head);
+    let mut uploaded = 0;
+    for name in remote.inner.list().unwrap() {
+        assert!(sealed::reserved(&name));
+        let data = fs::read(remote.inner.path(&name)).unwrap();
+        assert!(data.starts_with(b"age-encryption.org/v1\n"));
+        for text in [
+            "secret-title-245",
+            "private paragraph",
+            "private-attachment-782",
+            &sha,
+            &head.digest,
+            &head.id(),
+        ] {
+            assert!(!name.contains(text));
+            assert!(!data.windows(text.len()).any(|part| part == text.as_bytes()));
+        }
+        if !old.contains(&name) {
+            uploaded += data.len();
+        }
+    }
+    assert!(
+        uploaded < 65536,
+        "retransmitted unchanged attachment: {uploaded}"
+    );
+    audit_remote(&b.store, &b.cfg, &remote, &AtomicBool::default()).unwrap();
+}
+
+#[test]
+fn wrong_key_plain_downgrade_missing_marker_and_damaged_payload_fail_closed() {
+    let (remote, mut a) = setup();
+    a.edit("personal notes");
+    let tip = a.sync(&remote, Some(Choice::Local));
+    let b = Peer::new();
+    b.edit("preserve this draft");
+    let before = b.digest();
+    assert!(remote.initialize().is_err());
+    assert!(b.check(&remote.inner, None).is_err());
+    assert!(History::read(&remote.inner, "0000000000000000").is_err());
+    let real_key = Key::new(remote.key.identity.clone());
+    let name = remote.key.wire_name(&tip.name).unwrap();
+    let path = remote.inner.path(&name);
+    let marker = remote.inner.path(&remote.key.marker(&a.cfg.namespace()));
+    let wrong = Sealed::new(remote.inner, key(), a.cfg.namespace(), Arc::default());
+    assert!(b.check(&wrong, None).is_err());
+    assert!(wrong.upload(&path, &tip.name).is_err());
+    let remote = Sealed::new(wrong.inner, real_key, a.cfg.namespace(), Arc::default());
+    let decision = Decision(b.review(&remote), Choice::Cloud(0));
+    let mut raw = fs::read(&path).unwrap();
+    *raw.last_mut().unwrap() ^= 1;
+    fs::write(&path, &raw).unwrap();
+    assert!(b.check(&remote, Some(decision.clone())).is_err());
+    raw.truncate(raw.len() - 17);
+    fs::write(&path, &raw).unwrap();
+    assert!(b.check(&remote, Some(decision.clone())).is_err());
+    fs::write(&path, b"SANXIU-VAULT\x01plaintext").unwrap();
+    assert!(b.check(&remote, Some(decision)).is_err());
+    assert_eq!(b.digest(), before);
+    fs::remove_file(&marker).unwrap();
+    assert!(remote.list().is_err());
+    assert!(remote.upload(&path, &tip.name).is_err());
+    assert!(b.check(&remote.inner, None).is_err());
+    assert_eq!(remote.inner.list().unwrap(), vec![name]);
+}
+
+#[test]
+fn names_are_authenticated_case_safe_compact_and_bound_to_the_payload() {
+    let key = key();
+    let ns = "abcde12345678901";
+    let name = format!(
+        "01-{ns}-02-{}-{}-{}-abcdef-ff.bundle",
+        "0".repeat(64),
+        "a".repeat(64),
+        "f".repeat(64)
+    );
+    let object = format!("02-{ns}-{}.object", "4".repeat(64));
+    let label = format!("03-{ns}-{}-{}.origin", "a".repeat(32), "e".repeat(12));
+    for item in [&name, &object, &label] {
+        let wire = key.wire_name(item).unwrap();
+        assert!(wire.len() < 255);
+        assert_eq!(wire, key.wire_name(item).unwrap());
+        assert_eq!(item, &key.logical_name(&wire).unwrap());
+        assert!(key.logical_name(&wire.to_lowercase()).is_err());
+        assert!(
+            key.logical_name(&format!("{}A.bundle", wire.split_once('.').unwrap().0))
+                .is_err()
+        );
+    }
+    let cancel = AtomicBool::default();
+    let mut encoded = Vec::new();
+    key.encrypt(&name, &b"test"[..], &mut encoded, &cancel)
+        .unwrap();
+    assert!(
+        key.decrypt(&object, &encoded[..], std::io::sink(), 10, &cancel)
+            .is_err()
+    );
+    assert!(
+        key.decrypt(&name, &encoded[..], std::io::sink(), 3, &cancel)
+            .is_err()
+    );
+    cancel.store(true, Ordering::Relaxed);
+    assert!(
+        key.decrypt(&name, &encoded[..], std::io::sink(), 4, &cancel)
+            .is_err()
+    );
+    assert!(key.logical_name("05-../../path.bundle").is_err());
+}
+
+#[test]
+fn recovery_keys_are_private_and_profiles_are_independent() {
+    let stage = tempfile::tempdir().unwrap();
+    let file = stage.path().join("key");
+    let key = Key::generate(&file).unwrap();
+    assert!(Key::generate(&file).is_err());
+    assert_eq!(file.metadata().unwrap().permissions().mode() & 0o777, 0o600);
+    let profile = stage.path().join("profile");
+    key.install_at(&profile).unwrap();
+    key.install_at(&profile).unwrap();
+    assert_eq!(Key::load_from(&profile, &key.id).unwrap().id, key.id);
+    assert!(Key::load_from(stage.path(), &key.id).is_err());
+    assert!(Key::load_from(stage.path(), "../file").is_err());
+    let endpoint = format!("age+{}+host:/dir", key.id);
+    assert_eq!(sealed::endpoint(&endpoint).unwrap().0, "host:/dir");
+    assert!(Vps::new(&endpoint, Arc::default()).is_err());
+    assert!(sealed::endpoint("age+wrong+host:/dir").is_err());
+    let link = stage.path().join("link");
+    symlink(&file, &link).unwrap();
+    assert!(Key::read(&link).is_err());
+    fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(Key::read(&file).is_err());
+}

@@ -189,6 +189,8 @@ impl Panel {
                 .trim()
                 .trim_end_matches('/')
                 .into();
+        } else if next.endpoint.starts_with("age+") {
+            next.endpoint.clear();
         }
         if next != self.settings {
             next.require_enrollment();
@@ -846,6 +848,9 @@ impl WriterWorkspace {
 pub(super) fn recovery_command(command: &str, args: &[std::ffi::OsString]) -> Result<()> {
     use protocol::offline;
     match (command, args) {
+        ("generate-repository-key" | "import-repository-key" | "init-encrypted-ssh", args) => {
+            protocol::sealed::command(command, args)?;
+        }
         (
             "repository-usage" | "archive-repository" | "verify-archive" | "migrate-repository"
             | "compare-repository",

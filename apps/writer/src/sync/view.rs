@@ -291,10 +291,17 @@ impl WriterWorkspace {
                 })),
         );
         if s.ssh {
-            let hint = tr(
-                "Use a trusted SSH alias or user@host:/absolute/path. Verify the host key in a terminal first.",
-                "请填写 别名:/绝对目录 或 user@host:/绝对目录，先在终端确认主机密钥。",
-            );
+            let hint = if s.endpoint.read(cx).value().trim().starts_with("age+") {
+                tr(
+                    "Encrypted SSH · Import the matching recovery key on every computer.",
+                    "加密 SSH 仓库 · 每台电脑都需要单独导入匹配的恢复密钥。",
+                )
+            } else {
+                tr(
+                    "Plain SSH repository · Verify HOST:/DIR first. For encryption, use the full age+ address from init-encrypted-ssh.",
+                    "普通 SSH 仓库 · 先确认主机密钥，填写 别名:/绝对目录。加密仓库请粘贴 init-encrypted-ssh 返回的完整 age+ 地址。",
+                )
+            };
             body = body
                 .child(
                     row()

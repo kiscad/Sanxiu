@@ -6,6 +6,7 @@ pub(super) mod enroll;
 pub(super) mod offline;
 mod origin;
 mod recovery;
+pub(super) mod sealed;
 mod transfer;
 use crate::{drive::Drive, now_secs, vps::Vps};
 pub(super) use recovery::acknowledged;
@@ -170,7 +171,9 @@ impl Settings {
             return Err("Enter a sync name (1–128 bytes) · 请填写同步名称（1–128 字节）".into());
         }
         if self.ssh {
-            Vps::new(&self.endpoint, Arc::default())?;
+            Vps::new(sealed::endpoint(&self.endpoint)?.0, Arc::default())?;
+        } else if self.endpoint.trim().starts_with("age+") {
+            return Err(sealed::REQUIRED.into());
         }
         Ok(())
     }
@@ -345,6 +348,9 @@ impl History {
         let object_prefix = format!("02-{space}-");
         let mut labels = BTreeMap::new();
         for name in names {
+            if sealed::reserved(&name) {
+                return Err(sealed::REQUIRED.into());
+            }
             if name.ends_with(".origin") {
                 if let Some((ns, revision, label)) = origin::parse(&name)
                     && ns == space
@@ -493,7 +499,7 @@ const RACE: &str = "Concurrent uploads retained. Sync again · 已保留并发�
 fn connect(settings: &Settings, cancel: Arc<AtomicBool>) -> Result<Box<dyn Remote>> {
     settings.validate()?;
     if settings.ssh {
-        Ok(Box::new(Vps::new(&settings.endpoint, cancel)?))
+        sealed::connect(settings, cancel)
     } else {
         Ok(Box::new(Drive::new(cancel)?))
     }

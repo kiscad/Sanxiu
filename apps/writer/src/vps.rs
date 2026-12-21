@@ -2,7 +2,8 @@
 //! agent and jump hosts. No password or private key passes through Sanxiu.
 mod preflight;
 use crate::drive::transport::{
-    BAD_OBJECT, Diagnostics, check_name, object_digest, spawn, valid_name,
+    BAD_OBJECT, Diagnostics, check_name as check_plain_name, object_digest, spawn,
+    valid_name as plain_name,
 };
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -99,6 +100,31 @@ fn launch_agent(tool: &Path, timeout: Duration) -> Option<PathBuf> {
     (path.is_absolute() && path.metadata().ok()?.file_type().is_socket()).then(|| path.to_owned())
 }
 
+// Only SSH accepts the encrypted transport's single-case Base32 alphabet.
+// Keep Drive's existing hexadecimal allowlist unchanged.
+pub(crate) fn sealed_name(name: &str) -> bool {
+    let Some((encoded, ext)) = name.strip_prefix("05-").and_then(|s| s.rsplit_once('.')) else {
+        return false;
+    };
+    matches!(ext, "bundle" | "object" | "origin")
+        && (26..=237).contains(&encoded.len())
+        && encoded
+            .bytes()
+            .all(|b| b.is_ascii_uppercase() || matches!(b, b'2'..=b'7'))
+}
+
+fn valid_name(name: &str) -> bool {
+    plain_name(name) || sealed_name(name)
+}
+
+fn check_name(name: &str) -> Result<(), String> {
+    if sealed_name(name) {
+        Ok(())
+    } else {
+        check_plain_name(name)
+    }
+}
+
 pub(crate) struct Vps {
     binary: PathBuf,
     host: String,
@@ -180,10 +206,12 @@ find . ! -name . -prune -type f \( -name "*.bundle" -o -name "*.object" -o -name
         {
             // find prints "./" followed by the actual file name, even on BSD.
             let name = entry.strip_prefix(b"./").ok_or(INVALID_LIST)?;
-            if let Ok(name) = std::str::from_utf8(name)
-                && valid_name(name)
-            {
-                names.push(name.to_owned());
+            if let Ok(name) = std::str::from_utf8(name) {
+                if valid_name(name) {
+                    names.push(name.to_owned());
+                } else if name.starts_with("04-") || name.starts_with("05-") {
+                    return Err(INVALID_LIST.into());
+                }
             }
         }
         names.sort_unstable();
@@ -259,6 +287,25 @@ printf 'checked\n'"#,
             hash.update(&buf[..n]);
         }
         input.rewind().map_err(local_error)?;
+        // Check at the receiving end too. A marker may have appeared after
+        // listing (or be a symlink filtered out by find). Never stage a plain
+        // file alongside a recognised encrypted repository.
+        let isolation = if name.starts_with("04-") {
+            r#"for entry in *.bundle *.object *.origin; do
+                [ ! -e "$entry" ] && [ ! -L "$entry" ] || exit 39
+            done"#
+        } else if sealed_name(name) {
+            r#"found=
+            for entry in 04-*.bundle; do
+                [ ! -L "$entry" ] && [ -f "$entry" ] || exit 39
+                found=1
+            done
+            [ -n "$found" ] || exit 39"#
+        } else {
+            r#"for entry in 04-*.bundle 05-*.bundle 05-*.object 05-*.origin; do
+                [ ! -e "$entry" ] && [ ! -L "$entry" ] || exit 39
+            done"#
+        };
         // Give the staging file its final basename. POSIX ln source . calls
         // link(2) with ./<basename> as the target, so even a competing symlink
         // to a directory cannot redirect the publication into that directory.
@@ -268,6 +315,7 @@ printf 'checked\n'"#,
 umask 077
 [ ! -L {dir} ] && mkdir -p {dir} && [ ! -L {dir} ] && cd {dir} || exit 21
 {OUTSIDE_VAULT}
+{isolation}
 [ ! -e {name} ] && [ ! -L {name} ] || exit 24
 tmp=$(mktemp -d ./.sanxiu-XXXXXXXXXX) || exit 22
 file="$tmp/{name}"
@@ -276,6 +324,7 @@ trap 'exit 22' HUP INT TERM
 cat > "$file" || exit 22
 actual=$(digest < "$file") || exit 28
 [ "${{actual%% *}}" = "{hash:x}" ] || exit 23
+{isolation}
 if ! ln "$file" .; then
     if [ -e {name} ] || [ -L {name} ]; then exit 24; fi
     exit 30
@@ -440,6 +489,7 @@ cat < {name} || exit 25"#,
                     Some(24) => EXISTS,
                     Some(25) => "Remote file unavailable · 远端文件不可用",
                     Some(26) => "Invalid remote file size · 远端文件大小无效",
+                    Some(39) => "Repository type changed · 仓库格式或加密标记已变化，请重新检查",
                     Some(27) => "Check remote tools · 请检查远端的 mkdir、mktemp、cat、ln、rm、rmdir 和 wc",
                     Some(28) => NO_HASH,
                     Some(29) => "SSH listing failed · 请检查目录读取权限及远端 find -print0 支持",
@@ -766,6 +816,29 @@ exec sh -c "$arg""#,
         vps.download(name, &output, content.len() as u64).unwrap();
         assert!(vps.download(name, &output, MAX_BYTES).is_err());
         assert_eq!(fs::read(output).unwrap(), content);
+    }
+
+    #[test]
+    fn encrypted_ssh_names_remain_isolated_from_plain_publications() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let vps = bsd_ssh(temp.path());
+        let input = temp.path().join("ciphertext");
+        fs::write(&input, b"fixture").unwrap();
+        let marker = "04-0123456789abcdef-0123456789abcdef0123456789abcdef.bundle";
+        let object = format!("05-{}.object", "Q7".repeat(99));
+        assert!(!crate::drive::transport::valid_name(&object));
+        assert!(vps.upload(&input, &object).is_err());
+        vps.upload(&input, marker).unwrap();
+        assert!(vps.upload(&input, "abc.bundle").is_err());
+        vps.upload(&input, &object).unwrap();
+        assert_eq!(vps.list().unwrap(), [marker, &object]);
+        let out = temp.path().join("readback");
+        vps.download(&object, &out, 7).unwrap();
+        assert_eq!(fs::read(out).unwrap(), b"fixture");
+        fs::remove_file(temp.path().join("snapshots").join(marker)).unwrap();
+        assert!(vps.upload(&input, "abc.object").is_err());
+        assert!(vps.upload(&input, marker).is_err());
+        assert!(vps.upload(&input, "05-../bad.object").is_err());
     }
 
     #[test]
