@@ -18,7 +18,7 @@ class LongPath(Case):
         self.record["long_path_sha256"] = digest(Path(__file__).read_bytes())
         for index in range(5):
             self.vault /= f"第{index + 1:02}章 沿海航线与岛屿调查资料 Coastal observations and manuscripts"
-        self.vault.mkdir(parents=True)
+        self.vault.mkdir(parents=True, mode=0o700)
         self.env["WRITER_DATA_DIR"] = str(self.vault)
         self.db = self.vault / "library.sqlite"
 
@@ -48,7 +48,7 @@ class LongPath(Case):
     def caret(self, label, frame):
         # The focused editor paints a 2 px #145e55 bar. Exclude chrome and
         # incidental coloured text pixels, and require a near-full-height bar.
-        body = frame.crop((0, 48, 628, 442)).convert("RGB")
+        body = frame.crop((0, 48, 628, frame.height - 8)).convert("RGB")
         matched = ImageChops.difference(
             body, Image.new("RGB", body.size, "#145e55")
         ).point(lambda d: 255 if d <= 2 else 0)
@@ -90,7 +90,7 @@ class LongPath(Case):
             require(saved["chinese"], "Language was not changed")
             dialog = self.capture("preferences", "ctrl+comma")
             self.compare("dialog_visible", original, dialog, (32, 56, 604, 420))
-            start = self.capture("path_start", *["Tab"] * 5, "Home")
+            start = self.capture("path_start", *["Tab"] * 7, "Home")
             end = self.capture("path_end", "End")
             self.compare("long_field_scrolled", start, end, (25, 120, 600, 410))
             self.key("ctrl+a", "z")

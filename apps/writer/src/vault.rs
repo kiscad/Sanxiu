@@ -95,6 +95,7 @@ impl WriterWorkspace {
 
     pub(super) fn open_preferences_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.confirm_shared_vault = None;
+        self.prefs_scroll.set_offset(Default::default());
         self.enter_overlay(OverlayMode::PreferencesDialog, window, cx);
         if self.prefs_tab == PrefsTab::Shortcuts {
             self.open_shortcut_settings(window, cx);

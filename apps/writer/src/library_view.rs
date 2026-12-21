@@ -860,6 +860,8 @@ impl WriterWorkspace {
         let theme = self.theme();
         let mut row = div()
             .flex()
+            .flex_wrap()
+            .flex_shrink_0()
             .items_center()
             .gap(px(7.))
             .child(self.ui.text("Preview lines", "摘要行数"));

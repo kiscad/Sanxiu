@@ -285,6 +285,7 @@ struct WriterWorkspace {
     // Vault-scoped Preferences (`<vault>/preferences.json`)
     prefs: WriterPreferences,
     prefs_tab: PrefsTab,
+    prefs_scroll: gpui_kit::ScrollHandle,
     shortcuts: shortcuts::Panel,
     palette: shortcuts::Palette,
     open_font_picker: Option<FontPickerSlot>,
@@ -536,6 +537,7 @@ impl WriterWorkspace {
             project_ui: Default::default(),
             prefs: prefs.clone(),
             prefs_tab: PrefsTab::General,
+            prefs_scroll: Default::default(),
             shortcuts: shortcuts::Panel::new(window, cx),
             palette: shortcuts::Palette::new(window, cx),
             open_font_picker: None,
@@ -1185,6 +1187,26 @@ impl WriterWorkspace {
             return;
         }
         if self.handle_find_key(event, window, cx) {
+            return;
+        }
+        if self.overlay == OverlayMode::PreferencesDialog
+            && !ctrl
+            && !alt
+            && !shift
+            && matches!(key, "pageup" | "pagedown")
+            && self.open_font_picker.is_none()
+        {
+            let scroll = &self.prefs_scroll;
+            let mut pos = scroll.offset();
+            let delta = (scroll.bounds().size.height - px(26.)).max(px(32.));
+            pos.y = (if key == "pageup" {
+                pos.y + delta
+            } else {
+                pos.y - delta
+            })
+            .clamp(-scroll.max_offset().y, px(0.));
+            scroll.set_offset(pos);
+            cx.notify();
             return;
         }
         if self.overlay == OverlayMode::PreferencesDialog && ctrl && !alt && key == "tab" {

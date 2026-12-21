@@ -255,7 +255,7 @@ impl WriterWorkspace {
         )
     }
 
-    pub(crate) fn sync_panel(&self, cx: &Context<Self>) -> Div {
+    pub(crate) fn sync_panel(&self, narrow: bool, cx: &Context<Self>) -> Div {
         let t = self.theme();
         let tr = |en, zh| self.ui.text(en, zh);
         let row = || div().flex().items_center().gap(px(8.));
@@ -263,7 +263,7 @@ impl WriterWorkspace {
         let s = &self.sync;
         let frozen = s.review.is_some() || s.busy();
         let mut body = div().flex().flex_col().gap(px(11.)).flex_shrink_0();
-        let mut buttons = row();
+        let mut buttons = row().flex_wrap();
         for (id, label, ssh) in [
             ("sync-drive", "Google Drive", false),
             ("sync-vps", tr("SSH repository", "SSH 文件仓库"), true),
@@ -280,6 +280,7 @@ impl WriterWorkspace {
         }
         body = body.child(
             row()
+                .flex_wrap()
                 .justify_between()
                 .child(buttons)
                 .child(muted().child(if s.ssh {
@@ -328,6 +329,7 @@ impl WriterWorkspace {
                 body = body
                     .child(
                         row()
+                            .flex_wrap()
                             .child(self.sync_button(
                                 "sync-connect",
                                 tr("Connect Google Drive", "连接 Google Drive"),
@@ -357,11 +359,19 @@ impl WriterWorkspace {
                             .min_w_0()
                             .child(Input::new(&s.channel).disabled(frozen)),
                     )
-                    .child(muted().child(tr(
-                        "Use the same name on both devices",
-                        "两台机器填写相同名称",
-                    ))),
+                    .when(!narrow, |el| {
+                        el.child(muted().child(tr(
+                            "Use the same name on both devices",
+                            "两台机器填写相同名称",
+                        )))
+                    }),
             );
+            if narrow {
+                body = body.child(muted().child(tr(
+                    "Use the same name on both devices",
+                    "两台机器填写相同名称",
+                )));
+            }
         }
         if s.busy() {
             body = body.child(row().child(div().flex_1().child(s.message.clone())).child(
@@ -547,10 +557,17 @@ impl WriterWorkspace {
                 );
             }
         }
-        let privacy = tr(
-            "The repository includes attachments, history and Trash. Settings and credentials stay here. Use private storage. No end-to-end encryption.",
-            "仓库包含附件、历史和废纸篓。偏好设置和凭据保留在本机。仓库未做端到端加密，请使用私人目录。",
-        );
+        let privacy = if s.ssh && s.endpoint.read(cx).value().trim().starts_with("age+") {
+            tr(
+                "Encrypted SSH requires a verified marker and recovery key. Local notes and backups remain readable. Keep the key separately.",
+                "加密 SSH 须校验仓库标记和恢复密钥。本机文库与备份仍为明文，请将密钥单独保管。",
+            )
+        } else {
+            tr(
+                "Use private storage. Notes, attachments, history, Trash and any preferences you explicitly send are not end-to-end encrypted.",
+                "仓库包含笔记、附件、历史、废纸篓和你手动发送的偏好。未做端到端加密，请使用私人目录。",
+            )
+        };
         if ready && s.review.is_none() && !s.busy() {
             let retention = tr(
                 "New versions reuse unchanged blocks. Keep all repository files together. Check local backup space regularly.",

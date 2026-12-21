@@ -63,6 +63,7 @@ impl WriterWorkspace {
         cx: &mut Context<Self>,
     ) {
         use PrefsTab::*;
+        self.prefs_scroll.set_offset(Default::default());
         self.prefs_tab = match (self.prefs_tab, reverse) {
             (General, false) | (Markdown, true) => FontsTheme,
             (FontsTheme, false) | (Sync, true) => Markdown,
@@ -96,8 +97,24 @@ impl WriterWorkspace {
         let viewport_w = f32::from(window.viewport_size().width);
         // Preferences modal (Vault directory, Fonts, Theme, Markdown & Editor behavior — persisted in <vault>/preferences.json)
 
-        let modal_w = (viewport_w - 48.0).clamp(440.0, 660.0);
-        let modal_left = ((viewport_w - modal_w) * 0.5).max(16.0);
+        let viewport_h = f32::from(window.viewport_size().height);
+        let compact = viewport_w < 620. || viewport_h < 520.;
+        let margin = if compact { 10. } else { 24. };
+        let modal_w = (viewport_w - 2. * margin).clamp(1., 660.);
+        let modal_left = ((viewport_w - modal_w) * 0.5).max(0.);
+        let narrow = modal_w < 544.;
+        let top = if compact { 10. } else { 52. };
+        let padding = if compact { 10. } else { 16. };
+        let gap = if compact { 7. } else { 12. };
+        let tab_rows = if modal_w < 332. {
+            3.
+        } else if narrow {
+            2.
+        } else {
+            1.
+        };
+        let chrome = 2. * (padding + gap) + 29. + 34. * tab_rows;
+        let available = (viewport_h - top - margin).max(1.);
 
         let tab_btn = |id: &'static str, label: &'static str, tab: PrefsTab| {
             let active = self.prefs_tab == tab;
@@ -125,6 +142,7 @@ impl WriterWorkspace {
                     this.open_font_picker = None;
                     w.focus(&this.shell_focus, cx);
                     this.shortcuts.cancel();
+                    this.prefs_scroll.set_offset(Default::default());
                     this.prefs_tab = tab;
                     if tab == PrefsTab::Shortcuts {
                         this.open_shortcut_settings(w, cx);
@@ -136,16 +154,17 @@ impl WriterWorkspace {
 
         let mut body = div()
             .id("prefs-body-scroll")
-            .max_h(px(
-                (f32::from(window.viewport_size().height) - 210.).clamp(100., 460.)
-            ))
+            .max_h(px((available - chrome).clamp(60., 460.)))
+            .min_h_0()
+            .w_full()
             .overflow_y_scroll()
+            .track_scroll(&self.prefs_scroll)
             .flex()
             .flex_col()
             .gap(px(12.0));
 
         match self.prefs_tab {
-            PrefsTab::Sync => body = body.child(self.sync_panel(cx)),
+            PrefsTab::Sync => body = body.child(self.sync_panel(narrow, cx)),
             PrefsTab::Shortcuts => body = body.child(self.shortcut_help(window, cx)),
             PrefsTab::General => {
                 body = body.child(self.list_preferences(cx));
@@ -174,6 +193,7 @@ impl WriterWorkspace {
                                         .child(
                                             div()
                                                 .flex_1()
+                                                .min_w_0()
                                                 .child(Input::new(&self.vault_path_input)),
                                         )
                                         .child(
@@ -196,7 +216,7 @@ impl WriterWorkspace {
                                 .child(
                                     div()
                                         .text_color(muted)
-                                        .min_w_0().truncate().child(format!("{} · {}",self.ui.text("Config file","设置文件"), prefs_file.display())),
+                                        .min_w_0().child(format!("{} · {}",self.ui.text("Config file","设置文件"), prefs_file.display())),
                                 ),
                         )
                         .child(
@@ -204,6 +224,8 @@ impl WriterWorkspace {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .flex_wrap()
+                                .gap(px(6.))
                                 .pt(px(6.0))
                                 .border_t_1()
                                 .border_color(hairline)
@@ -262,7 +284,8 @@ impl WriterWorkspace {
                      show_ligature_check: bool,
                      code_ligatures: bool| {
                         let is_open = self.open_font_picker == Some(slot);
-                        let mut right_controls = div().flex().items_center().gap(px(8.0));
+                        let mut right_controls =
+                            div().flex().flex_wrap().items_center().gap(px(8.0));
 
                         if show_ligature_check {
                             right_controls = right_controls.child(
@@ -352,10 +375,12 @@ impl WriterWorkspace {
                                 .flex()
                                 .items_center()
                                 .justify_between()
+                                .when(narrow, |e| e.flex_col().items_start())
                                 .gap(px(8.0))
                                 .child(
                                     div()
                                         .flex()
+                                        .min_w_0()
                                         .flex_col()
                                         .child(div().child(title))
                                         .child(div().text_color(muted).child(subtitle)),
@@ -663,6 +688,8 @@ impl WriterWorkspace {
                             .flex()
                             .items_center()
                             .justify_between()
+                            .flex_wrap()
+                            .gap(px(5.))
                             .child(
                                 self.ui
                                     .text("Line Spacing & Editor Width", "行距与编辑宽度"),
@@ -756,6 +783,8 @@ impl WriterWorkspace {
                             div()
                                 .flex()
                                 .flex_col()
+                                .min_w_0()
+                                .flex_1()
                                 .child(div().child(label))
                                 .child(div().text_color(muted).child(desc)),
                         )
@@ -763,6 +792,7 @@ impl WriterWorkspace {
                             div()
                                 .id(id)
                                 .role(gpui_kit::Role::Button)
+                                .flex_shrink_0()
                                 .aria_label(label)
                                 .px(px(10.0))
                                 .py(px(3.0))
@@ -892,10 +922,12 @@ impl WriterWorkspace {
                 .role(gpui_kit::Role::Dialog)
                 .aria_label(self.ui.text("Preferences", "偏好设置"))
                 .absolute()
-                .top(px(52.0))
+                .top(px(top))
                 .left(px(modal_left))
                 .w(px(modal_w))
-                .p(px(16.0))
+                .max_h(px(available))
+                .overflow_y_scroll()
+                .p(px(padding))
                 .rounded(px(10.0))
                 .bg(theme.bg_popover)
                 .border_1()
@@ -904,7 +936,7 @@ impl WriterWorkspace {
                 .occlude()
                 .flex()
                 .flex_col()
-                .gap(px(12.0))
+                .gap(px(gap))
                 .text_xs()
                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
                     cx.stop_propagation();

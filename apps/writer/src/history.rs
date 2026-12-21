@@ -382,7 +382,9 @@ impl WriterWorkspace {
         let new_label = text("Create backup", "创建备份");
         let restore_label = text("Restore copy to Inbox", "将副本恢复到收件箱");
         let width = (f32::from(window.viewport_size().width) - 40.).clamp(280., 640.);
-        let height = (f32::from(window.viewport_size().height) - 64.).clamp(230., 480.);
+        let viewport_h = f32::from(window.viewport_size().height);
+        let inset = if viewport_h < 440. { 20. } else { 64. };
+        let height = (viewport_h - inset).clamp(1., 480.);
         if let Some(panel) = &self.backup_panel.notes {
             return self.render_note_search(panel, width, height, cx);
         }
@@ -602,6 +604,7 @@ impl WriterWorkspace {
             .occlude()
             .w(px(width))
             .h(px(height))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(if compact { 6. } else { 10. }))
@@ -684,6 +687,7 @@ impl WriterWorkspace {
         .to_owned();
         let mut footer = div()
             .flex()
+            .flex_wrap()
             .items_center()
             .gap(px(10.))
             .flex_shrink_0()

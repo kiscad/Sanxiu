@@ -1192,7 +1192,8 @@ impl WriterWorkspace {
                     .aria_description(destination.clone())
                     .w_full()
                     .flex_shrink_0()
-                    .truncate()
+                    .max_h(px(if compact { 40. } else { 60. }))
+                    .overflow_y_scroll()
                     .text_color(theme.fg_secondary)
                     .child(destination),
             );

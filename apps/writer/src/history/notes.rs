@@ -417,6 +417,7 @@ impl WriterWorkspace {
             .occlude()
             .w(px(width))
             .h(px(height))
+            .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(8.))
