@@ -48,7 +48,7 @@ cargo test --locked -p writer --test recovery_cli
 | 0750、0500、文库下的仓库目录 | 分别提示其他用户可访问、拒绝写入、拒绝文库嵌套 |
 | 本地 shell 夹具 | 仓库内另有文库时拒绝。BSD 命令仿真在没有 df 时报告余量未知。校验错误或禁止硬链接会失败，正常和异常均清除测试目录 |
 
-本机 SSH 回环七项通过，应用测试目标 `vps::` 通过 13 项。复跑回环需 Python 的 Paramiko 模块及 OpenSSH 客户端。没有安装这些测试工具时仍可运行散修。
+[本机复测](local-2026-12-22.zh-CN.md)的 SSH 回环八项通过，其中新增一项使用真实 OpenSSH 初始化加密标记，拒绝覆盖，再从空配置导入密钥。应用测试目标 `vps::` 常规 15 项通过，列表规模用例单独通过。复跑回环需 Python 的 Paramiko 模块及 OpenSSH 客户端。没有安装这些测试工具时仍可运行散修。
 
 ```bash
 cargo test --locked -p writer --bin writer vps::
