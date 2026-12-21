@@ -65,3 +65,12 @@ python3 -B tests/sync/ssh_loopback.py target/debug/writer
 ```bash
 cargo test --locked -p writer --bin writer -- browse_repository browser_keeps history::
 ```
+
+## T40 历史标题和日期查找
+
+存储测试覆盖改名后查旧标题、按备份时间筛选、比较两份同名但内容不同的附件、包含废纸篓的备份、彻底清除原笔记后恢复、分页、损坏数据库和失效的恢复请求。GPUI 测试在未打开笔记的状态下输入旧标题与 UTC 日期，定位已删除的备份笔记。预览含正文、附件名称与摘要，恢复到收件箱后 ID 不同，附件完整，原笔记未重建。完整存储测试 118 项通过，另 2 项压力测试按默认设置跳过。应用历史面板与整库恢复 6 项通过。
+
+```bash
+cargo test --locked -p writer-store --test backup_notes
+cargo test --locked -p writer --bin writer -- history:: browse_repository
+```

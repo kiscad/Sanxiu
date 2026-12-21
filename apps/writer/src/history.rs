@@ -1,6 +1,7 @@
 //! A library backup can be inspected without changing the open note.
 //! Restoration imports a separate note into Inbox.
 mod cleanup;
+mod notes;
 mod repository;
 use super::*;
 use gpui_kit::Role;
@@ -98,6 +99,7 @@ pub(super) struct BackupPanel {
     scroll: gpui_kit::ScrollHandle,
     cleanup: Option<writer_store::backup::BackupPreview>,
     repository: Option<repository::Panel>,
+    notes: Option<notes::Panel>,
 }
 
 impl WriterWorkspace {
@@ -251,24 +253,36 @@ impl WriterWorkspace {
         {
             return;
         }
-        let Some(sheet) = self.backup_panel.target.clone() else {
-            return;
+        let hit = if let Some(panel) = &self.backup_panel.notes {
+            let Some(hit) = panel.selected() else {
+                return;
+            };
+            hit.clone()
+        } else {
+            let Some(sheet) = self.backup_panel.target.clone() else {
+                return;
+            };
+            if self.command_target().as_ref() != Some(&sheet) {
+                return;
+            }
+            let Some(backup) = self
+                .backup_panel
+                .selected
+                .and_then(|i| self.backup_panel.backups.get(i))
+            else {
+                return;
+            };
+            writer_store::backup::BackupNote {
+                backup: backup.id.clone(),
+                db_sha256: backup.db_sha256.clone(),
+                time: backup.created_at_secs,
+                sheet,
+                title: String::new(),
+                trashed: false,
+            }
         };
-        if self.command_target().as_ref() != Some(&sheet) {
-            return;
-        }
-        let Some(backup) = self
-            .backup_panel
-            .selected
-            .and_then(|i| self.backup_panel.backups.get(i))
-        else {
-            return;
-        };
-        let key = backup.id.clone();
         let (mgr, store, generation) = (self.backups.clone(), self.store.clone(), self.generation);
-        let task = cx.background_spawn(async move {
-            mgr.import_sheet_copy(&store, &key, &sheet, GroupId("inbox".into()), now_secs())
-        });
+        let task = cx.background_spawn(async move { mgr.import_note(&store, &hit, now_secs()) });
         self.status_banner = self.ui.text("Restoring a copy…", "正在恢复副本…").into();
         self.backup_busy = true;
         cx.spawn_in(window, async move |this, cx| {
@@ -318,6 +332,10 @@ impl WriterWorkspace {
         if self.backup_busy {
             return self.backup_panel.preview.is_some() || key != "escape";
         }
+        if self.backup_panel.notes.is_some() {
+            self.note_search_key(key, window, cx);
+            return true;
+        }
         if self.backup_panel.repository.is_some() {
             self.repository_action(key, window, cx);
             return true;
@@ -334,6 +352,7 @@ impl WriterWorkspace {
             return true;
         }
         match key {
+            "f" => self.show_note_search(window, cx),
             "r" => self.show_repository(cx),
             "u" => self.show_usage(2048 << 20, cx),
             "n" => self.start_backup(cx),
@@ -364,6 +383,9 @@ impl WriterWorkspace {
         let restore_label = text("Restore copy to Inbox", "将副本恢复到收件箱");
         let width = (f32::from(window.viewport_size().width) - 40.).clamp(280., 640.);
         let height = (f32::from(window.viewport_size().height) - 64.).clamp(230., 480.);
+        if let Some(panel) = &self.backup_panel.notes {
+            return self.render_note_search(panel, width, height, cx);
+        }
         if let Some(panel) = &self.backup_panel.repository {
             return self.render_repository(panel, width, height, cx);
         }
@@ -427,6 +449,18 @@ impl WriterWorkspace {
             );
         if !self.backup_busy {
             controls = controls
+                .child(
+                    button(false)
+                        .id("backup-note-finder")
+                        .role(Role::Button)
+                        .aria_label(text("Find an earlier note", "找回旧稿"))
+                        .aria_keyshortcuts("F")
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|s, _, w, cx| s.show_note_search(w, cx)),
+                        )
+                        .child(text("Find note", "找回旧稿")),
+                )
                 .child(
                     button(false)
                         .id("backup-repository")
@@ -634,8 +668,8 @@ impl WriterWorkspace {
             self.status_banner.as_str()
         } else if self.backup_panel.target.is_none() {
             text(
-                "Open a note to preview or restore its backup.",
-                "打开笔记后可在这里预览或恢复副本。",
+                "Choose Find note to search across backups.",
+                "点击「找回旧稿」可跨备份搜索和恢复笔记。",
             )
         } else if self.store.is_read_only() {
             text("Read-only · ↑ ↓ Preview", "只读 · ↑ ↓ 预览")
