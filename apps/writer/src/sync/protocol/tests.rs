@@ -1158,10 +1158,16 @@ fn optional_device_labels_survive_archiving_but_cannot_change_a_review() {
     )
     .unwrap();
     assert_eq!(fs::read_to_string(archive.join(&marker)).unwrap(), marker);
+    let catalog = offline::browser::Catalog::open(&archive).unwrap();
+    assert_eq!(catalog.versions.len(), 1);
+    assert_eq!(catalog.versions[0].device, tip.source);
     fs::write(archive.join(&marker), "x".repeat(marker.len())).unwrap();
     assert!(offline::archive::command("verify-archive", &[archive.into()]).is_err());
     let duplicate = format!("03-{space}-{}-0123456789ab.origin", root.id());
     fs::write(remote.path(&duplicate), &duplicate).unwrap();
+    let ambiguous = offline::browser::Catalog::open(remote.0.path()).unwrap();
+    assert_eq!(ambiguous.versions.len(), 1);
+    assert!(ambiguous.versions[0].device.is_none());
     assert_eq!(read().source, None);
     assert_eq!(read(), root);
     assert!(origin::parse("03-a-aaaa-bbbb.origin").is_none());

@@ -7,6 +7,8 @@ pub(crate) struct Version {
     file: PathBuf,
     pub id: String,
     pub channel: String,
+    /// Advisory label only. A missing or ambiguous marker has no attribution.
+    pub device: Option<String>,
     pub head: bool,
     pub when: i64,
     pub sheets: u64,
@@ -25,7 +27,10 @@ impl Catalog {
         if path.symlink_metadata().map_err(err)?.is_dir() {
             let mut groups = BTreeMap::<String, Vec<String>>::new();
             for name in Directory(path).list()? {
-                if let Some((_, namespace)) = bundle_namespace(&name) {
+                if let Some(namespace) = bundle_namespace(&name)
+                    .map(|(_, ns)| ns)
+                    .or_else(|| origin::parse(&name).map(|(ns, _, _)| ns))
+                {
                     groups.entry(namespace.into()).or_default().push(name);
                 }
             }
@@ -36,6 +41,7 @@ impl Catalog {
                         file: path.join(&tip.name),
                         id: tip.id(),
                         channel: channel.clone(),
+                        device: tip.source.clone(),
                         head: history.heads.contains(tip),
                         when: tip.when,
                         sheets: tip.sheets,
@@ -56,6 +62,7 @@ impl Catalog {
                 file: path.to_owned(),
                 id: manifest.sha256,
                 channel: String::new(),
+                device: None,
                 head: false,
                 when: manifest.created_at_secs,
                 sheets: manifest.sheets,

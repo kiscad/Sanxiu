@@ -367,9 +367,11 @@ impl WriterWorkspace {
                     format!("{}  {}", text("Digest", "内容摘要"), &v.digest[..16])
                 } else {
                     format!(
-                        "{}  {}    ·    {}  {}",
+                        "{}  {}    ·    {}  {}    ·    {}  {}",
                         text("Namespace", "同步名标识"),
                         v.channel,
+                        text("Device label", "设备标签"),
+                        v.device.as_deref().unwrap_or(text("Unknown", "未知")),
                         text("Digest", "内容摘要"),
                         &v.digest[..16]
                     )
