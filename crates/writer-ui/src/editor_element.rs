@@ -2311,9 +2311,13 @@ impl EditorView {
                         parse_markdown_image_line(&proj.blocks[idx].display_text)
                 {
                     let edit_offset = ByteOffset(blk_range.start);
-                    let resolved_path = resolve_image_path(&parsed_img.src).or_else(|| {
-                        resolve_asset_path(&parsed_img.src, self.asset_root.as_deref())
-                    });
+                    // Imported notes are untrusted. Opening a managed vault
+                    // cannot authorize fetching an external image or probing
+                    // arbitrary host paths mentioned in its Markdown.
+                    let resolved_path = match self.asset_root.as_deref() {
+                        Some(root) => resolve_asset_path(&parsed_img.src, Some(root)),
+                        None => resolve_image_path(&parsed_img.src),
+                    };
                     let is_dotlottie = is_dotlottie_path(std::path::Path::new(&parsed_img.src));
                     let is_remote = parsed_img.src.starts_with("http://")
                         || parsed_img.src.starts_with("https://");
@@ -2698,7 +2702,7 @@ impl EditorView {
                                     .rounded(px(4.0)),
                             );
                         }
-                    } else if is_remote {
+                    } else if is_remote && self.asset_root.is_none() {
                         card = card.child(
                             img(parsed_img.src.clone())
                                 .max_w_full()
@@ -2715,7 +2719,13 @@ impl EditorView {
                                 .text_color(preview_muted)
                                 .child(format!(
                                     "{} {}",
-                                    self.tr("Image not found", "找不到图片"),
+                                    if self.asset_root.is_some()
+                                        && !parsed_img.src.starts_with("asset://")
+                                    {
+                                        self.tr("External image not loaded", "未加载外部图片")
+                                    } else {
+                                        self.tr("Image not found", "找不到图片")
+                                    },
                                     parsed_img.src
                                 )),
                         );

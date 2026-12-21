@@ -980,6 +980,48 @@ pub fn wrap_selection_text(selected: &str, prefix: &str, suffix: &str) -> String
     }
 }
 
+/// Source byte ranges of Markdown link and image destinations. Preserve
+/// angle brackets and quoted titles when replacing a destination. Use the
+/// editor's scanner so code samples and escaped labels stay inert.
+pub fn markdown_destinations(source: &str) -> Vec<Range<usize>> {
+    let mut blocks = BlockScanner::default();
+    let mut base = 0;
+    let mut ranges = Vec::new();
+    for line in source.split('\n') {
+        let kind = blocks.classify(line, base);
+        if line.contains("](")
+            && !matches!(
+                kind,
+                BlockKind::CodeBlock { .. } | BlockKind::RawSourceBlock
+            )
+        {
+            // Display parsing intentionally excludes images. Turn just their
+            // prefixes into ordinary labels without moving any byte offsets.
+            let normalized = line.replace("![](", "[_](").replace("![", " [");
+            for span in display_links(&normalized) {
+                let inner = span.content_range.end + 2..span.full_range.end - 1;
+                let raw = &line[inner.clone()];
+                let mut url = raw.trim();
+                if let Some(q) = url.chars().next_back().filter(|q| matches!(q, '\'' | '"'))
+                    && let Some(at) = url[..url.len() - 1].rfind(q)
+                    && url[..at].ends_with(char::is_whitespace)
+                {
+                    url = url[..at].trim_end();
+                }
+                if let Some(body) = url.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+                    url = body;
+                }
+                if !url.is_empty() {
+                    let start = base + (url.as_ptr() as usize - line.as_ptr() as usize);
+                    ranges.push(start..start + url.len());
+                }
+            }
+        }
+        base += line.len() + 1;
+    }
+    ranges
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1253,5 +1295,15 @@ mod tests {
                 object_id: Some(ObjectId("fn1".into()))
             }
         );
+    }
+
+    #[test]
+    fn destinations_do_not_modify_code_labels_or_titles() {
+        let source = "中文 [x](<a b> \"Title\") **[bold](a(b).txt)** ![](img.png) ![alt](other.png) `[x](no)`\n```\n[x](no)\n```";
+        let found = markdown_destinations(source)
+            .into_iter()
+            .map(|r| &source[r])
+            .collect::<Vec<_>>();
+        assert_eq!(found, ["a b", "a(b).txt", "img.png", "other.png"]);
     }
 }

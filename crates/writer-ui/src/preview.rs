@@ -24,7 +24,9 @@ pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
     // SVG has no cheap raster header. A Vault blob may also be extensionless,
     // so parse the bytes only after the header probe could not identify it.
     let bytes = std::fs::read(path).ok()?;
-    let tree = resvg::usvg::Tree::from_data(&bytes, &resvg::usvg::Options::default()).ok()?;
+    let mut options = resvg::usvg::Options::default();
+    options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    let tree = resvg::usvg::Tree::from_data(&bytes, &options).ok()?;
     let size = tree.size();
     Some((
         size.width().round().max(1.0) as u32,
@@ -157,8 +159,12 @@ pub fn resolve_asset_path(src: &str, asset_root: Option<&Path>) -> Option<PathBu
         return None;
     }
     let root = asset_root?;
-    let path = root.join(&hash[..2]).join(hash);
-    path.is_file().then_some(path)
+    let prefix = root.join(&hash[..2]);
+    let path = prefix.join(hash);
+    (root.symlink_metadata().ok()?.is_dir()
+        && prefix.symlink_metadata().ok()?.is_dir()
+        && path.symlink_metadata().ok()?.is_file())
+    .then_some(path)
 }
 
 /// Lightweight metadata used by the editor's animation preview card.

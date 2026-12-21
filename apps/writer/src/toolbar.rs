@@ -104,9 +104,10 @@ enum Tool {
     Language,
     Contrast,
     Diagnostics,
+    FileLinks,
 }
 use Tool::*;
-const MENU: [Tool; 16] = [
+const MENU: [Tool; 17] = [
     New,
     List,
     Back,
@@ -123,6 +124,7 @@ const MENU: [Tool; 16] = [
     Language,
     Contrast,
     Diagnostics,
+    FileLinks,
 ];
 
 impl WriterWorkspace {
@@ -293,6 +295,7 @@ impl WriterWorkspace {
             }),
             Export => self.after_save(w, cx, Self::open_export),
             Sync => self.open_sync(w, cx),
+            FileLinks => self.after_save(w, cx, Self::open_file_links),
             Backups => self.after_save(w, cx, Self::open_backups),
             Dashboard => self.show_pane(Pane::Dashboard, true, w, cx),
             Prefs => self.open_preferences_dialog(w, cx),
@@ -396,6 +399,14 @@ impl WriterWorkspace {
                 "文库同步 · Ctrl+Shift+S",
                 false,
                 true,
+            ),
+            FileLinks => (
+                "file-links",
+                "link",
+                "Check file links",
+                "检查文件链接",
+                false,
+                self.command_target().is_some(),
             ),
             Backups => (
                 "backups",

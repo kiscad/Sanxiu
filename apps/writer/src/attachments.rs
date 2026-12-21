@@ -6,6 +6,7 @@ use writer_store::assets::PendingAsset;
 use writer_ui::editor_session::PasteImages;
 
 mod drop_files;
+mod links;
 mod view;
 
 #[cfg(test)]
@@ -16,8 +17,10 @@ pub(super) struct Attachments {
     pub(super) pending: HashMap<writer_core::TransactionId, Vec<PendingAsset>>,
     busy: bool,
     drop_files: Option<drop_files::Batch>,
+    links: Option<links::Panel>,
 }
 
+#[derive(Clone)]
 struct Target {
     editor: Entity<EditorSession>,
     generation: u64,

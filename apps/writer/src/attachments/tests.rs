@@ -209,3 +209,120 @@ fn drop_requires_choice_cancel_before_commit_and_link_never_copies(cx: &mut Test
         assert_eq!(s.store.verify_integrity().unwrap(), 0);
     });
 }
+
+#[test]
+fn link_scan_is_scoped_to_the_current_vault_and_does_not_fetch_urls() {
+    use links::{Kind, classify, scan};
+    let a = tempfile::tempdir().unwrap();
+    let b = tempfile::tempdir().unwrap();
+    let store = WriterStore::open(a.path()).unwrap();
+    std::fs::write(a.path().join("local note.txt"), b"text").unwrap();
+    let mut sheet = SheetSnapshot::new(
+        SheetId("one".into()),
+        GroupId("inbox".into()),
+        "[r](local%20note.txt) [web](https://invalid.example/) ![abs](file://invalid-host/share)\n`[code](no)`",
+    );
+    let link = InlineObject {
+        id: ObjectId::generate(),
+        start: ByteOffset(0),
+        end: ByteOffset(1),
+        kind: ObjectKind::Link {
+            target_heading: None,
+            url: Some("writer-local://somewhere".into()),
+            fallback_label: "here".into(),
+        },
+    };
+    let a_links = scan(&sheet, a.path(), &store);
+    let b_links = scan(&sheet, b.path(), &store);
+    assert_eq!(a_links.len(), 3);
+    assert!(
+        a_links
+            .iter()
+            .any(|r| r.kind == Kind::Relative && r.found == Some(true))
+    );
+    assert!(
+        b_links
+            .iter()
+            .any(|r| r.kind == Kind::Relative && r.found == Some(false))
+    );
+    assert!(
+        a_links
+            .iter()
+            .any(|r| r.kind == Kind::Web && r.found.is_none())
+    );
+    assert_eq!(
+        classify("file://remote/share", a.path()),
+        (Kind::Absolute, None)
+    );
+    assert_eq!(classify("%2Fother", a.path()), (Kind::Relative, None));
+    sheet.objects.push(link);
+    assert!(
+        scan(&sheet, a.path(), &store)
+            .iter()
+            .any(|r| r.kind == Kind::Internal && r.found.is_none())
+    );
+}
+
+#[gpui_kit::test]
+fn link_relocation_via_picker_then_copy_preserves_text_and_undo(cx: &mut TestAppContext) {
+    let (workspace, view, _root) = crate::tests::interaction::setup(cx);
+    let dir = tempfile::tempdir().unwrap();
+    let moved = dir.path().join("moved file.txt");
+    std::fs::write(&moved, b"example").unwrap();
+    view.update(|_, app| {
+        app.write_to_clipboard(ClipboardItem::new_string(
+            "甲 [标题](<gone.txt> \"提示\") 乙".into(),
+        ))
+    });
+    view.simulate_keystrokes("ctrl-a ctrl-v");
+    view.run_until_parked();
+    view.update(|w, app| workspace.update(app, |s, cx| s.open_file_links(w, cx)));
+    view.run_until_parked();
+    view.update(|_, app| {
+        workspace.update(app, |s, cx| {
+            let p = s.attachments.links.as_ref().unwrap();
+            assert_eq!(p.rows.len(), 1);
+            assert_eq!(p.rows[0].found, Some(false));
+            s.repair_file_link(0, false, cx);
+        })
+    });
+    view.simulate_path_prompt_response(|options| {
+        assert!(options.files && !options.directories && !options.multiple);
+        Some(vec![moved.clone()])
+    });
+    view.run_until_parked();
+    let relocated = view.update(|w, app| {
+        workspace.update(app, |s, cx| {
+            let text = s.editor_session.read(cx).snapshot.text_string();
+            assert!(text.contains("moved%20file.txt> \"提示\") 乙"), "{text}");
+            assert_eq!(s.store.verify_integrity().unwrap(), 0);
+            s.open_file_links(w, cx);
+            text
+        })
+    });
+    view.run_until_parked();
+    view.update(|_, app| workspace.update(app, |s, cx| s.repair_file_link(0, true, cx)));
+    view.run_until_parked();
+    view.update(|_, app| {
+        let s = workspace.read(app);
+        let text = s.editor_session.read(app).snapshot.text_string();
+        assert!(
+            text.starts_with("甲 [标题](<asset://") && text.ends_with(".txt> \"提示\") 乙"),
+            "{text}"
+        );
+        assert_eq!(s.store.verify_integrity().unwrap(), 1);
+    });
+    view.simulate_keystrokes("ctrl-z");
+    view.run_until_parked();
+    view.update(|_, app| {
+        assert_eq!(
+            workspace
+                .read(app)
+                .editor_session
+                .read(app)
+                .snapshot
+                .text_string(),
+            relocated
+        )
+    });
+}
