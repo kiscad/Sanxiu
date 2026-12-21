@@ -1,0 +1,385 @@
+{
+  "started": "2026-12-21T15:26:18.516012+00:00",
+  "cases": [
+    {
+      "case": "branches",
+      "checks": [
+        {
+          "step": "save-portal",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "9fbe15f5d0a0f99ad7c059825b51071150764dcfcef4786360720adb3e5451ce",
+          "actual_sha256": "9fbe15f5d0a0f99ad7c059825b51071150764dcfcef4786360720adb3e5451ce",
+          "ok": true
+        },
+        {
+          "step": "a-signed-in",
+          "ok": true
+        },
+        {
+          "step": "created",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "ba9f701e23a492d796edc906df1560afdd5d272a2ecf5cbebd7e31f981e29585",
+          "actual_sha256": "ba9f701e23a492d796edc906df1560afdd5d272a2ecf5cbebd7e31f981e29585",
+          "ok": true
+        },
+        {
+          "step": "b-signed-in",
+          "ok": true
+        },
+        {
+          "step": "joined-b",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "9fbe15f5d0a0f99ad7c059825b51071150764dcfcef4786360720adb3e5451ce",
+          "actual_sha256": "9fbe15f5d0a0f99ad7c059825b51071150764dcfcef4786360720adb3e5451ce",
+          "ok": true
+        },
+        {
+          "step": "seed",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "ba9f701e23a492d796edc906df1560afdd5d272a2ecf5cbebd7e31f981e29585",
+          "actual_sha256": "ba9f701e23a492d796edc906df1560afdd5d272a2ecf5cbebd7e31f981e29585",
+          "ok": true
+        },
+        {
+          "step": "c-signed-in",
+          "ok": true
+        },
+        {
+          "step": "joined-c",
+          "head_revs": [
+            0
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "9fbe15f5d0a0f99ad7c059825b51071150764dcfcef4786360720adb3e5451ce",
+          "actual_sha256": "9fbe15f5d0a0f99ad7c059825b51071150764dcfcef4786360720adb3e5451ce",
+          "ok": true
+        },
+        {
+          "step": "draft-a",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "b394226d5c720c77ffc25eca29219bd7fc5a8177ff08e54ce35d29f77305c7b2",
+          "actual_sha256": "b394226d5c720c77ffc25eca29219bd7fc5a8177ff08e54ce35d29f77305c7b2",
+          "ok": true
+        },
+        {
+          "step": "published-a",
+          "ok": true
+        },
+        {
+          "step": "draft-b",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "7eaa091e2ae0622fa6b05d4b2f91fd78ceb3419b98420b8140db7aaa53dca79b",
+          "actual_sha256": "7eaa091e2ae0622fa6b05d4b2f91fd78ceb3419b98420b8140db7aaa53dca79b",
+          "ok": true
+        },
+        {
+          "step": "published-b",
+          "ok": true
+        },
+        {
+          "step": "draft-c",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "757126c35883f13f2b1b74af7c3dc90303d15119a7a0eea908bb1a0e706590cf",
+          "actual_sha256": "757126c35883f13f2b1b74af7c3dc90303d15119a7a0eea908bb1a0e706590cf",
+          "ok": true
+        },
+        {
+          "step": "published-c",
+          "ok": true
+        },
+        {
+          "step": "saved-independent-bundle",
+          "ok": true
+        },
+        {
+          "step": "conflict-never-overwrites",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "b394226d5c720c77ffc25eca29219bd7fc5a8177ff08e54ce35d29f77305c7b2",
+          "actual_sha256": "b394226d5c720c77ffc25eca29219bd7fc5a8177ff08e54ce35d29f77305c7b2",
+          "ok": true
+        },
+        {
+          "step": "all-parents-recorded",
+          "ok": true
+        },
+        {
+          "step": "selected-branch",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "b394226d5c720c77ffc25eca29219bd7fc5a8177ff08e54ce35d29f77305c7b2",
+          "actual_sha256": "b394226d5c720c77ffc25eca29219bd7fc5a8177ff08e54ce35d29f77305c7b2",
+          "ok": true
+        },
+        {
+          "step": "independent-recovery",
+          "head_revs": [
+            1
+          ],
+          "live": 1,
+          "trashed": 0,
+          "expected_sha256": "7eaa091e2ae0622fa6b05d4b2f91fd78ceb3419b98420b8140db7aaa53dca79b",
+          "actual_sha256": "7eaa091e2ae0622fa6b05d4b2f91fd78ceb3419b98420b8140db7aaa53dca79b",
+          "ok": true
+        }
+      ],
+      "screenshots": [
+        {
+          "step": "a-offline",
+          "file": "branches-a-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "0401a0177ccf74a689ef2c310026810c1a53a067f4be1e2055a501fb9d24858d"
+        },
+        {
+          "step": "a-connected",
+          "file": "branches-a-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "31fa1ae0fdcb0b26afbd3094541e441e3ea655fe9acf6c2dcb971c4b974ac9d0"
+        },
+        {
+          "step": "a-review",
+          "file": "branches-a-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "525002d89b94ef3f8db431051b659a5a85533f841bcde1ff8590b394102508cf"
+        },
+        {
+          "step": "created",
+          "file": "branches-created.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "1ad28fc7abd84578a08ef57802174da0417922c48b181eaccb0b0f5423b43a13"
+        },
+        {
+          "step": "b-offline",
+          "file": "branches-b-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "d38e7c6fda1fcbab269dc9421c459d3b49b5b05bf7f685ac6e8964271d18fda3"
+        },
+        {
+          "step": "b-connected",
+          "file": "branches-b-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f4cf404d44f8688697d6bab47bfc3b4d9f683b0137c50650237a9954c823eb39"
+        },
+        {
+          "step": "b-review",
+          "file": "branches-b-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "7b0d8c636004cf5b5a8682d331607195a41f5af680d05a1fd41874ef7c113c82"
+        },
+        {
+          "step": "c-offline",
+          "file": "branches-c-offline.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "d38e7c6fda1fcbab269dc9421c459d3b49b5b05bf7f685ac6e8964271d18fda3"
+        },
+        {
+          "step": "c-connected",
+          "file": "branches-c-connected.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f4cf404d44f8688697d6bab47bfc3b4d9f683b0137c50650237a9954c823eb39"
+        },
+        {
+          "step": "c-review",
+          "file": "branches-c-review.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "0f6f92d6cc2b946ae4e9f8cb54b48734debedf4a6f09fd8fa9c0c850fe6de694"
+        },
+        {
+          "step": "published-a",
+          "file": "branches-published-a.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "5fbe4b38f6aa1aaadf13e519e9d4617887283e59938002bb1ffe1d542d04ddc2"
+        },
+        {
+          "step": "published-b",
+          "file": "branches-published-b.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "7e6eb9859712d69faf1fa4e225466ffeaa0e85b8f8b4ad98382ba66f320a1b9d"
+        },
+        {
+          "step": "published-c",
+          "file": "branches-published-c.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "aec38e560c736806c5b4d5e6a2ab92afe9fed6c634fb35b5bdb64bb6a9bb70df"
+        },
+        {
+          "step": "heads",
+          "file": "branches-heads.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "045904a25cc4be869fe5722c1016d901ca7132b7ab85799446b796160397d74f"
+        },
+        {
+          "step": "preview",
+          "file": "branches-preview.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "f94d1f70681afe597b23dad7be1a7e974a0ac0df9daf08d4de09440659f60fc0"
+        },
+        {
+          "step": "exported",
+          "file": "branches-exported.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "c2c216eb5f7310596d419632c12be04a5b6881148de9f64e6b2424d06af025c4"
+        },
+        {
+          "step": "pending",
+          "file": "branches-pending.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "dcbb40cd703114fe1b6e161347b8e8542a77a51e9b5c914f9cc171eebbc01864"
+        },
+        {
+          "step": "applied",
+          "file": "branches-applied.png",
+          "window": [
+            122,
+            80,
+            1360,
+            840
+          ],
+          "sha256": "dd07de4ebc3556c4c074ed8c4e855c76c750598ef4f87f39d575f1b025e2eac1"
+        }
+      ],
+      "exit_codes": [
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0
+      ],
+      "status": "passed"
+    }
+  ],
+  "writer_sha256": "7217ac8cea52443f95a036afa91fe6a3e9ab25c1fc89dc557150f651a6177e98",
+  "server": "Xvfb 1600x1000x24",
+  "icd": "lvp_icd.json",
+  "script_sha256": "1d84b9a88f9d2589a052018e9d3612a8ed204030f48ea706b02bc5a788a6fb67"
+}

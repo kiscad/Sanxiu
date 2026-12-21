@@ -20,3 +20,11 @@ cargo build --release --locked -p writer
 python3 -B tests/desktop/drive.py target/release/writer
 python3 -B tests/desktop/sync_conflicts.py target/release/writer
 ```
+
+## T30 多分支验收
+
+构建 SHA-256 为 `7217ac8cea52443f95a036afa91fe6a3e9ab25c1fc89dc557150f651a6177e98`。同步模块通过 28 项测试。三个独立分支、两个分支加第三台离线稿均能合并并保留原有历史。分叉点不同或同一笔记发生冲突时停止。导出测试另覆盖缺块、取消、目标已存在、旧确认失效、附件校验及移走原仓库后的离线恢复。
+
+[三配置桌面报告](merge/branches.json)记录 21 项检查和 7 次正常退出。使用三个隔离的配置、独立文库、模拟的 rclone 仓库和私有 D-Bus 文件选择器，实际操作[预览标题、导出第一条分支](merge/branches-exported.png)，随后选用第二条，核对三个原始分支都在历史内。断开仓库后又从独立包恢复第一条分支。此版本只记录父版本和分支标识，无法确认的来源设备显示「未知」。本次模拟未使用真实账号，也不代表三台物理设备或各平台系统选择器已验收。
+
+安装 Python 的 dbus 和 gi 模块后，可用 `python3 -B tests/desktop/sync_branches.py target/release/writer` 复跑。

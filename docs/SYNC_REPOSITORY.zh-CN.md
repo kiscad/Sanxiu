@@ -48,7 +48,7 @@
 3. 接收时可复用本机已校验的附件片段和缓存。按清单重建独立包，经 v1 解码器核对内容后才可应用。接收前为当前文库创建受保护备份。界面的「完整性校验」会绕过缓存检查远端所有最新分支。`verify-repository` 在本地副本逐版校验全部历史，耗时随历史总量增长。
 4. 合并发布后，如客户端没收到成功响应，本机待确认记录仅在目标、共同版本、本机摘要和远端实际历史都吻合时有效。无法确认时重新比对。实现见[传输](../apps/writer/src/sync/protocol/transfer.rs)、[待确认记录](../apps/writer/src/sync/protocol/recovery.rs)和[离线恢复](../apps/writer/src/sync/protocol/offline.rs)。
 
-当两个分支有唯一可用的共同版本，且本机状态允许时，可以做[笔记级三方合并](../crates/writer-store/src/drive/merge.rs)。例如 A 和 B 分别发布不同笔记，仍停留在共同版本的 C 也能合并它们。同篇双改可保留两份。遇到无法安全组合的结构变化或三个以上分支头时，需要人工确认整库版本。多个分支会逐对记录父版本关系，已发布历史继续保留。
+当两个分支有唯一可用的共同版本，且本机状态允许时，可以做[笔记级三方合并](../crates/writer-store/src/drive/merge.rs)。例如 A 和 B 分别发布不同笔记，仍停留在共同版本的 C 也能合并它们。同篇双改可保留两份。多个分支需两两具有相同的唯一共同祖先，且本机持有准确的已发布分支或从该祖先起步。散修按分支 ID 顺序用同一基准试算所有变化，确认能完整组合后才发布。分叉点不同、变化冲突或结构不兼容时暂停，用户可预览和独立导出每个最新分支。多个分支会逐对记录父版本关系，已发布历史继续保留。
 
 ## 容量和信任边界
 
@@ -86,7 +86,7 @@ cp docs/research/probes/{product_repository,sync_probe}.rs "$work/crates/writer-
 (cd "$work" && cargo run --release --locked -p writer-store --example product_repository)
 ```
 
-以下命令分别运行工作区测试、一万篇笔记的发布模式测试和四套 Linux 桌面测试。桌面测试使用隔离文库与模拟的 SSH 或 rclone 命令，需要 Xvfb、xdotool、Pillow、D-Bus 和可用的图形驱动。可传入 `--xvfb` 和 `--icd` 指定 Xvfb 程序与 Vulkan 驱动清单。最后一项实际等待 5 分钟。真实主机的登录、休眠、网络与 OAuth 授权需在接入时另测。
+以下命令分别运行工作区测试、一万篇笔记的发布模式测试和五套 Linux 桌面测试。桌面测试使用隔离文库与模拟的 SSH 或 rclone 命令，需要 Xvfb、xdotool、Pillow、D-Bus 和可用的图形驱动。可传入 `--xvfb` 和 `--icd` 指定 Xvfb 程序与 Vulkan 驱动清单。最后一项实际等待 5 分钟。多分支测试还需要 Python 的 dbus 与 gi 模块来模拟私有文件选择器。真实主机的登录、休眠、网络与 OAuth 授权需在接入时另测。
 
 ```bash
 cargo test --locked --workspace
@@ -94,6 +94,7 @@ cargo test --release --locked -p writer-store --test r3_scale -- --ignored
 cargo build --release --locked -p writer
 python3 -B tests/desktop/drive.py target/release/writer
 python3 -B tests/desktop/sync_conflicts.py target/release/writer
+python3 -B tests/desktop/sync_branches.py target/release/writer
 python3 -B tests/desktop/ssh_sync.py target/release/writer
 python3 -B tests/desktop/sync_resume.py target/release/writer
 ```
