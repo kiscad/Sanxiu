@@ -1,6 +1,8 @@
 //! Three-way comparison of verified, portable snapshots. All SQLite files here
 //! were created by unpack() or init_schema(), never supplied by another device.
 mod conflict_copy;
+mod review;
+pub use review::{ConflictDetails, NoteChoice, NoteChoices};
 
 use super::{
     BundleManifest, MAX_BUNDLE_BYTES, TABLES, VaultBundle, clear, invalid, parent, rebuild,
@@ -11,7 +13,7 @@ use crate::writer_queue::WriterStore;
 use rusqlite::{Connection, ErrorCode};
 use std::{fs, io, path::Path};
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum MergePolicy {
     /// Report divergent edits without creating a file.
     Auto,
@@ -20,6 +22,19 @@ pub enum MergePolicy {
     /// Choose this side only for sheets changed differently by both writers.
     PreferLocal,
     PreferRemote,
+    ByNote(NoteChoices),
+}
+
+impl MergePolicy {
+    fn choice(&self, id: &str) -> NoteChoice {
+        match self {
+            // Auto validates a throwaway candidate, never writes it out.
+            Self::Auto | Self::PreferLocal => NoteChoice::Local,
+            Self::PreferRemote => NoteChoice::Remote,
+            Self::KeepBoth => NoteChoice::KeepBoth,
+            Self::ByNote(choices) => choices.get(id),
+        }
+    }
 }
 
 #[derive(Clone, PartialEq, Eq)]
@@ -32,6 +47,8 @@ pub struct MergeConflict {
     /// Equal text (object/history/metadata conflicts) has no excerpts.
     pub local_preview: Option<String>,
     pub remote_preview: Option<String>,
+    pub local_details: ConflictDetails,
+    pub remote_details: ConflictDetails,
 }
 
 // Deriving Debug here would allow private excerpts into diagnostics via Review.
@@ -95,6 +112,8 @@ fn conflict(row: &rusqlite::Row<'_>) -> rusqlite::Result<MergeConflict> {
         remote_preview: (show && remote_title.is_some()).then(|| preview(&right, at)),
         local_title,
         remote_title,
+        local_details: Default::default(),
+        remote_details: Default::default(),
     })
 }
 
@@ -144,6 +163,17 @@ impl VaultBundle {
 
         let tx = schema::write_transaction(&db)?;
         let mut report = compare(&tx)?;
+        if let MergePolicy::ByNote(choices) = &policy
+            && (report.conflicts.is_empty()
+                || choices.overrides.keys().any(|id| {
+                    report
+                        .conflicts
+                        .binary_search_by(|c| c.sheet_id.cmp(id))
+                        .is_err()
+                }))
+        {
+            return Err(invalid("conflict selection is stale"));
+        }
         // A fast-forward or two identical branches require no composition, even
         // when they contain a group move or a multi-sheet operation.
         let chosen = if inputs[1].1.digest == inputs[0].1.digest {
@@ -172,7 +202,7 @@ impl VaultBundle {
         // collision. Validate the candidate in isolation before offering a
         // per-sheet decision. Auto never exports an unresolved candidate.
 
-        let result = compose(&tx, &report.conflicts, policy, &inputs[1].1, &inputs[2].1)
+        let result = compose(&tx, &report.conflicts, &policy, &inputs[1].1, &inputs[2].1)
             .and_then(|()| tx.commit().map_err(StoreError::from));
         match result {
             Ok(()) => (),
@@ -313,7 +343,7 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
         [],
         |r| Ok((r.get(0)?, r.get(1)?)),
     )?;
-    let conflicts = db
+    let mut conflicts: Vec<MergeConflict> = db
         .prepare(
             "SELECT p.id,
            CASE WHEN l.deleted=0 THEN substr(li.title,1,120) END,
@@ -330,6 +360,7 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
         )?
         .query_map([], conflict)?
         .collect::<Result<_, _>>()?;
+    review::populate(db, &mut conflicts)?;
     Ok(MergeReport {
         merged: None,
         conflicts,
@@ -428,24 +459,25 @@ fn independent(db: &Connection) -> Result<bool, StoreError> {
 fn compose(
     db: &Connection,
     conflicts: &[MergeConflict],
-    policy: MergePolicy,
+    policy: &MergePolicy,
     local: &BundleManifest,
     remote: &BundleManifest,
 ) -> Result<(), StoreError> {
     clear(db)?;
     db.execute(
-        "UPDATE plan SET take_remote=CASE WHEN organizer IS NOT NULL THEN organizer='ours'
-         ELSE r AND (NOT l OR (different AND ?1)) END",
-        [policy == MergePolicy::PreferRemote],
+        "UPDATE plan SET take_remote=coalesce(organizer='ours', r AND NOT l)",
+        [],
     )?;
-    if policy == MergePolicy::KeepBoth {
-        // Keep the tombstone under its original ID, so a deleted sheet cannot
-        // silently reappear on another device. The live branch becomes a copy.
-        db.execute(
-            "UPDATE plan SET take_remote=1 WHERE l AND r AND different AND NOT EXISTS
-                (SELECT 1 FROM theirs.sheets s WHERE s.id=plan.id AND s.deleted=0)",
-            [],
-        )?;
+    let mut select = db.prepare("UPDATE plan SET take_remote=1 WHERE id=?1")?;
+    for conflict in conflicts {
+        let choice = policy.choice(&conflict.sheet_id);
+        // Keep a tombstone under its original ID. Only the live branch
+        // becomes an editable copy, regardless of which side deleted it.
+        if choice == NoteChoice::Remote
+            || (choice == NoteChoice::KeepBoth && conflict.remote_title.is_none())
+        {
+            select.execute([&conflict.sheet_id])?;
+        }
     }
     db.execute_batch(
         "CREATE TEMP TABLE pins(sheet_id TEXT PRIMARY KEY,group_id TEXT,slot INTEGER);",
@@ -518,8 +550,8 @@ fn compose(
         return Err(invalid("ambiguous move order"));
     }
     let mut copies = Vec::new();
-    if policy == MergePolicy::KeepBoth {
-        for conflict in conflicts {
+    for conflict in conflicts {
+        if policy.choice(&conflict.sheet_id) == NoteChoice::KeepBoth {
             let (source, digest) = if conflict.remote_title.is_some() {
                 ("theirs", &remote.digest)
             } else if conflict.local_title.is_some() {

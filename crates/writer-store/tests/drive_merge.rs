@@ -812,3 +812,78 @@ fn movement_does_not_hide_deletion_reordering_glue_or_conflicting_histories() {
         }
     }
 }
+
+#[test]
+fn mixed_review_shows_private_metadata_and_handles_delete_edit_in_both_directions() {
+    use writer_store::drive::{NoteChoice, NoteChoices};
+    let p = Pair::new(|_| {});
+    for (deleter, editor, name) in [(&p.a, &p.b, "one"), (&p.b, &p.a, "two")] {
+        repo(deleter).trash_sheet(&id(name), 24).unwrap();
+        insert(editor, name, "edited ");
+    }
+    repo(&p.a)
+        .set_sheet_pinned(&inbox(), &id("three"), true)
+        .unwrap();
+    repo(&p.a)
+        .add_keyword_to_sheet("notes", &id("three"), "sensitive tag", "#112233")
+        .unwrap();
+    repo(&p.b)
+        .set_sheet_goal(&id("three"), 500, GoalDirection::About)
+        .unwrap();
+    let left = attachment(&p.a, "three", b"a");
+    let right = attachment(&p.b, "three", b"b");
+    p.freeze();
+    let review = p.merge("review", MergePolicy::Auto);
+    let c = review
+        .conflicts
+        .iter()
+        .find(|c| c.sheet_id == "three")
+        .unwrap();
+    assert!(c.local_details.pinned && !c.remote_details.pinned);
+    assert_eq!(c.local_details.tags, ["sensitive tag"]);
+    assert!(c.remote_details.tags.is_empty());
+    assert_eq!(c.remote_details.goal, Some((500, "about".into())));
+    assert!(c.local_details.attachments[0].contains(&left[..10]));
+    assert!(c.remote_details.attachments[0].contains(&right[..10]));
+    let diagnostics = format!("{review:?}");
+    assert!(!diagnostics.contains("sensitive") && !diagnostics.contains("test.bin"));
+    let mut choices = NoteChoices::default();
+    choices
+        .overrides
+        .insert("unknown".into(), NoteChoice::Remote);
+    assert!(
+        VaultBundle::merge(
+            &p.file("base"),
+            &p.file("a"),
+            &p.file("b"),
+            &p.file("stale"),
+            40,
+            MergePolicy::ByNote(choices)
+        )
+        .is_err()
+    );
+    assert!(!p.file("stale").exists());
+    let resolved = p.merge(
+        "mixed",
+        MergePolicy::ByNote(NoteChoices {
+            default: NoteChoice::KeepBoth,
+            overrides: [("three".into(), NoteChoice::Remote)].into(),
+        }),
+    );
+    assert_eq!(resolved.conflicts, review.conflicts);
+    let merged = p.load("mixed");
+    let r = repo(&merged);
+    assert_eq!(r.list_trashed_sheets().unwrap().len(), 2);
+    let notes = r.list_all_sheet_summaries().unwrap();
+    for name in ["one", "two"] {
+        assert!(
+            notes
+                .iter()
+                .any(|s| s.id != id(name) && s.title == format!("edited {name}"))
+        );
+    }
+    assert!(r.keywords_for_sheet(&id("three")).unwrap().is_empty());
+    assert!(!r.sheet_summary(&id("three")).unwrap().pinned);
+    assert!(merged.assets().verify_blob(&right).unwrap());
+    assert!(!merged.assets().path_for(&left).exists());
+}
