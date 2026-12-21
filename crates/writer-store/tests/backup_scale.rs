@@ -182,5 +182,22 @@ fn seven_receives_reuse_one_independent_object_and_restore_offline() -> Result<(
     }
     assert!(expected.is_empty());
     println!("restored={}", all.len());
+    let policy = writer_store::backup::BackupPolicy {
+        max_auto_bytes: 0,
+        recent_sync: 0,
+    };
+    let plan = backups.preview_cleanup(policy)?;
+    assert_eq!(plan.remove.len(), 6);
+    let before = size(&archive)?;
+    assert_eq!(backups.apply_cleanup(&plan)?, 6);
+    let after = size(&archive)?;
+    println!(
+        "reclaimed={} allocated_reclaimed={}",
+        before.0 - after.0,
+        before.1 - after.1
+    );
+    assert_eq!(plan.reclaim_bytes, before.0 - after.0);
+    assert_eq!(backups.list_backups()?.len(), 1);
+    backups.verify_backup(&all.last().unwrap().id)?;
     Ok(())
 }

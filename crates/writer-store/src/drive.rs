@@ -377,6 +377,14 @@ impl VaultBundle {
         {
             return Err(err);
         }
+        // Cleanup is maintenance after a successful commit. Never report a
+        // committed import as failed or rotate during a failed replacement.
+        if source == BackupSource::Sync
+            && let Err(error) = BackupManager::new(parent(store.db_path()).join("backups"))
+                .and_then(|manager| manager.rotate_backups())
+        {
+            tracing::warn!(%error, "automatic backup cleanup deferred");
+        }
         Ok(manifest)
     }
 }

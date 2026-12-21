@@ -4,7 +4,6 @@ use crate::writer_queue::{WriterStore, load_sheet_from_conn, remap_objects};
 use rusqlite::{Connection, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
 use std::fs::{self, File};
 use std::os::unix::fs::DirBuilderExt;
 use std::path::{Path, PathBuf};
@@ -13,11 +12,13 @@ use writer_core::{GroupId, SheetId, SheetSnapshot};
 
 mod objects;
 mod recovery;
+mod retention;
 pub use objects::BackupAssets;
+pub use retention::{BackupPolicy, BackupPreview};
 
 /// Automatic retention is opt-in. Old and unknown manifests stay protected.
 /// Keep writing the legacy lock bit so older readers also respect protection.
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Eq, PartialEq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
 #[serde(rename_all = "snake_case")]
 pub enum BackupSource {
     Manual,
@@ -38,10 +39,12 @@ impl BackupSource {
 }
 
 /// Manifest stored inside every atomic backup snapshot directory.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
 pub struct BackupManifest {
     pub id: String,
     pub created_at_secs: i64,
+    #[serde(default)]
+    pub published_at_nanos: u64,
     pub manual_locked: bool,
     #[serde(default)]
     pub source: BackupSource,
@@ -165,6 +168,10 @@ impl BackupManager {
         let manifest = BackupManifest {
             id: backup_id,
             created_at_secs: now_secs,
+            published_at_nanos: std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos() as u64,
             manual_locked: source.protected(),
             source,
             layout,
@@ -208,69 +215,14 @@ impl BackupManager {
                 }
             }
         }
-        out.sort_by_key(|m| m.created_at_secs);
+        out.sort_by(|a, b| {
+            (a.created_at_secs, a.published_at_nanos, &a.id).cmp(&(
+                b.created_at_secs,
+                b.published_at_nanos,
+                &b.id,
+            ))
+        });
         Ok(out)
-    }
-
-    /// B02 retention policy: keep 24 hourly, 14 daily, 26 weekly, and unlimited monthly snapshots.
-    /// Manually locked backups are NEVER deleted by rotation.
-    pub fn rotate_backups(&self) -> Result<usize, StoreError> {
-        if self.read_only {
-            return Err(StoreError::ReadOnly);
-        }
-        let _guard = self.lock_catalog()?;
-        let all = self.list_backups()?;
-        if all.is_empty() {
-            return Ok(0);
-        }
-
-        // Newest-first selection into retention buckets.
-        let mut desc = all.clone();
-        desc.sort_by_key(|a| std::cmp::Reverse(a.created_at_secs));
-
-        let mut keep_ids: HashSet<String> = HashSet::new();
-        let mut hourly_buckets: HashSet<i64> = HashSet::new();
-        let mut daily_buckets: HashSet<i64> = HashSet::new();
-        let mut weekly_buckets: HashSet<i64> = HashSet::new();
-        let mut monthly_buckets: HashSet<i64> = HashSet::new();
-
-        for m in &desc {
-            if m.is_protected() {
-                keep_ids.insert(m.id.clone());
-                continue;
-            }
-            let hour = m.created_at_secs / 3600;
-            let day = m.created_at_secs / 86_400;
-            let week = m.created_at_secs / (86_400 * 7);
-            let month = m.created_at_secs / (86_400 * 30);
-
-            let mut retained = false;
-            if hourly_buckets.len() < 24 && hourly_buckets.insert(hour) {
-                retained = true;
-            }
-            if daily_buckets.len() < 14 && daily_buckets.insert(day) {
-                retained = true;
-            }
-            if weekly_buckets.len() < 26 && weekly_buckets.insert(week) {
-                retained = true;
-            }
-            if monthly_buckets.insert(month) {
-                retained = true;
-            }
-
-            if retained {
-                keep_ids.insert(m.id.clone());
-            }
-        }
-
-        let mut removed = 0usize;
-        for m in all {
-            if !keep_ids.contains(&m.id) {
-                fs::remove_dir_all(self.backup_root.join(&m.id))?;
-                removed += 1;
-            }
-        }
-        Ok(removed)
     }
 
     /// Verify a backup directory's DB hash, SQLite integrity, and all listed assets.
