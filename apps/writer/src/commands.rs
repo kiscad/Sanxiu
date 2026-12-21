@@ -55,6 +55,9 @@ impl WriterWorkspace {
             self.cancel_sync(cx);
             return;
         }
+        if self.overlay == OverlayMode::PreferencesDialog {
+            self.sync.clear_preference_selection();
+        }
         if self.overlay == OverlayMode::QuickOpen {
             self.note_links.picker = None;
             self.search.open_pending = None;

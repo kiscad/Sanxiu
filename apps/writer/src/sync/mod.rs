@@ -9,6 +9,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+mod appearance;
 mod branches;
 mod conflicts;
 mod leave;
@@ -43,9 +44,11 @@ enum Action {
     OnReturn,
     Verify,
     Setup,
+    Preferences(appearance::Edit),
 }
 
 enum Job {
+    Preferences(protocol::appearance::Request),
     Login,
     Verify,
     Logout,
@@ -54,6 +57,7 @@ enum Job {
     Check(Option<Box<Decision>>),
 }
 enum Reply {
+    Preferences(protocol::appearance::Response),
     Auth,
     UnchangedOnClose,
     Preview(Box<(Review, Details)>),
@@ -73,6 +77,7 @@ struct Running {
 
 pub(super) struct Panel {
     settings: Settings,
+    appearance: appearance::Picker,
     device: Option<String>,
     observation: Observation,
     // Selection and unsaved fields never affect a background job.
@@ -119,6 +124,7 @@ impl Panel {
             device: settings.device_label(vault),
             observation: Observation::default(),
             settings,
+            appearance: Default::default(),
             task: None,
             leave: None,
             close_after_job: false,
@@ -155,6 +161,7 @@ impl Panel {
         self.settings.background_allowed(self.connected) && !self.paused
     }
     fn reset(&mut self) {
+        self.appearance = Default::default();
         self.review = None;
         self.details = None;
         self.pending = None;
@@ -253,6 +260,7 @@ impl WriterWorkspace {
         }
         w.focus(&self.shell_focus, cx);
         match action {
+            Action::Preferences(edit) => self.preference_action(edit, w, cx),
             Action::Provider(ssh) => {
                 self.sync.ssh = ssh;
                 self.sync.reset();
@@ -462,6 +470,9 @@ impl WriterWorkspace {
             sync_job: matches!(job, Job::Verify | Job::Check(_)),
         });
         self.sync.message = match job {
+            Job::Preferences(_) => self
+                .ui
+                .text("Transferring selected preferences…", "正在交接偏好…"),
             Job::Verify => self.ui.text(
                 "Checking this vault and remote data…",
                 "正在校验本机文库和远端数据…",
@@ -489,6 +500,10 @@ impl WriterWorkspace {
         let generation = self.generation;
         let task = cx.background_spawn(async move {
             match job {
+                Job::Preferences(request) => {
+                    protocol::appearance::run(&root, &settings, request, cancel)
+                        .map(Reply::Preferences)
+                }
                 Job::Verify => {
                     if Settings::load(&Settings::path(&root)?)? != settings {
                         return Err("Sync settings changed · 同步设置已改变".into());
@@ -616,6 +631,14 @@ impl WriterWorkspace {
                 }
                 self.sync_error(e, cx);
                 return;
+            }
+            Ok(Reply::Preferences(reply)) => {
+                if !run.cancel.load(Ordering::Acquire)
+                    && self.on_sync_tab()
+                    && run.target == self.sync.inputs(cx)
+                {
+                    self.finish_preferences(reply);
+                }
             }
             Ok(Reply::UnchangedOnClose) => {
                 self.continue_leave(w, cx);

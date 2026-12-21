@@ -507,6 +507,7 @@ impl WriterWorkspace {
                         &base.digest[..8],
                         history::timestamp(base.when)
                     )));
+                    body = body.child(self.preference_handoff(cx));
                 }
                 if !s.ssh && s.inputs(cx).base().is_none() && !s.settings.disable_on_return {
                     body = body.child(muted().child(tr(

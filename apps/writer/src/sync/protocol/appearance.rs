@@ -198,7 +198,7 @@ pub(in crate::sync) fn run(
     if Settings::load(&Settings::path(root)?)? != *cfg || cfg.base().is_none() {
         return Err(BIND.into());
     }
-    if cfg.endpoint.starts_with("age+") {
+    if cfg.ssh && cfg.endpoint.trim().starts_with("age+") {
         return Err(ENCRYPTED.into());
     }
     let remote = connect(cfg, cancel.clone())?;
@@ -227,7 +227,7 @@ pub(super) fn exchange(
     }
     let space = cfg.namespace();
     let names = remote.list()?;
-    if cfg.endpoint.starts_with("age+")
+    if (cfg.ssh && cfg.endpoint.trim().starts_with("age+"))
         || names
             .iter()
             .any(|n| n.starts_with("04-") || n.starts_with("05-"))
@@ -235,10 +235,11 @@ pub(super) fn exchange(
         return Err(ENCRYPTED.into());
     }
     let history = History::from_names(names.clone(), &space)?;
-    if !history
-        .revisions
-        .get(&base.revision)
-        .is_some_and(|t| t.digest == base.digest)
+    if !history.descends_from(&base.revision)
+        || history
+            .revisions
+            .get(&base.revision)
+            .is_none_or(|t| t.digest != base.digest)
     {
         return Err(BIND.into());
     }
