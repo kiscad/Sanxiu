@@ -16,6 +16,13 @@ struct Catalog {
 }
 
 impl Catalog {
+    #[cfg(target_os = "macos")]
+    fn scan() -> Self {
+        // Core Text enumerates user and system fonts in writer-ui.
+        Self::default()
+    }
+
+    #[cfg(not(target_os = "macos"))]
     fn scan() -> Self {
         let mut catalog = Self::default();
         let mut roots = Vec::new();

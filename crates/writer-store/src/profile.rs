@@ -66,9 +66,43 @@ impl Profile {
                 .map(PathBuf::from)
                 .filter(|p| p.is_absolute())
         };
-        absolute(variable)
-            .or_else(|| absolute("HOME").map(|p| p.join(suffix)))
-            .map(|root| root.join(self.namespace()))
+        if let Some(root) = absolute(variable) {
+            return Some(root.join(self.namespace()));
+        }
+        let home = absolute("HOME")?;
+        if cfg!(target_os = "macos") {
+            Some(self.mac_directory(&home, suffix))
+        } else {
+            Some(home.join(suffix).join(self.namespace()))
+        }
+    }
+
+    fn mac_directory(self, home: &Path, suffix: &str) -> PathBuf {
+        let old = home.join(suffix).join(self.namespace());
+        let data = suffix == ".local/share";
+        let native = home
+            .join("Library/Application Support")
+            .join(if self.is_dev() {
+                "Sanxiu Dev"
+            } else {
+                "Sanxiu"
+            })
+            .join(if data { "Vault" } else { "Settings" });
+        // Keep an existing installation in place. In particular, moving or
+        // copying a vault would invalidate its path- and inode-bound sync ID.
+        if !native.exists()
+            && (old.exists()
+                || (data
+                    && !self.is_dev()
+                    && old
+                        .with_file_name("writer")
+                        .join("library.sqlite")
+                        .is_file()))
+        {
+            old
+        } else {
+            native
+        }
     }
 }
 
@@ -88,6 +122,39 @@ pub fn needs_confirmation(path: &Path) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn mac_installations_preserve_legacy_pointers_and_do_not_move_vaults() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        let daily = Profile::Daily;
+        let native = home.join("Library/Application Support/Sanxiu");
+        assert_eq!(
+            daily.mac_directory(home, ".config"),
+            native.join("Settings")
+        );
+        assert_eq!(
+            daily.mac_directory(home, ".local/share"),
+            native.join("Vault")
+        );
+        let old = home.join(".config/ulysses-rust");
+        create_private_dir(&old).unwrap();
+        fs::write(old.join("vault.json"), b"old").unwrap();
+        assert_eq!(daily.mac_directory(home, ".config"), old);
+        let writer = home.join(".local/share/writer");
+        create_private_dir(&writer).unwrap();
+        fs::write(writer.join("library.sqlite"), b"old").unwrap();
+        assert_eq!(
+            daily.mac_directory(home, ".local/share"),
+            writer.with_file_name("ulysses-rust")
+        );
+        assert_eq!(
+            Profile::Dev.mac_directory(home, ".local/share"),
+            home.join("Library/Application Support/Sanxiu Dev/Vault")
+        );
+        assert!(!native.exists());
+        assert_eq!(fs::read(writer.join("library.sqlite")).unwrap(), b"old");
+    }
+
     #[test]
     fn permission_check_follows_aliases_but_never_tightens_a_shared_folder() {
         let root = tempfile::tempdir().unwrap();

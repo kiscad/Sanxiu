@@ -135,7 +135,11 @@ pub(super) fn doctor() -> String {
         if budget == 0 { "+" } else { "" },
         present(fonts.1),
         present(on_path("fc-list")),
-        present(on_path("ssh")),
+        present(if cfg!(target_os = "macos") {
+            executable(Path::new("/usr/bin/ssh"))
+        } else {
+            on_path("ssh")
+        }),
         present(socket),
         present(executable(&rclone))
     )

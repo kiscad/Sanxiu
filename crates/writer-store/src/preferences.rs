@@ -221,7 +221,18 @@ fn explicit_vault() -> Option<PathBuf> {
 }
 
 pub fn legacy_vault_dir() -> PathBuf {
-    default_vault_dir().with_file_name("writer")
+    let default = default_vault_dir();
+    if cfg!(target_os = "macos")
+        && default.ends_with("Sanxiu/Vault")
+        && let Some(home) = std::env::var_os("HOME")
+    {
+        let old = PathBuf::from(home).join(".local/share/ulysses-rust");
+        if old.join("library.sqlite").is_file() {
+            return old;
+        }
+        return old.with_file_name("writer");
+    }
+    default.with_file_name("writer")
 }
 
 pub fn ambiguous_vaults() -> Option<(PathBuf, PathBuf)> {

@@ -19,3 +19,6 @@ writer-io.workspace = true
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+core-text = "21"

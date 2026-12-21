@@ -8,7 +8,11 @@ use std::{
 
 fn writer(root: &Path, profile: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_writer"));
-    cmd.env_clear().current_dir(root).env("HOME", root);
+    cmd.env_clear()
+        .current_dir(root)
+        .env("HOME", root)
+        .env("XDG_CONFIG_HOME", root.join(".config"))
+        .env("XDG_DATA_HOME", root.join(".local/share"));
     if let Some(name) = profile {
         cmd.env("SANXIU_PROFILE", name);
     }
@@ -96,5 +100,58 @@ fn shared_vault_requires_explicit_consent_and_unknown_profile_fails_closed() {
     assert_eq!(
         shared.metadata().unwrap().permissions().mode() & 0o777,
         0o750
+    );
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn finder_and_cli_use_native_paths_without_xdg_and_keep_old_daily_vaults() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path();
+    let native = root.join("Library/Application Support");
+    let run = |profile: &str| {
+        stdout(
+            writer(root, Some(profile))
+                .env_remove("XDG_DATA_HOME")
+                .env_remove("XDG_CONFIG_HOME")
+                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                .arg("new-sheet")
+                .output()
+                .unwrap(),
+        )
+    };
+    run("dev");
+    assert!(native.join("Sanxiu Dev/Vault/library.sqlite").is_file());
+    let prior = root.join(".local/share/ulysses-rust");
+    stdout(
+        writer(root, Some("daily"))
+            .arg("new-sheet")
+            .output()
+            .unwrap(),
+    );
+    let id = run("daily");
+    let list = stdout(
+        writer(root, Some("daily"))
+            .arg("list-sheets")
+            .output()
+            .unwrap(),
+    );
+    assert!(list.contains(id.trim()));
+    assert!(prior.join("library.sqlite").is_file());
+    assert!(!native.join("Sanxiu/Vault").exists());
+    let other = tempfile::tempdir().unwrap();
+    stdout(
+        writer(other.path(), Some("daily"))
+            .env_remove("XDG_DATA_HOME")
+            .env_remove("XDG_CONFIG_HOME")
+            .arg("new-sheet")
+            .output()
+            .unwrap(),
+    );
+    assert!(
+        other
+            .path()
+            .join("Library/Application Support/Sanxiu/Vault/library.sqlite")
+            .is_file()
     );
 }

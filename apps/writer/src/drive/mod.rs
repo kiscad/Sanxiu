@@ -120,21 +120,37 @@ fn authorized(path: &Path) -> bool {
     drive && scope && refresh
 }
 
+fn find_rclone(
+    path: Option<&std::ffi::OsStr>,
+    home: Option<&Path>,
+    extras: &[&str],
+) -> Option<PathBuf> {
+    path.into_iter()
+        .flat_map(std::env::split_paths)
+        .chain(home.map(|dir| dir.join(".local/bin")))
+        .chain(extras.iter().map(PathBuf::from))
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("rclone"))
+        .find(|p| {
+            p.metadata()
+                .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+        })
+}
+
 pub(super) fn rclone_binary() -> PathBuf {
-    std::env::var_os("PATH")
-        .and_then(|v| {
-            std::env::split_paths(&v)
-                .filter(|dir| dir.is_absolute())
-                .map(|dir| dir.join("rclone"))
-                .find(|p| p.is_file())
-        })
-        .or_else(|| {
-            std::env::var_os("HOME")
-                .map(PathBuf::from)
-                .filter(|p| p.is_absolute())
-                .map(|p| p.join(".local/bin/rclone"))
-        })
-        .unwrap_or_else(|| PathBuf::from("/usr/bin/rclone"))
+    // Finder does not source shell startup files. Do not run a shell or
+    // change the ambient PATH just to find an optional Homebrew executable.
+    let extras: &[&str] = if cfg!(target_os = "macos") {
+        &["/opt/homebrew/bin", "/usr/local/bin"]
+    } else {
+        &[]
+    };
+    find_rclone(
+        std::env::var_os("PATH").as_deref(),
+        std::env::var_os("HOME").as_deref().map(Path::new),
+        extras,
+    )
+    .unwrap_or_else(|| PathBuf::from("/usr/bin/rclone"))
 }
 
 impl Drive {

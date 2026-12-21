@@ -42,6 +42,8 @@ const PREFERRED_CODE_FONTS: &[&str] = &[
     "DejaVu Sans Mono",
     "Liberation Mono",
     "Ubuntu Mono",
+    "Menlo",
+    "Monaco",
     "monospace",
 ];
 
@@ -85,8 +87,14 @@ fn is_style_variant_family(name: &str) -> bool {
     SUFFIXES.iter().any(|s| name.ends_with(s))
 }
 
+#[cfg(target_os = "macos")]
+mod mac_fonts;
+#[cfg(target_os = "macos")]
+use mac_fonts::families as fc_families;
+
 /// Read raw names rather than fontconfig's escaped pattern syntax (such
 /// as `Family\-Bold`). GPUI's Linux fontdb cannot open X11 Type 1 fonts.
+#[cfg(not(target_os = "macos"))]
 fn fc_families(pattern: &str) -> Vec<String> {
     let Ok(output) = std::process::Command::new("fc-list")
         .args([pattern, "--format", "%{family}\t%{fontformat}\n"])

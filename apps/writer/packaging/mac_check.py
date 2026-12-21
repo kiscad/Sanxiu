@@ -102,6 +102,7 @@ def native_check(args):
         )
         for key, tests in [
             ("core_store", ["-p", "writer-core", "-p", "writer-store"]),
+            ("fonts", ["-p", "writer-ui", "--lib", "code_highlight::mac_fonts::"]),
             (
                 "app",
                 [

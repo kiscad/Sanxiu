@@ -53,6 +53,43 @@ pub(super) fn retryable(message: &str) -> bool {
     matches!(message, TIMED_OUT | UNAVAILABLE)
 }
 
+/// Only an actual SSH operation may ask the user's launchd for its socket.
+/// A custom IdentityAgent or private key can still work without one.
+#[cfg(any(target_os = "macos", test))]
+fn launch_agent(tool: &Path, timeout: Duration) -> Option<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let mut child = spawn(
+        Command::new(tool)
+            .args(["getenv", "SSH_AUTH_SOCK"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null()),
+    )
+    .ok()?;
+    let started = Instant::now();
+    loop {
+        match child.try_wait() {
+            Ok(Some(status)) if status.success() => break,
+            Ok(Some(_)) => return None,
+            Ok(None) if started.elapsed() < timeout => thread::sleep(Duration::from_millis(5)),
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return None;
+            }
+        }
+    }
+    let mut socket = String::new();
+    child
+        .stdout
+        .take()?
+        .take(4096)
+        .read_to_string(&mut socket)
+        .ok()?;
+    let path = Path::new(socket.strip_suffix('\n').unwrap_or(&socket));
+    (path.is_absolute() && path.metadata().ok()?.file_type().is_socket()).then(|| path.to_owned())
+}
+
 pub(crate) struct Vps {
     binary: PathBuf,
     host: String,
@@ -82,7 +119,12 @@ impl Vps {
             return Err(invalid.into());
         }
         Ok(Self {
-            binary: "ssh".into(),
+            binary: if cfg!(target_os = "macos") {
+                "/usr/bin/ssh"
+            } else {
+                "ssh"
+            }
+            .into(),
             host: host.into(),
             path: path.into(),
             cancel,
@@ -277,6 +319,20 @@ cat < {name} || exit 25"#,
         Ok(())
     }
 
+    fn ssh_command(&self) -> Command {
+        let mut ssh = Command::new(&self.binary);
+        #[cfg(target_os = "macos")]
+        if self.binary == Path::new("/usr/bin/ssh")
+            && std::env::var_os("SSH_AUTH_SOCK").is_none()
+            && let Some(socket) =
+                launch_agent(Path::new("/bin/launchctl"), Duration::from_millis(500))
+        {
+            ssh.env("SSH_AUTH_SOCK", socket);
+        }
+        ssh.env("LC_ALL", "C");
+        ssh
+    }
+
     fn run(
         &self,
         script: &str,
@@ -292,8 +348,7 @@ cat < {name} || exit 25"#,
         let (mut stdout, writer) = UnixStream::pair().map_err(local_error)?;
         stdout.set_nonblocking(true).map_err(local_error)?;
         let mut child = spawn(
-            Command::new(&self.binary)
-                .env("LC_ALL", "C")
+            self.ssh_command()
                 .args([
                     "-T",
                     "-a",
@@ -420,6 +475,31 @@ mod tests {
         let path_to_publish = temp.into_temp_path();
         fs::set_permissions(&path_to_publish, fs::Permissions::from_mode(0o700)).unwrap();
         path_to_publish.persist(path).unwrap();
+    }
+
+    #[test]
+    fn finder_agent_fallback_only_accepts_a_live_socket_and_bounds_the_lookup() {
+        let root = tempfile::tempdir().unwrap();
+        let socket = root.path().join("test socket");
+        let tool = root.path().join("agent");
+        executable(
+            &tool,
+            &format!(
+                r#"test "$1 $2" = "getenv SSH_AUTH_SOCK"
+            echo "{}""#,
+                socket.display()
+            ),
+        );
+        fs::write(&socket, b"fake").unwrap();
+        assert_eq!(launch_agent(&tool, Duration::from_secs(1)), None);
+        fs::remove_file(&socket).unwrap();
+        let _listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        assert_eq!(launch_agent(&tool, Duration::from_secs(1)), Some(socket));
+        let blocked = root.path().join("blocked");
+        executable(&blocked, "exec sleep 20");
+        let start = Instant::now();
+        assert_eq!(launch_agent(&blocked, Duration::from_millis(50)), None);
+        assert!(start.elapsed() < Duration::from_secs(3));
     }
 
     fn local_ssh(root: &Path, script: &str) -> Vps {

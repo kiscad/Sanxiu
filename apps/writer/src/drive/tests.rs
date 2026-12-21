@@ -471,3 +471,25 @@ fn temporary_drive_failures_can_retry_but_quota_permissions_and_expired_tokens_p
         assert!(drive.connected());
     }
 }
+
+#[test]
+fn finder_falls_back_to_homebrew_and_skips_missing_or_non_executable_helpers() {
+    let home = tempfile::tempdir().unwrap();
+    let home = home.path();
+    let bin = home.join(".local/bin");
+    let brew = home.join("brew/bin");
+    let search = std::env::join_paths([Path::new("."), home]).unwrap();
+    let extra = [brew.to_str().unwrap()];
+    let find = || find_rclone(Some(&search), Some(home), &extra);
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&brew).unwrap();
+    for dir in [home, &bin, &brew] {
+        fs::write(dir.join("rclone"), b"test").unwrap();
+        fs::set_permissions(dir.join("rclone"), fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    assert_eq!(find(), None);
+    for dir in [&brew, &bin, home] {
+        fs::set_permissions(dir.join("rclone"), fs::Permissions::from_mode(0o700)).unwrap();
+        assert_eq!(find(), Some(dir.join("rclone")));
+    }
+}
