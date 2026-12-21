@@ -6,6 +6,7 @@ import json
 import os
 import sqlite3
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -198,6 +199,85 @@ class FieldToolTests(unittest.TestCase):
         (self.root / "trial.json").write_text(json.dumps({"role": "A", "run": "a" * 16}))
         with self.assertRaisesRegex(ValueError, "Wrong trial"):
             trial.capture(self.root, self.writer, "joined")
+
+    def test_mixed_notes_never_reach_the_shared_digest(self):
+        self.prepare()
+        trial.run(self.root, self.writer, "new-sheet", stdin="Synthetic unrelated note")
+        with (
+            patch.object(trial, "digest", side_effect=AssertionError("Mixed vault hashed")),
+            self.assertRaisesRegex(ValueError, "Unexpected trial notes"),
+        ):
+            trial.capture(self.root, self.writer, "joined")
+
+    def test_extra_text_in_live_or_trashed_note_blocks_digest(self):
+        self.prepare()
+        for key, reason in (("双改", "trial notes"), ("接力", "handoff text"), ("废纸篓", "trash contents")):
+            with self.subTest(key=key), sqlite3.connect(self.vault / "library.sqlite") as db:
+                db.execute(
+                    "UPDATE checkpoints SET source='Synthetic unrelated text' WHERE sheet_id=?", (key,)
+                )
+                db.commit()
+                with (
+                    patch.object(trial, "digest", side_effect=AssertionError("Unrelated text hashed")),
+                    self.assertRaisesRegex(ValueError, reason),
+                ):
+                    trial.capture(self.root, self.writer, "joined")
+                db.execute("UPDATE checkpoints SET source=? WHERE sheet_id=?", (key, key))
+            db.close()
+
+    def test_wrong_vault_or_foreign_archive_blocked_before_opening_writer(self):
+        (self.root / "trial.json").write_text(json.dumps({"role": "A", "run": "a" * 16}))
+        recovery = self.root.parent / "D"
+        trial.init(recovery, self.writer, "D", CODE)
+        archive = self.root.parent / "archive"
+        archive.mkdir()
+        (archive / f"01-{hashlib.sha256(CODE.encode()).hexdigest()[:16]}-sample.bundle").touch()
+        (archive / "01-ffffffffffffffff-sample.bundle").touch()
+        with patch.object(trial, "run", side_effect=AssertionError("Unexpected writer invocation")):
+            with self.assertRaisesRegex(ValueError, "Wrong trial"):
+                trial.launch(self.root, self.writer)
+            with self.assertRaisesRegex(ValueError, "dedicated trial archive"):
+                trial.restore(recovery, self.writer, archive)
+        self.assertFalse((recovery / "vault").exists())
+
+    def test_report_is_private_and_never_overwrites_or_follows_a_link(self):
+        self.prepare()
+        output = self.root.parent / "joined-A.json"
+
+        def invoke(path, *args):
+            return subprocess.run(
+                [sys.executable, "-B", trial.__file__, *args, "--writer", self.writer, "--output", path],
+                check=False,
+                capture_output=True,
+                text=True,
+            )
+
+        result = invoke(output, "capture", self.root, "joined")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout, "")
+        self.assertEqual(output.stat().st_mode & 0o777, 0o600)
+        original = output.read_bytes()
+        self.assertEqual(json.loads(original)["phase"], "joined")
+        for phase in ("joined", "dual"):
+            result = invoke(output, "capture", self.root, phase)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("new report path", result.stderr)
+        with self.assertRaises(FileExistsError):
+            trial.save_report(output, "late writer")
+        self.assertEqual(output.read_bytes(), original)
+        dangling = self.root.parent / "link.json"
+        target = self.root.parent / "absent"
+        dangling.symlink_to(target)
+        with self.assertRaises(FileExistsError):
+            trial.save_report(dangling, "unsafe")
+        self.assertFalse(target.exists())
+        for path in (dangling, self.vault / "report.json"):
+            self.assertIn("new report path", invoke(path, "capture", self.root, "joined").stderr)
+        recovery = self.root.parent / "D"
+        trial.init(recovery, self.writer, "D", CODE)
+        self.assertIn("new report path", invoke(output, "restore", recovery, self.root.parent).stderr)
+        self.assertFalse((recovery / "vault").exists())
+        self.assertEqual(output.read_bytes(), original)
 
     def test_capture_rejects_another_cli_than_the_last_gui_launch(self):
         self.prepare()

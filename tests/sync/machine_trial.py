@@ -216,8 +216,13 @@ def identity(root, writer):
 
 
 def launch(root, writer):
-    role, _ = profile(root)
-    require(role != "D" or (root / "vault/library.sqlite").exists(), "Restore D first")
+    role, code = profile(root)
+    exists = (root / "vault/library.sqlite").exists()
+    require(role != "D" or exists, "Restore D first")
+    if exists:
+        with snapshot(root / "vault") as db:
+            if role not in ("B", "C") or db.execute("SELECT 1 FROM sheets LIMIT 1").fetchone():
+                check_marker(db, code)
     record = root / "last-open.json"
     require(not record.is_symlink(), "Unsafe launch record")
     record.unlink(missing_ok=True)
@@ -281,15 +286,32 @@ def init(root, writer, role, code):
     return dict(role=role, run=code, **identity(root, writer))
 
 
-def inspect_trial(db, code, phase):
-    notes = dict(
-        db.execute("""SELECT s.id,c.source FROM sheets s JOIN checkpoints c
-        ON s.id=c.sheet_id AND s.head_rev=c.rev WHERE s.deleted=0""")
-    )
+def check_marker(db, code):
+    # Refuse the wrong library before reading arbitrary note bodies into Python.
+    marker = "SANXIU-RUN-" + code
     require(
-        notes.get(RECORD) == RECORD and "SANXIU-RUN-" + code in notes.values(),
+        db.execute(
+            """SELECT 1 FROM sheets s JOIN checkpoints c
+        ON s.id=c.sheet_id AND c.rev=s.head_rev WHERE s.deleted=0 AND s.id=? AND c.source=?""",
+            (RECORD, RECORD),
+        ).fetchone()
+        and db.execute(
+            """SELECT 1 FROM sheets s JOIN checkpoints c
+        ON s.id=c.sheet_id AND c.rev=s.head_rev WHERE s.deleted=0 AND c.source=?""",
+            (marker,),
+        ).fetchone(),
         "Wrong trial or missing marker",
     )
+    return marker
+
+
+def inspect_trial(db, code, phase):
+    marker = check_marker(db, code)
+    after_delete = phase in ("fork", "archive", "moved", "restored", "continued")
+    require(db.execute("SELECT count(*) FROM sheets").fetchone()[0] <= 9, "Unexpected trial notes")
+    rows = db.execute("""SELECT s.id,c.source,s.deleted FROM sheets s JOIN checkpoints c
+        ON s.id=c.sheet_id AND s.head_rev=c.rev""").fetchall()
+    notes = {key: "".join(body.split()) for key, body, deleted in rows if not deleted}
     require(
         db.execute(
             """SELECT 1 FROM sheets s JOIN versions v ON s.id=v.sheet_id
@@ -307,36 +329,55 @@ def inspect_trial(db, code, phase):
         ON t.entity_id=s.id WHERE t.entity_kind='sheet' AND s.deleted=1""")
     }
     require("废纸篓" in trash, "Move the trial note 废纸篓 to Trash")
-    if phase != "joined":
+    deleted = {"废纸篓", "删改"} if after_delete else {"废纸篓"}
+    require(
+        trash == deleted and {key: body for key, body, dead in rows if dead} == {k: k for k in deleted},
+        "Unexpected trash contents",
+    )
+    # Only the prescribed edits belong in a shareable trial report. Do not
+    # hash unrelated live or trashed notes, even when the marker is present.
+    expected = [RECORD, marker]
+    tokens = ["接力"]
+    if phase == "joined":
+        expected.append("双改")
+    else:
         require("B0" in notes.get("接力", ""), "Missing B0")
-        owners = [{k for k, v in notes.items() if flag in v and "双改" in v} for flag in ("DUAL-A", "DUAL-B")]
-        require(
-            all(len(ids) == 1 for ids in owners)
-            and owners[0].isdisjoint(owners[1])
-            and "双改" in (owners[0] | owners[1]),
-            "Expected two separate live copies of 双改",
-        )
-    if phase in ("turns", "archive", "moved", "restored", "continued"):
-        require(all(mark in notes.get("接力", "") for mark in ("A1", "B1", "C1")), "Missing A1 → B1 → C1")
-    if phase in ("archive", "moved", "restored", "continued"):
-        require(
-            "删改" in trash and any("EDIT-C" in v and "删改" in v for v in notes.values()),
-            "Expected trashed original and retained C edit",
-        )
-        require(re.findall("HEAD-([ABC])", notes.get("三头", "")) == ["B"], "Wrong branch")
+        tokens.append("B0")
+        expected.extend(["DUAL-A双改", "DUAL-B双改"])
+        require(notes.get("双改") in ("DUAL-A双改", "DUAL-B双改"), "Missing original 双改")
+    if phase == "turns" or after_delete:
+        tokens.extend(["A1", "B1", "C1"])
     if phase == "moved":
-        require("MOVE-C" in notes.get("接力", ""), "Missing post-migration edit")
-    if phase in ("archive", "restored"):
-        require(
-            "MOVE-C" not in notes["接力"] and "OFFLINE-D" not in notes["接力"],
-            "Archive was created after further edits",
-        )
+        tokens.append("MOVE-C")
     if phase == "continued":
-        require("OFFLINE-D" in notes.get("接力", ""), "Missing offline edit")
+        tokens.append("OFFLINE-D")
+    handoff = notes.get("接力", "")
+    matches = re.findall("|".join(tokens), handoff)
+    require(
+        sorted(matches) == sorted(tokens) and "".join(matches) == handoff,
+        "Unexpected or missing handoff text",
+    )
+    expected.extend([handoff, "EDIT-C删改" if after_delete else "删改"])
+    if phase == "fork":
+        require(re.fullmatch("HEAD-[ABC]三头", notes.get("三头", "")), "Invalid trial branch")
+        expected.append(notes["三头"])
+    else:
+        expected.append("HEAD-B三头" if after_delete else "三头")
+    require(
+        sorted(notes.values()) == sorted(expected)
+        and len(rows) == db.execute("SELECT count(*) FROM sheets").fetchone()[0],
+        "Unexpected trial notes or text",
+    )
     counts = {
         t: db.execute(f"SELECT count(*) FROM {t}").fetchone()[0]
         for t in ("sheets", "assets", "versions", "changes", "trash", "sheet_keywords")
     }
+    require(
+        counts["assets"] == 1
+        and counts["sheet_keywords"] == 1
+        and counts["versions"] == 1 + (phase != "joined") + after_delete,
+        "Unexpected attachment, label or version history",
+    )
     (local_id,) = db.execute("SELECT value FROM schema_meta WHERE key='local_id'").fetchone()
     tag = hashlib.sha256((code + local_id).encode()).hexdigest()[:16]
     return {"digest": digest(db), "counts": counts, "vault_tag": tag}
@@ -397,6 +438,12 @@ def capture(root, writer, phase):
 def restore(root, writer, archive):
     role, code = profile(root)
     require(role == "D" and not (root / "vault").exists(), "Use a fresh D profile")
+    namespace = hashlib.sha256(code.encode()).hexdigest()[:16]
+    bundles = list(archive.glob("*.bundle"))
+    require(
+        bundles and all(f.name.startswith(f"01-{namespace}-") for f in bundles),
+        "Expected a dedicated trial archive for this run",
+    )
     run(root, writer, "verify-archive", archive)
     listing = run(root, writer, "verify-repository", archive, code)
     heads, children = [], {}
@@ -420,7 +467,7 @@ def restore(root, writer, archive):
                 target = Path(work) / "vault"
                 run(root, writer, "restore-bundle", archive / name, target)
                 with snapshot(target) as db:
-                    inspect_trial(db, code, "turns")
+                    inspect_trial(db, code, "fork")
                     (text,) = db.execute("""SELECT c.source FROM checkpoints c JOIN sheets s
                         ON c.sheet_id=s.id AND c.rev=s.head_rev WHERE s.id='三头' AND s.deleted=0""").fetchone()
                     markers = set(re.findall("HEAD-([ABC])", text))
@@ -545,6 +592,16 @@ def compare(reports, full=None):
     return summary
 
 
+def save_report(output, text):
+    # Publish complete reports only. An existing file or dangling link wins
+    # even if a second capture was started concurrently.
+    with tempfile.NamedTemporaryFile(mode="w", dir=output.parent, encoding="utf-8") as stage:
+        stage.write(text + "\n")
+        stage.flush()
+        os.fsync(stage.fileno())
+        os.link(stage.name, output)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     commands = parser.add_subparsers(dest="action", required=True)
@@ -552,6 +609,10 @@ def main():
         sub = commands.add_parser(name)
         sub.add_argument("root", type=Path)
         sub.add_argument("--writer", required=True, type=Path)
+        if name in ("capture", "restore"):
+            sub.add_argument(
+                "--output", type=Path, help="Write a new, private report without replacing old results"
+            )
         if name == "init":
             sub.add_argument("role", choices=list("ABCD"))
             sub.add_argument("run")
@@ -563,6 +624,14 @@ def main():
     sub.add_argument("reports", nargs="+", type=Path)
     sub.add_argument("--full", choices=["two", "three"], help="Require all field phases and native platforms")
     args = parser.parse_args()
+    output = getattr(args, "output", None)
+    if output is not None:
+        require(
+            not os.path.lexists(output)
+            and output.parent.is_dir()
+            and not output.parent.resolve().is_relative_to(args.root.resolve()),
+            "Use a new report path outside the trial profile",
+        )
     if args.action == "compare":
         result = compare([json.loads(p.read_text()) for p in args.reports], args.full)
     else:
@@ -577,7 +646,11 @@ def main():
             else:
                 launch(root, args.writer)
                 return
-    print(json.dumps(result, indent=2, sort_keys=True))
+    text = json.dumps(result, indent=2, sort_keys=True)
+    if output is None:
+        print(text)
+    else:
+        save_report(output, text)
 
 
 if __name__ == "__main__":
