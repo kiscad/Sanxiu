@@ -10,6 +10,7 @@ import json
 import os
 import platform
 import re
+import secrets
 import shutil
 import sqlite3
 import struct
@@ -96,6 +97,60 @@ def system():
     return "other"
 
 
+def omarchy_version():
+    # Match bin/omarchy-version without running a script from the user's PATH.
+    root = Path(os.environ.get("OMARCHY_PATH", Path.home() / ".local/share/omarchy"))
+    if not root.is_absolute() or not (root / "bin/omarchy-version").is_file():
+        return None
+    with (root / "version").open(encoding="ascii") as stream:
+        version = stream.read(65).strip()
+    require(re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version), "Cannot identify Omarchy version")
+    return version
+
+
+def platform_record():
+    os_id = system()
+    if os_id == "macos":
+        translated = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-in", "sysctl.proc_translated"], text=True, timeout=8
+        ).strip()
+        require(translated in ("", "0"), "Use native Python and a native terminal without Rosetta")
+    return {
+        "system": os_id,
+        "arch": platform.machine(),
+        "omarchy_version": omarchy_version() if os_id in {"arch", "omarchy"} else None,
+    }
+
+
+def verify_platform(record, expected, target):
+    os_id, cpu = record["system"], record["arch"]
+    version = record["omarchy_version"]
+    if expected == "macos":
+        require(os_id == "macos" and cpu in {"arm64", "x86_64"}, "Expected a native Mac")
+        triple = ("aarch64" if cpu == "arm64" else "x86_64") + "-apple-darwin"
+    else:
+        if expected == "omarchy":
+            require(
+                os_id in {"arch", "omarchy"}
+                and isinstance(version, str)
+                and re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version),
+                "Expected an installed Omarchy environment",
+            )
+        else:
+            require(expected == os_id == "ubuntu", "Expected an Ubuntu host")
+        require(cpu in {"x86_64", "aarch64"}, "Unsupported Linux architecture")
+        triple = cpu + "-unknown-linux-gnu"
+    require(target == triple, "Operating system or CPU does not match build target")
+
+
+def binary_digest(writer):
+    sha = hashlib.sha256()
+    with writer.open("rb") as binary:
+        for block in iter(lambda: binary.read(1 << 20), b""):
+            sha.update(block)
+    return sha.hexdigest()
+
+
 def run(root, writer, *args, stdin=None):
     # Keep display/session variables for the GUI. Never copy a user's real
     # Sanxiu settings or a global rclone override into a trial profile.
@@ -109,7 +164,10 @@ def run(root, writer, *args, stdin=None):
         ("XDG_STATE_HOME", "state"),
     ):
         env[var] = str(root / sub)
-    env.update(WRITER_DATA_DIR=str(root / "vault"), SANXIU_PROFILE="daily")
+    env.update(WRITER_DATA_DIR=str(root / "vault"))
+    # A dev binary can print "daily" solely because of a runtime override.
+    if args != ("--version",):
+        env.update(SANXIU_PROFILE="daily")
     process = subprocess.run(
         [writer.resolve(strict=True), *args],
         cwd=root,
@@ -124,21 +182,50 @@ def run(root, writer, *args, stdin=None):
 
 
 def identity(root, writer):
-    lines = run(root, writer, "--version").splitlines()
-    m = re.fullmatch(r"Sanxiu ([\d.]+) · daily · ([\w.-]+) · (debug|release)", lines[0])
-    require(m and len(lines) == 4, "Unexpected writer version")
+    executable = writer.resolve(strict=True)
+    before = executable.stat()
+    lines = run(root, executable, "--version").splitlines()
+    require(len(lines) == 4, "Unexpected writer version")
+    m = re.fullmatch(r"Sanxiu (\d+\.\d+\.\d+[\w.+-]*) · (daily|dev) · ([\w.-]+) · (debug|release)", lines[0])
     source = re.fullmatch(r"source ([a-f0-9]{64})", lines[1])
-    build = re.fullmatch(r"build ([a-f0-9]{20}) · .+", lines[2])
-    require(source and build, "Missing build information")
+    build = re.fullmatch(r"build ([a-f0-9]{20}) · rustc .+", lines[2])
+    require(
+        m
+        and source
+        and build
+        and re.fullmatch(r"schema \d+\.\.=\d+ \(write \d+\) · repository \d+\.\.=\d+", lines[3]),
+        "Missing build information",
+    )
+    binary = binary_digest(executable)
+    after = writer.stat()
+    require(
+        os.path.samestat(before, after) and before.st_ctime_ns == after.st_ctime_ns,
+        "Binary changed during version check",
+    )
     return {
         "version": m[1],
-        "target": m[2],
-        "mode": m[3],
+        "profile": m[2],
+        "target": m[3],
+        "mode": m[4],
         "source": source[1],
         "build": build[1],
-        "system": system(),
-        "arch": platform.machine(),
+        "formats": lines[3],
+        "binary": binary,
+        **platform_record(),
     }
+
+
+def launch(root, writer):
+    role, _ = profile(root)
+    require(role != "D" or (root / "vault/library.sqlite").exists(), "Restore D first")
+    record = root / "last-open.json"
+    require(not record.is_symlink(), "Unsafe launch record")
+    record.unlink(missing_ok=True)
+    before = identity(root, writer)
+    run(root, writer)
+    require(before == identity(root, writer), "Binary changed while the trial editor was running")
+    with record.open("x") as out:
+        json.dump({"version": before, "launch": secrets.token_hex(16)}, out)
 
 
 def profile(root):
@@ -146,7 +233,7 @@ def profile(root):
         root.is_dir() and not root.is_symlink() and root.stat().st_mode & 0o077 == 0,
         "Use a private trial directory",
     )
-    for item in ["trial.json", "vault", "config", "data", "cache", "state", "home", "tmp"]:
+    for item in ["trial.json", "last-open.json", "vault", "config", "data", "cache", "state", "home", "tmp"]:
         require(not (root / item).is_symlink(), "Unsafe trial path")
     marker = json.loads((root / "trial.json").read_text())
     require(
@@ -290,12 +377,17 @@ def capture(root, writer, phase):
                 not prefs.exists() and not db.execute("SELECT 1 FROM workspace_state").fetchone(),
                 "Fresh restore should have no inherited preferences or workspace",
             )
+        meta = identity(root, writer)
+        opened = root / "last-open.json"
+        event = json.loads(opened.read_text()) if opened.exists() else {}
+        require(not event or meta == event["version"], "The writer differs from the last GUI launch")
         return dict(
-            format=1,
+            format=2,
+            launch=event.get("launch"),
             role=role,
             run=code,
             phase=phase,
-            **identity(root, writer),
+            **meta,
             **result,
             allocated_bytes=allocated(vault),
             free_bytes=shutil.disk_usage(vault).free,
@@ -344,18 +436,19 @@ def restore(root, writer, archive):
 
 def compare(reports, full=None):
     require(reports, "No reports")
-    phases, tags, baseline = {}, {}, {}
+    phases, tags, baseline, hosts = {}, {}, {}, {}
+    launches = set()
     for r in reports:
         phase, role, code = r["phase"], r["role"], r["run"]
         require(
-            r["format"] == 1
+            r["format"] == 2
             and role in [*PREVIEW, "D"]
             and role in ROLES[phase]
             and code == reports[0]["run"]
             and re.fullmatch("[a-f0-9]{16}", code),
             "Invalid report or mixed trials",
         )
-        for key, length in (("source", 64), ("digest", 64), ("vault_tag", 16), ("build", 20)):
+        for key, length in (("source", 64), ("digest", 64), ("vault_tag", 16), ("build", 20), ("binary", 64)):
             require(re.fullmatch(f"[a-f0-9]{{{length}}}", r[key]), f"Invalid {key}")
         require(
             isinstance(r["counts"], dict)
@@ -367,30 +460,33 @@ def compare(reports, full=None):
             "Missing trial data",
         )
         require(tags.setdefault(role, r["vault_tag"]) == r["vault_tag"], "Vault changed mid-trial")
+        host = tuple(r[k] for k in ("system", "arch", "target", "omarchy_version"))
+        require(hosts.setdefault(role, host) == host, "Platform changed mid-trial")
         if phase != "upgrade":
-            require(baseline.setdefault(role, r["build"]) == r["build"], "Unexpected build change")
+            build = tuple(
+                r[k] for k in ("build", "source", "version", "binary", "formats", "profile", "mode")
+            )
+            require(baseline.setdefault(role, build) == build, "Unexpected baseline build change")
         group = phases.setdefault(phase, {})
         require(role not in group, "Duplicate role")
         group[role] = r
         if full:
-            require(
-                "apple-darwin" in r["target"] if r["system"] == "macos" else "linux" in r["target"],
-                "Operating system does not match build target",
-            )
-            require(
-                r["mode"] == "release"
-                and r["arch"]
-                and r["target"].startswith({"arm64": "aarch64"}.get(r["arch"], r["arch"]) + "-")
-                and (
-                    role == "D"
-                    or r["system"] in {"A": {"ubuntu"}, "B": {"arch", "omarchy"}, "C": {"macos"}}[role]
-                ),
-                "Expected native release builds on Ubuntu, Arch/Omarchy and macOS",
-            )
+            expected = {"A": "ubuntu", "B": "omarchy", "C": "macos"}.get(role)
+            if expected is None:
+                expected = "omarchy" if r["system"] == "arch" else r["system"]
+            verify_platform(r, expected, r["target"])
+            require(r["mode"] == "release" and r["profile"] == "daily", "Expected a daily release")
+            if phase != "restored":
+                token = r["launch"]
+                require(
+                    isinstance(token, str) and re.fullmatch("[a-f0-9]{32}", token) and token not in launches,
+                    "Missing or reused GUI launch",
+                )
+                launches.add(token)
     require(len(tags) == len(set(tags.values())), "Multiple roles share a local vault identity")
     for phase, group in phases.items():
         require(set(group) == set(ROLES[phase]), f"Missing roles for {phase}")
-        for key in ("source", "version", "mode", "digest", "counts"):
+        for key in ("source", "version", "mode", "profile", "formats", "digest", "counts"):
             require(
                 all(r[key] == next(iter(group.values()))[key] for r in group.values()),
                 f"{phase} disagrees on {key}",
@@ -399,6 +495,10 @@ def compare(reports, full=None):
         expected = set(ROLES) if full == "three" else {"joined", "dual", "upgrade", "rollback"}
         require(set(phases) == expected, f"Expected phases {sorted(expected)}")
         if full == "three":
+            require(
+                any(hosts["D"] == hosts[k] and baseline["D"] == baseline[k] for k in "ABC"),
+                "Recover on one of the original platforms with its original build",
+            )
             require(phases["restored"]["D"].get("verified_forks") == 3, "Missing three-way archive proof")
     require(
         len({r["source"] for r in reports if r["phase"] != "upgrade"}) <= 1, "Mixed baseline source versions"
@@ -410,6 +510,7 @@ def compare(reports, full=None):
             require(
                 old["build"] != new["build"]
                 and old["source"] != new["source"]
+                and old["binary"] != new["binary"]
                 and old["build"] == back["build"],
                 "Expected old → new → old",
             )
@@ -471,12 +572,10 @@ def main():
         elif args.action == "capture":
             result = capture(root, args.writer, args.phase)
         else:
-            role, _ = profile(root)
             if args.action == "restore":
                 result = restore(root, args.writer, args.archive.resolve(strict=True))
             else:
-                require(role != "D" or (root / "vault/library.sqlite").exists(), "Restore D first")
-                run(root, args.writer)
+                launch(root, args.writer)
                 return
     print(json.dumps(result, indent=2, sort_keys=True))
 

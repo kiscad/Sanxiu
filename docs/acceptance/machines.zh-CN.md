@@ -26,7 +26,7 @@ root="$work/$role"
 python3 -B "$trial" init "$root" "$role" "$code" --writer "$writer"
 ```
 
-核对各机输出的 `source` 相同。不同平台的 `build` 可以不同。只有 A 导入六篇合成笔记并新增一篇试验码笔记。B、C 从新环境开始，D 直接跳到恢复。每一轮都用第一条命令打开，完成操作、保存并完全退出后用第二条采集。按下面两表替换阶段名，报告存到文库之外。
+核对各机输出的 `source` 相同，`profile` 为 `daily`，`mode` 为 `release`。不同平台的 `build` 和程序散列可以不同。只有 A 导入六篇合成笔记并新增一篇试验码笔记。B、C 从新环境开始，D 直接跳到恢复。每一轮都用第一条命令打开，完成操作、保存并完全退出后用第二条采集。按下面两表替换阶段名，报告存到文库之外。
 
 ```bash
 python3 -B "$trial" open "$root" --writer "$writer"
@@ -34,7 +34,7 @@ phase=joined
 python3 -B "$trial" capture "$root" "$phase" --writer "$writer" > "$work/$phase-$role.json"
 ```
 
-工具只为子进程设置独立 HOME、XDG 目录、临时目录和文库路径。只有 `open` 会打开可联网的桌面端。系统 OpenSSH 仍可能使用当前账号的 SSH 配置和代理。不要在试用窗口切换到正式文库。关闭自动同步和 SSH 定时同步，以下步骤手动发起同步。除明确指定的操作外，不改动夹具笔记、附件、收藏、关键词和历史。
+工具只为子进程设置独立 HOME、XDG 目录、临时目录和文库路径。只有 `open` 会打开可联网的桌面端。系统 OpenSSH 仍可能使用当前账号的 SSH 配置和代理。不要在试用窗口切换到正式文库。关闭自动同步和 SSH 定时同步，以下步骤手动发起同步。每个需要打开应用的阶段均通过 `open` 重新启动。升级或回退后使用当前安装入口，路径变化时先更新 `writer`。完整比较会检查各阶段启动记录和实际二进制，单独执行新版的 `--version` 不算已试用新版。除明确指定的操作外，不改动夹具笔记、附件、收藏、关键词和历史。
 
 ## T33 双机
 
@@ -76,7 +76,7 @@ python3 -B "$trial" capture "$root" continued --writer "$writer" > "$work/contin
 
 - 报告含试验码、系统类别、架构、程序和源码版本、按本轮试验码计算的本机文库代号、内容摘要、计数、本机可用空间与文库占用估计。占用按已分配块统计，同一硬链接只计一次，文件系统共享块可能重复计入。对比各轮增长，另记录远端容量。报告不含笔记正文、原始文库 ID、主机名、绝对路径、SSH 别名或密钥。
 - 摘要按 v1 的 16 张持久表计算，排除本机窗口、缓存和偏好。另查初稿、关键词、收藏、附件引用、废纸篓和关键文本，并用 `writer verify-vault` 校验实际附件。采集要求编辑器已退出。只接受格式 2 文库和这套合成数据。
-- 报告不能证明实际物理机器数量、Omarchy 桌面、Tailscale 路由、手工操作顺序、升级包签名或主机已离线。请同时记录各端系统版本、窗口环境、实际停机与改址时点、版本 ID、异常和处理结果。Linux 上的 Arch 标识仅作为 Omarchy 的必要环境线索。三机现场必须另验输入法、睡眠唤醒和默认桌面入口。
+- 报告不能证明实际物理机器数量、Omarchy 桌面、Tailscale 路由、手工操作顺序、升级包签名或主机已离线。请同时记录各端系统版本、窗口环境、实际停机与改址时点、版本 ID、异常和处理结果。B 同时核对 Arch 系统标识和 [Omarchy 安装版本](https://github.com/basecamp/omarchy/blob/master/bin/omarchy-version)，使用 `OMARCHY_PATH`，未设置时检查默认安装路径。Mac 要从原生终端运行原生 Python。D 必须使用 A、B、C 其中一台的基线构建。三机现场必须另验输入法、睡眠唤醒和默认桌面入口。
 - 本次[单机测试](../../apps/writer/src/sync/protocol/tests/machines.rs)两项通过。三组临时文库与配置经过接力、双改、删改和三头冲突，生成 14 份快照、13 个对象、1 个最终分支。校验迁移副本后撤掉旧路径，新仓接力后再断开新路径。离线写入未推进共同版本。选中与未选中分支都能恢复并继续写作，重开后正文、附件和历史保持完整。本机光标、最近列表、栏宽和字数目标各自保留。
 - [报告测试](../../tests/sync/test_machine_trial.py)五项通过。模拟报告用于检验漏项、混用文库、版本不符和回退错误。真实 Ubuntu 调试程序用于夹具恢复、只读采集、占用锁、损坏附件及偏好检查。将实际仓库预演交给脚本离线恢复后，恢复和续写两次摘要都与 Rust 完全一致。[两版签名候选升级回退](updates.zh-CN.md)另有独立验收。此次没有使用真实文库、SSH 凭据或远端。
 
@@ -86,5 +86,7 @@ export SANXIU_TRIAL_WRITER="${CARGO_TARGET_DIR:-$PWD/target}/debug/writer"
 cargo test --locked -p writer --bin writer -- sync::protocol::tests::machines
 python3 -B -m unittest discover -s tests/sync -p 'test_machine_trial.py' -v
 ```
+
+本轮核对工具已改用第 2 版报告，请勿混用旧报告。新增反例覆盖普通 Arch 伪作 Omarchy、Rosetta、跨系统构建标识混用、升级中途更换架构、重复启动记录和采集程序与启动程序不一致。Ubuntu 使用已核对的 `bdd05ea` 候选和合成数据复跑，其他平台身份检查使用模拟输入。
 
 夹具是 1156 字节的独立 v1 包。默认跳过的 `export_machine_trial_fixture` 仅供维护者写入新的绝对路径，需设置 `SANXIU_TRIAL_OUTPUT` 并显式运行忽略测试。重新生成会改变版本 ID 和时间，需同步更新脚本的 `FIXTURE_DIGEST`。

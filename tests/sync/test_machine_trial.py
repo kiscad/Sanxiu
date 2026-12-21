@@ -9,6 +9,7 @@ import subprocess
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 import machine_trial as trial
 
@@ -21,15 +22,23 @@ def simulated():
     for phase, roles in trial.ROLES.items():
         for role in roles:
             up = phase == "upgrade"
+            binary = "e" if up else ("a" if role == "D" else role.lower())
             yield {
                 "role": role,
                 "phase": phase,
-                "format": 1,
+                "format": 2,
+                "profile": "daily",
+                "binary": binary * 64,
+                "formats": "schema 1..=2 (write 2) · repository 1..=2",
+                "omarchy_version": "3.8.5" if role == "B" else None,
+                "launch": hashlib.sha256((phase + role).encode()).hexdigest()[:32]
+                if phase != "restored"
+                else None,
                 "run": CODE,
                 "mode": "release",
                 "version": "0.1.0",
                 "source": ("2" if up else "1") * 64,
-                "build": ("e" if up else role.lower()) * 20,
+                "build": binary * 20,
                 "system": {"A": "ubuntu", "B": "arch", "C": "macos", "D": "ubuntu"}[role],
                 "arch": "arm64" if role == "C" else "x86_64",
                 "target": "aarch64-apple-darwin" if role == "C" else "x86_64-unknown-linux-gnu",
@@ -78,6 +87,58 @@ class CompareTests(unittest.TestCase):
                 reports = copy.deepcopy(self.reports)
                 reports[1][field] = replacement
                 trial.compare(reports, "three")
+
+    def test_unsupported_platform_translated_cpu_and_ambiguous_target(self):
+        for role, changes in [
+            ("D", {"system": "other"}),
+            ("B", {"omarchy_version": None}),
+            ("C", {"target": "aarch64-unknown-linux-gnu-apple-darwin"}),
+            ("A", {"target": "x86_64-unknown-linux-musl"}),
+            ("D", {"build": "d" * 20}),
+            ("C", {"system": "macos", "arch": "aarch64"}),
+        ]:
+            reports = copy.deepcopy(self.reports)
+            for report in reports:
+                if report["role"] == role:
+                    report.update(changes)
+            with self.subTest(role=role, changes=changes), self.assertRaises(ValueError):
+                trial.compare(reports, "three")
+        with (
+            patch.object(trial, "system", return_value="macos"),
+            patch.object(trial.subprocess, "check_output", return_value="1"),
+            self.assertRaisesRegex(ValueError, "Rosetta"),
+        ):
+            trial.platform_record()
+
+    def test_omarchy_install_is_distinct_from_the_underlying_arch_distribution(self):
+        with tempfile.TemporaryDirectory() as temp, patch.dict(os.environ, {"OMARCHY_PATH": temp}):
+            root = Path(temp)
+            self.assertIsNone(trial.omarchy_version())
+            (root / "version").write_text("3.8.5\n")
+            self.assertIsNone(trial.omarchy_version())
+            (root / "bin").mkdir()
+            (root / "bin/omarchy-version").touch()
+            self.assertEqual(trial.omarchy_version(), "3.8.5")
+            (root / "version").write_text("not a version")
+            with self.assertRaises(ValueError):
+                trial.omarchy_version()
+
+    def test_upgrade_identity_and_each_manual_phase_need_a_distinct_launch(self):
+        for i, changes in [
+            (4, {"arch": "aarch64", "target": "aarch64-unknown-linux-gnu"}),
+            (6, {"binary": "f" * 64}),
+            (4, {"binary": self.reports[2]["binary"]}),
+            (2, {"launch": self.reports[0]["launch"]}),
+            (5, {"launch": None}),
+        ]:
+            reports = copy.deepcopy(self.reports)
+            reports[i].update(changes)
+            with self.subTest(index=i, changes=changes), self.assertRaises(ValueError):
+                trial.compare(reports, "three")
+        for report in self.reports:
+            report["profile"] = "dev"
+        with self.assertRaisesRegex(ValueError, "daily release"):
+            trial.compare(self.reports, "three")
 
     def test_rollback_archive_and_offline_continuation(self):
         for phase, field, value in [
@@ -137,6 +198,27 @@ class FieldToolTests(unittest.TestCase):
         (self.root / "trial.json").write_text(json.dumps({"role": "A", "run": "a" * 16}))
         with self.assertRaisesRegex(ValueError, "Wrong trial"):
             trial.capture(self.root, self.writer, "joined")
+
+    def test_capture_rejects_another_cli_than_the_last_gui_launch(self):
+        self.prepare()
+        actual = trial.identity(self.root, self.writer)
+        with patch.object(trial, "run"), patch.object(trial, "identity", return_value=actual):
+            trial.launch(self.root, self.writer)
+        report = trial.capture(self.root, self.writer, "joined")
+        self.assertRegex(report["launch"], "^[a-f0-9]{32}$")
+        self.assertEqual(report["binary"], trial.binary_digest(self.writer))
+        with (
+            patch.object(trial, "identity", return_value=dict(actual, binary="0" * 64)),
+            self.assertRaisesRegex(ValueError, "GUI launch"),
+        ):
+            trial.capture(self.root, self.writer, "joined")
+        with (
+            patch.object(trial, "run"),
+            patch.object(trial, "identity", side_effect=[actual, dict(actual, build="0" * 20)]),
+            self.assertRaisesRegex(ValueError, "changed while"),
+        ):
+            trial.launch(self.root, self.writer)
+        self.assertFalse((self.root / "last-open.json").exists())
 
     def test_blank_peers_corrupt_blob_and_changed_local_preferences(self):
         for role in "BCD":
