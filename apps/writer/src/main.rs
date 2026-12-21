@@ -1090,7 +1090,9 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if event.prefer_character_input || self.overlay == OverlayMode::Palette {
+        if event.prefer_character_input
+            || (self.overlay == OverlayMode::Palette && !self.sync.blocking())
+        {
             return;
         }
         let key = event.keystroke.key.as_str();

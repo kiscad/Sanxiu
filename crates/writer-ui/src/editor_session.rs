@@ -415,6 +415,10 @@ impl EditorSession {
         self.auto_pair_brackets = auto_pair_brackets;
     }
 
+    pub fn has_pending_transactions(&self) -> bool {
+        !self.pending_transactions.is_empty()
+    }
+
     pub fn take_pending_transactions(&mut self) -> Vec<(SheetId, EditTransaction)> {
         self.last_tx = None;
         std::mem::take(&mut self.pending_transactions)

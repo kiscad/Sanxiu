@@ -747,7 +747,12 @@ impl EditorView {
     }
 
     pub fn scroll_offset(&self) -> f32 {
-        f32::from(-self.scroll.offset().y)
+        // An incoming version can arrive before the next frame has consumed
+        // the restore request. Preserve the requested position in that case.
+        f32::from(
+            self.restore_scroll
+                .unwrap_or_else(|| -self.scroll.offset().y),
+        )
     }
 
     pub fn restore_scroll_offset(&mut self, offset: f32) {

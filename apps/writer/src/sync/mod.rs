@@ -13,6 +13,7 @@ mod branches;
 mod conflicts;
 mod leave;
 mod protocol;
+mod reading;
 mod schedule;
 mod status;
 use status::{Observation, Problem};
@@ -402,6 +403,7 @@ impl WriterWorkspace {
             && !self.dashboard.editing_keyword()
             && !self.waiting_for_save
             && !self.saves.pending()
+            && !self.unsubmitted_transactions(cx)
             && self.save_error.is_none()
             && !self.has_child(cx)
             && !self.backup_busy
@@ -669,6 +671,7 @@ impl WriterWorkspace {
             Ok(Reply::Transfer(Outcome::Incoming(incoming))) => {
                 if run.cancel.load(Ordering::Acquire)
                     || (auto && !run.closing && !self.sync_idle(cx))
+                    || self.unsubmitted_transactions(cx)
                     || self.has_child(cx)
                     || self.dashboard.editing_keyword()
                     || self.renaming_group.is_some()
@@ -822,6 +825,7 @@ impl WriterWorkspace {
             cx,
         );
         next.generation = generation;
+        next.restore_reading(self, w, cx);
         next.sync_continuous_stream(cx);
         next.sync.leave = self.sync.leave.take();
         if next.sync.leave.is_some() {
