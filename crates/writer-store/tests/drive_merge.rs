@@ -608,3 +608,68 @@ fn previews_show_the_first_body_difference_privately_even_with_identical_heading
     let diagnostics = format!("{report:?}");
     assert!(!diagnostics.contains("秘密") && !diagnostics.contains("共用标题"));
 }
+
+#[test]
+fn conflict_copy_is_unpinned_even_when_the_original_occupies_the_last_slot() {
+    for pinned in [2, 3] {
+        let p = Pair::new(|store| {
+            for name in ["three", "one", "two"].into_iter().take(pinned) {
+                repo(store)
+                    .set_sheet_pinned(&inbox(), &id(name), true)
+                    .unwrap();
+            }
+        });
+        insert(&p.a, "one", "local ");
+        insert(&p.b, "one", "remote ");
+        p.b.create_version(&id("one"), "keep", 23).unwrap();
+        let hash = attachment(&p.b, "one", b"portable");
+        p.freeze();
+        let review = p.merge("review", MergePolicy::Auto);
+        assert!(!review.structural_conflict && review.merged.is_none());
+        assert_eq!(review.conflicts.len(), 1);
+        let result = p.merge("resolved", MergePolicy::KeepBoth);
+        assert_eq!(result.conflicts, review.conflicts);
+        assert!(!result.structural_conflict);
+        assert_eq!(result.merged.unwrap().sheets, 4);
+        let merged = p.load("resolved");
+        let slots = |store: &WriterStore| {
+            Connection::open(store.db_path()).unwrap()
+                .prepare("SELECT sheet_id,slot,manual_order FROM sheet_pins JOIN sheets ON sheet_id=id ORDER BY slot")
+                .unwrap().query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?)))
+                .unwrap().collect::<Result<Vec<_>,_>>().unwrap()
+        };
+        assert_eq!(slots(&merged), slots(&p.a));
+        let copy = repo(&merged)
+            .list_all_sheet_summaries()
+            .unwrap()
+            .into_iter()
+            .find(|s| s.title == "remote one")
+            .unwrap();
+        assert!(!copy.pinned);
+        assert!(
+            repo(&merged)
+                .list_versions(&copy.id)
+                .unwrap()
+                .iter()
+                .any(|v| v.2 == "keep")
+        );
+        assert!(merged.assets().verify_blob(&hash).unwrap());
+        assert!(
+            Connection::open(merged.db_path())
+                .unwrap()
+                .prepare("SELECT 1 FROM asset_refs WHERE owner_id=?1 AND sha256=?2")
+                .unwrap()
+                .exists([&copy.id.0, &hash])
+                .unwrap()
+        );
+        insert(&merged, &copy.id.0, "next ");
+        assert_eq!(
+            merged.load_sheet(&copy.id).unwrap().text_string(),
+            "next remote one"
+        );
+        assert_eq!(
+            merged.load_sheet(&id("one")).unwrap().text_string(),
+            "local one"
+        );
+    }
+}

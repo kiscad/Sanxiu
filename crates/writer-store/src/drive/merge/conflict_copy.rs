@@ -79,13 +79,13 @@ pub(super) fn copy(
     if count != 1 {
         return Err(invalid("missing conflict branch"));
     }
+    // The new sheet owns its history and attachments, never a pin slot.
+    // Duplicating a pin would reorder originals or overflow a full group.
     for sql in [
         format!("INSERT INTO main.sheet_keywords(sheet_id,keyword_id)
                  SELECT ?2,keyword_id FROM {src}.sheet_keywords WHERE sheet_id=?1"),
         format!("INSERT INTO main.sheet_goals(sheet_id,words,direction)
                  SELECT ?2,words,direction FROM {src}.sheet_goals WHERE sheet_id=?1"),
-        format!("INSERT INTO pins(sheet_id,group_id,slot)
-                 SELECT ?2,group_id,slot FROM {src}.sheet_pins WHERE sheet_id=?1"),
         format!("INSERT INTO main.asset_refs(sha256,owner_kind,owner_id,role)
                  SELECT sha256,'sheet',?2,role FROM {src}.asset_refs WHERE owner_id=?1 AND owner_kind='sheet'"),
     ] {

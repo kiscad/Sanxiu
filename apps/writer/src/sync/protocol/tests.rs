@@ -639,3 +639,45 @@ fn third_computer_can_reconcile_two_independent_publications_from_its_exact_base
         }
     }
 }
+
+#[test]
+fn keep_both_matches_preview_with_two_or_three_pinned_notes() {
+    use writer_store::library::LibraryRepository;
+    for pins in [2, 3] {
+        let (remote, mut a, mut b, _) = pair();
+        a.edit("two");
+        a.edit("three");
+        let repo = LibraryRepository::new(a.store.db_path());
+        for name in ["中文", "two", "three"].into_iter().take(pins) {
+            repo.set_sheet_pinned(&GroupId("inbox".into()), &SheetId(name.into()), true)
+                .unwrap();
+        }
+        a.sync(&remote, None);
+        b.sync(&remote, None);
+        a.add_text("中文", "A");
+        b.add_text("中文", "B");
+        a.sync(&remote, None);
+        let review = b.review(&remote);
+        let plan = review.merge.as_ref().unwrap();
+        assert!(!plan.structural_conflict);
+        assert_eq!(plan.conflicts.len(), 1);
+        assert_eq!(plan.conflicts[0].sheet_id, "中文");
+        let count = remote.list().unwrap().len();
+        let tip = b.sync(&remote, Some(Choice::KeepBoth));
+        assert_eq!(tip.sheets, 4);
+        assert_eq!(a.sync(&remote, None), tip);
+        assert_eq!(remote.list().unwrap().len(), count + 1);
+        let notes = repo.list_all_sheet_summaries().unwrap();
+        assert_eq!(notes.iter().filter(|s| s.pinned).count(), pins);
+        assert!(
+            notes
+                .iter()
+                .any(|s| s.id.0 == "中文" && s.title == "B中文" && s.pinned)
+        );
+        assert!(
+            notes
+                .iter()
+                .any(|s| s.id.0 != "中文" && s.title == "A中文" && !s.pinned)
+        );
+    }
+}
