@@ -4,6 +4,7 @@
 pub(super) mod branches;
 pub(super) mod enroll;
 pub(super) mod offline;
+mod origin;
 mod recovery;
 mod transfer;
 use crate::{drive::Drive, now_secs, vps::Vps};
@@ -53,6 +54,8 @@ pub(super) struct Settings {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub(super) struct Base {
     pub revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<String>,
     pub digest: String,
     pub when: i64,
 }
@@ -81,7 +84,9 @@ impl Settings {
                 const INVALID: &str = "Invalid local sync settings · 本机同步设置损坏";
                 let cfg: Self = serde_json::from_slice(&raw).map_err(|_| INVALID)?;
                 if cfg.bases.values().any(|base| {
-                    base.digest.len() != 64
+                    base.source.as_deref().is_some_and(|id| {
+                        id.len() != 12 || !id.bytes().all(|b| b.is_ascii_hexdigit())
+                    }) || base.digest.len() != 64
                         || base.revision.len() != 32
                         || !base
                             .digest
@@ -151,6 +156,7 @@ impl Settings {
             self.key(),
             Base {
                 revision: tip.id(),
+                source: tip.source.clone(),
                 digest: tip.digest.clone(),
                 when: now_secs(),
             },
@@ -175,6 +181,9 @@ pub(super) fn err(e: impl std::fmt::Display) -> String {
 }
 
 pub(super) trait Remote {
+    fn label_publications(&self) -> bool {
+        false
+    }
     fn list(&self) -> Result<Vec<String>>;
     fn verify_objects(&self, expected: &BTreeMap<String, u64>) -> Result<()> {
         let temp = tempfile::tempdir().map_err(err)?;
@@ -194,6 +203,9 @@ pub(super) trait Remote {
 macro_rules! transport {
     ($ty:ty) => {
         impl Remote for $ty {
+            fn label_publications(&self) -> bool {
+                true
+            }
             fn list(&self) -> Result<Vec<String>> {
                 self.list()
             }
@@ -212,9 +224,10 @@ macro_rules! transport {
 transport!(Drive);
 transport!(Vps);
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug)]
 pub(super) struct Tip {
     pub name: String,
+    pub source: Option<String>,
     parents: Vec<String>,
     pub digest: String,
     sha: String,
@@ -222,6 +235,14 @@ pub(super) struct Tip {
     pub when: i64,
     pub sheets: u64,
 }
+// The immutable filename commits to all protocol data. A separate, optional
+// device hint can appear or disappear without changing a reviewed revision.
+impl PartialEq for Tip {
+    fn eq(&self, other: &Self) -> bool {
+        self.name == other.name
+    }
+}
+impl Eq for Tip {}
 impl Tip {
     pub fn id(&self) -> String {
         hash(&self.name)[..32].to_owned()
@@ -264,6 +285,7 @@ impl Tip {
         };
         Ok(Self {
             name: name.into(),
+            source: None,
             indexed,
             parents,
             digest: digest.to_string(),
@@ -321,7 +343,19 @@ impl History {
         let mut parents = HashSet::new();
         let mut objects = HashSet::new();
         let object_prefix = format!("02-{space}-");
+        let mut labels = BTreeMap::new();
         for name in names {
+            if name.ends_with(".origin") {
+                if let Some((ns, revision, label)) = origin::parse(&name)
+                    && ns == space
+                {
+                    labels
+                        .entry(revision.to_owned())
+                        .and_modify(|v| *v = None)
+                        .or_insert_with(|| Some(label.to_owned()));
+                }
+                continue;
+            }
             if name.starts_with(&object_prefix) && name.ends_with(".object") {
                 if !objects.insert(name) {
                     return Err(DAMAGED.into());
@@ -338,6 +372,11 @@ impl History {
             parents.extend(tip.parents.iter().cloned());
             if revisions.insert(tip.id(), tip).is_some() {
                 return Err(DAMAGED.into());
+            }
+        }
+        for (revision, source) in labels {
+            if let Some(tip) = revisions.get_mut(&revision) {
+                tip.source = source;
             }
         }
         let heads = revisions

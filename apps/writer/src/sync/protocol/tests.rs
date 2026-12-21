@@ -1129,3 +1129,38 @@ fn sealed_repository_preserves_all_channels_and_rejects_missing_leaves_and_bad_b
     assert!(!failed.exists());
     assert_eq!(offline::inspect(repo, "main", true).unwrap().len(), 3);
 }
+
+#[test]
+fn optional_device_labels_survive_archiving_but_cannot_change_a_review() {
+    let (remote, a, b, root) = pair();
+    let space = a.cfg.namespace();
+    let label = a
+        .cfg
+        .device_label(a.dir.path().join("vault").as_path())
+        .unwrap();
+    assert_ne!(
+        Some(&label),
+        b.cfg.device_label(&b.dir.path().join("vault")).as_ref()
+    );
+    let marker = format!("03-{space}-{}-{label}.origin", root.id());
+    fs::write(remote.path(&marker), &marker).unwrap();
+    let read = || History::read(&remote, &space).unwrap().heads.remove(0);
+    let tip = read();
+    assert_eq!(tip, root);
+    assert_eq!(tip.source, Some(label));
+    assert!(root.source.is_none());
+    let archive = a.dir.path().join("archive");
+    offline::archive::command(
+        "archive-repository",
+        &[remote.0.path().into(), archive.clone().into()],
+    )
+    .unwrap();
+    assert_eq!(fs::read_to_string(archive.join(&marker)).unwrap(), marker);
+    fs::write(archive.join(&marker), "x".repeat(marker.len())).unwrap();
+    assert!(offline::archive::command("verify-archive", &[archive.into()]).is_err());
+    let duplicate = format!("03-{space}-{}-0123456789ab.origin", root.id());
+    fs::write(remote.path(&duplicate), &duplicate).unwrap();
+    assert_eq!(read().source, None);
+    assert_eq!(read(), root);
+    assert!(origin::parse("03-a-aaaa-bbbb.origin").is_none());
+}

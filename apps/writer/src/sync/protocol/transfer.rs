@@ -291,6 +291,11 @@ impl Transfer<'_> {
         before_commit(&tip)?;
         self.check()?;
         self.remote.upload(payload, &tip.name)?;
+        if self.remote.label_publications() {
+            self.check()?;
+            // A failure of optional provenance cannot undo a durable upload.
+            let _ = origin::publish(self, &tip);
+        }
         let latest = History::read(self.remote, self.space)?;
         if !required.is_subset(&latest.objects) {
             return Err(CORRUPT.into());
@@ -308,6 +313,7 @@ impl Transfer<'_> {
             return Err(RACE.into());
         }
         self.check()?;
-        Ok((tip, latest))
+        let confirmed = latest.revisions.get(&tip.id()).ok_or(RACE)?.clone();
+        Ok((confirmed, latest))
     }
 }

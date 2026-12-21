@@ -24,6 +24,7 @@ pub(crate) fn spawn(command: &mut Command) -> io::Result<Child> {
 pub(crate) fn valid_name(name: &str) -> bool {
     name.strip_suffix(".bundle")
         .or_else(|| name.strip_suffix(".object"))
+        .or_else(|| name.strip_suffix(".origin"))
         .is_some_and(|stem| {
             (1..=240).contains(&stem.len())
                 && stem.split('-').all(|part| {

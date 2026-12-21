@@ -485,9 +485,16 @@ impl WriterWorkspace {
                 if s.inputs(cx) == s.settings
                     && let Some(base) = s.settings.base()
                 {
+                    let source = match &base.source {
+                        Some(id) if Some(id) == s.device.as_ref() => {
+                            format!("{} {id}", tr("Local label", "本机标识"))
+                        }
+                        Some(id) => format!("{} {id}", tr("Device label", "设备标识")),
+                        None => tr("Device unknown", "来源设备未知").to_owned(),
+                    };
                     body = body.child(muted().child(format!(
-                        "{}  {}   ·   {}",
-                        tr("Last version", "上次同步版本"),
+                        "{}  {}   ·   {}   ·   {source}",
+                        tr("Last confirmed", "上次远端确认"),
                         &base.digest[..8],
                         history::timestamp(base.when)
                     )));

@@ -68,6 +68,7 @@ struct Running {
 
 pub(super) struct Panel {
     settings: Settings,
+    device: Option<String>,
     // Selection and unsaved fields never affect a background job.
     ssh: bool,
     endpoint: Entity<InputState>,
@@ -107,6 +108,7 @@ impl Panel {
             endpoint: input(settings.endpoint.clone(), "user@host:/home/user/sanxiu"),
             channel: input(settings.channel.clone(), "main"),
             connected: connected(),
+            device: settings.device_label(vault),
             settings,
             task: None,
             timer: None,
@@ -193,6 +195,7 @@ impl Panel {
                 );
             }
             next.save(&path)?;
+            self.device = next.device_label(vault);
             self.settings = next;
         }
         Ok(())
@@ -711,7 +714,11 @@ impl WriterWorkspace {
                 let previous = self.sync.settings.clone();
                 let mut cfg = run.target;
                 // Avoid writing local settings on every unchanged polling cycle.
-                if cfg.base().is_none_or(|base| base.revision != tip.id()) {
+                if cfg.base().is_none_or(|base| {
+                    base.revision != tip.id()
+                        || base.source != tip.source
+                        || now_secs().saturating_sub(base.when) >= 60
+                }) {
                     cfg.record(&tip);
                 }
                 if let Err(e) = self.sync.store_settings(&self.data_root, cfg) {

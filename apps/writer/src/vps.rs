@@ -148,7 +148,7 @@ if [ ! -e {dir} ] && [ ! -L {dir} ]; then
     exit 0
 fi
 [ ! -L {dir} ] && cd {dir} && [ -r . ] && [ -x . ] || exit 21
-find . ! -name . -prune -type f \( -name "*.bundle" -o -name "*.object" \) -print0 || exit 29"#,
+find . ! -name . -prune -type f \( -name "*.bundle" -o -name "*.object" -o -name "*.origin" \) -print0 || exit 29"#,
             dir = self.path
         );
         let mut bytes = Vec::new();

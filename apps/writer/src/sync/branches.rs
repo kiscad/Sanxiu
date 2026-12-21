@@ -207,7 +207,10 @@ impl WriterWorkspace {
             ))
             .child(div().text_color(t.fg_muted).child(format!(
                 "{origin}  ·  {}{}",
-                tr("Device unknown", "来源设备未知"),
+                tip.source.as_ref().map_or_else(
+                    || tr("Device unknown", "来源设备未知").to_owned(),
+                    |source| format!("{} {source}", tr("Device label", "设备标识")),
+                ),
                 if tip.digest == review.local {
                     tr("  ·  Matches local", "  ·  与本机一致")
                 } else {

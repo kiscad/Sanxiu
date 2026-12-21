@@ -32,7 +32,7 @@ impl Inventory {
             let entry = entry.map_err(err)?;
             let name = entry.file_name();
             let ext = Path::new(&name).extension().and_then(|e| e.to_str());
-            if !matches!(ext, Some("bundle" | "object")) {
+            if !matches!(ext, Some("bundle" | "object" | "origin")) {
                 continue;
             }
             let name = name.into_string().map_err(|_| UNEXPECTED)?;
@@ -46,6 +46,10 @@ impl Inventory {
                     .entry(namespace.to_owned())
                     .or_default()
                     .push(name.clone());
+            } else if name.ends_with(".origin") {
+                if origin::parse(&name).is_none() || meta.len() != name.len() as u64 {
+                    return Err(UNEXPECTED.into());
+                }
             } else {
                 object_digest(&name, meta.len())?;
             }
@@ -99,7 +103,16 @@ impl Inventory {
     fn verify_payloads(&self, dir: &Path) -> Result<()> {
         for (name, size) in &self.files {
             let path = dir.join(name);
-            if name.ends_with(".object") {
+            if name.ends_with(".origin") {
+                let mut data = Vec::new();
+                regular(&path, *size)?
+                    .take(size + 1)
+                    .read_to_end(&mut data)
+                    .map_err(err)?;
+                if data != name.as_bytes() {
+                    return Err(MISMATCH.into());
+                }
+            } else if name.ends_with(".object") {
                 let mut digest = Sha256::new();
                 let len = io::copy(&mut regular(&path, *size)?.take(size + 1), &mut digest)
                     .map_err(err)?;
@@ -131,7 +144,10 @@ impl Inventory {
             self.channels,
             self.snapshots,
             self.heads,
-            self.files.len() - self.snapshots,
+            self.files
+                .keys()
+                .filter(|name| name.ends_with(".object"))
+                .count(),
             self.bytes()
         )
     }
