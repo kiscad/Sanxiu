@@ -2,6 +2,7 @@
 """Manage trusted, locally built Linux candidates without root or vault access."""
 
 import argparse
+import contextlib
 import ctypes.util
 import fcntl
 import json
@@ -96,6 +97,7 @@ class Installer:
         self.policy = self.root / "signed-releases.json"
         self.current = self.root / "current"
         self.previous = self.root / "previous"
+        self.saved_previous = self.root / ".previous-before-switch"
         self.bin = home / ".local/bin" / self.command
         self.links = {
             self.bin: "writer",
@@ -237,12 +239,40 @@ class Installer:
                 path.symlink_to(self.current / name)
         self.activate(version)
 
+    def recover_activation(self):
+        """Resolve a killed switch under the installation lock, before reading previous."""
+        saved = self.target(self.saved_previous)
+        if not saved:
+            return
+        current = self.target(self.current)
+        require(current is not None, "Missing active version during switch recovery")
+        if self.target(self.previous) == current:
+            # We prepared previous, but never committed current. The old current
+            # itself is the sentinel for a first upgrade without a prior rollback.
+            if saved != current:
+                os.replace(self.saved_previous, self.previous)
+                return
+            self.previous.unlink()
+        self.saved_previous.unlink()
+
     def activate(self, version):
         old = self.target(self.current)
-        if old and old != version:
-            self.inspect(old, execute=False)
+        if not old:
+            self.move_ref(self.current, version)
+            return
+        if old == version:
+            return
+        self.inspect(old, execute=False)
+        self.move_ref(self.saved_previous, self.target(self.previous) or old)
+        try:
             self.move_ref(self.previous, old)
-        self.move_ref(self.current, version)
+            # The only commit point for both the CLI and the desktop entry.
+            self.move_ref(self.current, version)
+        finally:
+            # Cleanup must not turn a committed rollback into a reported failure.
+            # A hard exit or I/O error leaves the marker for the next lock holder.
+            with contextlib.suppress(OSError):
+                self.recover_activation()
 
     def rollback(self):
         self.check_links(False)
@@ -328,6 +358,7 @@ def main():
     fd = os.open(manager.root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manager.recover_activation()
         if args.action in ("install", "rollback"):
             require(
                 not os.path.lexists(manager.policy),

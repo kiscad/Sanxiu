@@ -31,6 +31,32 @@ def mock_candidate(folder, version, profile="daily"):
     checksums(folder)
 
 
+def kill_at_switch(test, module, when, *args):
+    script = """
+import importlib, os, sys
+installer = importlib.import_module(sys.argv.pop(1))
+
+when = sys.argv.pop(1)
+replace = os.replace
+def interrupt(source, dest):
+    if dest.name != "current":
+        return replace(source, dest)
+    if when == "after":
+        replace(source, dest)
+    os._exit(81)
+os.replace = interrupt
+installer.main()
+"""
+    result = subprocess.run(
+        [sys.executable, "-B", "-c", script, module, when, *args],
+        cwd=PACKAGING,
+        check=False,
+        env={**test.env, "TMPDIR": str(test.root)},
+        capture_output=True,
+    )
+    test.assertEqual(result.returncode, 81, result)
+
+
 @unittest.skipUnless(platform.system() == "Linux", "Linux desktop")
 class LinuxTests(unittest.TestCase):
     def setUp(self):
@@ -101,6 +127,21 @@ class LinuxTests(unittest.TestCase):
         self.linux("uninstall", fail=True)
         self.assertEqual(self.launcher.read_text(), "other")
         self.assertTrue(self.bin.is_file())
+
+    def test_interruption_either_side_of_current_switch_preserves_rollback(self):
+        self.linux("install", self.a)
+        kill_at_switch(self, "linux", "before", "install", self.b)
+        self.linux("rollback", fail=True)
+        self.assertIn("a" * 20, self.linux("check").stdout)
+        self.linux("install", self.b)
+        kill_at_switch(self, "linux", "before", "rollback")
+        self.assertEqual(self.bin.read_bytes(), (self.b / "writer").read_bytes())
+        self.linux("rollback")
+        self.assertIn("a" * 20, self.linux("check").stdout)
+        kill_at_switch(self, "linux", "after", "rollback")
+        self.assertIn("b" * 20, self.linux("check").stdout)
+        self.linux("rollback")
+        self.assertIn("a" * 20, self.linux("check").stdout)
 
     def test_check_highlights_path_shadowing(self):
         self.linux("install", self.a)

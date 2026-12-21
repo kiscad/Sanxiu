@@ -14,7 +14,7 @@ import linux
 import mac_bundle
 import release
 import update
-from test_linux import mock_candidate
+from test_linux import kill_at_switch, mock_candidate
 from test_release import ReleaseFixture
 
 
@@ -87,6 +87,28 @@ class UpdateTests(ReleaseFixture):
         previous = self.bin.readlink().parent.with_name("previous")
         (previous / "sanxiu.svg").write_bytes(b"corrupt")
         self.update(self.package, rollback=True, fail=True)
+        self.assertEqual(self.bin.read_bytes(), second)
+
+    def test_signed_rollback_can_retry_after_process_exit_before_switch(self):
+        self.update(self.package)
+        first = self.bin.read_bytes()
+        self.update(self.next)
+        second = self.bin.read_bytes()
+        kill_at_switch(
+            self,
+            "release",
+            "before",
+            "rollback",
+            self.package,
+            "--trusted-key",
+            self.pub,
+            "--channel",
+            "stable",
+        )
+        self.assertEqual(self.bin.read_bytes(), second)
+        self.update(self.package, rollback=True)
+        self.assertEqual(self.bin.read_bytes(), first)
+        self.update(self.next)
         self.assertEqual(self.bin.read_bytes(), second)
 
     def test_enrollment_and_package_manager_boundaries(self):

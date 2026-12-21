@@ -175,6 +175,7 @@ def install(source, meta, key, sequence, rollback):
     fd = os.open(manager.root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        manager.recover_activation()
         controlled(manager, source, meta, key, sequence, rollback)
     finally:
         os.close(fd)
