@@ -127,6 +127,7 @@ exec sh -c "$script"
             self.key("ctrl+w")
             sleep(0.6)
             self.shot("offline-close")
+            self.key("Escape")  # Explicitly cancel closing and stay here.
             offline.unlink()
             self.key("ctrl+shift+s")
             sleep(0.3)

@@ -175,6 +175,7 @@ class DriveCase(Case):
             self.click(610, 250)
             sleep(1.3)
             self.shot("verified")
+            self.click(406, 294)  # Intentionally keep A's divergent edit local.
             self.key("Escape")
         # Both devices now hold a different, unsubmitted edit of the same note.
         self.select("b")
@@ -190,6 +191,8 @@ class DriveCase(Case):
             self.expect("conflict-never-overwrites", ["from Aba"])
             self.key("ctrl+shift+s")
             sleep(0.4)
+            self.click(400, 250)  # Explicit comparison after opting out.
+            sleep(1.3)
             self.shot("conflict")
             self.click(420, 383)
             self.shot("conflict-confirm")

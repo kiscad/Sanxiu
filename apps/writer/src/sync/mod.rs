@@ -11,6 +11,7 @@ use std::{
 };
 mod branches;
 mod conflicts;
+mod leave;
 mod protocol;
 mod schedule;
 mod status;
@@ -79,6 +80,8 @@ pub(super) struct Panel {
     channel: Entity<InputState>,
     connected: bool,
     task: Option<Running>,
+    leave: Option<leave::Destination>,
+    close_after_job: bool,
     timer: Option<gpui_kit::Task<()>>,
     review: Option<Review>,
     details: Option<Details>,
@@ -116,6 +119,8 @@ impl Panel {
             observation: Observation::default(),
             settings,
             task: None,
+            leave: None,
+            close_after_job: false,
             timer: None,
             review: None,
             details: None,
@@ -139,7 +144,7 @@ impl Panel {
         self.task.is_some()
     }
     pub(super) fn blocking(&self) -> bool {
-        self.task.as_ref().is_some_and(|t| t.applying || t.closing)
+        self.waiting_to_leave() || self.task.as_ref().is_some_and(|t| t.applying || t.closing)
     }
     pub(super) fn edited(&mut self) {
         self.last_edit = Instant::now();
@@ -373,7 +378,7 @@ impl WriterWorkspace {
                                 s.sync.settings.automatic,
                                 s.sync.retry_at,
                             );
-                            if due && !s.sync.busy() && s.sync_idle(cx) {
+                            if due && !s.sync.busy() && !s.sync.blocking() && s.sync_idle(cx) {
                                 s.start_job(Job::Check(None), true, w, cx);
                             }
                             true
@@ -402,22 +407,6 @@ impl WriterWorkspace {
             && !self.backup_busy
             && !self.importing_attachments()
             && self.sync.last_edit.elapsed() >= Duration::from_secs(2)
-    }
-
-    // Called only after the writer has acknowledged all queued edits. A
-    // failed final upload leaves the window open and allows an offline exit.
-    pub(super) fn finish_close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if self.sync.auto_enabled()
-            && self.sync.settings.automatic
-            && !self.store.is_read_only()
-            && !self.dashboard.editing_keyword()
-            && self.renaming_group.is_none()
-        {
-            w.focus(&self.shell_focus, cx);
-            self.start_job(Job::BeforeClose, true, w, cx);
-        } else {
-            w.remove_window();
-        }
     }
 
     fn start_job(&mut self, job: Job, auto: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -543,18 +532,28 @@ impl WriterWorkspace {
     }
 
     fn finish_job(&mut self, reply: Result<Reply>, w: &mut Window, cx: &mut Context<Self>) {
+        let queued = self.sync.close_after_job;
+        self.finish_reply(reply, w, cx);
+        if queued && !self.sync.busy() {
+            self.sync.close_after_job = false;
+            self.close_window(w, cx);
+        }
+    }
+
+    fn finish_reply(&mut self, reply: Result<Reply>, w: &mut Window, cx: &mut Context<Self>) {
         let Some(mut run) = self.sync.task.take() else {
             return;
         };
         let auto = run.auto;
         if run.closing && run.cancel.load(Ordering::Acquire) {
-            self.sync.paused = true;
+            self.sync.leave = None;
             self.focus_editor(w, cx);
+            self.sync.schedule.request();
             self.sync_error(
                 self.ui
                     .text(
-                        "Saved locally. Sync manually or close again to exit.",
-                        "已保存在本机，请手动同步或再次关闭退出。",
+                        "Close cancelled · saved locally",
+                        "已取消离开，文稿已存本机",
                     )
                     .into(),
                 cx,
@@ -567,12 +566,18 @@ impl WriterWorkspace {
         match reply {
             Err(mut e) => {
                 if run.closing {
-                    self.sync.paused = true;
-                    self.focus_editor(w, cx);
-                    e.push_str(self.ui.text(
-                        " · Saved locally. Sync manually or close again to exit.",
-                        " · 已保存在本机，请手动同步或再次关闭退出。",
-                    ));
+                    let offline = vps::retryable(&e) || drive::retryable(&e);
+                    self.sync.observation.problem = Some(if offline {
+                        Problem::Offline
+                    } else {
+                        Problem::Failed
+                    });
+                    if offline || protocol::retryable(&e) {
+                        self.sync.retry_at = Some(Instant::now() + RETRY_INTERVAL);
+                    } else {
+                        self.sync.paused = true;
+                    }
+                    w.focus(&self.shell_focus, cx);
                 } else if auto && run.applying {
                     self.focus_editor(w, cx);
                 }
@@ -609,7 +614,7 @@ impl WriterWorkspace {
                 return;
             }
             Ok(Reply::UnchangedOnClose) => {
-                w.remove_window();
+                self.continue_leave(w, cx);
                 return;
             }
             Ok(Reply::Preview(data)) => {
@@ -656,6 +661,7 @@ impl WriterWorkspace {
                     keys::label(Cmd::Sync, cx)
                 );
                 if run.closing {
+                    self.sync.leave = None;
                     self.focus_editor(w, cx);
                     self.open_sync(w, cx);
                 }
@@ -671,6 +677,9 @@ impl WriterWorkspace {
                 {
                     if auto && !run.cancel.load(Ordering::Acquire) {
                         self.sync.schedule.request();
+                    }
+                    if run.closing {
+                        self.sync.leave = None;
                     }
                     self.sync.message = self
                         .ui
@@ -752,20 +761,26 @@ impl WriterWorkspace {
                 if let Err(e) = self.sync.store_settings(&self.data_root, cfg) {
                     self.sync.paused = true;
                     if run.closing {
-                        self.focus_editor(w, cx);
+                        w.focus(&self.shell_focus, cx);
                     }
                     self.sync.observation.problem = Some(Problem::Failed);
                     self.sync_error(format!("{text} · {e}"), cx);
                 } else {
                     self.sync.observation.reset_after_transfer();
-                    self.inspect_local(cx);
+                    if !run.closing && !reload {
+                        self.inspect_local(cx);
+                    }
                     if previous != self.sync.settings
                         && previous.same_destination(&self.sync.settings)
                     {
                         protocol::acknowledged(&self.store, &previous);
                     }
                     if run.closing {
-                        w.remove_window();
+                        if reload {
+                            self.reload_replaced_vault(true, w, cx);
+                        }
+                        self.sync.paused = false;
+                        self.continue_leave(w, cx);
                         return;
                     }
                     if self.sync.paused || self.sync.timer.is_none() {
@@ -808,6 +823,10 @@ impl WriterWorkspace {
         );
         next.generation = generation;
         next.sync_continuous_stream(cx);
+        next.sync.leave = self.sync.leave.take();
+        if next.sync.leave.is_some() {
+            w.focus(&next.shell_focus, cx);
+        }
         next.sync.message = message;
         next.sync.warning = failed;
         next.sync.paused = failed;
@@ -816,30 +835,6 @@ impl WriterWorkspace {
             next.open_sync(w, cx);
         }
         *self = next;
-    }
-
-    pub(super) fn sync_shield(&self, root: Shell) -> Shell {
-        if !self.sync.blocking() {
-            return root;
-        }
-        let theme = self.theme();
-        root.child(
-            div()
-                .absolute()
-                .inset_0()
-                .occlude()
-                .flex()
-                .items_center()
-                .justify_center()
-                .bg(gpui_kit::rgba(0x11111155))
-                .child(
-                    div()
-                        .bg(theme.bg_popover)
-                        .p(px(14.))
-                        .rounded(px(9.))
-                        .child(self.sync.message.clone()),
-                ),
-        )
     }
 }
 

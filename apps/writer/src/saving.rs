@@ -520,15 +520,7 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        if self.sync.busy() {
-            self.status_banner = self
-                .ui
-                .text(
-                    "Sync in progress · retry close when finished",
-                    "正在同步，完成后请再关闭窗口",
-                )
-                .into();
-            cx.notify();
+        if self.sync.waiting_to_leave() {
             return;
         }
         if self.has_child(cx) || self.backup_busy {
@@ -544,6 +536,22 @@ impl WriterWorkspace {
                 )
             }
             .into();
+            cx.notify();
+            return;
+        }
+        if self.sync.queue_background_close() {
+            window.focus(&self.shell_focus, cx);
+            cx.notify();
+            return;
+        }
+        if self.sync.busy() {
+            self.status_banner = self
+                .ui
+                .text(
+                    "Sync in progress · retry close when finished",
+                    "正在同步，完成后请再关闭窗口",
+                )
+                .into();
             cx.notify();
             return;
         }

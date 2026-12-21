@@ -166,6 +166,24 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
+        if !path.is_absolute() {
+            self.prefs_notice = self
+                .ui
+                .text("Enter an absolute vault path", "请输入文库绝对路径")
+                .into();
+            cx.notify();
+            return;
+        }
+        self.save_state(cx);
+        self.finish_switch(path, window, cx);
+    }
+
+    pub(crate) fn open_destination(
+        &mut self,
+        path: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let prepare = || -> Result<_, String> {
             if !path.is_absolute() {
                 return Err("Enter an absolute vault path".to_string());

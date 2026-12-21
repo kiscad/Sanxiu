@@ -125,7 +125,7 @@ impl Settings {
     fn namespace(&self) -> String {
         hash(self.channel.as_bytes())[..16].to_owned()
     }
-    fn key(&self) -> String {
+    pub(super) fn key(&self) -> String {
         format!(
             "{}:{}",
             if self.ssh {

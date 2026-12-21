@@ -1092,6 +1092,11 @@ impl WriterWorkspace {
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
 
+        if self.sync.waiting_to_leave()
+            && self.leave_key(if ctrl || shift || alt { "" } else { key }, window, cx)
+        {
+            return;
+        }
         if self.sync.blocking() || (self.sync.busy() && self.on_sync_tab()) {
             if key == "escape" {
                 self.cancel_sync(cx);
@@ -2763,7 +2768,7 @@ impl Render for WriterWorkspace {
 
         let root = self.render_frontmost(root, window, cx);
         let root = self.render_attachments(root, window, cx);
-        self.sync_shield(root)
+        self.sync_shield(root, cx)
     }
 }
 

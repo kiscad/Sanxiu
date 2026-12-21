@@ -545,3 +545,44 @@ fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppCont
         assert_eq!(s.editor_session.read(c).selection.head, ByteOffset(3));
     });
 }
+
+#[gpui_kit::test]
+fn pending_handoff_may_cancel_or_switch_without_crossing_vaults(cx: &mut TestAppContext) {
+    if run_isolated("pending_handoff_may_cancel_or_switch_without_crossing_vaults") {
+        return;
+    }
+    cx.update(gpui_kit::init);
+    let (a, b, store, repo, backups) = setup();
+    let (ws, v) = cx.add_window_view(|w, c| {
+        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+    });
+    v.update(|w, c| {
+        ws.update(c, |s, c| {
+            s.sync.pause_bound_test_vault();
+            edit(s, "X", c);
+            switch(s, &b, w, c);
+            assert_eq!(s.data_root, a);
+            assert_eq!(body(&store), "XAlpha");
+            assert!(s.sync.waiting_to_leave());
+        })
+    });
+    v.simulate_keystrokes("escape");
+    v.update(|w, c| {
+        ws.update(c, |s, c| {
+            assert!(!s.sync.waiting_to_leave());
+            assert_eq!(s.data_root, a);
+            edit(s, "Y", c);
+            switch(s, &b, w, c);
+            assert!(s.sync.waiting_to_leave());
+        })
+    });
+    v.simulate_keystrokes("l");
+    v.run_until_parked();
+    v.update(|_, c| {
+        let s = ws.read(c);
+        assert_eq!(s.data_root, b);
+        assert!(!s.sync.waiting_to_leave());
+        assert_eq!(body(&store), "XYAlpha");
+        assert_eq!(body(&s.store), "Bravo");
+    });
+}

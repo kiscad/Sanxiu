@@ -47,6 +47,7 @@ class ConflictCase(DriveCase):
             self.click(438, 351)
             self.expect("joined", ["alpha", "beta"])
             sleep(0.45)
+            self.click(406, 294)  # Do not publish B on normal close.
             self.key("Escape")
             self.change("b")
         self.select("a")
@@ -61,6 +62,8 @@ class ConflictCase(DriveCase):
             sleep(1.4)
             self.key("ctrl+shift+s")
             sleep(0.5)
+            self.click(400, 250)
+            sleep(3.2)  # Wait for the manual comparison before choosing a default.
             self.shot("preview")
             self.click(537, 324)  # All notes default to local.
             self.click(697, 404)  # The first note takes the remote edit.
