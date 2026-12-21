@@ -74,7 +74,7 @@ fn edit(store: &WriterStore, prefix: &str) {
     let id = note();
     let initial = store.load_sheet(&id).unwrap();
     let tx = EditTransaction::simple_text(
-        initial.rev,
+        &initial,
         TextEdit::insert(ByteOffset(0), prefix),
         Selection::caret(ByteOffset(0)),
         Selection::caret(ByteOffset(prefix.len())),
