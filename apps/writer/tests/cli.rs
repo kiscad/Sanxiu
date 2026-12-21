@@ -314,3 +314,119 @@ fn read_note_is_read_only_and_returns_exactly_one_saved_document() {
     profile.corrupt(&id);
     failure(profile.run(None, &["read-note", &id], b""), 1, &["corrupt"]);
 }
+
+#[test]
+fn information_and_bad_arguments_never_open_or_migrate_a_vault() {
+    use std::os::unix::ffi::OsStringExt;
+    let profile = Profile::new();
+    let root = profile.root.path();
+    let missing = root.join("missing vault");
+    let old = root.join("old vault");
+    fs::create_dir(&old).unwrap();
+    let file = old.join("library.sqlite");
+    let db = Connection::open(&file).unwrap();
+    db.execute_batch("CREATE TABLE schema_meta(key TEXT PRIMARY KEY, value TEXT); INSERT INTO schema_meta VALUES('schema_version','1')").unwrap();
+    drop(db);
+    let bytes = fs::read(&file).unwrap();
+    for vault in [&missing, &old] {
+        for args in [
+            &["--version"][..],
+            &["-V"],
+            &["--help"],
+            &["doctor"],
+            &["open", "writer-local://sheet/item"],
+        ] {
+            success(profile.run(Some(vault), args, b""));
+        }
+        for args in [
+            &["bogus"][..],
+            &["--version", "extra"],
+            &["--help", "extra"],
+            &["doctor", "--fix"],
+            &["list-sheets", "--group"],
+            &["new-sheet", "--group", ""],
+            &["new-sheet", "--group", "--group"],
+            &["new-sheet", "--group", "id", "junk"],
+            &["new-sheet", "--unknown"],
+            &["export"],
+            &["export", "id", "junk"],
+            &["read-note", "--json"],
+            &["open", "writer-local://sheet/item", "junk"],
+            &["restore-bundle", "missing"],
+            &["recover-assets", "--bad", "backup"],
+        ] {
+            failure(profile.run(Some(vault), args, b""), 2, &[]);
+        }
+        let malformed = Command::new(env!("CARGO_BIN_EXE_writer"))
+            .env_clear()
+            .env("WRITER_DATA_DIR", vault)
+            .arg("new-sheet")
+            .arg("--group")
+            .arg(std::ffi::OsString::from_vec(vec![255]))
+            .output()
+            .unwrap();
+        failure(malformed, 2, &["usage:"]);
+        assert!(!missing.exists());
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+        assert_eq!(fs::read_dir(&old).unwrap().count(), 1);
+        assert!(!profile.pointer.exists());
+    }
+}
+
+#[test]
+fn doctor_never_runs_helpers_or_prints_private_values() {
+    use std::os::unix::{fs::PermissionsExt, net::UnixListener};
+    let profile = Profile::new();
+    let root = profile.root.path();
+    let dir = root.join("confidential");
+    fs::create_dir(&dir).unwrap();
+    let sock = dir.join("socket");
+    let _listener = UnixListener::bind(&sock).unwrap();
+    let flag = root.join("executed");
+    for helper in ["rclone", "ssh", "fc-list"] {
+        let file = dir.join(helper);
+        fs::write(&file, "#!/bin/sh\necho ran >executed\n").unwrap();
+        fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let version = String::from_utf8(success(profile.run(None, &["--version"], b""))).unwrap();
+    for part in [
+        env!("CARGO_PKG_VERSION"),
+        "source ",
+        "build ",
+        "schema ",
+        "repository ",
+        "daily",
+    ] {
+        assert!(version.contains(part), "{version}");
+    }
+    let out = Command::new(env!("CARGO_BIN_EXE_writer"))
+        .env_clear()
+        .current_dir(root)
+        .env("HOME", &dir)
+        .env("PATH", &dir)
+        .env("SANXIU_PROFILE", "daily")
+        .env("WRITER_DATA_DIR", dir.join("vault"))
+        .env("SSH_AUTH_SOCK", &sock)
+        .env("DISPLAY", "private-token")
+        .env("RCLONE_CONFIG", "private-token")
+        .env("WAYLAND_DISPLAY", "private-token")
+        .arg("doctor")
+        .output()
+        .unwrap();
+    let report = String::from_utf8(success(out)).unwrap();
+    assert!(report.starts_with(&version));
+    for part in [
+        "SSH agent socket detected",
+        "optional rclone detected",
+        "fonts",
+        "graphics",
+    ] {
+        assert!(report.contains(part), "{report}");
+    }
+    for part in [root.to_str().unwrap(), "confidential", "private-token"] {
+        assert!(!report.contains(part), "{report}");
+    }
+    assert!(!flag.exists());
+    assert!(!dir.join("vault").exists());
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+}

@@ -527,6 +527,7 @@ fn receipt_diagnostics_omit_body(cx: &mut TestAppContext) {
             });
             assert!(s.saved(cx));
             let log = s.diagnostics_text(cx);
+            assert!(log.starts_with(&crate::build_info::version()));
             assert_eq!(log.matches("Committed").count(), 3);
             assert_eq!(log.matches("Queued").count(), 3);
             for data in [

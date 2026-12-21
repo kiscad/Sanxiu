@@ -21,7 +21,7 @@ use std::path::Path;
 use tempfile::{NamedTempFile, TempDir};
 
 const MAGIC: &[u8] = b"SANXIU-VAULT\x01";
-const VERSION: u32 = 1;
+pub const BUNDLE_VERSION: u32 = 1;
 pub const MAX_BUNDLE_BYTES: u64 = 64 * 1024 * 1024 * 1024;
 const MAX_ROW: usize = 64 * 1024 * 1024;
 // Stable v1 wire order. All identifiers come from this list. The names of
@@ -209,7 +209,7 @@ impl VaultBundle {
         tmp.write_all(&trailer)?;
         hash.update(trailer);
         let manifest = BundleManifest {
-            version: VERSION,
+            version: BUNDLE_VERSION,
             digest,
             bytes,
             sha256: format!("{:x}", hash.finalize()),
@@ -674,7 +674,7 @@ fn unpack(path: &Path, root: &Path, max_bytes: u64) -> Result<BundleManifest, St
         return Err(invalid("vault bundle checksum mismatch or unexpected data"));
     }
     Ok(BundleManifest {
-        version: VERSION,
+        version: BUNDLE_VERSION,
         digest,
         bytes,
         created_at_secs,

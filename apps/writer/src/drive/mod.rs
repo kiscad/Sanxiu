@@ -120,26 +120,29 @@ fn authorized(path: &Path) -> bool {
     drive && scope && refresh
 }
 
+pub(super) fn rclone_binary() -> PathBuf {
+    std::env::var_os("PATH")
+        .and_then(|v| {
+            std::env::split_paths(&v)
+                .filter(|dir| dir.is_absolute())
+                .map(|dir| dir.join("rclone"))
+                .find(|p| p.is_file())
+        })
+        .or_else(|| {
+            std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .filter(|p| p.is_absolute())
+                .map(|p| p.join(".local/bin/rclone"))
+        })
+        .unwrap_or_else(|| PathBuf::from("/usr/bin/rclone"))
+}
+
 impl Drive {
     pub(super) fn new(cancel: Arc<AtomicBool>) -> Result<Self, String> {
-        let binary = std::env::var_os("PATH")
-            .and_then(|v| {
-                std::env::split_paths(&v)
-                    .filter(|dir| dir.is_absolute())
-                    .map(|dir| dir.join("rclone"))
-                    .find(|p| p.is_file())
-            })
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .filter(|p| p.is_absolute())
-                    .map(|p| p.join(".local/bin/rclone"))
-            })
-            .unwrap_or_else(|| PathBuf::from("/usr/bin/rclone"));
         Ok(Self {
             cancel,
             config: config_dir()?.join("rclone.conf"),
-            binary,
+            binary: rclone_binary(),
             lock: OnceCell::new(),
             files: RefCell::default(),
         })

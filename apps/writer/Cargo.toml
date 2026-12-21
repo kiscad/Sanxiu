@@ -28,3 +28,6 @@ rusqlite.workspace = true
 [features]
 frame-metrics = ["gpui-kit/profiler"]
 daily = ["writer-store/daily"]
+
+[build-dependencies]
+sha2.workspace = true

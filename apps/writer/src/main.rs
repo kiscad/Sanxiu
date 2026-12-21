@@ -8,6 +8,8 @@
 //! - Export Preview & Save to Disk (Markdown / Text / HTML / RTF / EPUB 3) + library backups
 mod agent;
 mod brand;
+mod build_info;
+mod cli;
 mod commands;
 mod delivery;
 mod drive;
@@ -3000,104 +3002,14 @@ fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot 
     snap
 }
 
-fn handle_cli_args(repo: &LibraryRepository) -> Option<i32> {
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    let first = args.first()?.as_str();
-    match first {
-        "new-sheet" => {
-            use std::io::Read;
-            let group_id = args
-                .windows(2)
-                .find(|w| w[0] == "--group")
-                .map(|w| GroupId(w[1].clone()))
-                .unwrap_or_else(|| GroupId("inbox".into()));
-            let mut body = String::new();
-            if let Err(e) = std::io::stdin().read_to_string(&mut body) {
-                eprintln!("Cannot read UTF-8 input · {e}");
-                return Some(1);
-            }
-            let sid = SheetId::generate();
-            let snap = SheetSnapshot::new(sid.clone(), group_id, &body);
-            match WriterStore::open_exclusive(data_dir())
-                .and_then(|store| store.create_sheet_at_start(snap, now_secs()))
-            {
-                Ok(_) => {
-                    println!("{}", sid.0);
-                    Some(0)
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    Some(1)
-                }
-            }
-        }
-        "list-sheets" => {
-            let group_id = args
-                .windows(2)
-                .find(|w| w[0] == "--group")
-                .map(|w| GroupId(w[1].clone()))
-                .unwrap_or_else(|| GroupId("inbox".into()));
-            match repo.list_sheets_in_group(&group_id) {
-                Ok(list) => {
-                    for s in list {
-                        let title = if s.title.is_empty() {
-                            "Untitled"
-                        } else {
-                            &s.title
-                        };
-                        println!("{}\t{}", s.id.0, title);
-                    }
-                    Some(0)
-                }
-                Err(err) => {
-                    eprintln!("error: {err}");
-                    Some(1)
-                }
-            }
-        }
-        "export" => {
-            let Some(sid) = args.get(1) else {
-                eprintln!("usage: writer export <SHEET_ID>");
-                return Some(2);
-            };
-            match delivery::export_cli(repo, SheetId(sid.clone())) {
-                Ok(text) => {
-                    println!("{text}");
-                    Some(0)
-                }
-                Err(err) => {
-                    eprintln!("Export failed · {err}");
-                    Some(1)
-                }
-            }
-        }
-        "open" => {
-            let Some(uri) = args.get(1) else {
-                eprintln!("usage: writer open <writer-local://sheet/<id> | group/<id>>");
-                return Some(2);
-            };
-            match writer_store::sync_privacy::parse_deep_link(uri) {
-                Some(target) => {
-                    println!("{target:?}");
-                    Some(0)
-                }
-                None => {
-                    eprintln!("rejected invalid or unsafe deep-link");
-                    Some(1)
-                }
-            }
-        }
-        _ => {
-            eprintln!("Unknown command. Use writer --help");
-            Some(2)
-        }
-    }
-}
-
 fn main() {
     if let Err(error) = writer_store::profile::Profile::from_env() {
         eprintln!("{error}");
         std::process::exit(2);
+    }
+    let args = std::env::args_os().skip(1).collect::<Vec<_>>();
+    if !args.is_empty() {
+        std::process::exit(cli::run(&args));
     }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
@@ -3107,87 +3019,7 @@ fn main() {
         )
         .init();
 
-    let command = std::env::args_os().nth(1);
-    if matches!(
-        command.as_deref().and_then(|s| s.to_str()),
-        Some("--help" | "-h")
-    ) {
-        println!(
-            "{} — Personal learning workspace for Linux",
-            brand::BILINGUAL_NAME
-        );
-        println!("Usage:");
-        println!("  writer                             Launch desktop GUI");
-        println!(
-            "  writer new-sheet [--group ID]      Insert stdin at the start of the group as a new note"
-        );
-        println!("  writer list-sheets [--group ID]    List notes in a group (default: inbox)");
-        println!("  writer export <SHEET_ID>           Export a note as Markdown to stdout");
-        println!(
-            "  writer restore-bundle FILE DIR     Verify and restore a sync snapshot to an empty directory"
-        );
-        println!("  writer export-bundle FILE OUTPUT   Export a self-contained recovery bundle");
-        println!(
-            "  writer verify-vault DIR            Check a local vault without opening it for editing"
-        );
-        println!(
-            "  writer recover-assets DIR BACKUP   Repair attachments from one verified backup directory"
-        );
-        println!(
-            "  writer list-repository DIR NAME    List snapshots for a sync name in an offline copy"
-        );
-        println!(
-            "  writer verify-repository DIR NAME  Fully verify each snapshot in an offline copy"
-        );
-        println!(
-            "  writer read-note <ID> [--json]     Read one saved note as Markdown or JSON (read-only)"
-        );
-        println!("  writer open <writer-local://...>   Validate and print local deep-link target");
-        return;
-    }
-    // Recovery must never open the active vault or inherit its sync settings.
-    if let Some(
-        cmd @ ("restore-bundle" | "export-bundle" | "verify-vault" | "recover-assets"
-        | "list-repository" | "verify-repository"),
-    ) = command.as_deref().and_then(|s| s.to_str())
-    {
-        let args = std::env::args_os().skip(2).collect::<Vec<_>>();
-        if args.len() != if cmd == "verify-vault" { 1 } else { 2 } {
-            eprintln!("Invalid recovery arguments. See writer --help");
-            std::process::exit(2);
-        }
-        if let Err(e) = sync::recovery_command(cmd, &args) {
-            eprintln!("Recovery failed · {e}");
-            std::process::exit(1);
-        }
-        return;
-    }
     let choice = writer_store::preferences::ambiguous_vaults();
-    if choice.is_some() && std::env::args_os().len() > 1 {
-        eprintln!(
-            "Two libraries found. Specify WRITER_DATA_DIR or choose a library in {}.",
-            brand::NAME
-        );
-        std::process::exit(2);
-    }
-    // The read-only endpoint must never create, upgrade or repair a library.
-    if command.as_deref() == Some(std::ffi::OsStr::new("read-note")) {
-        std::process::exit(agent::read_note(&data_dir().join("library.sqlite")));
-    }
-    if command.is_some() {
-        if command.as_deref() == Some(std::ffi::OsStr::new("new-sheet"))
-            && writer_store::profile::needs_confirmation(&data_dir())
-            && std::env::var_os("SANXIU_ALLOW_SHARED_VAULT").as_deref()
-                != Some(std::ffi::OsStr::new("1"))
-        {
-            eprintln!(
-                "Other users may access this vault. Review its permissions first or set SANXIU_ALLOW_SHARED_VAULT=1 for this invocation."
-            );
-            std::process::exit(2);
-        }
-        let repo = LibraryRepository::read_only(data_dir().join("library.sqlite"));
-        std::process::exit(handle_cli_args(&repo).unwrap_or(2));
-    }
     let paths = choice.map_or_else(|| vec![data_dir()], |(a, b)| vec![a, b]);
 
     tracing::info!("starting {}", brand::NAME);

@@ -22,3 +22,17 @@ RUST_FONTCONFIG_DLOPEN=1 cargo test --locked --offline -j 3 -p writer --features
 ```
 
 第一组通过 128 项，第二组通过 2 项。
+
+## T06　版本核对和本机诊断
+
+`writer --version`、`writer -V` 和界面 F12 显示同一份版本信息。比较设备时先看 `source`，它按固定顺序计算 Cargo 配置与锁文件、桌面程序源码和资源、工作区库及随附原生依赖的 SHA-256。再看 `build`，它还包含 Rust 编译器、目标、构建模式和启用的应用特性。需要核对实际二进制字节时使用候选构建生成的文件校验和。版本信息另列当前环境、数据库可升级范围、写入版本和仓库格式范围。
+
+`writer doctor` 不打开文库，不运行外部命令。报告中的图形信息来自环境变量，字体信息来自标准目录中有限数量的文件名，SSH agent 检查套接字是否存在，SSH 和可选 rclone 检查可执行文件。它不验证 GPU、字形实际回退、密钥解锁或网络连通性，也不打印路径、令牌或正文。
+
+2026-12-21，Linux x86_64、Rust 1.100.1，以下命令通过 134 项测试与严格 Clippy 检查。测试对空路径和模拟 schema 1 文库运行信息命令、非法参数、非 UTF-8 参数，核对旧数据库逐字节不变、目录未增加文件。另用隔离 PATH 中可写标记文件的假程序验证 `doctor` 未调用它们，并检查 F12 和 CLI 使用同一份版本信息。
+
+```bash
+export RUST_FONTCONFIG_DLOPEN=1
+cargo test --locked --offline -j 3 -p writer --bin writer --test cli --test profiles --test recovery_cli --test vault_lease
+cargo clippy --locked --offline -j 3 --no-deps -p writer -p writer-store --all-targets -- -D warnings
+```

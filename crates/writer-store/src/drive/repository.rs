@@ -4,6 +4,7 @@
 use super::*;
 use std::collections::BTreeSet;
 
+pub const INDEX_VERSION: u32 = 2;
 pub const MAX_INDEX: u64 = 16 * 1024 * 1024;
 const ASSET_BLOCK: usize = 4 * 1024 * 1024;
 const ROW_MIN: usize = 64 * 1024;
@@ -128,7 +129,7 @@ pub fn split(
         return Ok(None);
     }
     let mut index = Index {
-        format: 2,
+        format: INDEX_VERSION,
         namespace: namespace.into(),
         parents: parents.to_vec(),
         created: meta.created_at_secs,
@@ -208,7 +209,7 @@ pub fn split(
 }
 
 fn check(index: &Index) -> Result<()> {
-    if index.format != 2
+    if index.format != INDEX_VERSION
         || !hex(&index.namespace, 16)
         || !hex(&index.digest, 64)
         || index.parents.len() > 2
