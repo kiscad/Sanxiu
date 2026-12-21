@@ -957,3 +957,5 @@ fn mixed_decisions_are_scoped_to_exact_versions_and_preserve_independent_edits()
 }
 
 mod branches;
+
+mod scale;

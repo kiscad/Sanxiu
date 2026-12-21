@@ -622,6 +622,40 @@ exec sh -c "$arg""#,
     }
 
     #[test]
+    #[ignore = "stream a valid 16 MiB directory listing and one oversized reply"]
+    fn repository_listing_scale() {
+        let temp = tempfile::tempdir_in("/tmp").unwrap();
+        let vps = local_ssh(temp.path(), r#"exec cat "${0%/*}/listing""#);
+        let path = temp.path().join("listing");
+        let mut listing = io::BufWriter::new(File::create(&path).unwrap());
+        let len = 2 + "02-0123456789abcdef-".len() + 64 + ".object".len() + 1;
+        let count = MAX_LIST as usize / len;
+        for n in 0..count {
+            write!(listing, "./02-0123456789abcdef-{n:064x}.object\0").unwrap();
+        }
+        listing.flush().unwrap();
+        assert_eq!(path.metadata().unwrap().len(), (len * count) as u64);
+        let start = Instant::now();
+        let result = vps.list().unwrap();
+        assert_eq!(result.len(), count);
+        println!(
+            "T31,listing,{count},{},{}ms",
+            len * count,
+            start.elapsed().as_millis()
+        );
+        write!(listing, "./02-0123456789abcdef-{count:064x}.object\0").unwrap();
+        listing.flush().unwrap();
+        let start = Instant::now();
+        assert!(vps.list().unwrap_err().contains("超出上限"));
+        println!(
+            "T31,rejected,{},{},{}ms",
+            count + 1,
+            len * (count + 1),
+            start.elapsed().as_millis()
+        );
+    }
+
+    #[test]
     fn helper_inheriting_stdout_cannot_hold_a_timed_out_job_open() {
         let temp = tempfile::tempdir_in("/tmp").unwrap();
         let vps = local_ssh(temp.path(), "sleep 3 &\nexit 0");
