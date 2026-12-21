@@ -41,7 +41,7 @@ def inspect(target, offline):
     return graph
 
 
-def native_host():
+def native_target():
     require(
         platform.system() == "Darwin",
         "Native macOS required. Use inspect for dependency checks only.",
@@ -55,7 +55,11 @@ def native_host():
         check=False,
     )
     require(translated.stdout.strip() != "1", "Use a native terminal without Rosetta")
-    target = TARGETS[cpu]
+    return TARGETS[cpu]
+
+
+def native_host():
+    target = native_target()
     compiler = run("rustc", "-vV")
     require(
         f"host: {target}" in compiler.splitlines(),
