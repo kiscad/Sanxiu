@@ -9,6 +9,7 @@ pub use merge::{
 
 use crate::backup::{BackupManager, BackupSource, copy_blob, snapshot_assets};
 use crate::schema::{self, StoreError};
+use crate::space::{self, Area};
 use crate::writer_queue::WriterStore;
 use flate2::{Compression, bufread::ZlibDecoder, write::ZlibEncoder};
 use rusqlite::{
@@ -163,6 +164,8 @@ impl VaultBundle {
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         validate_content(&db)?;
+        let size = space::database_bytes(&db)?.saturating_add(space::attachment_bytes(&db, None)?);
+        space::require(&[(Area::Output, directory, size)])?;
         let mut tmp = NamedTempFile::new_in(directory)?;
         let mut out = BufWriter::new(&mut tmp);
         out.write_all(MAGIC)?;
@@ -200,6 +203,8 @@ impl VaultBundle {
             }
         }
         out.flush()?;
+        #[cfg(test)]
+        space::fault("pack")?;
         drop(out);
         let bytes = tmp.as_file().metadata()?.len() + 32;
         if bytes > MAX_BUNDLE_BYTES {
@@ -261,7 +266,7 @@ impl VaultBundle {
 
     pub fn verify(path: impl AsRef<Path>, max_bytes: u64) -> Result<BundleManifest, StoreError> {
         let dir = staging_dir(&std::env::temp_dir())?;
-        unpack(path.as_ref(), dir.path(), max_bytes)
+        unpack(path.as_ref(), dir.path(), max_bytes, Area::Temp)
     }
 
     /// Publish only a fully verified new vault. A nonempty target is never
@@ -280,7 +285,7 @@ impl VaultBundle {
         let base = parent(target);
         fs::create_dir_all(base)?;
         let stage = staging_dir(base)?;
-        unpack(path.as_ref(), stage.path(), max_bytes)?;
+        unpack(path.as_ref(), stage.path(), max_bytes, Area::Output)?;
         File::open(stage.path())?.sync_all()?;
         fs::rename(stage.path(), target)?;
         let _ = stage.keep();
@@ -323,7 +328,7 @@ impl VaultBundle {
             return Err(invalid("invalid sync backup source"));
         }
         let dir = staging_dir(parent(store.db_path()))?;
-        let manifest = unpack(path.as_ref(), dir.path(), max_bytes)?;
+        let manifest = unpack(path.as_ref(), dir.path(), max_bytes, Area::Vault)?;
         let expected = expected_local_digest.to_owned();
         let db = store.db_path().to_owned();
         let assets = store.assets().clone();
@@ -333,13 +338,28 @@ impl VaultBundle {
             if encode(conn, &mut io::sink())? != expected {
                 return Err(invalid("local vault changed during synchronization"));
             }
-            // Already holding BEGIN IMMEDIATE. As for schema upgrades, snapshot
-            // the previous committed state with a separate reader and no rotation.
-            BackupManager::before_replacement(&db, source)?;
+            let root = parent(&db);
+            let backup_dir = root.join("backups");
+            let pool = backup_dir.join("objects-v1");
+            let previous = space::database_bytes(conn)?;
+            let copy = space::attachment_bytes(
+                conn,
+                (source == BackupSource::Sync).then_some(pool.as_path()),
+            )?;
             let src = Connection::open_with_flags(
                 dir.path().join("library.sqlite"),
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
             )?;
+            let incoming_db = space::database_bytes(&src)?;
+            let missing = space::attachment_bytes(&src, Some(assets.root()))?;
+            space::require(&[
+                (Area::Backup, &backup_dir, previous.saturating_add(copy)),
+                (Area::Vault, root, previous.saturating_add(incoming_db)),
+                (Area::Vault, assets.root(), missing),
+            ])?;
+            // Already holding BEGIN IMMEDIATE. As for schema upgrades, snapshot
+            // the previous committed state with a separate reader and no rotation.
+            BackupManager::before_replacement(&db, source)?;
             for sha in snapshot_assets(&dir.path().join("library.sqlite"))? {
                 if assets.verify_blob(&sha)? {
                     continue;
@@ -353,6 +373,8 @@ impl VaultBundle {
                 assets.publish(blob, &sha)?;
             }
             clear(conn)?;
+            #[cfg(test)]
+            space::fault("replace")?;
             for &(table, _, columns) in TABLES {
                 let mut stmt = src.prepare(&format!("SELECT {columns} FROM {table}"))?;
                 let n = stmt.column_count();
@@ -371,6 +393,10 @@ impl VaultBundle {
             }
             Ok(())
         });
+        #[cfg(test)]
+        if result.is_ok() {
+            space::fault("committed")?;
+        }
         // Reconcile a lost acknowledgement only if this operation actually
         // reached the commit and we can see the expected incoming state.
         if let Err(err) = result
@@ -608,7 +634,12 @@ impl<R: Read> Read for HashReader<R> {
     }
 }
 
-fn unpack(path: &Path, root: &Path, max_bytes: u64) -> Result<BundleManifest, StoreError> {
+fn unpack(
+    path: &Path,
+    root: &Path,
+    max_bytes: u64,
+    area: Area,
+) -> Result<BundleManifest, StoreError> {
     let file = File::open(path)?;
     let metadata = file.metadata()?;
     let bytes = metadata.len();
@@ -628,12 +659,19 @@ fn unpack(path: &Path, root: &Path, max_bytes: u64) -> Result<BundleManifest, St
     if packed > input.input.limit().saturating_sub(32) || expanded > MAX_BUNDLE_BYTES {
         return Err(invalid("invalid compressed vault size"));
     }
+    // SQLite staging can temporarily hold a full WAL beside the rebuilt database.
+    let required = bytes
+        .saturating_sub(packed)
+        .saturating_add(expanded.saturating_mul(2));
+    space::require(&[(area, root, required)])?;
     let db = root.join("library.sqlite");
     let conn = Connection::open(&db)?;
     schema::init_schema(&conn)?;
     let tx = schema::write_transaction(&conn)?;
     let mut rows = ZlibDecoder::new(BufReader::new((&mut input).take(packed))).take(expanded);
     decode(&tx, &mut rows)?;
+    #[cfg(test)]
+    space::fault("unpack")?;
     let mut decoder = rows.into_inner();
     if decoder.read(&mut [0])? != 0
         || decoder.total_out() != expanded

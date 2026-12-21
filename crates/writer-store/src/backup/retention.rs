@@ -312,6 +312,8 @@ impl BackupManager {
                 fs::rename(root.join(&m.id), &retired)?;
                 sync_dir(&trash)?;
                 sync_dir(root)?;
+                #[cfg(test)]
+                space::fault("cleanup")?;
                 fs::remove_dir_all(retired)?;
             }
             sync_dir(&trash)?;

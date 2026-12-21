@@ -125,10 +125,13 @@ impl Transfer<'_> {
     }
     pub fn download(&self, tip: &Tip, file: &Path, audit: bool) -> Result<BundleManifest> {
         self.check()?;
+        let limit = writer_store::space::download_limit(file, MAX_BUNDLE_BYTES).map_err(err)?;
         let meta = if tip.indexed {
             let temp = tempfile::tempdir().map_err(err)?;
             let index = temp.path().join("index");
-            self.remote.download(&tip.name, &index, MAX_INDEX)?;
+            let index_limit =
+                writer_store::space::download_limit(&index, MAX_INDEX).map_err(err)?;
+            self.remote.download(&tip.name, &index, index_limit)?;
             let raw = fs::read(index).map_err(err)?;
             if hash(&raw) != tip.sha {
                 return Err(CORRUPT.into());
@@ -169,7 +172,7 @@ impl Transfer<'_> {
             }
             meta?
         } else {
-            self.remote.download(&tip.name, file, MAX_BUNDLE_BYTES)?;
+            self.remote.download(&tip.name, file, limit)?;
             self.check()?;
             VaultBundle::verify(file, MAX_BUNDLE_BYTES).map_err(err)?
         };

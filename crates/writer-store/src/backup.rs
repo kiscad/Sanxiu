@@ -1,5 +1,6 @@
 use crate::assets::AssetStore;
 use crate::schema::StoreError;
+use crate::space::{self, Area};
 use crate::writer_queue::{WriterStore, load_sheet_from_conn, remap_objects};
 use rusqlite::{Connection, backup::Backup};
 use serde::{Deserialize, Serialize};
@@ -139,6 +140,11 @@ impl BackupManager {
         if crate::schema::has_newer_schema(&src)? {
             return Err(StoreError::ReadOnly);
         }
+        let objects = self.backup_root.join(objects::OBJECTS);
+        let pooled = (!source.protected()).then_some(objects.as_path());
+        let size =
+            space::database_bytes(&src)?.saturating_add(space::attachment_bytes(&src, pooled)?);
+        space::require(&[(Area::Backup, &self.backup_root, size)])?;
         let backup_id = format!("bk-{}-{}", now_secs, &uuid::Uuid::new_v4().to_string()[..8]);
         let _lease = assets.acquire_lease(&backup_id);
 
@@ -179,6 +185,8 @@ impl BackupManager {
             assets: asset_hashes,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
+        #[cfg(test)]
+        space::fault("backup")?;
         let manifest_path = tmp_dir.join("manifest.json");
         fs::write(&manifest_path, manifest_bytes)?;
         File::open(&manifest_path)?.sync_all()?;
@@ -364,6 +372,13 @@ impl BackupManager {
             .recursive(true)
             .mode(0o700)
             .create(parent)?;
+        let db = Connection::open_with_flags(
+            src_dir.join("library.sqlite"),
+            rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        let required =
+            space::database_bytes(&db)?.saturating_add(space::attachment_bytes(&db, None)?);
+        space::require(&[(Area::Output, parent, required)])?;
         let stage =
             StagingDirectory::new(&parent.join(format!(".restore-{}", uuid::Uuid::new_v4())))?;
         let restored = &stage.0;

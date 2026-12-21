@@ -9312,6 +9312,7 @@ dependencies = [
  "flate2",
  "ropey 1.6.1",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",

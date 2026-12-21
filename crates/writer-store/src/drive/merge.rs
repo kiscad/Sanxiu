@@ -150,7 +150,12 @@ impl VaultBundle {
         let mut inputs = Vec::new();
         for (name, path) in [("ancestor", base), ("ours", local), ("theirs", remote)] {
             let stage = staging_dir(dir)?;
-            let meta = unpack(path, stage.path(), MAX_BUNDLE_BYTES)?;
+            let meta = unpack(
+                path,
+                stage.path(),
+                MAX_BUNDLE_BYTES,
+                crate::space::Area::Temp,
+            )?;
             let file = stage.path().join("library.sqlite");
             db.execute(
                 &format!("ATTACH DATABASE ?1 AS {name}"),

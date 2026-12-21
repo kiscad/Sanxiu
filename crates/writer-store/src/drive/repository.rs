@@ -281,6 +281,14 @@ pub fn assemble(
         return Err(BAD.into());
     }
     let directory = parent(output);
+    let assets: u64 = index.assets.iter().map(|asset| asset.bytes + 8).sum();
+    let rows: u64 = index.rows.iter().map(|row| u64::from(row.expanded)).sum();
+    // The assembled file coexists with the vault used to verify it.
+    space::require(&[
+        (Area::Output, directory, assets + rows),
+        (Area::Temp, &std::env::temp_dir(), assets + 2 * rows),
+    ])
+    .map_err(error)?;
     let mut file = NamedTempFile::new_in(directory).map_err(error)?;
     file.write_all(MAGIC).map_err(error)?;
     file.write_all(&index.created.to_le_bytes())
