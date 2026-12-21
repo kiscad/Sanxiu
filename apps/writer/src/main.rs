@@ -22,6 +22,7 @@ mod metrics_probe;
 mod navigation;
 mod recovery;
 mod saving;
+mod shortcuts;
 mod sync;
 mod toolbar;
 mod vps;
@@ -50,6 +51,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
+use writer_core::CommandId as Cmd;
 use writer_core::{
     ByteOffset, EditTransaction, GroupId, InlineObject, MatchField, ObjectId, ObjectKind,
     SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument, find_in_sheet,
@@ -70,6 +72,7 @@ use writer_store::{
     preferences::{ThemeMode, WriterPreferences, resolve_active_vault_dir, save_active_vault_dir},
     writer_queue::WriterStore,
 };
+use writer_ui::shortcuts as keys;
 use writer_ui::theme::metrics;
 use writer_ui::{
     code_highlight::{installed_cjk_fonts, installed_code_fonts, installed_latin_fonts},
@@ -131,6 +134,7 @@ enum OverlayMode {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum PrefsTab {
     General,
+    Shortcuts,
     FontsTheme,
     Markdown,
     Sync,
@@ -1060,8 +1064,12 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.prefer_character_input {
+            return;
+        }
         let key = event.keystroke.key.as_str();
-        let ctrl = event.keystroke.modifiers.control;
+        let ctrl = keys::primary(event.keystroke.modifiers, cx);
+        let command = keys::command(event, cx);
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
 
@@ -1093,6 +1101,9 @@ impl WriterWorkspace {
                 }
                 cx.notify();
             }
+            return;
+        }
+        if self.overlay == OverlayMode::None && self.has_child(cx) {
             return;
         }
         if self.ui.diagnostics {
@@ -1142,13 +1153,12 @@ impl WriterWorkspace {
         }
         if self.overlay != OverlayMode::None {
             if key == "escape"
-                || (ctrl
-                    && matches!(
-                        (self.overlay, key),
-                        (OverlayMode::PreferencesDialog, ",")
-                            | (OverlayMode::ExportDialog, "6")
-                            | (OverlayMode::QuickOpen, "o")
-                    ))
+                || matches!(
+                    (self.overlay, command),
+                    (OverlayMode::PreferencesDialog, Some(Cmd::Prefs))
+                        | (OverlayMode::ExportDialog, Some(Cmd::Export))
+                        | (OverlayMode::QuickOpen, Some(Cmd::Quick))
+                )
             {
                 if self.open_font_picker.take().is_some() {
                     window.focus(&self.shell_focus, cx);
@@ -1156,8 +1166,6 @@ impl WriterWorkspace {
                 } else {
                     self.leave_overlay(window, cx);
                 }
-            } else if self.overlay == OverlayMode::FindReplace && ctrl && key == "g" {
-                self.jump_to_find_hit(if shift { -1 } else { 1 }, cx);
             } else if key == "tab" {
                 self.tab_overlay(shift, window, cx);
             } else if key == "enter" {
@@ -1173,29 +1181,8 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        if ctrl && !alt && !shift && key == "w" {
-            self.close_window(window, cx);
-            return;
-        }
         if key == "escape" && self.hidden_restore_stack.is_some() {
             self.toggle_hide_interface(window, cx);
-            return;
-        }
-        if self
-            .target_editor_session(self.active_editor_pane)
-            .read(cx)
-            .child_active()
-        {
-            return;
-        }
-        if self.handle_navigation_key(event, window, cx) {
-            return;
-        }
-        if ctrl && !alt && !shift && key == "l" {
-            self.show_pane(Pane::Sheets, false, window, cx);
-            self.show_sheet_filter = true;
-            window.focus(&self.sheet_filter_input.read(cx).focus_handle(cx), cx);
-            cx.notify();
             return;
         }
         if self
@@ -1216,150 +1203,15 @@ impl WriterWorkspace {
             return;
         }
 
-        // Preserve the existing section shortcuts independently of the pane toggle.
-        if ctrl
-            && shift
-            && !alt
-            && let Some(section) = SidebarSection::shortcut(key)
+        if self.handle_navigation_key(event, window, cx) {
+            return;
+        }
+        if let Some(command) = command
+            && !event.is_held
+            && !command.is_editor()
         {
-            self.show_pane(Pane::Dashboard, false, window, cx);
-            self.dashboard.reveal(section);
-            cx.notify();
-            return;
-        }
-        if ctrl && alt && !shift && key == "3" {
-            self.after_save(window, cx, |s, w, cx| {
-                s.toggle_split_editor(cx);
-                s.focus_editor(w, cx);
-            });
-            return;
-        }
-        if ctrl && shift && !alt && key == "s" {
-            self.open_sync(window, cx);
-            return;
-        }
-        if ctrl && !shift && !alt && key == "," {
-            if self.overlay == OverlayMode::PreferencesDialog {
-                self.overlay = OverlayMode::None;
-                cx.notify();
-            } else {
-                self.open_preferences_dialog(window, cx);
-            }
-            return;
-        }
-        if ctrl && !shift && !alt && key == "." {
-            self.toggle_hide_interface(window, cx);
-            return;
-        }
-        if ctrl && alt && !shift && key == "l" {
-            self.prefs.theme = if self.prefs.theme == ThemeMode::Dark {
-                ThemeMode::Light
-            } else {
-                ThemeMode::Dark
-            };
-            self.apply_preferences_to_ui(true, cx);
-            self.status_banner = if self.dark_theme {
-                self.ui
-                    .text("Switched to Dark theme", "已切换至深色主题")
-                    .into()
-            } else {
-                self.ui
-                    .text("Switched to Light theme", "已切换至浅色主题")
-                    .into()
-            };
-            cx.notify();
-            return;
-        }
-        if ctrl && !shift && !alt && key == "1" {
-            self.show_pane(Pane::Library, true, window, cx);
-            return;
-        }
-        if ctrl && !shift && !alt && key == "2" {
-            self.show_pane(Pane::Sheets, true, window, cx);
-            return;
-        }
-        if ctrl && !shift && !alt && key == "3" {
-            self.active_editor_pane = EditorPaneSide::Primary;
-            self.focus_editor(window, cx);
-            cx.notify();
-            return;
-        }
-        if ctrl && !shift && !alt && key == "4" {
-            self.show_pane(Pane::Dashboard, true, window, cx);
-            return;
-        }
-        if ctrl && !shift && !alt && key == "n" {
-            self.after_save(window, cx, Self::create_new_sheet);
-            return;
-        }
-        if ctrl && shift && !alt && key == "n" {
-            self.create_new_group(None, window, cx);
-            return;
-        }
-        if ctrl && !shift && !alt && key == "[" {
-            self.navigate_history(-1, cx);
-            return;
-        }
-        if ctrl && !shift && !alt && key == "]" {
-            self.navigate_history(1, cx);
-            return;
-        }
-        if ctrl && !shift && !alt && key == "backspace" {
-            self.after_save(window, cx, |s, w, cx| {
-                s.trash_active_sheet(cx);
-                s.focus_editor(w, cx);
-            });
-            return;
-        }
-        if ctrl && shift && !alt && key == "b" {
-            self.after_save(window, cx, |s, _, cx| s.split_active_sheet(cx));
-            return;
-        }
-        if ctrl && !shift && !alt && key == "o" {
-            if self.overlay == OverlayMode::QuickOpen {
-                self.overlay = OverlayMode::None;
-            } else {
-                self.enter_overlay(OverlayMode::QuickOpen, window, cx);
-                self.quick_open_selected = 0;
-                let fh = self.quick_open_input.read(cx).focus_handle(cx);
-                window.focus(&fh, cx);
-            }
-            cx.notify();
-            return;
-        }
-        if ctrl && !shift && !alt && (key == "f" || key == "h") {
-            self.enter_overlay(OverlayMode::FindReplace, window, cx);
-            self.find_hit_index = None;
-            if key == "h" {
-                self.find_show_replace = true;
-            }
-            let fh = self.find_input.read(cx).focus_handle(cx);
-            window.focus(&fh, cx);
-            cx.notify();
-            return;
-        }
-        if ctrl && !alt && key == "g" {
-            self.jump_to_find_hit(if shift { -1 } else { 1 }, cx);
-            return;
-        }
-        if (ctrl && !shift && !alt && key == "6") || (ctrl && shift && !alt && key == "p") {
-            self.after_save(window, cx, Self::open_export);
-            cx.notify();
-            return;
-        }
-        // Ctrl+S waits for the normal save queue. It never creates a separate snapshot.
-        if ctrl
-            && !shift
-            && !alt
-            && key == "s"
-            && self.command_target().is_some()
-            && !self.has_child(cx)
-            && !self.store.is_read_only()
-        {
-            self.after_save(window, cx, |s, _, cx| {
-                s.status_banner = s.ui.text("Saved", "已保存").into();
-                cx.notify();
-            });
+            self.run_command(command, window, cx);
+            cx.stop_propagation();
         }
     }
 
@@ -2675,7 +2527,7 @@ impl Render for WriterWorkspace {
                                             .child(
                                                 div()
                                                     .text_color(self.theme().fg_muted)
-                                                    .child("Ctrl+P"),
+                                                    .child(keys::label(Cmd::Pin, cx)),
                                             ),
                                     )
                                 },

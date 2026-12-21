@@ -65,7 +65,8 @@ impl WriterWorkspace {
         self.prefs_tab = match (self.prefs_tab, reverse) {
             (General, false) | (Markdown, true) => FontsTheme,
             (FontsTheme, false) | (Sync, true) => Markdown,
-            (Markdown, false) | (General, true) => Sync,
+            (Markdown, false) | (Shortcuts, true) => Sync,
+            (Sync, false) | (General, true) => Shortcuts,
             _ => General,
         };
         self.open_font_picker = None;
@@ -135,6 +136,7 @@ impl WriterWorkspace {
 
         match self.prefs_tab {
             PrefsTab::Sync => body = body.child(self.sync_panel(cx)),
+            PrefsTab::Shortcuts => body = body.child(self.shortcut_help(cx)),
             PrefsTab::General => {
                 body = body.child(self.list_preferences(cx));
                 let prefs_file = WriterPreferences::file_path(&self.data_root);
@@ -909,7 +911,7 @@ impl WriterWorkspace {
                             div()
                                 .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                                 .text_sm()
-                                .child(self.ui.text("Preferences (Ctrl+,)", "偏好设置 (Ctrl+,)")),
+                                .child(self.command_label(Cmd::Prefs, cx)),
                         )
                         .child(
                             div()
@@ -937,6 +939,7 @@ impl WriterWorkspace {
                         .pb(px(6.0))
                         .border_b_1()
                         .border_color(hairline)
+                        .flex_wrap()
                         .child(tab_btn(
                             "prefs-tab-general",
                             self.ui.text("General & Vault", "通用与文库"),
@@ -956,6 +959,11 @@ impl WriterWorkspace {
                             "prefs-tab-sync",
                             self.ui.text("Sync", "同步"),
                             PrefsTab::Sync,
+                        ))
+                        .child(tab_btn(
+                            "prefs-tab-shortcuts",
+                            self.ui.text("Shortcuts", "快捷键"),
+                            PrefsTab::Shortcuts,
                         )),
                 )
                 .child(body)

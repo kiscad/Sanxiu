@@ -22,7 +22,7 @@ pub(super) struct SheetList {
     snippets: HashMap<SheetId, String>,
     search: Option<gpui_kit::Task<()>>,
     request: u64,
-    pending: bool,
+    pub(super) pending: bool,
     preserve_edit: Option<(SheetId, String, SearchScope)>,
     empty_result: bool,
     scroll: UniformListScrollHandle,
@@ -444,7 +444,10 @@ impl WriterWorkspace {
                 self.list.undo = Some((gid.clone(), previous));
                 self.refresh_lists();
                 self.sync_continuous_stream(cx);
-                self.status_banner = "Reordered · Ctrl+Z in the list to undo".into();
+                self.status_banner = format!(
+                    "Reordered · {} in the list to undo",
+                    keys::label(Cmd::Undo, cx)
+                );
             }
             Err(e) => self.status_banner = e.to_string(),
         }
@@ -583,13 +586,18 @@ impl WriterWorkspace {
                     s.context_menu = None;
                     w.focus(&s.ui.list_focus, cx);
                     if !ev.modifiers.shift
-                        && !ev.modifiers.control
+                        && !keys::primary(ev.modifiers, cx)
                         && s.selected_sheets.len() > 1
                         && s.selected_sheets.contains(&click)
                     {
                         return;
                     }
-                    s.select_row(click.clone(), ev.modifiers.shift, ev.modifiers.control, cx);
+                    s.select_row(
+                        click.clone(),
+                        ev.modifiers.shift,
+                        keys::primary(ev.modifiers, cx),
+                        cx,
+                    );
                     if ev.click_count >= 2 {
                         s.focus_editor(w, cx);
                     }
@@ -599,7 +607,7 @@ impl WriterWorkspace {
                 let mods = ev.modifiers();
                 if !trash
                     && !mods.shift
-                    && !mods.control
+                    && !keys::primary(mods, cx)
                     && s.selected_sheets.len() > 1
                     && s.selected_sheets.contains(&release)
                 {
@@ -656,7 +664,7 @@ impl WriterWorkspace {
                                 .id(gpui_kit::ElementId::Name(format!("pin-{}", id.0).into()))
                                 .role(gpui_kit::Role::Button)
                                 .aria_label(label)
-                                .aria_keyshortcuts("Ctrl+P")
+                                .aria_keyshortcuts(keys::label(Cmd::Pin, cx))
                                 .aria_toggled(pinned.into())
                                 .size(px(19.))
                                 .flex_shrink_0()
@@ -766,6 +774,7 @@ impl WriterWorkspace {
     ) -> bool {
         let key = ev.keystroke.key.as_str();
         let mods = ev.keystroke.modifiers;
+        let command = keys::command(ev, cx);
         let list = self.ui.list_focus.is_focused(window);
         let lib = self.ui.library_focus.is_focused(window);
         if key == "escape" && self.hidden_restore_stack.is_some() {
@@ -777,7 +786,7 @@ impl WriterWorkspace {
             cx.notify();
             return true;
         }
-        if mods.control && key == "enter" && !self.has_child(cx) {
+        if keys::primary(mods, cx) && key == "enter" && !self.has_child(cx) {
             if list {
                 self.show_pane(Pane::Library, false, window, cx);
                 window.focus(&self.ui.library_focus, cx);
@@ -799,23 +808,7 @@ impl WriterWorkspace {
             return true;
         }
         if list
-            && mods.control
-            && !mods.alt
-            && !mods.shift
-            && key == "p"
-            && matches!(self.library_view, LibraryFilterView::Group(_))
-        {
-            if !ev.is_held
-                && let Some(id) = self.list.lead.as_ref().or(self.active_sheet_id.as_ref())
-                && let Some(row) = self.sheets.iter().find(|r| &r.id == id)
-            {
-                self.request_pin(id.clone(), !row.pinned, window, cx);
-            }
-            return true;
-        }
-        if list
-            && mods.control
-            && key == "z"
+            && command == Some(Cmd::Undo)
             && let Some((gid, ids)) = self.list.undo.take()
         {
             match self.repo.reorder_sheets(&gid, &ids) {
@@ -828,15 +821,7 @@ impl WriterWorkspace {
             cx.notify();
             return true;
         }
-        if list && mods.control && key == "backspace" {
-            if self.list.pending {
-                return true;
-            }
-            let ids = self.selected_sheets.clone();
-            self.after_save(window, cx, move |s, _, cx| s.trash_ids(ids, cx));
-            return true;
-        }
-        if (key == "up" || key == "down") && (list || lib || mods.control && mods.alt) {
+        if (key == "up" || key == "down") && (list || lib || keys::primary(mods, cx) && mods.alt) {
             let delta = if key == "down" { 1 } else { -1 };
             if lib {
                 let current = self

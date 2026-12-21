@@ -120,6 +120,9 @@ impl KeybindingRegistry {
     pub fn detect_conflicts(&self) -> Vec<KeybindingConflict> {
         let mut by_chord: HashMap<String, Vec<String>> = HashMap::new();
         for (action, chord) in &self.bindings {
+            if chord.is_empty() {
+                continue;
+            }
             by_chord
                 .entry(chord.to_lowercase())
                 .or_default()

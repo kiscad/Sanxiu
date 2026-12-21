@@ -28,7 +28,7 @@ pub fn primary(mods: Modifiers, cx: &App) -> bool {
 pub fn chord(event: &KeyDownEvent, cx: &App) -> Option<String> {
     let stroke = &event.keystroke;
     let mods = stroke.modifiers;
-    if !primary(mods, cx) {
+    if event.prefer_character_input || !primary(mods, cx) {
         return None;
     }
     let key = stroke.key.as_str();
@@ -74,6 +74,9 @@ pub fn command(event: &KeyDownEvent, cx: &App) -> Option<CommandId> {
 pub fn display(chord: &str, mac: bool) -> String {
     if mac {
         chord
+            .replace("Ctrl+Alt+Shift+", "⌥⇧⌘")
+            .replace("Ctrl+Shift+", "⇧⌘")
+            .replace("Ctrl+Alt+", "⌥⌘")
             .replace("Ctrl+", "⌘")
             .replace("Alt+", "⌥")
             .replace("Shift+", "⇧")

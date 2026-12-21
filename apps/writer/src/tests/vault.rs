@@ -362,7 +362,11 @@ fn quick_open_never_reuses_a_page_across_vaults(cx: &mut TestAppContext) {
             v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));
             v.run_until_parked();
         }
-        v.simulate_keystrokes("ctrl-o");
+        v.simulate_keystrokes(if cfg!(target_os = "macos") {
+            "cmd-o"
+        } else {
+            "ctrl-o"
+        });
         v.run_until_parked();
         v.update(|w, c| {
             ws.update(c, |s, c| {

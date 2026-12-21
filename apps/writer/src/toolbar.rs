@@ -83,6 +83,7 @@ impl Chrome {
 }
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
+    Shortcuts,
     Library,
     List,
     Back,
@@ -108,7 +109,7 @@ enum Tool {
     AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 18] = [
+const MENU: [Tool; 19] = [
     New,
     List,
     Back,
@@ -121,6 +122,7 @@ const MENU: [Tool; 18] = [
     Sync,
     Dashboard,
     Prefs,
+    Shortcuts,
     Hide,
     FileLinks,
     AssetCenter,
@@ -128,6 +130,32 @@ const MENU: [Tool; 18] = [
     Contrast,
     Diagnostics,
 ];
+
+impl Tool {
+    fn command(self) -> Option<Cmd> {
+        match self {
+            Library => Some(Cmd::Library),
+            List => Some(Cmd::List),
+            Back => Some(Cmd::Back),
+            Forward => Some(Cmd::Forward),
+            New => Some(Cmd::New),
+            Quick => Some(Cmd::Quick),
+            Find => Some(Cmd::Find),
+            Split => Some(Cmd::Split),
+            Export => Some(Cmd::Export),
+            Backups => Some(Cmd::Backups),
+            Sync => Some(Cmd::Sync),
+            Dashboard => Some(Cmd::Dashboard),
+            Prefs => Some(Cmd::Prefs),
+            Hide => Some(Cmd::Hide),
+            Close => Some(Cmd::Close),
+            Shortcuts => Some(Cmd::Shortcuts),
+            FileLinks => Some(Cmd::FileLinks),
+            AssetCenter => Some(Cmd::AssetCenter),
+            _ => None,
+        }
+    }
+}
 
 impl WriterWorkspace {
     // Keep requested widths and visibility independent of what fits at this instant.
@@ -276,37 +304,10 @@ impl WriterWorkspace {
             w.focus(&self.shell_focus, cx);
         }
         match t {
-            Library => self.show_pane(Pane::Library, true, w, cx),
-            List => self.show_pane(Pane::Sheets, true, w, cx),
-            Back => self.navigate_history(-1, cx),
-            Forward => self.navigate_history(1, cx),
-            New => self.after_save(w, cx, Self::create_new_sheet),
-            Quick => {
-                self.enter_overlay(OverlayMode::QuickOpen, w, cx);
-                self.quick_open_selected = 0;
-                w.focus(&self.quick_open_input.read(cx).focus_handle(cx), cx);
-            }
-            Find => {
-                self.enter_overlay(OverlayMode::FindReplace, w, cx);
-                self.find_hit_index = None;
-                w.focus(&self.find_input.read(cx).focus_handle(cx), cx);
-            }
-            Split => self.after_save(w, cx, |s, w, cx| {
-                s.toggle_split_editor(cx);
-                s.focus_editor(w, cx);
-            }),
-            Export => self.after_save(w, cx, Self::open_export),
-            Sync => self.open_sync(w, cx),
-            AssetCenter => self.after_save(w, cx, Self::open_asset_center),
-            FileLinks => self.after_save(w, cx, Self::open_file_links),
-            Backups => self.after_save(w, cx, Self::open_backups),
-            Dashboard => self.show_pane(Pane::Dashboard, true, w, cx),
-            Prefs => self.open_preferences_dialog(w, cx),
-            Hide => self.toggle_hide_interface(w, cx),
             More => {}
             Min => w.minimize_window(),
             Max => w.zoom_window(),
-            Close => self.close_window(w, cx),
+
             Language => {
                 self.prefs.chinese = Some(!self.ui.chinese);
                 self.apply_preferences_to_ui(true, cx);
@@ -317,6 +318,11 @@ impl WriterWorkspace {
                 self.apply_preferences_to_ui(true, cx);
             }
             Diagnostics => self.toggle_diagnostics(w, cx),
+            _ => {
+                if let Some(cmd) = t.command() {
+                    self.run_command(cmd, w, cx);
+                }
+            }
         }
         cx.notify();
     }
@@ -326,80 +332,80 @@ impl WriterWorkspace {
             Library => (
                 "library",
                 "panel-left",
-                "Library · Ctrl+1",
-                "文库 · Ctrl+1",
+                "Library",
+                "文库",
                 self.ui.layout.shows(Pane::Library),
                 true,
             ),
             List => (
                 "list",
                 "file-text",
-                "Notes · Ctrl+2",
-                "笔记列表 · Ctrl+2",
+                "Notes",
+                "笔记列表",
                 self.ui.layout.shows(Pane::Sheets),
                 true,
             ),
             Back => (
                 "back",
                 "chevron-left",
-                "Back · Ctrl+[",
-                "后退 · Ctrl+[",
+                "Back",
+                "后退",
                 false,
                 self.nav_history_index > 0,
             ),
             Forward => (
                 "forward",
                 "chevron-right",
-                "Forward · Ctrl+]",
-                "前进 · Ctrl+]",
+                "Forward",
+                "前进",
                 false,
                 self.nav_history_index + 1 < self.nav_history.len(),
             ),
             New => (
                 "new-sheet",
                 "plus",
-                "New Note · Ctrl+N",
-                "新建笔记 · Ctrl+N",
+                "New Note",
+                "新建笔记",
                 false,
                 !self.store.is_read_only(),
             ),
             Quick => (
                 "quick-open",
                 "search",
-                "Quick Open · Ctrl+O",
-                "快速打开 · Ctrl+O",
+                "Quick Open",
+                "快速打开",
                 false,
                 true,
             ),
             Find => (
                 "find",
                 "replace",
-                "Find & Replace · Ctrl+F",
-                "查找与替换 · Ctrl+F",
+                "Find & Replace",
+                "查找与替换",
                 false,
                 self.command_target().is_some(),
             ),
             Split => (
                 "split",
                 "book-open",
-                "Split View · Ctrl+Alt+3",
-                "分屏 · Ctrl+Alt+3",
+                "Split View",
+                "分屏",
                 self.secondary_id.is_some(),
                 self.command_target().is_some(),
             ),
             Export => (
                 "export",
                 "external-link",
-                "Export · Ctrl+6",
-                "导出 · Ctrl+6",
+                "Export",
+                "导出",
                 false,
                 self.command_target().is_some(),
             ),
             Sync => (
                 "vault-sync",
                 "refresh-cw",
-                "Vault sync · Ctrl+Shift+S",
-                "文库同步 · Ctrl+Shift+S",
+                "Vault sync",
+                "文库同步",
                 false,
                 true,
             ),
@@ -430,24 +436,25 @@ impl WriterWorkspace {
             Dashboard => (
                 "dashboard",
                 "panel-right",
-                "Note sidebar · Ctrl+4",
-                "笔记侧栏 · Ctrl+4",
+                "Note sidebar",
+                "笔记侧栏",
                 self.ui.layout.shows(Pane::Dashboard),
                 true,
             ),
             Prefs => (
                 "preferences",
                 "settings",
-                "Preferences · Ctrl+,",
-                "偏好设置 · Ctrl+,",
+                "Preferences",
+                "偏好设置",
                 false,
                 true,
             ),
-            Hide => (
-                "hide",
-                "eye-off",
-                "Immersive Mode · Ctrl+.",
-                "沉浸模式 · Ctrl+.",
+            Hide => ("hide", "eye-off", "Immersive Mode", "沉浸模式", false, true),
+            Shortcuts => (
+                "shortcuts",
+                "settings",
+                "Keyboard Shortcuts",
+                "快捷键",
                 false,
                 true,
             ),
@@ -475,14 +482,7 @@ impl WriterWorkspace {
                 false,
                 true,
             ),
-            Close => (
-                "win-close",
-                "window-close",
-                "Close · Ctrl+W",
-                "关闭 · Ctrl+W",
-                false,
-                true,
-            ),
+            Close => ("win-close", "window-close", "Close", "关闭", false, true),
             Language => ("language", "globe", "中文界面", "English", false, true),
             Contrast => (
                 "contrast",
@@ -502,12 +502,16 @@ impl WriterWorkspace {
             ),
         };
         let theme = self.theme();
-        let label = self.ui.text(en, zh);
+        let label = if let Some(cmd) = t.command() {
+            self.command_label(cmd, cx)
+        } else {
+            self.ui.text(en, zh).to_owned()
+        };
         let mut button = div()
             .debug_selector(|| format!("btn-{id}"))
             .id(gpui_kit::ElementId::Name(format!("btn-{id}").into()))
             .role(Role::Button)
-            .aria_label(label)
+            .aria_label(label.clone())
             .h(px(31.))
             .flex_shrink_0()
             .flex()
@@ -550,7 +554,7 @@ impl WriterWorkspace {
             button = button
                 .w(px(32.))
                 .justify_center()
-                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx));
+                .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx));
         }
         if active {
             button = button.bg(theme.bg_button).text_color(theme.accent);

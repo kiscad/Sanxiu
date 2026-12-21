@@ -249,14 +249,15 @@ impl WriterWorkspace {
                     0
                 };
                 self.refresh_find(cx);
+                let undo = keys::label(Cmd::Undo, cx);
                 if self.ui.chinese {
                     format!(
-                        "已替换 {} 处，跳过 {skipped} 处 · Esc 后 Ctrl+Z 撤销",
+                        "已替换 {} 处，跳过 {skipped} 处 · Esc 后 {undo} 撤销",
                         hits.len()
                     )
                 } else {
                     format!(
-                        "Replaced {} · {skipped} skipped · Esc then Ctrl+Z to undo",
+                        "Replaced {} · {skipped} skipped · Esc then {undo} to undo",
                         hits.len()
                     )
                 }
@@ -330,8 +331,9 @@ impl WriterWorkspace {
     ) -> bool {
         let key = event.keystroke.key.as_str();
         let mods = event.keystroke.modifiers;
+        let command = keys::command(event, cx);
         match self.overlay {
-            OverlayMode::QuickOpen if mods.control && key == "tab" => {
+            OverlayMode::QuickOpen if keys::primary(mods, cx) && key == "tab" => {
                 let scope = self.search.quick_scope.unwrap_or(SearchScope::All);
                 self.search.quick_scope = Some(match (scope, mods.shift) {
                     (SearchScope::All, false) | (SearchScope::Keywords, true) => SearchScope::Title,
@@ -339,22 +341,31 @@ impl WriterWorkspace {
                     _ => SearchScope::All,
                 });
             }
-            OverlayMode::FindReplace if key == "enter" || (mods.control && key == "g") => {
+            OverlayMode::FindReplace
+                if key == "enter" || (matches!(command, Some(Cmd::Previous | Cmd::Next))) =>
+            {
                 if key == "enter"
                     && self.find_show_replace
-                    && (mods.control
+                    && (keys::primary(mods, cx)
                         || self
                             .replace_input
                             .read(cx)
                             .focus_handle(cx)
                             .is_focused(window))
                 {
-                    self.replace_matches(mods.control, cx);
+                    self.replace_matches(keys::primary(mods, cx), cx);
                 } else {
-                    self.jump_to_find_hit(if mods.shift { -1 } else { 1 }, cx);
+                    self.jump_to_find_hit(
+                        if command == Some(Cmd::Previous) || (key == "enter" && mods.shift) {
+                            -1
+                        } else {
+                            1
+                        },
+                        cx,
+                    );
                 }
             }
-            OverlayMode::FindReplace if mods.control && key == "f" => {
+            OverlayMode::FindReplace if command == Some(Cmd::Find) => {
                 self.leave_overlay(window, cx)
             }
             OverlayMode::QuickOpen
@@ -365,9 +376,14 @@ impl WriterWorkspace {
                 let n = items.len();
                 if key == "enter" {
                     if self.search.loading {
-                        self.search.open_pending = Some(mods.control);
+                        self.search.open_pending = Some(keys::primary(mods, cx));
                     } else if let Some((row, _)) = items.get(self.quick_open_selected) {
-                        self.activate_quick_result(row.sheet_id.clone(), mods.control, window, cx);
+                        self.activate_quick_result(
+                            row.sheet_id.clone(),
+                            keys::primary(mods, cx),
+                            window,
+                            cx,
+                        );
                     }
                 } else if n > 0 {
                     self.quick_open_selected = match key {
@@ -499,7 +515,7 @@ impl WriterWorkspace {
                                         cx.stop_propagation();
                                         s.activate_quick_result(
                                             id.clone(),
-                                            e.modifiers.control,
+                                            keys::primary(e.modifiers, cx),
                                             w,
                                             cx,
                                         );
@@ -575,8 +591,9 @@ impl WriterWorkspace {
                             .to_string()
                     } else {
                         format!(
-                            "{}  ·  ↑↓  ↵  ·  Ctrl+↵ {}  ·  Esc",
+                            "{}  ·  ↑↓  ↵  ·  {} {}  ·  Esc",
                             count,
+                            keys::display("Ctrl+↵", cx.platform_info().is_mac()),
                             self.ui.text("Reveal in group", "在组内显示")
                         )
                     }),
@@ -801,6 +818,10 @@ mod tests {
     fn setup(
         cx: &mut TestAppContext,
     ) -> (Entity<WriterWorkspace>, &mut VisualTestContext, Fixture) {
+        cx.set_platform_info(gpui_kit::PlatformInfo {
+            os: gpui_kit::OperatingSystem::Linux,
+            target: gpui_kit::PlatformTarget::Native,
+        });
         cx.update(|c| {
             gpui_kit::init(c);
             writer_ui::editor_element::init_editor_keybindings(c);

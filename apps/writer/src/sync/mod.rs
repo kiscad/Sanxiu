@@ -633,13 +633,12 @@ impl WriterWorkspace {
                 self.sync.warning = !review.first || review.heads.len() > 1;
                 self.sync.paused = true;
                 self.sync.review = Some(review);
-                self.sync.message = self
-                    .ui
-                    .text(
-                        "Sync paused · choose a version with Ctrl+Shift+S",
-                        "同步已暂停，请按 Ctrl+Shift+S 选择版本",
-                    )
-                    .into();
+                self.sync.message = format!(
+                    "{} · {}",
+                    self.ui
+                        .text("Sync paused · choose a version", "同步已暂停，请选择版本"),
+                    keys::label(Cmd::Sync, cx)
+                );
                 if run.closing {
                     self.focus_editor(w, cx);
                     self.open_sync(w, cx);

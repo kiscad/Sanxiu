@@ -16,6 +16,18 @@ fn setup_with_middle(
     cx: &mut TestAppContext,
     middle: String,
 ) -> (Entity<WriterWorkspace>, &mut VisualTestContext, FixtureDir) {
+    setup_platform(cx, middle, gpui_kit::OperatingSystem::Linux)
+}
+
+pub(crate) fn setup_platform(
+    cx: &mut TestAppContext,
+    middle: String,
+    os: gpui_kit::OperatingSystem,
+) -> (Entity<WriterWorkspace>, &mut VisualTestContext, FixtureDir) {
+    cx.set_platform_info(gpui_kit::PlatformInfo {
+        os,
+        target: gpui_kit::PlatformTarget::Native,
+    });
     cx.update(|c| {
         gpui_kit::init(c);
         writer_ui::editor_element::init_editor_keybindings(c);

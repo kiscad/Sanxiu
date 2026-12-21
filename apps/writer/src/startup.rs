@@ -197,11 +197,7 @@ impl Render for Startup {
                         "right" => s.navigate(1, cx),
                         "enter" => s.choose(i, w, cx),
                         "escape" => w.remove_window(),
-                        "w" if ev.keystroke.modifiers.control
-                            || ev.keystroke.modifiers.platform =>
-                        {
-                            w.remove_window()
-                        }
+                        _ if keys::command(ev, cx) == Some(Cmd::Close) => w.remove_window(),
                         _ => {}
                     }
                 }))

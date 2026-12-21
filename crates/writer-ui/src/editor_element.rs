@@ -846,6 +846,9 @@ impl EditorView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if event.prefer_character_input {
+            return;
+        }
         let key = event.keystroke.key.as_str();
         let ctrl = crate::shortcuts::primary(event.keystroke.modifiers, cx);
         let shift = event.keystroke.modifiers.shift;

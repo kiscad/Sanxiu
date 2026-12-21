@@ -65,6 +65,9 @@ commands! {
     Back => ("navigate.back", "Back", "后退", "Ctrl+["),
     Forward => ("navigate.forward", "Forward", "前进", "Ctrl+]"),
     Export => ("export.preview", "Export Preview", "导出预览", "Ctrl+6"),
+    FileLinks => ("sheet.links", "Check File Links", "检查文件链接", ""),
+    AssetCenter => ("vault.attachments", "Attachment Manager", "附件管理中心", ""),
+    Backups => ("vault.backups", "Library Backups", "文库备份", "Ctrl+Alt+B"),
     Sync => ("vault.sync", "Vault Sync", "文库同步", "Ctrl+Shift+S"),
     Prefs => ("app.preferences", "Preferences", "偏好设置", "Ctrl+,"),
     Shortcuts => ("app.shortcuts", "Keyboard Shortcuts", "快捷键", "Ctrl+/"),
@@ -90,6 +93,9 @@ impl KeybindingRegistry {
     }
 
     pub fn command(&self, chord: &str) -> Option<CommandId> {
+        if chord.is_empty() {
+            return None;
+        }
         CommandId::ALL.iter().copied().find(|cmd| {
             self.bindings
                 .get(cmd.id())
@@ -112,7 +118,9 @@ mod tests {
             assert_eq!(keys.bindings.len(), CommandId::ALL.len());
             assert!(keys.detect_conflicts().is_empty());
             for &cmd in CommandId::ALL {
-                assert_eq!(keys.command(keys.key(cmd)), Some(cmd));
+                if !keys.key(cmd).is_empty() {
+                    assert_eq!(keys.command(keys.key(cmd)), Some(cmd));
+                }
             }
             assert_eq!(keys.command("ctrl+s"), Some(CommandId::Save));
             assert_eq!(keys.command("Ctrl+6"), Some(CommandId::Export));
