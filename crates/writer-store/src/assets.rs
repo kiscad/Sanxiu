@@ -6,7 +6,18 @@ use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
+use tempfile::NamedTempFile;
 use writer_core::AssetHash;
+
+mod references;
+pub(crate) use references::{
+    needs_recovery, record_current, recovery_keys, repair_in_transaction, repair_references,
+    validate_references, verify_sheet_blobs,
+};
+
+pub(crate) fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+}
 
 /// Content-addressed immutable binary asset store with atomic write-temp-fsync-rename
 /// and lease protection against premature garbage collection during backup/export.
@@ -14,7 +25,7 @@ use writer_core::AssetHash;
 pub struct AssetStore {
     root: PathBuf,
     read_only: bool,
-    leases: Arc<Mutex<HashSet<String>>>,
+    leases: Arc<Mutex<usize>>,
 }
 
 impl AssetStore {
@@ -29,7 +40,7 @@ impl AssetStore {
         Ok(Self {
             read_only,
             root: root.as_ref().to_path_buf(),
-            leases: Arc::new(Mutex::new(HashSet::new())),
+            leases: Arc::new(Mutex::new(0)),
         })
     }
 
@@ -38,22 +49,40 @@ impl AssetStore {
     }
 
     pub fn path_for(&self, sha256: &str) -> PathBuf {
-        let prefix = &sha256[..2.min(sha256.len())];
-        self.root.join(prefix).join(sha256)
+        // Keep the infallible public path API while never joining untrusted
+        // text as a relative or absolute path. A directory is not a blob.
+        if !valid_hash(sha256) {
+            return self.root.clone();
+        }
+        self.root.join(&sha256[..2]).join(sha256)
+    }
+
+    fn open_root(&self) -> Result<File, StoreError> {
+        // Inspect before opening. A FIFO would wait for its writer, and a
+        // symlink would lock a directory outside the vault.
+        if !self.root.symlink_metadata()?.is_dir() {
+            return Err(StoreError::IntegrityFailed("unsafe asset root".into()));
+        }
+        Ok(File::open(&self.root)?)
     }
 
     /// Acquire a lease preventing GC from deleting any asset while backup/export runs.
-    pub fn acquire_lease(&self, lease_id: impl Into<String>) -> LeaseGuard {
-        let id = lease_id.into();
-        self.leases.lock().unwrap().insert(id.clone());
+    pub fn acquire_lease(&self, _lease_id: impl Into<String>) -> LeaseGuard {
+        // Each guard counts, even if two callers use the same label. The
+        // shared directory lock also fences collectors in another process.
+        let directory = self.open_root().ok().and_then(|dir| {
+            dir.lock_shared().ok()?;
+            Some(dir)
+        });
+        *self.leases.lock().unwrap() += 1;
         LeaseGuard {
-            id,
+            _directory: directory,
             leases: self.leases.clone(),
         }
     }
 
     pub fn has_active_leases(&self) -> bool {
-        !self.leases.lock().unwrap().is_empty()
+        *self.leases.lock().unwrap() != 0
     }
 
     /// Write immutable asset bytes safely: temp file -> sha256 -> sync_all -> atomic rename -> sync dir.
@@ -61,31 +90,58 @@ impl AssetStore {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
-        let mut hasher = Sha256::new();
-        hasher.update(data);
-        let hex = format!("{:x}", hasher.finalize());
-
-        let target = self.path_for(&hex);
-        if target.exists() && self.verify_blob(&hex)? {
-            return Ok(AssetHash(hex));
-        }
-
-        let parent = target.parent().expect("asset parent dir");
-        fs::create_dir_all(parent)?;
-
-        let tmp_name = format!(".tmp-{}-{}", hex, uuid::Uuid::new_v4());
-        let tmp_path = parent.join(tmp_name);
-        {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(data)?;
-            file.sync_all()?;
-        }
-
-        fs::rename(&tmp_path, &target)?;
-        if let Ok(dir_handle) = File::open(parent) {
-            let _ = dir_handle.sync_all();
+        let hex = format!("{:x}", Sha256::digest(data));
+        if !self.verify_blob(&hex)? {
+            let mut staged = self.stage(&hex)?;
+            staged.write_all(data)?;
+            staged.as_file().sync_all()?;
+            self.publish(staged, &hex)?;
         }
         Ok(AssetHash(hex))
+    }
+
+    pub(crate) fn stage(&self, hash: &str) -> Result<NamedTempFile, StoreError> {
+        if !valid_hash(hash) {
+            return Err(StoreError::IntegrityFailed("invalid asset key".into()));
+        }
+        let prefix = self.root.join(&hash[..2]);
+        for dir in [&self.root, &prefix] {
+            if !dir.try_exists()? {
+                fs::create_dir(dir)?;
+            }
+            if !dir.symlink_metadata()?.is_dir() {
+                return Err(StoreError::IntegrityFailed("unsafe asset directory".into()));
+            }
+        }
+        Ok(NamedTempFile::new_in(prefix)?)
+    }
+
+    /// Publish synced and verified bytes. Keep a durable second name for a
+    /// damaged inode before replacing it. GC ignores these private directories.
+    pub(crate) fn publish(&self, staged: NamedTempFile, hash: &str) -> Result<(), StoreError> {
+        let target = self.path_for(hash);
+        let prefix = target.parent().expect("asset prefix");
+        if target.try_exists()? {
+            if !target.symlink_metadata()?.is_file() {
+                return Err(StoreError::IntegrityFailed("unsafe asset target".into()));
+            }
+            if self.verify_blob(hash)? {
+                return Ok(());
+            }
+            let saved = tempfile::Builder::new()
+                .prefix(".damaged-")
+                .tempdir_in(prefix)?
+                .keep();
+            fs::hard_link(&target, saved.join(hash))?;
+            File::open(&saved)?.sync_all()?;
+            File::open(prefix)?.sync_all()?;
+            staged.persist(&target).map_err(|e| e.error)?;
+        } else {
+            staged.persist_noclobber(&target).map_err(|e| e.error)?;
+        }
+        File::open(prefix)?.sync_all()?;
+        self.open_root()?.sync_all()?;
+        Ok(())
     }
 
     /// Persist asset metadata + reference inside an open SQLite transaction AFTER blob is durable.
@@ -104,6 +160,9 @@ impl AssetStore {
         if crate::schema::has_newer_schema(conn)? {
             return Err(StoreError::ReadOnly);
         }
+        if !valid_hash(&hash.0) {
+            return Err(StoreError::IntegrityFailed("invalid asset hash".into()));
+        }
         conn.execute(
             "INSERT OR IGNORE INTO assets (sha256, mime, byte_len, original_name, created_at)
              VALUES (?1, ?2, ?3, ?4, ?5)",
@@ -117,109 +176,151 @@ impl AssetStore {
         Ok(())
     }
 
-    /// Drop sheet-scoped references whose content-addressed URI no longer
-    /// appears in the saved source. This keeps deleting an embedded animation
-    /// from a note from retaining its blob forever.
+    /// Reconcile embedded images without touching independent attachments or
+    /// dropping files still used by older checkpoints and named versions.
     pub fn reconcile_sheet_refs(
         conn: &Connection,
         sheet_id: &str,
         source: &str,
     ) -> Result<usize, StoreError> {
-        let mut stmt = conn.prepare(
-            "SELECT sha256 FROM asset_refs
-             WHERE owner_kind='sheet' AND owner_id=?1
-               AND role IN ('dotlottie', 'image')",
-        )?;
-        let hashes = stmt
-            .query_map([sheet_id], |row| row.get::<_, String>(0))?
-            .collect::<Result<Vec<_>, _>>()?;
-        let mut removed = 0usize;
-        for hash in hashes {
-            if !source.contains(&hash) {
-                removed += conn.execute(
-                    "DELETE FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1 AND sha256=?2",
-                    params![sheet_id, hash],
-                )?;
-            }
+        if crate::schema::has_newer_schema(conn)? {
+            return Err(StoreError::ReadOnly);
         }
-        Ok(removed)
+        let objects = references::current_objects(conn, sheet_id)?;
+        record_current(conn, sheet_id, source, &objects, true)
     }
 
     /// Verify that a stored blob exists and matches its SHA-256 hash.
     pub fn verify_blob(&self, sha256: &str) -> Result<bool, StoreError> {
-        let path = self.path_for(sha256);
-        if !path.exists() {
-            return Ok(false);
-        }
-        let data = fs::read(&path)?;
-        let mut hasher = Sha256::new();
-        hasher.update(&data);
-        Ok(format!("{:x}", hasher.finalize()) == sha256)
+        Ok(self.checked_len(sha256)?.is_some())
     }
 
-    /// Remove unreferenced orphan blobs when no leases are active.
+    pub(crate) fn existing_blob(&self, hash: &str) -> Result<Option<PathBuf>, StoreError> {
+        if !valid_hash(hash) {
+            return Ok(None);
+        }
+        let path = self.path_for(hash);
+        let prefix = path.parent().expect("asset prefix");
+        if !self.root.try_exists()?
+            || !self.root.symlink_metadata()?.is_dir()
+            || !prefix.try_exists()?
+            || !prefix.symlink_metadata()?.is_dir()
+            || !path.try_exists()?
+            || !path.symlink_metadata()?.is_file()
+        {
+            return Ok(None);
+        }
+        Ok(Some(path))
+    }
+
+    fn checked_len(&self, hash: &str) -> Result<Option<u64>, StoreError> {
+        let Some(path) = self.existing_blob(hash)? else {
+            return Ok(None);
+        };
+        let mut hasher = Sha256::new();
+        let len = std::io::copy(&mut File::open(path)?, &mut hasher)?;
+        Ok((format!("{:x}", hasher.finalize()) == hash).then_some(len))
+    }
+
+    pub(crate) fn verify_files(&self, conn: &Connection) -> Result<usize, StoreError> {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT r.sha256,a.byte_len FROM asset_refs r
+               LEFT JOIN assets a ON a.sha256=r.sha256 ORDER BY r.sha256",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut count = 0;
+        while let Some(row) = rows.next()? {
+            let hash: String = row.get(0)?;
+            let size: u64 = row.get(1)?;
+            if self.checked_len(&hash)? != Some(size) {
+                return Err(StoreError::IntegrityFailed(format!(
+                    "missing, damaged or incorrectly sized asset {hash}"
+                )));
+            }
+            count += 1;
+        }
+        Ok(count)
+    }
+
+    /// Never delete from a partial view of the graph. The writer lock covers
+    /// both collecting candidates and unlinking them, including other handles
+    /// importing assets into the same vault.
     pub fn gc_orphans(&self, conn: &Connection) -> Result<usize, StoreError> {
-        if self.read_only || crate::schema::has_newer_schema(conn)? {
+        if self.read_only {
             return Err(StoreError::ReadOnly);
         }
-        if self.has_active_leases() {
+        let txn = crate::schema::write_transaction(conn)?;
+        let leases = self.leases.lock().unwrap();
+        if *leases != 0 {
             return Ok(0);
         }
-        let mut stmt = conn.prepare("SELECT DISTINCT sha256 FROM asset_refs")?;
-        let referenced: HashSet<String> = stmt
-            .query_map([], |row| row.get(0))?
-            .filter_map(Result::ok)
-            .collect();
-
-        let mut removed = 0usize;
-        if let Ok(entries) = fs::read_dir(&self.root) {
-            for prefix_dir in entries.flatten() {
-                if !prefix_dir.path().is_dir() {
+        let directory = self.open_root()?;
+        match directory.try_lock() {
+            Ok(()) => (),
+            Err(std::fs::TryLockError::WouldBlock) => return Ok(0),
+            Err(std::fs::TryLockError::Error(error)) => return Err(error.into()),
+        }
+        let referenced = txn
+            .prepare("SELECT DISTINCT sha256 FROM asset_refs")?
+            .query_map([], |row| row.get::<_, String>(0))?
+            .collect::<Result<HashSet<_>, _>>()?;
+        let mut candidates = Vec::new();
+        for prefix in fs::read_dir(&self.root)? {
+            let prefix = prefix?;
+            let name = prefix.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.len() != 2
+                || !name.bytes().all(|b| b.is_ascii_hexdigit())
+                || !prefix.file_type()?.is_dir()
+            {
+                continue;
+            }
+            for file in fs::read_dir(prefix.path())? {
+                let file = file?;
+                let filename = file.file_name();
+                let Some((hash, suffix)) = filename.to_str().and_then(|s| s.split_at_checked(64))
+                else {
                     continue;
-                }
-                if let Ok(files) = fs::read_dir(prefix_dir.path()) {
-                    for file in files.flatten() {
-                        let name = file.file_name().to_string_lossy().to_string();
-                        let is_preview_sidecar = name.len() > 64
-                            && name.as_bytes().get(64) == Some(&b'.')
-                            && referenced.contains(&name[..64])
-                            && (name[64..].starts_with(".frame-")
-                                || &name[64..] == ".poster.png"
-                                || &name[64..] == ".preview.gif"
-                                || &name[64..] == ".preview.thorvg");
-                        if !name.starts_with(".tmp-")
-                            && !referenced.contains(&name)
-                            && !is_preview_sidecar
-                        {
-                            if fs::remove_file(file.path()).is_ok() {
-                                removed += 1;
-                            }
-                        }
-                    }
-                    let _ = fs::remove_dir(prefix_dir.path());
+                };
+                if valid_hash(hash)
+                    && hash.starts_with(name)
+                    && !referenced.contains(hash)
+                    && (matches!(
+                        suffix,
+                        "" | ".poster.png" | ".preview.gif" | ".preview.thorvg"
+                    ) || suffix.starts_with(".frame-"))
+                    && file.file_type()?.is_file()
+                {
+                    candidates.push(file.path());
                 }
             }
         }
-        // Metadata is disposable once no sheet reference remains. This keeps
-        // repeated imports and later cleanup from leaving an ever-growing
-        // `assets` table after the blob has been removed.
-        conn.execute(
-            "DELETE FROM assets WHERE sha256 NOT IN (SELECT DISTINCT sha256 FROM asset_refs)",
-            [],
-        )?;
-        Ok(removed)
+        const ORPHANS: &str = "DELETE FROM assets WHERE NOT EXISTS
+            (SELECT 1 FROM asset_refs r WHERE r.sha256=assets.sha256)";
+        // An empty cleanup still diagnoses lost links. Avoid rehashing the
+        // entire media store on a healthy startup with nothing to reclaim.
+        validate_references(&txn)?;
+        let metadata = txn.execute(ORPHANS, [])?;
+        if !candidates.is_empty() || metadata > 0 {
+            self.verify_files(&txn)?;
+        }
+        for path in &candidates {
+            fs::remove_file(path)?;
+        }
+        txn.commit()?;
+        Ok(candidates.len())
     }
 }
 
 pub struct LeaseGuard {
-    id: String,
-    leases: Arc<Mutex<HashSet<String>>>,
+    _directory: Option<File>,
+    leases: Arc<Mutex<usize>>,
 }
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
-        if let Ok(mut set) = self.leases.lock() {
-            set.remove(&self.id);
+        if let Ok(mut count) = self.leases.lock() {
+            *count -= 1;
         }
     }
 }

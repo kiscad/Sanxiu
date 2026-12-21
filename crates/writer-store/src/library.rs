@@ -758,6 +758,7 @@ impl LibraryRepository {
             params![group.0, order, now_secs, id.0],
         )?;
         let mut sheet = load_sheet_from_conn(&txn, id)?;
+        crate::assets::verify_sheet_blobs(&txn, &sheet)?;
         if resolve_object_conflicts(&txn, &mut sheet)? {
             save_revision(&txn, &sheet, now_secs)?;
         } else {

@@ -1,6 +1,10 @@
 //! Portable Vault snapshots. Serialize only durable rows in canonical key order
 //! followed by referenced blobs, never arbitrary SQLite files, SQL or paths.
 //! Remote data gets bound to statements in a fresh, locally defined schema.
+mod merge;
+pub mod repository;
+pub use merge::{MergeConflict, MergePolicy, MergeReport};
+
 use crate::backup::{BackupManager, copy_blob, snapshot_assets};
 use crate::schema::{self, StoreError};
 use crate::writer_queue::WriterStore;
@@ -312,18 +316,17 @@ impl VaultBundle {
                 OpenFlags::SQLITE_OPEN_READ_ONLY,
             )?;
             for sha in snapshot_assets(&dir.path().join("library.sqlite"))? {
-                let prefix = assets.root().join(&sha[..2]);
-                fs::create_dir_all(&prefix)?;
-                let blob = NamedTempFile::new_in(&prefix)?;
+                if assets.verify_blob(&sha)? {
+                    continue;
+                }
+                let blob = assets.stage(&sha)?;
                 copy_blob(
                     &dir.path().join("assets").join(&sha[..2]).join(&sha),
                     blob.path(),
                     &sha,
                 )?;
-                blob.persist(assets.path_for(&sha)).map_err(|e| e.error)?;
-                File::open(&prefix)?.sync_all()?;
+                assets.publish(blob, &sha)?;
             }
-            File::open(assets.root())?.sync_all()?;
             clear(conn)?;
             for &(table, _, columns) in TABLES {
                 let mut stmt = src.prepare(&format!("SELECT {columns} FROM {table}"))?;
@@ -373,7 +376,7 @@ fn inserter<'a>(
 }
 // An otherwise valid SQLite row can still hold an unusable object (including
 // embedded documents) or refer to a blob the sender never registered.
-fn validate_content(db: &Connection) -> Result<(), StoreError> {
+pub(crate) fn validate_content(db: &Connection) -> Result<(), StoreError> {
     if !db
         .prepare(
             "SELECT 1 FROM nodes WHERE id='inbox'

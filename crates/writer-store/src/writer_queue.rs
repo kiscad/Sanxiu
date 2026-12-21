@@ -108,6 +108,11 @@ impl WriterStore {
         let conn = Connection::open(&db_path)?;
         let (read_only, new_library) = init_schema_with_status(&conn, Some(&db_path))?;
         let assets = AssetStore::for_vault(root.join("assets"), read_only)?;
+        if !read_only && !new_library && crate::assets::repair_references(&conn, &assets).is_err() {
+            // A damaged old vault must still open for reading and recovery.
+            // GC, backup and sync all independently check the graph again.
+            tracing::warn!("Asset references need manual recovery");
+        }
         let faults = Arc::new(Mutex::new(FaultInjector::default()));
         let (tx, rx) = mpsc::channel::<StoreCommand>();
         let worker_faults = faults.clone();
@@ -190,6 +195,10 @@ impl WriterStore {
     /// running inside `open`, because restore staging may create the database
     /// before all asset blobs have been copied.
     pub fn gc_orphan_assets(&self) -> Result<usize, StoreError> {
+        if self.is_read_only() {
+            return Err(StoreError::ReadOnly);
+        }
+        self.flush()?;
         let conn = Connection::open(&self.db_path)?;
         self.assets.gc_orphans(&conn)
     }
@@ -207,8 +216,7 @@ impl WriterStore {
     ) -> Result<writer_core::AssetHash, StoreError> {
         let source = source.as_ref();
         let bytes = std::fs::read(source)?;
-        let hash = self.assets.write_blob(&bytes)?;
-        let hash_for_db = hash.clone();
+        let assets = self.assets.clone();
         let original_name = source
             .file_name()
             .and_then(|name| name.to_str())
@@ -219,9 +227,12 @@ impl WriterStore {
         let owner = sheet_id.clone();
         self.write(move |conn| {
             crate::writer_queue::ensure_sheet_writable(conn, &owner)?;
+            // Hold the DB writer lock from publication through registration.
+            // GC on another handle cannot observe an unowned durable file.
+            let hash = assets.write_blob(&bytes)?;
             AssetStore::register_asset_ref(
                 conn,
-                &hash_for_db,
+                &hash,
                 &mime,
                 bytes.len(),
                 &original_name,
@@ -230,9 +241,8 @@ impl WriterStore {
                 &role,
                 now_secs,
             )?;
-            Ok(())
-        })?;
-        Ok(hash)
+            Ok(hash)
+        })
     }
 
     /// True only for the handle that created the schema. An intentionally
@@ -578,14 +588,19 @@ impl WriterStore {
     /// sheet-scoped asset references. The caller can run this periodically
     /// after the UI's trash retention window has elapsed.
     pub fn purge_trashed_sheets(&self, cutoff_secs: i64) -> Result<usize, StoreError> {
+        let assets = self.assets.clone();
         let removed = self.write(move |conn| {
             let mut stmt = conn.prepare(
-                "SELECT entity_id FROM trash
-                 WHERE entity_kind='sheet' AND deleted_at <= ?1",
+                "SELECT t.entity_id FROM trash t JOIN sheets s ON t.entity_id=s.id
+                 WHERE t.entity_kind='sheet' AND t.deleted_at <= ?1 AND s.deleted=1",
             )?;
             let ids = stmt
                 .query_map([cutoff_secs], |row| row.get::<_, String>(0))?
                 .collect::<Result<Vec<_>, _>>()?;
+            if !ids.is_empty() {
+                crate::assets::validate_references(conn)?;
+                assets.verify_files(conn)?;
+            }
             for id in &ids {
                 conn.execute(
                     "DELETE FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1",
@@ -680,6 +695,7 @@ pub(crate) fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Resu
             checksum
         ],
     )?;
+    crate::assets::record_current(conn, &sheet.id.0, &source, &sheet.objects, false)?;
     crate::documents::persist(
         conn,
         &sheet.id,
@@ -906,8 +922,6 @@ pub(crate) fn save_revision(
     now_secs: i64,
 ) -> Result<(), StoreError> {
     write_checkpoint(conn, sheet)?;
-    let source = sheet.text_string();
-    crate::assets::AssetStore::reconcile_sheet_refs(conn, &sheet.id.0, &source)?;
     conn.execute(
         "UPDATE sheets SET head_rev=?1,checkpoint_rev=?1,updated_at=?2 WHERE id=?3",
         params![sheet.rev.0 as i64, now_secs, sheet.id.0],
@@ -1024,8 +1038,21 @@ pub(crate) fn resolve_object_conflicts(
     Ok(changed)
 }
 
-fn copy_references(conn: &Connection, old: &SheetId, new: &SheetId) -> Result<(), StoreError> {
-    conn.execute("INSERT OR IGNORE INTO asset_refs (sha256,owner_kind,owner_id,role) SELECT sha256,'sheet',?2,role FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1",params![old.0,new.0])?;
+fn copy_references(
+    conn: &Connection,
+    old: &SheetId,
+    new: &SheetId,
+    splitting: bool,
+) -> Result<(), StoreError> {
+    // Both halves of a split derive embedded references from their own
+    // bodies. Whole-sheet operations also retain pending imports. A new note
+    // never inherits another sheet's retained history.
+    conn.execute(
+        "INSERT OR IGNORE INTO asset_refs (sha256,owner_kind,owner_id,role)
+         SELECT sha256,'sheet',?2,role FROM asset_refs WHERE owner_kind='sheet'
+           AND owner_id=?1 AND role<>'history' AND (NOT ?3 OR role NOT IN ('image','dotlottie'))",
+        params![old.0, new.0, splitting],
+    )?;
     conn.execute("INSERT OR IGNORE INTO sheet_keywords (sheet_id,keyword_id) SELECT ?2,keyword_id FROM sheet_keywords WHERE sheet_id=?1",params![old.0,new.0])?;
     Ok(())
 }
@@ -1037,12 +1064,13 @@ pub(crate) fn copy_sheet(
     now_secs: i64,
 ) -> Result<SheetId, StoreError> {
     let mut sheet = load_sheet_from_conn(conn, old)?;
+    crate::assets::verify_sheet_blobs(conn, &sheet)?;
     sheet.id = SheetId::generate();
     sheet.group_id = target.clone();
     sheet.rev = Revision(0);
     remap_objects(&mut sheet.objects);
     insert_sheet(conn, &sheet, now_secs)?;
-    copy_references(conn, old, &sheet.id)?;
+    copy_references(conn, old, &sheet.id, false)?;
     conn.execute("INSERT INTO sheet_goals (sheet_id,words,direction) SELECT ?2,words,direction FROM sheet_goals WHERE sheet_id=?1", params![old.0,sheet.id.0])?;
     Ok(sheet.id)
 }
@@ -1168,6 +1196,7 @@ fn handle_split_sheet(
 ) -> Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError> {
     let group = ensure_sheet_writable(conn, id)?;
     let current = load_sheet_from_conn(conn, id)?;
+    crate::assets::verify_sheet_blobs(conn, &current)?;
     let mode: String =
         conn.query_row("SELECT sort_mode FROM nodes WHERE id=?1", [&group.0], |r| {
             r.get(0)
@@ -1180,7 +1209,7 @@ fn handle_split_sheet(
     let mut order = ordered_ids(conn, &group)?;
     save_revision(conn, &split.left, now_secs)?;
     insert_sheet(conn, &split.right, now_secs)?;
-    copy_references(conn, id, &split.right.id)?;
+    copy_references(conn, id, &split.right.id, true)?;
     let insert_after = |ids: &mut Vec<SheetId>| -> Result<(), StoreError> {
         let at = ids
             .iter()
@@ -1222,10 +1251,11 @@ fn handle_merge_many(
     }
     // A multi-sheet operation produces one new, observable revision.
     merged.rev = next;
+    crate::assets::verify_sheet_blobs(conn, &merged)?;
     let batch = uuid::Uuid::new_v4().to_string();
     detach_sheet(conn, &ids[0])?;
     for id in &ids[1..] {
-        copy_references(conn, id, &ids[0])?;
+        copy_references(conn, id, &ids[0], false)?;
         conn.execute("DELETE FROM objects WHERE sheet_id=?1", [&id.0])?;
         trash_one(conn, id, &batch, now_secs)?;
     }
@@ -1255,6 +1285,7 @@ fn handle_restore_snapshot(
     mut sheet: SheetSnapshot,
     now_secs: i64,
 ) -> Result<DurableReceipt, StoreError> {
+    crate::assets::verify_sheet_blobs(conn, &sheet)?;
     resolve_object_conflicts(conn, &mut sheet)?;
     if !conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sheets WHERE id=?1)",
@@ -1293,6 +1324,7 @@ fn handle_create_version(
     now_secs: i64,
 ) -> Result<String, StoreError> {
     let snap = load_sheet_from_conn(conn, sheet_id)?;
+    crate::assets::record_current(conn, &sheet_id.0, &snap.text_string(), &snap.objects, false)?;
     let version_id = format!("ver-{}", uuid::Uuid::new_v4());
     let objects_json = serde_json::to_string(&snap.objects)?;
     conn.execute(
@@ -1340,6 +1372,7 @@ fn handle_restore_version(
         objects,
     };
 
+    crate::assets::verify_sheet_blobs(conn, &restored)?;
     resolve_object_conflicts(conn, &mut restored)?;
     handle_create_version(conn, sheet_id, "Before restore", now_secs)?;
     save_revision(conn, &restored, now_secs)?;

@@ -68,9 +68,38 @@ pub(crate) fn write_transaction(conn: &Connection) -> Result<Transaction<'_>, St
 
 pub fn configure_connection(conn: &Connection) -> Result<(), StoreError> {
     if prepare_connection(conn)? {
-        conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        // Repository handles open their own connections. Respect the same
+        // read-only recovery mode as the editor until upgrade succeeds.
+        if schema_version(conn)? == Some(1)
+            || (requires_upgrade(conn)? && assets_need_recovery(conn)?)
+        {
+            conn.execute_batch("PRAGMA query_only = ON")?;
+        } else {
+            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+        }
     }
     Ok(())
+}
+
+fn assets_need_recovery(conn: &Connection) -> Result<bool, StoreError> {
+    let root = conn
+        .path()
+        .and_then(|p| std::path::Path::new(p).parent())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    let assets = crate::assets::AssetStore::for_vault(root.join("assets"), true)?;
+    crate::assets::needs_recovery(conn, &assets)
+}
+
+pub(crate) fn requires_upgrade(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(match schema_version(conn)? {
+        Some(1) => true,
+        // The first build with a documents table projected private review
+        // material too. Snapshot it before replacing the derived data.
+        Some(CURRENT_SCHEMA_VERSION) => conn
+            .prepare("SELECT 1 FROM note_documents WHERE format_version=1 LIMIT 1")?
+            .exists([])?,
+        _ => false,
+    })
 }
 
 // Connection-local settings only. Changing the journal mode can write the
@@ -107,25 +136,31 @@ pub(crate) fn init_schema_with_status(
         [],
         |r| r.get(0),
     )?;
-    let upgrading = match schema_version(&transaction)? {
-        None if fresh => false,
-        Some(1) => true,
-        // The first build with a documents table projected private review
-        // material too. Snapshot it before replacing the derived data.
-        Some(CURRENT_SCHEMA_VERSION) => transaction
-            .prepare("SELECT 1 FROM note_documents WHERE format_version=1 LIMIT 1")?
-            .exists([])?,
+    match schema_version(&transaction)? {
+        None if fresh => (),
+        Some(1 | CURRENT_SCHEMA_VERSION) => (),
         _ => {
             return Err(StoreError::IntegrityFailed(
                 "unsupported vault schema".into(),
             ));
         }
-    };
+    }
+    let upgrading = requires_upgrade(&transaction)?;
     if upgrading {
         let path = db.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
             StoreError::IntegrityFailed("a file-backed vault is required for upgrade".into())
         })?;
-        crate::backup::BackupManager::before_replacement(path)?;
+        if let Err(error) = crate::backup::BackupManager::before_replacement(path) {
+            // Do not strand old notes when their attachments were removed by
+            // legacy GC. No DDL or journal-mode changes before a good backup.
+            if assets_need_recovery(&transaction)? {
+                transaction.rollback()?;
+                conn.execute_batch("PRAGMA query_only = ON")?;
+                tracing::warn!("Attachments require recovery before the vault can be upgraded");
+                return Ok((true, false));
+            }
+            return Err(error);
+        }
     }
     conn.execute_batch(
         "CREATE TABLE IF NOT EXISTS schema_meta (
@@ -189,6 +224,8 @@ pub(crate) fn init_schema_with_status(
             source_checksum TEXT NOT NULL,
             checksum TEXT NOT NULL
         );
+        CREATE INDEX IF NOT EXISTS legacy_note_documents ON note_documents(format_version)
+            WHERE format_version=1;
         CREATE TRIGGER IF NOT EXISTS remove_trashed_note_document
         AFTER UPDATE OF deleted ON sheets WHEN NEW.deleted <> 0
         BEGIN

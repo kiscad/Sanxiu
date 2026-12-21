@@ -1,6 +1,6 @@
 use crate::assets::AssetStore;
 use crate::schema::StoreError;
-use crate::writer_queue::{WriterStore, load_sheet_from_conn, remap_objects, sha256_str};
+use crate::writer_queue::{WriterStore, load_sheet_from_conn, remap_objects};
 use rusqlite::{Connection, backup::Backup};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -9,6 +9,8 @@ use std::fs::{self, File};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 use writer_core::{GroupId, SheetId, SheetSnapshot};
+
+mod recovery;
 
 /// Manifest stored inside every atomic backup snapshot directory.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -103,13 +105,23 @@ impl BackupManager {
             let mut dst = Connection::open(&dst_db_path)?;
             let backup = Backup::new(&src, &mut dst)?;
             backup.run_to_completion(100, Duration::from_millis(5), None)?;
+            drop(backup);
+            // The upgrader takes its safety copy before installing the
+            // current schema. Recover proven references in that private copy
+            // only, leaving the source untouched until the backup is verified.
+            if crate::schema::requires_upgrade(&dst)? {
+                crate::assets::repair_references(&dst, assets)?;
+            }
         }
 
         let asset_hashes = snapshot_assets(&dst_db_path)?;
         for sha in &asset_hashes {
             let dst = assets_dir.join(&sha[..2]);
             fs::create_dir_all(&dst)?;
-            copy_blob(&assets.path_for(sha), &dst.join(sha), sha)?;
+            let source = assets.existing_blob(sha)?.ok_or_else(|| {
+                StoreError::IntegrityFailed(format!("missing or unsafe source asset {sha}"))
+            })?;
+            copy_blob(&source, &dst.join(sha), sha)?;
             sync_dir(&dst)?;
         }
         sync_dir(&assets_dir)?;
@@ -278,7 +290,7 @@ impl BackupManager {
             .prepare(
                 "SELECT a.sha256,a.mime,a.byte_len,a.original_name,r.role
              FROM asset_refs r JOIN assets a ON a.sha256=r.sha256
-             WHERE r.owner_kind='sheet' AND r.owner_id=?1",
+             WHERE r.owner_kind='sheet' AND r.owner_id=?1 AND r.role<>'history'",
             )?
             .query_map([&id.0], |r| {
                 Ok((
@@ -408,9 +420,45 @@ fn is_backup_id(id: &str) -> bool {
     id.starts_with("bk-") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
 }
 
+impl WriterStore {
+    /// Verify the same snapshot and attachment invariants as a portable
+    /// export, without building a backup or a bundle. Returns unique blobs.
+    pub fn verify_integrity(&self) -> Result<usize, StoreError> {
+        self.flush()?;
+        verify_local(self.db_path(), self.assets())
+    }
+
+    /// Inspect an existing vault without opening a writer, repairing records,
+    /// upgrading its schema or creating any missing directories.
+    pub fn verify_integrity_at(root_dir: impl AsRef<Path>) -> Result<usize, StoreError> {
+        let root = root_dir.as_ref();
+        let assets = AssetStore::for_vault(root.join("assets"), true)?;
+        verify_local(&root.join("library.sqlite"), &assets)
+    }
+}
+
+fn verify_local(db: &Path, assets: &AssetStore) -> Result<usize, StoreError> {
+    let _lease = assets.acquire_lease("integrity-check");
+    let mut conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
+    let tx = conn.transaction()?;
+    checked_assets(&tx)?;
+    // Old backups may predate the pin table used by the v2 validator.
+    if crate::schema::schema_version(&tx)? == Some(crate::schema::CURRENT_SCHEMA_VERSION) {
+        crate::drive::validate_content(&tx)?;
+    }
+    let count = assets.verify_files(&tx)?;
+    tx.commit()?;
+    Ok(count)
+}
+
 pub(crate) fn snapshot_assets(db: &Path) -> Result<Vec<String>, StoreError> {
     let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    if crate::schema::has_newer_schema(&conn)? {
+    checked_assets(&conn)
+}
+
+fn checked_assets(conn: &Connection) -> Result<Vec<String>, StoreError> {
+    if crate::schema::has_newer_schema(conn)? {
         return Err(StoreError::ReadOnly);
     }
     let integrity: String = conn.query_row("PRAGMA integrity_check", [], |r| r.get(0))?;
@@ -419,29 +467,12 @@ pub(crate) fn snapshot_assets(db: &Path) -> Result<Vec<String>, StoreError> {
             "backup integrity or foreign key check failed: {integrity}"
         )));
     }
-    if conn.prepare("SELECT 1 FROM sheets s LEFT JOIN checkpoints c ON c.sheet_id=s.id AND c.rev=s.checkpoint_rev WHERE c.sheet_id IS NULL")?.exists([])?{
-        return Err(StoreError::IntegrityFailed("missing current checkpoint".into()));
-    }
-    let mut stmt = conn.prepare("SELECT source,objects_json,checksum FROM checkpoints")?;
-    let mut rows = stmt.query([])?;
-    while let Some(row) = rows.next()? {
-        let source: String = row.get(0)?;
-        let payload: String = row.get(1)?;
-        if sha256_str(&source, &payload) != row.get::<_, String>(2)? {
-            return Err(StoreError::IntegrityFailed(
-                "backup checkpoint checksum mismatch".into(),
-            ));
-        }
-        serde_json::from_str::<Vec<writer_core::InlineObject>>(&payload)?;
-    }
+    crate::assets::validate_references(conn)?;
     let assets = conn
         .prepare("SELECT DISTINCT sha256 FROM asset_refs ORDER BY sha256")?
         .query_map([], |row| row.get(0))?
         .collect::<Result<Vec<String>, _>>()?;
-    if assets
-        .iter()
-        .any(|sha| sha.len() != 64 || !sha.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
+    if assets.iter().any(|sha| !crate::assets::valid_hash(sha)) {
         return Err(StoreError::IntegrityFailed("malformed asset key".into()));
     }
     Ok(assets)
@@ -455,7 +486,9 @@ fn verify_dir(dir: &Path, id: &str) -> Result<BackupManifest, StoreError> {
             "backup id or database hash mismatch".into(),
         ));
     }
-    let hashes = snapshot_assets(&db)?;
+    let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
+    let hashes = checked_assets(&conn)?;
     let mut listed = manifest.assets.clone();
     listed.sort();
     if hashes != listed {
@@ -463,14 +496,7 @@ fn verify_dir(dir: &Path, id: &str) -> Result<BackupManifest, StoreError> {
             "backup asset list mismatch".into(),
         ));
     }
-    for sha in hashes {
-        let blob = dir.join("assets").join(&sha[..2]).join(&sha);
-        if !blob.is_file() || sha256_file(&blob)? != sha {
-            return Err(StoreError::IntegrityFailed(format!(
-                "corrupted or missing blob {sha}"
-            )));
-        }
-    }
+    AssetStore::for_vault(dir.join("assets"), true)?.verify_files(&conn)?;
     Ok(manifest)
 }
 
