@@ -1,6 +1,7 @@
 //! Every published name is a commit. A listing is sufficient to detect
 //! divergent copies, even if two machines publish at the same instant.
 //! No mutable "latest" pointer, clock ordering, remote deletion or live WAL.
+mod branches;
 pub(super) mod offline;
 mod recovery;
 mod transfer;
@@ -587,33 +588,15 @@ fn exchange(
             return Ok(incoming(head.clone(), true, true));
         }
     }
-    // A third device can see a race before either writer does. If it
-    // still holds the exact common base, safely combine independent heads.
-    // Never label either remote branch as this device's own conflict copy.
-    if let (Some(base), [a, b]) = (base, history.heads.as_slice())
-        && base.digest == local
-        && a.digest != local
-        && b.digest != local
+    // Keep the two-party path for a participant who can preview and
+    // resolve note-level differences. A third device cannot label either
+    // remote branch as its local edit.
+    if let Some(base) = base
         && decision.is_none()
-        && let Some(parent) = history.common(a, b)
-        && parent.id() == base.revision
+        && history.heads.len() >= 2
+        && (history.heads.len() > 2 || !history.heads.iter().any(|h| h.digest == local))
     {
-        let ancestor = file.with_file_name("ancestor");
-        let left = file.with_file_name("left");
-        let right = file.with_file_name("right");
-        transfer.download(parent, &ancestor, false)?;
-        transfer.download(a, &left, false)?;
-        transfer.download(b, &right, false)?;
-        let plan = VaultBundle::merge(
-            &ancestor,
-            &left,
-            &right,
-            &file,
-            now_secs(),
-            MergePolicy::Auto,
-        )
-        .map_err(err)?;
-        if let Some(meta) = plan.merged {
+        if let Some(meta) = branches::reconcile(&transfer, base, &local, &file)? {
             let tip = transfer.publish(&file, &meta, &history.heads, &local, |tip| {
                 recovery::record(store, settings, &local, tip)
             })?;

@@ -955,3 +955,5 @@ fn mixed_decisions_are_scoped_to_exact_versions_and_preserve_independent_edits()
         assert_eq!(b.review(&remote).merge.unwrap().conflicts.len(), 3);
     }
 }
+
+mod branches;
