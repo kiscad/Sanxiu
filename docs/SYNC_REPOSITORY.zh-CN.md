@@ -86,13 +86,14 @@ cp docs/research/probes/{product_repository,sync_probe}.rs "$work/crates/writer-
 (cd "$work" && cargo run --release --locked -p writer-store --example product_repository)
 ```
 
-以下命令分别运行工作区测试、一万篇笔记的发布模式测试和三套 Linux 桌面测试。桌面测试使用隔离文库与模拟的 SSH 或 rclone 命令，需要 Xvfb、xdotool、Pillow、D-Bus 和可用的图形驱动。可传入 `--xvfb` 和 `--icd` 指定 Xvfb 程序与 Vulkan 驱动清单。最后一项实际等待 5 分钟。真实主机的登录、休眠、网络与 OAuth 授权需在接入时另测。
+以下命令分别运行工作区测试、一万篇笔记的发布模式测试和四套 Linux 桌面测试。桌面测试使用隔离文库与模拟的 SSH 或 rclone 命令，需要 Xvfb、xdotool、Pillow、D-Bus 和可用的图形驱动。可传入 `--xvfb` 和 `--icd` 指定 Xvfb 程序与 Vulkan 驱动清单。最后一项实际等待 5 分钟。真实主机的登录、休眠、网络与 OAuth 授权需在接入时另测。
 
 ```bash
 cargo test --locked --workspace
 cargo test --release --locked -p writer-store --test r3_scale -- --ignored
 cargo build --release --locked -p writer
 python3 -B tests/desktop/drive.py target/release/writer
+python3 -B tests/desktop/sync_conflicts.py target/release/writer
 python3 -B tests/desktop/ssh_sync.py target/release/writer
 python3 -B tests/desktop/sync_resume.py target/release/writer
 ```

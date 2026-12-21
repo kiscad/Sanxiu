@@ -2,7 +2,7 @@ use super::*;
 use gpui_kit::{Div, Role};
 
 impl WriterWorkspace {
-    fn sync_button(
+    pub(super) fn sync_button(
         &self,
         id: impl Into<String>,
         label: &'static str,
@@ -88,6 +88,15 @@ impl WriterWorkspace {
             .is_some_and(|m| !m.structural_conflict);
         if let Some(choice) = &self.sync.pending {
             let msg = match choice {
+                Choice::ByNote(choices) => {
+                    if let Some(report) = review.merge.as_ref() {
+                        content = content.child(self.resolution_summary(report, choices));
+                    }
+                    tr(
+                        "Apply these choices and merge independent edits? Cancel to return to the preview.",
+                        "按以上选择处理冲突并合并独立修改？取消可返回逐篇预览。",
+                    )
+                }
                 Choice::KeepBoth => tr(
                     "Keep both versions of each conflicting note and merge the other edits? A backup will be saved.",
                     "为每篇冲突笔记保留两份，合并其余修改？应用前将备份本机文库。",
@@ -159,81 +168,7 @@ impl WriterWorkspace {
                     "分组、排序或关联内容无法独立合并。请先检查双方副本，再选择整库版本。",
                 )));
             } else {
-                let title = |name: &Option<String>| {
-                    name.as_deref()
-                        .unwrap_or(tr("Deleted", "已删除"))
-                        .chars()
-                        .take(26)
-                        .collect::<String>()
-                };
-                let mut details = div().flex().flex_col().gap(px(6.)).flex_shrink_0();
-                for (i, c) in m.conflicts.iter().enumerate() {
-                    let heading = div().text_color(t.fg_muted).child(format!(
-                        "{}  ↔  {}",
-                        title(&c.local_title),
-                        title(&c.remote_title)
-                    ));
-                    if i == 0 {
-                        content = content.child(heading);
-                    } else {
-                        details = details.child(heading);
-                    }
-                    if c.local_preview.is_none() && c.remote_preview.is_none() {
-                        details = details.child(tr(
-                            "The text matches. Check attachments, properties or history.",
-                            "正文相同，请核对附件、属性或历史。",
-                        ));
-                    } else {
-                        for (label, preview) in [
-                            (tr("Local", "本机"), &c.local_preview),
-                            (tr("Remote", "远端"), &c.remote_preview),
-                        ] {
-                            let text = match preview.as_deref() {
-                                None => tr("Deleted", "已删除"),
-                                Some("") => tr("Empty note", "空白笔记"),
-                                Some(text) => text,
-                            };
-                            details = details.child(format!("{label}   ·   {text}"));
-                        }
-                    }
-                }
-                return content
-                    .child(tr(
-                        "Independent edits will be merged. One choice applies to all conflicts.",
-                        "独立修改将自动合并。以下选择适用于全部冲突笔记。",
-                    ))
-                    .child(
-                        row()
-                            .child(self.sync_button(
-                                "sync-both",
-                                tr("Keep both", "两份都保留"),
-                                Action::KeepBoth,
-                                true,
-                                cx,
-                            ))
-                            .child(self.sync_button(
-                                "sync-local",
-                                tr("Prefer local", "以本机为准"),
-                                Action::Local,
-                                false,
-                                cx,
-                            ))
-                            .child(self.sync_button(
-                                "sync-remote-0",
-                                tr("Prefer remote", "以远端为准"),
-                                Action::Remote(review.other.unwrap_or(0)),
-                                false,
-                                cx,
-                            ))
-                            .child(self.sync_button(
-                                "sync-back",
-                                tr("Later", "稍后处理"),
-                                Action::Back,
-                                false,
-                                cx,
-                            )),
-                    )
-                    .child(details);
+                return self.note_review(content, m, review.other.unwrap_or(0), cx);
             }
         }
         let notes = |n| tr(if n == 1 { "note" } else { "notes" }, "篇笔记");

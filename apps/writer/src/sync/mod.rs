@@ -7,6 +7,7 @@ use std::{
     path::Path,
     time::{Duration, Instant},
 };
+mod conflicts;
 mod protocol;
 mod schedule;
 mod view;
@@ -23,6 +24,7 @@ enum Action {
     Check,
     Local,
     KeepBoth,
+    Notes(conflicts::Edit),
     Remote(usize),
     Confirm,
     Back,
@@ -67,6 +69,7 @@ pub(super) struct Panel {
     timer: Option<gpui_kit::Task<()>>,
     review: Option<Review>,
     pending: Option<Choice>,
+    notes: conflicts::Editor,
     message: String,
     warning: bool,
     paused: bool,
@@ -99,6 +102,7 @@ impl Panel {
             timer: None,
             review: None,
             pending: None,
+            notes: Default::default(),
             message,
             warning,
             paused: false,
@@ -130,6 +134,7 @@ impl Panel {
     fn reset(&mut self) {
         self.review = None;
         self.pending = None;
+        self.notes = Default::default();
         self.warning = false;
         self.message.clear();
     }
@@ -243,6 +248,7 @@ impl WriterWorkspace {
             Action::Logout => self.start_job(Job::Logout, false, w, cx),
             Action::Back if self.sync.pending.is_some() => self.sync.pending = None,
             Action::Back => self.sync.reset(),
+            Action::Notes(edit) => self.sync.edit_conflicts(edit),
             Action::KeepBoth => self.sync.pending = Some(Choice::KeepBoth),
             Action::Local => self.sync.pending = Some(Choice::Local),
             Action::Remote(i) => self.sync.pending = Some(Choice::Cloud(i)),

@@ -21,7 +21,7 @@ use std::{
 use transfer::Transfer;
 use writer_store::{
     backup::BackupSource,
-    drive::{BundleManifest, MAX_BUNDLE_BYTES, MergePolicy, MergeReport, VaultBundle},
+    drive::{BundleManifest, MAX_BUNDLE_BYTES, MergePolicy, MergeReport, NoteChoices, VaultBundle},
     writer_queue::WriterStore,
 };
 
@@ -403,6 +403,7 @@ pub(super) enum Choice {
     Local,
     Cloud(usize),
     KeepBoth,
+    ByNote(NoteChoices),
 }
 #[derive(Clone, Debug)]
 pub(super) struct Decision(pub Review, pub Choice);
@@ -661,6 +662,7 @@ fn exchange(
             Some(Choice::Local) => MergePolicy::PreferLocal,
             Some(Choice::Cloud(i)) if i == other => MergePolicy::PreferRemote,
             Some(Choice::KeepBoth) => MergePolicy::KeepBoth,
+            Some(Choice::ByNote(ref choices)) => MergePolicy::ByNote(choices.clone()),
             _ => MergePolicy::Auto,
         };
         let mut report =
@@ -698,7 +700,7 @@ fn exchange(
             return Ok(Outcome::Review(review));
         }
         if !review.merge.as_ref().is_some_and(|r| r.structural_conflict)
-            || matches!(approved, Some(Choice::KeepBoth))
+            || matches!(approved, Some(Choice::KeepBoth | Choice::ByNote(_)))
         {
             return Err(
                 "Cannot safely copy this conflict · 无法安全生成冲突副本，请保留两端并手动处理"
@@ -726,7 +728,7 @@ fn exchange(
     };
     transfer.check()?;
     let (meta, selected) = match choice {
-        Choice::KeepBoth => return Err(CHANGED.into()),
+        Choice::KeepBoth | Choice::ByNote(_) => return Err(CHANGED.into()),
         Choice::Local => {
             let m = VaultBundle::create(store, &file, now_secs()).map_err(err)?;
             if m.digest != local {

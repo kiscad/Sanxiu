@@ -892,3 +892,66 @@ fn future_repository_cannot_look_empty_or_be_overwritten_even_with_an_old_approv
         fs::remove_file(path).unwrap();
     }
 }
+
+#[test]
+fn mixed_decisions_are_scoped_to_exact_versions_and_preserve_independent_edits() {
+    use writer_store::drive::NoteChoice;
+    for stale in ["local", "remote", "neither"] {
+        let (remote, mut a, mut b, _) = pair();
+        a.edit("copy");
+        a.edit("remote");
+        a.sync(&remote, None);
+        b.sync(&remote, None);
+        for name in ["中文", "remote", "copy"] {
+            a.add_text(name, "A ");
+            b.add_text(name, "B ");
+        }
+        a.edit("a-only");
+        b.edit("b-only");
+        a.sync(&remote, None);
+        let before = (b.digest(), remote.list().unwrap().len());
+        let review = b.review(&remote);
+        assert_eq!(review.merge.as_ref().unwrap().conflicts.len(), 3);
+        let choice = Choice::ByNote(NoteChoices {
+            default: NoteChoice::KeepBoth,
+            overrides: [
+                ("中文".into(), NoteChoice::Local),
+                ("remote".into(), NoteChoice::Remote),
+            ]
+            .into(),
+        });
+        let decision = Decision(review, choice.clone());
+        // Leaving the review and opening it again is read-only.
+        assert_eq!(decision.0, b.review(&remote));
+        assert_eq!(before, (b.digest(), remote.list().unwrap().len()));
+        match stale {
+            "local" => b.add_text("copy", "later "),
+            "remote" => {
+                a.add_text("copy", "later ");
+                a.sync(&remote, None);
+            }
+            _ => {
+                let tip = b.sync(&remote, Some(choice));
+                assert_eq!(a.sync(&remote, None), tip);
+                assert_eq!(a.body("中文"), "B 中文");
+                assert_eq!(a.body("remote"), "A remote");
+                assert_eq!(a.body("copy"), "B copy");
+                assert_eq!(a.body("a-only"), "a-only");
+                assert_eq!(a.body("b-only"), "b-only");
+                let notes = writer_store::library::LibraryRepository::new(a.store.db_path())
+                    .list_all_sheet_summaries()
+                    .unwrap();
+                assert_eq!(notes.len(), 6);
+                assert_eq!(notes.iter().filter(|s| s.title == "A copy").count(), 1);
+                continue;
+            }
+        }
+        let before = (b.digest(), remote.list().unwrap().len());
+        assert_eq!(
+            b.check(&remote, Some(decision)).err().as_deref(),
+            Some(CHANGED)
+        );
+        assert_eq!(before, (b.digest(), remote.list().unwrap().len()));
+        assert_eq!(b.review(&remote).merge.unwrap().conflicts.len(), 3);
+    }
+}
