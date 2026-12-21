@@ -269,6 +269,24 @@ impl VaultBundle {
         unpack(path.as_ref(), dir.path(), max_bytes, Area::Temp)
     }
 
+    /// Display only a bounded title sample, derived in a private staging
+    /// database from a verified bundle. Never trust a remote search index.
+    pub fn title_sample(path: impl AsRef<Path>, max_bytes: u64) -> Result<Vec<String>, StoreError> {
+        let dir = staging_dir(&std::env::temp_dir())?;
+        unpack(path.as_ref(), dir.path(), max_bytes)?;
+        let db = Connection::open_with_flags(
+            dir.path().join("library.sqlite"),
+            OpenFlags::SQLITE_OPEN_READ_ONLY,
+        )?;
+        Ok(db
+            .prepare(
+                "SELECT substr(i.title,1,80) FROM sheets s JOIN sheet_index i ON i.sheet_id=s.id
+             WHERE s.deleted=0 ORDER BY s.updated_at DESC,s.id LIMIT 5",
+            )?
+            .query_map([], |r| r.get(0))?
+            .collect::<Result<_, _>>()?)
+    }
+
     /// Publish only a fully verified new vault. A nonempty target is never
     /// replaced, even if a file appears while the bundle is being decoded.
     pub fn restore(

@@ -887,3 +887,31 @@ fn mixed_review_shows_private_metadata_and_handles_delete_edit_in_both_direction
     assert!(merged.assets().verify_blob(&right).unwrap());
     assert!(!merged.assets().path_for(&left).exists());
 }
+
+#[test]
+fn verified_title_samples_are_bounded_and_exclude_trash() {
+    let p = Pair::new(|_| {});
+    for number in 0..6 {
+        let name = format!("new-{number}");
+        p.a.create_sheet(
+            SheetSnapshot::new(id(&name), inbox(), &format!("{number}{}", "文".repeat(100))),
+            100 + number,
+        )
+        .unwrap();
+    }
+    repo(&p.a).trash_sheet(&id("new-4"), 120).unwrap();
+    p.freeze();
+    let titles = VaultBundle::title_sample(p.file("a"), MAX_BUNDLE_BYTES).unwrap();
+    assert_eq!(titles.len(), 5);
+    assert_eq!(
+        titles
+            .iter()
+            .map(|t| t.chars().next().unwrap())
+            .collect::<String>(),
+        "53210"
+    );
+    assert!(titles.iter().all(|s| s.chars().count() <= 80));
+    assert!(VaultBundle::title_sample(p.file("a"), 16).is_err());
+    fs::write(p.file("a"), b"broken").unwrap();
+    assert!(VaultBundle::title_sample(p.file("a"), MAX_BUNDLE_BYTES).is_err());
+}
