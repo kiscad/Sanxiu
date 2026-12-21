@@ -19,11 +19,11 @@ WRITER = os.getenv("SANXIU_TRIAL_WRITER")
 
 
 def simulated():
-    phases = {"upgrade": "dual", "rollback": "dual", "restored": "archive"}
+    phases = {"upgrade": "dual", "rollback": "dual", "reapply": "dual", "restored": "archive"}
     for phase, roles in trial.ROLES.items():
         for role in roles:
-            up = phase == "upgrade"
-            binary = "e" if up else ("a" if role == "D" else role.lower())
+            up = phase not in ("joined", "dual", "rollback")
+            binary = {"A": "e", "B": "f", "C": "c", "D": "e"}[role] if up else role.lower()
             yield {
                 "role": role,
                 "phase": phase,
@@ -65,8 +65,41 @@ class CompareTests(unittest.TestCase):
 
     def test_cross_platform_matrix_and_complete_dual_subset(self):
         self.assertEqual(set(trial.compare(self.reports, "three")), set(trial.ROLES))
-        self.assertEqual(len(trial.compare(self.reports[:8], "two")), 4)
+        self.assertEqual(len(trial.compare(self.reports[:10], "two")), 5)
+        self.assertEqual(len(trial.compare(self.reports[::-1], "three")), 10)
         self.assertEqual(list(trial.compare(self.reports[:2])), ["joined"])
+
+    def test_reapply_requires_the_same_upgrade_and_unchanged_notes_before_mac_joins(self):
+        with self.assertRaisesRegex(ValueError, "reapply"):
+            trial.compare(self.reports[:8], "two")
+        for changed in (
+            {"binary": "a" * 64},
+            {"build": "a" * 20},
+            {"digest": "9" * 64},
+            {"launch": self.reports[4]["launch"]},
+        ):
+            reports = copy.deepcopy(self.reports[:10])
+            for report in reports:
+                if report["phase"] == "reapply":
+                    report.update(changed)
+            with self.subTest(changed=changed), self.assertRaises(ValueError):
+                trial.compare(reports, "two")
+
+    def test_three_device_trial_and_offline_recovery_cannot_silently_use_the_old_build(self):
+        for roles in ("ABC", "C", "D"):
+            reports = copy.deepcopy(self.reports)
+            for r in reports:
+                if r["role"] in roles and r["phase"] in (
+                    "turns",
+                    "archive",
+                    "moved",
+                    "restored",
+                    "continued",
+                ):
+                    key = "a" if r["role"] == "D" else r["role"].lower()
+                    r.update(binary=key * 64, build=key * 20, source="1" * 64)
+            with self.subTest(roles=roles), self.assertRaises(ValueError):
+                trial.compare(reports, "three")
 
     def test_missing_duplicated_and_replayed_roles(self):
         bad = [[], self.reports[:-1], self.reports + self.reports[:1], self.reports[2:]]

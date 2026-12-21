@@ -11,7 +11,9 @@
 | C | macOS，等双机通过后加入，负责删改中的编辑和换仓后的首次发布 | 4 |
 | D | 任意一台电脑上的第四个空目录，断网后恢复，始终不绑定仓库 | 保持默认 |
 
-在各端准备同一干净提交的[本机候选](profiles.zh-CN.md)、Python 3.9 以上、[试用工具](../../tests/sync/machine_trial.py)及其同目录的[合成夹具](../../tests/sync/machine_trial.bundle)。先核对[系统安装与桌面会话](linux-install.zh-CN.md)、[Mac 启动](macos.zh-CN.md)及[SSH 主机指纹和权限](../VAULT_SYNC.zh-CN.md#用-ssh-文件仓库)。仓库机可以是 Mac mini、Linux 或 NAS。本轮只用专用的空目录和普通 SSH 仓库。加密仓库另走密钥恢复流程。
+在各端准备同一干净提交的[本机候选](profiles.zh-CN.md)，A、B 还需分别准备旧版基线、Python 3.9 以上、[试用工具](../../tests/sync/machine_trial.py)及其同目录的[合成夹具](../../tests/sync/machine_trial.bundle)。先核对[系统安装与桌面会话](linux-install.zh-CN.md)、[Mac 启动](macos.zh-CN.md)及[SSH 主机指纹和权限](../VAULT_SYNC.zh-CN.md#用-ssh-文件仓库)。仓库机可以是 Mac mini、Linux 或 NAS。本轮只用专用的空目录和普通 SSH 仓库。加密仓库另走密钥恢复流程。
+
+**先安排版本，再初始化。** 全程从新版源码目录运行脚本。以本次双版本包为例，A、B 先在独立测试账号按[签名更新说明](updates.zh-CN.md)准备各端旧版 `bdd05ea` 和本轮新版的原始签名包，依次使用序号 1、2。先安装旧版，后续保留一份旧包和同一份新包。如果在该账号完成过旧 → 新 → 旧 → 新的演练，先通过 `rollback` 切回已登记的旧版。不要清空信任记录或用低序号重新安装。旧版不支持有空格的远端路径，第一处仓库先用不含空格的绝对路径。三机迁仓时可在新仓路径中测试空格。
 
 A 运行一次 `python3 -c 'import secrets; print(secrets.token_hex(8))'`，把 16 位试验码交给其他端，**同步名称也填这个试验码**。每台电脑从同一份源代码的根目录运行以下命令。在 `read` 时粘贴 A 生成的试验码并按回车。将角色和二进制路径换成实际值，保持同一终端或记下工作目录。整轮重测时新建工作目录、仓库和试验码。
 
@@ -26,7 +28,7 @@ root="$work/$role"
 python3 -B "$trial" init "$root" "$role" "$code" --writer "$writer"
 ```
 
-核对各机输出的 `source` 相同，`profile` 为 `daily`，`mode` 为 `release`。不同平台的 `build` 和程序散列可以不同。只有 A 导入六篇合成笔记并新增一篇试验码笔记。B、C 从新环境开始，D 直接跳到恢复。每一轮都用第一条命令打开，完成操作、保存并完全退出后用第二条采集。按下面两表替换阶段名，报告存到文库之外。
+核对同一阶段各机输出的 `source` 相同，`profile` 为 `daily`，`mode` 为 `release`。不同平台的 `build` 和程序散列可以不同。只有 A 导入六篇合成笔记并新增一篇试验码笔记。B、C 从新环境开始，D 直接跳到恢复。每一轮都用第一条命令打开，完成操作、保存并完全退出后用第二条采集。按下面两表替换阶段名，报告存到文库之外。
 
 ```bash
 python3 -B "$trial" open "$root" --writer "$writer"
@@ -46,8 +48,9 @@ python3 -B "$trial" capture "$root" "$phase" --writer "$writer" --output "$work/
 | `dual` | B 在「接力」写入 `B0` 并发布，A 接收。两端离线，分别在「双改」原文前加 `DUAL-A ` 和 `DUAL-B `。A 先发布，B 再同步并选「两份都保留」。A 接收后两机均应看到两份。 |
 | `upgrade` | 双机停止改稿，保存完整副本。按[升级与回退](updates.zh-CN.md)各自升级到同一个新源码版本，核对实际启动的程序并打开试用文库，退出后采集。 |
 | `rollback` | 双机回退到原程序，打开、检查并退出。采集后与前两轮比较。回退程序不应回退笔记。 |
+| `reapply` | 双机重新 `apply` 各自 `upgrade` 时使用的原签名包。在同一试用文库打开、核对并退出，另采两份报告。程序应与本机首次升级完全一致，数据摘要与 `dual` 一致。 |
 
-将两端的 8 份 JSON 汇到新的 `reports` 目录，运行 `python3 -B "$trial" compare --full two reports/*.json`。任何阶段也可以单独运行 `python3 -B "$trial" compare reports/joined-*.json`。单轮比较只核对本轮数据，不能确认升级与回退。以下三机步骤使用回退后的基线程序。
+将两端的 10 份 JSON 汇到新的 `reports` 目录，运行 `python3 -B "$trial" compare --full two reports/*.json`。任何阶段也可以单独运行 `python3 -B "$trial" compare reports/joined-*.json`。单轮比较只核对本轮数据，不能确认升级与回退。两端通过后保持新版，C 在此时用同一源码构建的 Mac 新版初始化并加入。此前只收集到回退的 8 份报告时，保留原件，按上表补齐两份重新升级记录后再开始三机。
 
 ## T34 三机、迁仓和灾难恢复
 
@@ -61,7 +64,7 @@ python3 -B "$trial" capture "$root" "$phase" --writer "$writer" --output "$work/
 
 同时开始不保证同时发布。若只有两头或顺序发布，记录为未复现，保留结果，在新的共同版本下重试。重试前确保三端「三头」正文只剩原文。**三次顺序保存无法通过三头检查**。若需要稳定复现，使用下方的单机测试控制三份目录的可见时机，现场记录仍须单列。
 
-D 的 `init` 与前面相同，使用相同试验码和基线程序。将完整密封归档放在 D 目录外，保留校验清单和所有对象。先执行恢复，再执行续写。
+D 的 `init` 与前面相同，使用相同试验码和所在写作端刚完成三机验收的同一新版程序。将完整密封归档放在 D 目录外，保留校验清单和所有对象。先执行恢复，再执行续写。
 
 ```bash
 archive=/absolute/path/to/archive
@@ -72,7 +75,7 @@ python3 -B "$trial" open "$root" --writer "$writer"
 python3 -B "$trial" capture "$root" continued --writer "$writer" --output "$work/continued-D.json"
 ```
 
-汇总双机和三机共 19 份阶段报告，运行 `python3 -B "$trial" compare --full three reports/*.json`。保留 `restore` 输出的原始报告，它包含三份分支验证结果。验证器检查完整归档、唯一汇合头和同一父版本的三个子版本，逐个恢复到新的临时文库，核对三份标记，最后才恢复 D。缺块、缺分支、归档与恢复摘要不符均会中止。
+汇总双机和三机共 21 份阶段报告，运行 `python3 -B "$trial" compare --full three reports/*.json`。保留 `restore` 输出的原始报告，它包含三份分支验证结果。验证器检查完整归档、唯一汇合头和同一父版本的三个子版本，逐个恢复到新的临时文库，核对三份标记，最后才恢复 D。缺块、缺分支、归档与恢复摘要不符均会中止。
 
 ## 证据边界与复跑
 
@@ -91,5 +94,7 @@ python3 -B -m unittest discover -s tests/sync -p 'test_machine_trial.py' -v
 ```
 
 本轮核对工具已改用第 2 版报告，请勿混用旧报告。新增反例覆盖普通 Arch 伪作 Omarchy、Rosetta、跨系统构建标识混用、升级中途更换架构、重复启动记录和采集程序与启动程序不一致。Ubuntu 使用已核对的 `bdd05ea` 候选和合成数据复跑，其他平台身份检查使用模拟输入。复核时还重现了两处问题。原采集器会为夹具内意外新增的笔记计算摘要，原命令重跑失败时会清空旧报告。修订后 13 项报告测试通过，覆盖混入私稿、正文与废纸篓夹杂其他文字、错用文库或归档、重复采集和悬空链接。双机与三机单机预演均复跑通过。
+
+本轮补齐重新升级的采集，报告测试增至 15 项。覆盖遗漏重装、重用启动记录、程序字节或构建标识变化、笔记变化，以及三机或离线恢复时误用旧版。
 
 夹具是 1156 字节的独立 v1 包。默认跳过的 `export_machine_trial_fixture` 仅供维护者写入新的绝对路径，需设置 `SANXIU_TRIAL_OUTPUT` 并显式运行忽略测试。重新生成会改变版本 ID 和时间，需同步更新脚本的 `FIXTURE_DIGEST`。

@@ -28,12 +28,15 @@ ROLES = {
     "dual": "AB",
     "upgrade": "AB",
     "rollback": "AB",
+    "reapply": "AB",
     "turns": "ABC",
     "archive": "ABC",
     "moved": "ABC",
     "restored": "D",
     "continued": "D",
 }
+BASELINE_PHASES = frozenset(("joined", "dual", "rollback"))
+TWO_DEVICE_PHASES = BASELINE_PHASES | {"upgrade", "reapply"}
 PREVIEW = {"A": 1, "B": 3, "C": 4}
 # Stable v1 order and types from writer-store/src/drive.rs. The fixture digest
 # is produced by VaultBundle::create, never by this script.
@@ -483,7 +486,8 @@ def restore(root, writer, archive):
 
 def compare(reports, full=None):
     require(reports, "No reports")
-    phases, tags, baseline, hosts = {}, {}, {}, {}
+    phases, tags, hosts = {}, {}, {}
+    baseline, candidate = {}, {}
     launches = set()
     for r in reports:
         phase, role, code = r["phase"], r["role"], r["run"]
@@ -509,11 +513,11 @@ def compare(reports, full=None):
         require(tags.setdefault(role, r["vault_tag"]) == r["vault_tag"], "Vault changed mid-trial")
         host = tuple(r[k] for k in ("system", "arch", "target", "omarchy_version"))
         require(hosts.setdefault(role, host) == host, "Platform changed mid-trial")
-        if phase != "upgrade":
-            build = tuple(
-                r[k] for k in ("build", "source", "version", "binary", "formats", "profile", "mode")
-            )
-            require(baseline.setdefault(role, build) == build, "Unexpected baseline build change")
+        # The two-device run returns to the exact upgrade before the Mac joins.
+        # Keep both identities per role, regardless of report input order.
+        builds = baseline if phase in BASELINE_PHASES else candidate
+        build = {k: r[k] for k in ("build", "source", "version", "binary", "formats", "profile", "mode")}
+        require(builds.setdefault(role, build) == build, f"Unexpected build change for {role} at {phase}")
         group = phases.setdefault(phase, {})
         require(role not in group, "Duplicate role")
         group[role] = r
@@ -539,21 +543,25 @@ def compare(reports, full=None):
                 f"{phase} disagrees on {key}",
             )
     if full:
-        expected = set(ROLES) if full == "three" else {"joined", "dual", "upgrade", "rollback"}
+        expected = set(ROLES) if full == "three" else TWO_DEVICE_PHASES
         require(set(phases) == expected, f"Expected phases {sorted(expected)}")
         if full == "three":
             require(
-                any(hosts["D"] == hosts[k] and baseline["D"] == baseline[k] for k in "ABC"),
-                "Recover on one of the original platforms with its original build",
+                any(hosts["D"] == hosts[k] and candidate["D"] == candidate[k] for k in "ABC"),
+                "Recover on one of the trial platforms with its upgraded build",
             )
             require(phases["restored"]["D"].get("verified_forks") == 3, "Missing three-way archive proof")
-    require(
-        len({r["source"] for r in reports if r["phase"] != "upgrade"}) <= 1, "Mixed baseline source versions"
-    )
+    for group, name in ((baseline, "baseline"), (candidate, "candidate")):
+        require(len({build["source"] for build in group.values()}) <= 1, f"Mixed {name} source versions")
     if {"dual", "upgrade", "rollback"} <= phases.keys():
         for role in "AB":
             old, new, back = (phases[p][role] for p in ("dual", "upgrade", "rollback"))
             require(old["digest"] == new["digest"] == back["digest"], "Upgrade changed durable data")
+            if "reapply" in phases:
+                require(
+                    phases["reapply"][role]["digest"] == old["digest"],
+                    "Reapplying the upgrade changed durable data",
+                )
             require(
                 old["build"] != new["build"]
                 and old["source"] != new["source"]
@@ -568,7 +576,7 @@ def compare(reports, full=None):
         )
     for before, after in (
         ("joined", "dual"),
-        ("rollback", "turns"),
+        ("reapply", "turns"),
         ("turns", "archive"),
         ("archive", "moved"),
     ):
