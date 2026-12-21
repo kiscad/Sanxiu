@@ -81,7 +81,7 @@ impl AssetStore {
         });
         *self.leases.lock().unwrap() += 1;
         LeaseGuard {
-            _directory: directory,
+            directory,
             leases: self.leases.clone(),
         }
     }
@@ -306,14 +306,45 @@ impl AssetStore {
 }
 
 pub struct LeaseGuard {
-    _directory: Option<File>,
+    directory: Option<File>,
     leases: Arc<Mutex<usize>>,
 }
 
 impl Drop for LeaseGuard {
     fn drop(&mut self) {
+        // A concurrent child launch can temporarily inherit the descriptor.
+        // Explicitly release this guard's lock before advertising a zero count.
+        // Every guard opens its own directory, so other leases stay protected.
+        if let Some(directory) = self.directory.take() {
+            let _ = directory.unlock();
+        }
         if let Ok(mut count) = self.leases.lock() {
             *count -= 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn child_descriptor_does_not_extend_an_expired_lease() {
+        let dir = tempfile::tempdir().unwrap();
+        let assets = AssetStore::new(dir.path()).unwrap();
+        let collector = assets.open_root().unwrap();
+        let first = assets.acquire_lease("first");
+        let last = assets.acquire_lease("last");
+        // Model a parallel process launch between fork and exec: the
+        // inherited descriptor refers to the same open file description.
+        let inherited = first.directory.as_ref().unwrap().try_clone().unwrap();
+        drop(first);
+        assert!(matches!(
+            collector.try_lock(),
+            Err(std::fs::TryLockError::WouldBlock)
+        ));
+        drop(last);
+        collector.try_lock().expect("no live lease remains");
+        drop(inherited);
     }
 }
