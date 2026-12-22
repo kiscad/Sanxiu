@@ -202,16 +202,22 @@ def native_check(args):
                 ],
             ),
         ]:
-            output = run(
-                "cargo",
-                "test",
-                *flags,
-                *tests,
-                "--",
-                "--format=pretty",
-                "--color=never",
-                env=env,
-            )
+            try:
+                output = run(
+                    "cargo",
+                    "test",
+                    *flags,
+                    *tests,
+                    "--",
+                    "--format=pretty",
+                    "--color=never",
+                    env=env,
+                )
+            except subprocess.CalledProcessError as error:
+                # Cargo emits failed assertions on the captured test stdout.
+                if error.stdout:
+                    sys.stderr.write(error.stdout)
+                raise
             results[key + "_tests_passed"] = passed_tests(key, output)
     results["required_tests_passed"] = REQUIRED_TESTS
     require(clean_commit() == revision, "Source changed during verification")

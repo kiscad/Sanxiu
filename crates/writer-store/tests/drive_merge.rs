@@ -69,14 +69,15 @@ struct Pair {
 impl Pair {
     fn new(seed: impl FnOnce(&WriterStore)) -> Self {
         let tmp = tempfile::tempdir().unwrap();
-        let a = WriterStore::open(tmp.path().join("A")).unwrap();
+        // Keep vaults distinct from bundles "a" and "b" on case-insensitive volumes.
+        let a = WriterStore::open(tmp.path().join("vault-a")).unwrap();
         for name in ["one", "two", "three"] {
             a.create_sheet(note(name), 10).unwrap();
         }
         seed(&a);
         let base = tmp.path().join("base");
         VaultBundle::create(&a, &base, 12).unwrap();
-        let b = restore(&base, &tmp.path().join("B"));
+        let b = restore(&base, &tmp.path().join("vault-b"));
         Self { a, b, tmp }
     }
 

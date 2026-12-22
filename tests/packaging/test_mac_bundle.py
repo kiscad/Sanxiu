@@ -2,11 +2,13 @@
 
 import os
 import plistlib
+import sys
 import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import patch
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packaging"))
 import mac_bundle
 from test_candidate import make_report
 
@@ -32,7 +34,8 @@ class BundleTests(unittest.TestCase):
     def tools(self, *args, **kwargs):
         cmd = args[0]
         if cmd == "/usr/bin/sips":
-            self.assertTrue(args[4].exists())
+            self.assertTrue(args[4].is_absolute())
+            self.assertTrue(args[4].is_file())
             args[-1].write_bytes(b"img")
         elif cmd == "/usr/bin/iconutil":
             self.assertEqual(len(list(args[-1].glob("*.png"))), 10)
@@ -63,7 +66,9 @@ class BundleTests(unittest.TestCase):
             if profile == "dev":
                 self.src = self.root / "dev"
                 self.meta = make_report(self.src, target=TARGET, profile=profile)
-            result = mac_bundle.package(self.src, self.apps, link_cli=True)
+            result = mac_bundle.package(
+                Path(os.path.relpath(self.src.resolve())), self.apps, link_cli=True
+            )
             app = self.apps / (name + ".app")
             info = plistlib.loads((app / "Contents/Info.plist").read_bytes())
             self.assertEqual(

@@ -1016,7 +1016,7 @@ fn development_does_not_inherit_credentials_or_background_permissions_for_the_sa
             assert_eq!(path.exists(), !profile.is_dev());
         }
         assert_eq!(
-            writer_store::preferences::resolve_active_vault_dir() == vault,
+            writer_store::preferences::resolve_active_vault_dir() == vault.canonicalize().unwrap(),
             !profile.is_dev()
         );
         return;

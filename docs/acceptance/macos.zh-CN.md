@@ -4,10 +4,22 @@
 
 [原生检查脚本](../../apps/writer/packaging/mac_check.py)区分依赖检查和本机执行。可在任意开发机执行 `python3 -B apps/writer/packaging/mac_check.py inspect --offline`，查看 Apple Silicon 和 Intel 的锁定依赖图。要验证一台 Mac，请在该机的原生终端准备 Git、Python 3、Rust/Cargo、macOS SDK、Clang 与 libclang，使用同一份干净提交。
 
+在干净的仓库根目录执行以下命令。实测使用 Rust 1.100.1。最后一条命令会打印可在 Finder 打开的 DMG 路径。
+
 ```bash
-out=$(mktemp -d)
-python3 -B apps/writer/packaging/mac_check.py build "$out/mac" -j 3
-python3 -B apps/writer/packaging/candidate.py verify "$out/mac"
+out=$(mktemp -d) &&
+  python3 -B apps/writer/packaging/mac_check.py build "$out/mac" -j 3 &&
+  python3 -B apps/writer/packaging/mac_dmg.py "$out/mac" "$out/Sanxiu-$(uname -m).dmg"
+```
+
+如果构建时 Homebrew LLVM 报 `dyld` 加载失败，或 bindgen 找不到 libclang，可在当前终端选用 Xcode 工具链后重试。原有 PATH 仍可用于查找 Cargo 等开发工具。
+
+```bash
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin:$PATH"
+export CC=/usr/bin/clang CXX=/usr/bin/clang++ AR=/usr/bin/ar
+unset CPPFLAGS CXXFLAGS LDFLAGS LIBRARY_PATH CFLAGS CPATH
+export SDKROOT="$(xcrun --sdk macosx --show-sdk-path)"
+export LIBCLANG_PATH="$(dirname "$(xcrun --sdk macosx --find clang)")/../lib"
 ```
 
 脚本按 [Apple 的 Rosetta 检查方法](https://developer.apple.com/documentation/apple-silicon/about-the-rosetta-translation-environment/)直接查询当前 Python 进程。明确处于转译模式、返回异常值或查询失败时停止，系统缺少该查询项（`ENOENT`）按 Apple 文档视为原生。脚本同时比对 Rust、Cargo 和本机架构，拒绝指向其他架构的 `CARGO_BUILD_TARGET`。每次测试显式指定本机目标，候选的编译目标也须与其一致。
@@ -22,7 +34,7 @@ python3 -B apps/writer/packaging/candidate.py verify "$out/mac"
 
 2026-12-22 在 Ubuntu 运行 `python3 -B tests/packaging/test_mac_check.py -v`，4 项测试通过。替身覆盖转译状态、查询失败、交叉目标、缺失用例及候选架构不符。另用已有的 Linux Cargo 输出复核，核心与存储 150 项通过记录可解析，应用测试因缺少 macOS 专有的 Finder 用例被拒绝。
 
-尚缺目标 Mac 的编译、测试与运行记录。依赖图和核心跨目标检查不能证明任一架构的桌面端可用。图形和输入实测请另记录终端与 Finder 启动、系统版本、真实显示与输入法、中文预编辑和候选窗、Retina、触控板、分屏、多屏、文件选择、睡眠和唤醒结果。
+2026-12-22 在 Apple Silicon 真机上通过原生检查。环境为 macOS 27.3、SDK 27.0、Apple Clang 21.0.0 和 Rust/Cargo 1.100.1。核心与存储通过 176 项、Core Text 通过 1 项、应用和命令行通过 230 项。测试文库目录和归档文件名已避开大小写冲突，路径断言按实际存储的规范路径比较，输入框全选按宿主系统选择快捷键。Intel Mac 尚未实测。
 
 ## T24　Finder 应用和命令行
 
@@ -52,7 +64,15 @@ Mac 字体选择器使用 [Core Text](https://developer.apple.com/documentation/
 
 2026-12-21 Ubuntu 上通过 152 项相关 Rust 测试，覆盖隔离目录、旧路径保留、模拟代理套接字与超时、可选 rclone 发现、SSH 本地替身以及 CLI。Core Text 独立模块以 Apple Silicon 为目标通过 `cargo check --tests`。运行 `python3 -B -m unittest discover -s tests/packaging -v` 通过 9 项，包括 3 项使用替身工具的 Mac 打包测试。Linux 上执行原生打包被拒绝，没有生成应用。
 
-待在目标 Mac 完成原生构建、图标和签名校验、Finder 双击及终端启动比对。核对 F12 中的版本、环境、源码与构建标识，验证中文输入与字体回退。分别在无 rclone 和安装 rclone 的环境下用临时文库写作，使用授权的测试 SSH 仓库实测代理、断网恢复和同步，记录两种入口的差异。以上目标机结果仍未验证。
+2026-12-22 在上述 Mac 上构建日用版 0.1.0，生成图标和 DMG。只读挂载后复制到临时 Applications 目录，推出镜像，校验应用签名、Info.plist 和版本。用包内 CLI 在临时文库写入带表情符号的中文笔记，经 `open -n` 启动安装副本，Core Graphics 检测到 1360 × 873 的可见窗口，正常退出后 CLI 仍能读回笔记。使用 `open -n -g` 后台启动时未检测到可见窗口。
+
+仍需手动检查 Finder 双击、F12 版本信息、中文预编辑与候选窗、字体回退、Retina、多屏、触控板和睡眠唤醒。实际 SSH 和 rclone 同步、断网恢复也需另行验证。
+
+### 安装本机试用 DMG
+
+[镜像脚本](../../apps/writer/packaging/mac_dmg.py)校验候选包，为应用临时签名，再把应用和「应用程序」快捷方式写入只读压缩镜像。支持 `diskutil image create from` 的系统使用该命令，较早系统使用 `hdiutil create`。通过 `hdiutil verify` 后发布 DMG，并输出 SHA-256 和候选提交。可先在本机 APFS 或 HFS+ 目录生成镜像，再拷贝到移动盘。打包时需要符号链接和硬链接，已有的同名镜像会保留。
+
+打开 DMG，把 Sanxiu 拖入「应用程序」，推出镜像后打开安装副本。若此前已用 `release.py apply` 安装，请继续使用受控升级，避免出现两个同名入口。镜像仅包含构建机的架构，未使用 Developer ID 签名或公证。
 
 ## T25　菜单、关闭与重开
 

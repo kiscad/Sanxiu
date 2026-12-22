@@ -95,7 +95,7 @@ fn verify_recover_verify_preserves_newer_local_notes_and_is_idempotent() {
 fn incomplete_and_corrupt_backups_fail_without_discarding_local_bytes() {
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
-    let vault = root.join("vault");
+    let vault = root.canonicalize().unwrap().join("vault");
     let backups = root.join("backups");
     let manager = BackupManager::new(&backups).unwrap();
     let store = WriterStore::open(&vault).unwrap();

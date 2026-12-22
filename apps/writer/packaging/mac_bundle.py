@@ -67,6 +67,8 @@ def sign_and_probe(app, meta, work):
 
 def package(source, directory, link_cli=False):
     target = native_target()
+    # Apple tools run from the repository root. Resolve the caller's input first.
+    source = source.absolute()
     meta = verify(source)
     require(meta["target"] == target, "Wrong Mac architecture")
     info = identity(meta)

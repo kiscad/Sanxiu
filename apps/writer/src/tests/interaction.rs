@@ -1021,8 +1021,14 @@ fn quick_open_reuses_completed_pages_only_until_close_or_save(cx: &mut TestAppCo
     let reads =
         |v: &mut VisualTestContext| v.update(|_, cx| ws.read(cx).repo.read_stats().quick_queries);
     let before = reads(v);
+    // GPUI's input widget binds SelectAll for the host even with a simulated Linux workspace.
+    let select_all = if cfg!(target_os = "macos") {
+        "cmd-a"
+    } else {
+        "ctrl-a"
+    };
     for key in ["a", "b", "a"] {
-        v.simulate_keystrokes(&format!("ctrl-a {key}"));
+        v.simulate_keystrokes(&format!("{select_all} {key}"));
         v.run_until_parked();
     }
     assert_eq!(reads(v), before + 2);

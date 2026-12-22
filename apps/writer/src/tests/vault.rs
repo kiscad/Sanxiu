@@ -4,8 +4,9 @@ fn run_isolated(name: &str) -> bool {
     if std::env::var_os("WRITER_VAULT_TEST_CHILD").is_some() {
         return false;
     }
-    let root =
-        super::interaction::FixtureDir(std::env::temp_dir().join(uuid::Uuid::new_v4().to_string()));
+    // Vault switches return canonical paths, including /private/var on macOS.
+    let tmp = std::env::temp_dir().canonicalize().unwrap();
+    let root = super::interaction::FixtureDir(tmp.join(uuid::Uuid::new_v4().to_string()));
     fs::create_dir(&root.0).unwrap();
     let mut cmd = std::process::Command::new(std::env::current_exe().unwrap());
     cmd.args([
