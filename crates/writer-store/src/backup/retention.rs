@@ -1,6 +1,7 @@
 //! A cleanup preview is valid for one exact inventory. Rebuild the plan
 //! under the publication lock before retiring any snapshot.
 use super::*;
+use crate::vault_lock::Lease;
 use std::collections::{BTreeMap, BTreeSet};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,9 +30,11 @@ pub struct BackupPreview {
     pub reclaim_bytes: u64,
     pub kept_auto_bytes: u64,
     pub remove: Vec<BackupManifest>,
+    /// An older client may have opened one of these as a writable vault.
+    pub skipped: Vec<String>,
     inventory: Vec<BackupManifest>,
     objects: Vec<String>,
-    retired: Vec<String>,
+    retired: Vec<BackupManifest>,
 }
 
 impl BackupPreview {
@@ -67,7 +70,7 @@ fn cache_usage(root: &Path) -> Result<u64, StoreError> {
     let Some(parent) = root.parent() else {
         return Ok(0);
     };
-    let path = parent.join(".sync-cache");
+    let path = parent.join(crate::profile::Profile::current().cache_name());
     if path.symlink_metadata().is_ok_and(|m| m.is_dir())
         && path
             .join("sanxiu-v2.cache")
@@ -143,6 +146,91 @@ fn referenced(m: &BackupManifest) -> &[String] {
     }
 }
 
+/// Old clients allowed editing a snapshot in place. A catalog lock does
+/// not exclude a writer inside the directory. Require both locks and the
+/// exact files our automatic snapshot writer creates, even on crash retry.
+fn retirement_candidate(dir: &Path) -> Result<Option<(Lease, BackupManifest)>, StoreError> {
+    if !dir.symlink_metadata()?.is_dir() {
+        return Err(invalid());
+    }
+    let lease = match Lease::lock(File::open(dir)?) {
+        Err(StoreError::VaultBusy) => return Ok(None),
+        other => other?,
+    };
+    if !lease.matches(dir)? {
+        return Err(invalid());
+    }
+    let mut has_assets = false;
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        match entry.file_name().to_str() {
+            Some("manifest.json" | "library.sqlite") if ty.is_file() => {}
+            // Read-only SQLite verification can leave the shared-memory
+            // index and an empty WAL. A nonempty WAL may hold user edits.
+            Some("library.sqlite-shm") if ty.is_file() => {}
+            Some("library.sqlite-wal") if ty.is_file() && entry.metadata()?.len() == 0 => {}
+            Some("assets") if ty.is_dir() && fs::read_dir(entry.path())?.next().is_none() => {
+                has_assets = true;
+            }
+            _ => return Ok(None),
+        }
+    }
+    let db = dir.join("library.sqlite");
+    if !db.try_exists()? {
+        return Ok(None);
+    }
+    let Ok(m) = read_manifest(dir) else {
+        return Ok(None);
+    };
+    // An unprotected snapshot with attachments always uses the shared pool.
+    if m.is_protected()
+        || dir.file_name().and_then(|s| s.to_str()) != Some(&m.id)
+        || has_assets != (m.layout == BackupAssets::Embedded)
+        || (has_assets && !m.assets.is_empty())
+        || sha256_file(&db)? != m.db_sha256
+    {
+        return Ok(None);
+    }
+    Ok(Some((lease, m)))
+}
+
+fn lock_retirement(dir: &Path, expected: &BackupManifest) -> Result<Lease, StoreError> {
+    let (lease, current) = retirement_candidate(dir)?.ok_or_else(invalid)?;
+    if current != *expected {
+        return Err(invalid());
+    }
+    Ok(lease)
+}
+
+/// Delete only the known snapshot files relative to the locked directory.
+/// Even if a file appears after validation, it cannot be swept up recursively.
+fn remove_retired(dir: &Path, lease: Lease) -> Result<(), StoreError> {
+    use rustix::fs::{AtFlags, unlinkat};
+    if !lease.matches(dir)? {
+        return Err(invalid());
+    }
+    let fd = lease.directory();
+    for (name, flags) in [
+        ("assets", AtFlags::REMOVEDIR),
+        ("library.sqlite-shm", AtFlags::empty()),
+        ("library.sqlite-wal", AtFlags::empty()),
+    ] {
+        match unlinkat(fd, name, flags) {
+            Ok(()) | Err(rustix::io::Errno::NOENT) => {}
+            Err(e) => return Err(std::io::Error::from(e).into()),
+        }
+    }
+    for name in ["library.sqlite", "manifest.json"] {
+        unlinkat(fd, name, AtFlags::empty()).map_err(std::io::Error::from)?;
+    }
+    if !lease.matches(dir)? {
+        return Err(invalid());
+    }
+    fs::remove_dir(dir)?;
+    Ok(())
+}
+
 impl BackupManager {
     pub fn preview_cleanup(&self, policy: BackupPolicy) -> Result<BackupPreview, StoreError> {
         if self.read_only && !self.backup_root.try_exists()? {
@@ -204,11 +292,15 @@ impl BackupManager {
                 let entry = entry?;
                 let name = entry.file_name().to_string_lossy().into_owned();
                 if is_backup_id(&name) && entry.file_type()?.is_dir() {
-                    preview.retired.push(name);
-                    preview.reclaim_bytes += bytes(&entry.path())?;
+                    if let Some((_, m)) = retirement_candidate(&entry.path())? {
+                        preview.retired.push(m);
+                        preview.reclaim_bytes += bytes(&entry.path())?;
+                    } else {
+                        preview.skipped.push(name);
+                    }
                 }
             }
-            preview.retired.sort_unstable();
+            preview.retired.sort_unstable_by(|a, b| a.id.cmp(&b.id));
         }
         let objects = inventory_objects(root)?;
         preview.shared_bytes = objects.values().sum();
@@ -255,10 +347,22 @@ impl BackupManager {
                 preview.kept_auto_bytes += extra;
                 live.extend(referenced(m));
                 first = false;
-            } else {
+            } else if retirement_candidate(&root.join(&m.id))?
+                .is_some_and(|(_, actual)| actual == *m)
+            {
                 preview.remove.push(m.clone());
                 preview.reclaim_bytes += length;
+            } else {
+                preview.skipped.push(m.id.clone());
+                preview.kept_auto_bytes += extra;
+                live.extend(referenced(m));
             }
+        }
+        if !preview.skipped.is_empty() {
+            // A changed or occupied directory may have additional bindings.
+            // Defer pooled blob GC until every owner can be identified.
+            preview.skipped.sort_unstable();
+            return Ok(preview);
         }
         for (sha, size) in objects {
             if !live.contains(&sha) {
@@ -304,17 +408,23 @@ impl BackupManager {
         }
         if !plan.remove.is_empty() || !plan.retired.is_empty() {
             let trash = trash_dir(root, true)?.ok_or_else(invalid)?;
-            for id in plan.retired {
-                fs::remove_dir_all(trash.join(id))?;
+            for m in plan.retired {
+                let retired = trash.join(&m.id);
+                remove_retired(&retired, lock_retirement(&retired, &m)?)?;
             }
             for m in plan.remove.iter().rev() {
+                let dir = root.join(&m.id);
+                let lease = lock_retirement(&dir, m)?;
                 let retired = trash.join(&m.id);
-                fs::rename(root.join(&m.id), &retired)?;
+                if retired.try_exists()? {
+                    return Err(invalid());
+                }
+                fs::rename(dir, &retired)?;
                 sync_dir(&trash)?;
                 sync_dir(root)?;
                 #[cfg(test)]
                 space::fault("cleanup")?;
-                fs::remove_dir_all(retired)?;
+                remove_retired(&retired, lease)?;
             }
             sync_dir(&trash)?;
         }

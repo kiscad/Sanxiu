@@ -94,6 +94,13 @@ const TABLES: &[(&str, &str, &str)] = &[
         "sheet_id,keyword_id",
     ),
     ("filters", "id", "id,parent_group_id,name,definition_json"),
+    // Optional final section. Omit even its terminator when empty to keep
+    // legacy digests and wire bytes stable for every unaffected vault.
+    (
+        "unbound_asset_uris",
+        "sheet_id,rev,sha256",
+        "sheet_id,rev,sha256",
+    ),
 ];
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -127,19 +134,58 @@ fn parent(path: &Path) -> &Path {
         .unwrap_or(Path::new("."))
 }
 
+fn replace_local_id(conn: &Connection, id: &str) -> Result<(), StoreError> {
+    if conn.execute("UPDATE schema_meta SET value=?1 WHERE key='local_id'", [id])? != 1 {
+        return Err(invalid("missing local library identity"));
+    }
+    Ok(())
+}
+
 impl VaultBundle {
     pub fn local_id(vault: &Path) -> Result<String, StoreError> {
+        Self::read_identity(vault, false)
+    }
+
+    /// Stable only for display. Never use this value to look up permissions.
+    pub fn sync_origin_id(vault: &Path) -> Result<String, StoreError> {
+        Self::read_identity(vault, true)
+    }
+
+    fn read_identity(vault: &Path, origin: bool) -> Result<String, StoreError> {
         let db = Connection::open_with_flags(
             vault.join("library.sqlite"),
             OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         let id: String = db.query_row(
-            "SELECT value FROM schema_meta WHERE key='local_id'",
-            [],
+            "SELECT value FROM schema_meta WHERE key='local_id' OR (?1 AND key='sync_origin_id')
+             ORDER BY key='sync_origin_id' DESC LIMIT 1",
+            [origin],
             |r| r.get(0),
         )?;
         uuid::Uuid::parse_str(&id).map_err(|_| invalid("invalid local library identity"))?;
         Ok(id)
+    }
+
+    /// A confirmed first publication or an identical-content join needs no
+    /// replacement, but must still revoke grants in every other profile.
+    /// Preserve the optional label already attached to the first publication.
+    pub fn renew_sync_identity(store: &WriterStore) -> Result<(), StoreError> {
+        let id = uuid::Uuid::new_v4().to_string();
+        let next = id.clone();
+        let result = store.write(move |conn| {
+            conn.execute(
+                "INSERT OR IGNORE INTO schema_meta(key,value)
+                 SELECT 'sync_origin_id',value FROM schema_meta WHERE key='local_id'",
+                [],
+            )?;
+            replace_local_id(conn, &next)
+        });
+        if matches!(&result, Err(StoreError::InjectedFault(stage)) if stage == "after_commit_before_ack")
+            && Self::local_id(parent(store.db_path()))? == id
+        {
+            return Ok(());
+        }
+        result
     }
     /// Use the same fenced, asset-leased online backup as local recovery.
     /// Staging under a private directory avoids rotating existing backups.
@@ -420,6 +466,15 @@ impl VaultBundle {
             if encode(conn, &mut io::sink())? != incoming {
                 return Err(invalid("imported vault digest mismatch"));
             }
+            // Joining a new destination replaces the vault in place. Revoke
+            // the old background grant in the very same transaction. Until
+            // the desktop persists a binding for the new identity, reopening
+            // this vault (including in another profile) is unbound. Normal
+            // pulls and conflict resolutions keep the existing identity.
+            if source == BackupSource::BeforeJoin {
+                conn.execute("DELETE FROM schema_meta WHERE key='sync_origin_id'", [])?;
+                replace_local_id(conn, &uuid::Uuid::new_v4().to_string())?;
+            }
             Ok(())
         });
         #[cfg(test)]
@@ -561,6 +616,14 @@ fn encode(c: &Connection, out: &mut impl Write) -> Result<String, StoreError> {
     let mut digest = Sha256::new();
     let mut row_bytes = Vec::new();
     for &(table, key, columns) in TABLES {
+        if table == "unbound_asset_uris"
+            && (!crate::assets::tracks_unbound(c)?
+                || !c
+                    .prepare("SELECT 1 FROM unbound_asset_uris LIMIT 1")?
+                    .exists([])?)
+        {
+            continue;
+        }
         let mut q = c.prepare(&format!("SELECT {columns} FROM {table} ORDER BY {key}"))?;
         let n = q.column_count();
         let mut rows = q.query([])?;
@@ -609,11 +672,18 @@ fn decode(c: &Connection, input: &mut io::Take<impl Read>) -> Result<(), StoreEr
     clear(c)?;
     let mut buf = Vec::new();
     for &(table, _, columns) in TABLES {
+        if table == "unbound_asset_uris" && input.limit() == 0 {
+            break;
+        }
         let n = columns.split(',').count();
         let mut insert = inserter(c, table, columns, n)?;
+        let mut empty_extension = table == "unbound_asset_uris";
         loop {
             let len = u32::from_le_bytes(read(input)?) as usize;
             if len == 0 {
+                if empty_extension {
+                    return Err(invalid("empty attachment URI extension"));
+                }
                 break;
             }
             if len > MAX_ROW || (len as u64) > input.limit() {
@@ -644,6 +714,7 @@ fn decode(c: &Connection, input: &mut io::Take<impl Read>) -> Result<(), StoreEr
                 return Err(invalid("wrong number of row fields"));
             }
             insert.execute(params_from_iter(fields))?;
+            empty_extension = false;
         }
     }
     validate_content(c)?;

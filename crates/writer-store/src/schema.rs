@@ -19,6 +19,8 @@ pub enum StoreError {
     NewerSchemaReadOnly { found: i64, supported: i64 },
     #[error("Vault already open · 文库已在另一个窗口打开，请在那里编辑")]
     VaultBusy,
+    #[error("Restore this backup to a new folder before editing · 请先将备份恢复到新目录再编辑")]
+    BackupSnapshot,
     #[error("store is read-only")]
     ReadOnly,
     #[error("injected fault at stage '{0}'")]
@@ -95,10 +97,10 @@ fn assets_need_recovery(conn: &Connection) -> Result<bool, StoreError> {
 pub(crate) fn requires_upgrade(conn: &Connection) -> Result<bool, StoreError> {
     Ok(match schema_version(conn)? {
         Some(1) => true,
-        // The first build with a documents table projected private review
-        // material too. Snapshot it before replacing the derived data.
+        // Both older projections could include review-only content.
+        // Snapshot the vault before replacing these derived documents.
         Some(CURRENT_SCHEMA_VERSION) => conn
-            .prepare("SELECT 1 FROM note_documents WHERE format_version=1 LIMIT 1")?
+            .prepare("SELECT 1 FROM note_documents WHERE format_version IN (1,2) LIMIT 1")?
             .exists([])?,
         _ => false,
     })
@@ -148,6 +150,9 @@ pub(crate) fn init_schema_with_status(
         }
     }
     let upgrading = requires_upgrade(&transaction)?;
+    let old_uris = !fresh
+        && schema_version(&transaction)? == Some(CURRENT_SCHEMA_VERSION)
+        && !crate::assets::tracks_unbound(&transaction)?;
     if upgrading {
         let path = db.filter(|p| !p.as_os_str().is_empty()).ok_or_else(|| {
             StoreError::IntegrityFailed("a file-backed vault is required for upgrade".into())
@@ -218,6 +223,16 @@ pub(crate) fn init_schema_with_status(
             PRIMARY KEY (sheet_id, rev)
         );
 
+        -- An unresolvable source link at the time of the edit is literal
+        -- text. Never infer ownership from an unrelated file on disk.
+        CREATE TABLE IF NOT EXISTS unbound_asset_uris (
+            sheet_id TEXT NOT NULL,
+            rev INTEGER NOT NULL,
+            sha256 TEXT NOT NULL,
+            PRIMARY KEY (sheet_id, rev, sha256),
+            FOREIGN KEY (sheet_id, rev) REFERENCES checkpoints(sheet_id, rev) ON DELETE CASCADE
+        );
+
         -- A single current reading copy, independent of the editor's lossless
         -- checkpoints. Keywords remain normalized in sheet_keywords.
         CREATE TABLE IF NOT EXISTS note_documents (
@@ -229,8 +244,9 @@ pub(crate) fn init_schema_with_status(
             source_checksum TEXT NOT NULL,
             checksum TEXT NOT NULL
         );
-        CREATE INDEX IF NOT EXISTS legacy_note_documents ON note_documents(format_version)
-            WHERE format_version=1;
+        DROP INDEX IF EXISTS legacy_note_documents;
+        CREATE INDEX IF NOT EXISTS pre_v3_note_documents ON note_documents(format_version)
+            WHERE format_version IN (1,2);
         CREATE TRIGGER IF NOT EXISTS remove_trashed_note_document
         AFTER UPDATE OF deleted ON sheets WHEN NEW.deleted <> 0
         BEGIN
@@ -388,6 +404,9 @@ pub(crate) fn init_schema_with_status(
         [],
     )?;
 
+    if old_uris {
+        crate::assets::backfill_unbound(&transaction)?;
+    }
     crate::library::backfill(&transaction)?;
     crate::documents::backfill(&transaction, upgrading)?;
     transaction.commit()?;

@@ -306,13 +306,39 @@ fn read_note_is_read_only_and_returns_exactly_one_saved_document() {
     assert_eq!(
         doc,
         serde_json::json!({
-            "format_version":2, "kind":"note", "id":id, "title":"记忆",
+            "format_version":3, "kind":"note", "id":id, "title":"记忆",
             "markdown":md, "tags":[], "revision":0
         })
     );
     assert_eq!(fs::read(&db).unwrap(), before);
     profile.corrupt(&id);
     failure(profile.run(None, &["read-note", &id], b""), 1, &["corrupt"]);
+}
+
+#[test]
+fn final_output_isolates_links_from_private_comment_and_deletion_markers() {
+    let profile = Profile::new();
+    for source in [
+        "[Example](https://host/a_b) ++private_data++",
+        "[Example](https://host/a_b) ||private_data||",
+        "_[Example](https://host/a_b) ++private_data++_",
+        "![Example](a_b.png) ||private_data||",
+        "![](a_b.png) ++private_data++",
+        "[Example](https://host/a_b) ++[link](https://host/c++) private_data++",
+        "[Example](https://host/a_b) ++`c++` private_data++",
+        "[Example](https://host/a_b) ++private ](private_data++)",
+        "[Example ++private [nested](c++) private_data++](https://host/a_b)",
+    ] {
+        let id = profile.create(source.as_bytes());
+        let doc = success(profile.run(None, &["read-note", &id, "--json"], b""));
+        let final_text = profile.run(None, &["export", &id], b"");
+        assert!(final_text.status.success(), "{final_text:?}");
+        for output in [doc, final_text.stdout] {
+            let text = String::from_utf8(output).unwrap();
+            assert!(!text.contains("private"), "{source} -> {text}");
+            assert!(text.contains("a_b"), "{source} -> {text}");
+        }
+    }
 }
 
 #[test]

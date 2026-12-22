@@ -247,11 +247,33 @@ pub struct BlockScanner {
     active_fence: Option<Fence>,
     stack: Vec<ListLine>,
     index: usize,
+    markdown_quote_depth: usize,
 }
 
 impl BlockScanner {
     pub fn classify(&mut self, line: &str, base: usize) -> BlockKind {
         self.scan(line, base, &[]).0
+    }
+
+    /// For Markdown resource discovery, treat tilde fences and indented
+    /// examples as code without changing the XL editor's raw-source syntax.
+    pub fn classify_markdown(&mut self, line: &str, base: usize) -> BlockKind {
+        let mut body = line;
+        let mut depth = 0;
+        while (self.active_fence.is_none() || depth < self.markdown_quote_depth)
+            && markdown_indent(body) < 4
+            && let Some(inner) = body.trim_start_matches(' ').strip_prefix('>')
+        {
+            depth += 1;
+            body = inner.strip_prefix([' ', '\t']).unwrap_or(inner);
+        }
+        if depth != self.markdown_quote_depth {
+            self.markdown_quote_depth = depth;
+            self.active_fence = None;
+            self.stack.clear();
+        }
+        self.scan_line(body, base + line.len() - body.len(), &[], true)
+            .0
     }
 
     pub fn scan(
@@ -260,12 +282,23 @@ impl BlockScanner {
         base: usize,
         objects: &[InlineObject],
     ) -> (BlockKind, Option<ListLine>) {
+        self.scan_line(line, base, objects, false)
+    }
+
+    fn scan_line(
+        &mut self,
+        line: &str,
+        base: usize,
+        objects: &[InlineObject],
+        markdown: bool,
+    ) -> (BlockKind, Option<ListLine>) {
         let index = self.index;
         self.index += 1;
         if let Some(fence) = &mut self.active_fence {
             let trimmed = line.trim();
-            let closing =
-                trimmed.len() >= fence.len && trimmed.bytes().all(|b| b == fence.ch as u8);
+            let closing = trimmed.len() >= fence.len
+                && trimmed.bytes().all(|b| b == fence.ch as u8)
+                && (!markdown || markdown_indent(line) < fence.prefix + 4);
             let role = if closing {
                 CodeLineRole::FenceClose
             } else {
@@ -292,6 +325,17 @@ impl BlockScanner {
             return (BlockKind::CodeBlock { fence_lang, role }, list);
         }
 
+        if markdown
+            && markdown_indent(line) >= 4 + self.stack.last().map_or(0, |p| p.content_column())
+        {
+            return (
+                BlockKind::CodeBlock {
+                    fence_lang: String::new(),
+                    role: CodeLineRole::SingleLine,
+                },
+                None,
+            );
+        }
         let kind = classify_block(line, base);
         let mut list = match kind {
             BlockKind::UnorderedList { indent } | BlockKind::OrderedList { indent, .. } => {
@@ -332,7 +376,7 @@ impl BlockScanner {
             self.stack.clear();
         }
         let body = list.map_or(line, |r| &line[r.body - base..]);
-        if let Some((ch, len, lang)) = parse_fence_open(body) {
+        if let Some((ch, len, lang)) = parse_fence_open(body, markdown) {
             let prefix = list.as_mut().map_or(0, |row| {
                 row.code = Some(CodeLineRole::FenceOpen);
                 if row.continued {
@@ -359,6 +403,18 @@ impl BlockScanner {
             (kind, list)
         }
     }
+}
+
+fn markdown_indent(line: &str) -> usize {
+    let mut columns = 0;
+    for byte in line.bytes() {
+        match byte {
+            b' ' => columns += 1,
+            b'\t' => columns += 4 - columns % 4,
+            _ => break,
+        }
+    }
+    columns
 }
 
 fn indent_columns(whitespace: &str) -> usize {
@@ -390,10 +446,10 @@ fn indent_bytes(line: &str, columns: usize) -> usize {
 }
 
 /// Detect a multi-line code fence opener: 3+ backticks (```` ```lang ````) or 3+ single quotes (`'''lang`).
-fn parse_fence_open(line: &str) -> Option<(char, usize, String)> {
+fn parse_fence_open(line: &str, markdown: bool) -> Option<(char, usize, String)> {
     let trimmed = line.trim_start();
     let first = trimmed.chars().next()?;
-    if first != '`' && first != '\'' {
+    if first != '`' && first != '\'' && !(markdown && first == '~') {
         return None;
     }
     let count = trimmed.bytes().take_while(|&b| b == first as u8).count();
@@ -660,10 +716,11 @@ pub fn display_links(text: &str) -> Vec<SemanticSpan> {
 
 // Include balanced parentheses in paths, escaped delimiters, angle-bracket
 // destinations and an optional quoted title. Never cross a physical line.
-fn link_suffix_len(tail: &str) -> Option<usize> {
+fn link_suffix(tail: &str) -> Option<(usize, &str)> {
     let inner = tail.strip_prefix('(')?;
     let mut depth = 0;
     let mut closing = None;
+    let mut title = None;
     let mut escaped = false;
     for (i, c) in inner.char_indices() {
         if matches!(c, '\n' | '\r') {
@@ -682,13 +739,53 @@ fn link_suffix_len(tail: &str) -> Option<usize> {
                 '<' if inner[..i].trim().is_empty() => closing = Some('>'),
                 '"' | '\'' if depth == 0 && inner[..i].ends_with(char::is_whitespace) => {
                     closing = Some(c);
+                    title = Some(i);
                 }
                 '(' => depth += 1,
-                ')' if depth == 0 => return Some(i + 2),
+                ')' if depth == 0 => {
+                    let raw = inner[..i].trim_end();
+                    let target = match title {
+                        Some(start) if raw.ends_with(['"', '\'']) => &inner[..start],
+                        _ => raw,
+                    };
+                    return Some((i + 2, target.trim()));
+                }
                 ')' => depth -= 1,
                 _ => {}
             }
         }
+    }
+    None
+}
+
+fn link_suffix_len(tail: &str) -> Option<usize> {
+    link_suffix(tail).map(|(len, _)| len)
+}
+
+/// Return just the destination from a complete parenthesized Markdown
+/// suffix. Keep a subslice so migration can replace only those UTF-8 bytes.
+pub fn markdown_link_target(suffix: &str) -> Option<&str> {
+    let (len, mut url) = link_suffix(suffix)?;
+    if len != suffix.len() {
+        return None;
+    }
+    if let Some(body) = url.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
+        url = body;
+    }
+    (!url.is_empty()).then_some(url)
+}
+
+// An inline code closer must use the same number of backticks. This also
+// isolates single backticks and Markdown examples inside a longer span.
+fn code_content(tail: &str, width: usize) -> Option<Range<usize>> {
+    let mut offset = width;
+    while let Some(next) = tail[offset..].find('`') {
+        let pos = offset + next;
+        let count = tail[pos..].bytes().take_while(|&b| b == b'`').count();
+        if count == width {
+            return Some(width..pos);
+        }
+        offset = pos + count;
     }
     None
 }
@@ -713,16 +810,19 @@ fn scan_inline_spans(
         }
 
         // X25: Inline code `...` isolates XL markers inside it.
-        if bytes[i] == b'`'
-            && let Some(close_rel) = line[i + 1..].find('`')
-        {
-            let end = i + 1 + close_rel + 1;
-            spans.push(SemanticSpan {
-                full_range: (base + i)..(base + end),
-                content_range: (base + i + 1)..(base + end - 1),
-                kind: InlineSpanKind::InlineCode,
-            });
-            i = end;
+        if bytes[i] == b'`' {
+            let width = line[i..].bytes().take_while(|&b| b == b'`').count();
+            if let Some(inner) = code_content(&line[i..], width) {
+                let start = base + i;
+                spans.push(SemanticSpan {
+                    full_range: start..start + inner.end + width,
+                    content_range: start + inner.start..start + inner.end,
+                    kind: InlineSpanKind::InlineCode,
+                });
+                i += inner.end + width;
+            } else {
+                i += width;
+            }
             continue;
         }
 
@@ -777,7 +877,7 @@ fn scan_inline_spans(
 
         // X22: {annotated text}
         if bytes[i] == b'{'
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "}", display)
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "}")
             && close_rel > 0
         {
             let content_start = base + i + 1;
@@ -795,7 +895,7 @@ fn scan_inline_spans(
         // X27: ~raw inline~
         if bytes[i] == b'~'
             && !line[i..].starts_with("~~")
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "~", false)
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "~")
             && close_rel > 0
         {
             let content_start = base + i + 1;
@@ -824,7 +924,7 @@ fn scan_inline_spans(
         };
 
         if let Some((delim, kind)) = two_char_pair
-            && let Some(close_rel) = find_unescaped(&line[i + 2..], delim, display)
+            && let Some(close_rel) = find_unescaped(&line[i + 2..], delim)
             && close_rel > 0
         {
             let content_start = base + i + 2;
@@ -841,7 +941,7 @@ fn scan_inline_spans(
 
         // X09: _emphasis_
         if bytes[i] == b'_'
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "_", display)
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "_")
             && close_rel > 0
         {
             let content_start = base + i + 1;
@@ -858,15 +958,32 @@ fn scan_inline_spans(
 
         // X15: [link label]
         if bytes[i] == b'['
-            && let Some(close_rel) = find_unescaped(&line[i + 1..], "]", false)
-            && close_rel > 0
+            && let Some(close_rel) = find_unescaped(&line[i + 1..], "]")
+            && (close_rel > 0 || line[..i].ends_with('!'))
         {
             let content_start = base + i + 1;
             let content_end = base + i + 1 + close_rel;
-            let mut full_end = content_end + 1;
-            if display && !line[..i].ends_with('!') {
-                full_end += link_suffix_len(&line[full_end - base..]).unwrap_or(0);
+            let label_end = content_end + 1;
+            let suffix = &line[label_end - base..];
+            let anchored = (suffix.starts_with("(fn)") || suffix.starts_with("(tbl)"))
+                && objects.iter().any(|o| o.start.0 == label_end);
+            let suffix_len = if anchored {
+                0
+            } else {
+                link_suffix_len(suffix).unwrap_or(0)
+            };
+            // XL object offsets include only the label. Even when that is
+            // the emitted span, do not reparse URL punctuation as a style
+            // that could swallow the start of a following private comment.
+            if close_rel == 0 {
+                i = label_end - base + suffix_len;
+                continue;
             }
+            let full_end = if display && !line[..i].ends_with('!') {
+                label_end + suffix_len
+            } else {
+                label_end
+            };
             spans.push(SemanticSpan {
                 full_range: (base + i)..full_end,
                 content_range: content_start..content_end,
@@ -874,7 +991,7 @@ fn scan_inline_spans(
                     label_range: content_start..content_end,
                 },
             });
-            i = full_end - base;
+            i = label_end - base + suffix_len;
             continue;
         }
 
@@ -934,12 +1051,14 @@ pub fn equation_spans(line: &str, base: usize, spans: &[SemanticSpan]) -> Vec<Se
     out
 }
 
-fn find_unescaped(haystack: &str, needle: &str, display: bool) -> Option<usize> {
+fn find_unescaped(haystack: &str, needle: &str) -> Option<usize> {
     let mut i = 0usize;
     let bytes = haystack.as_bytes();
     // Never let an unclosed formula change the boundaries of hidden
     // comments, deletions or literal source in final exports.
     let can_contain_math = !matches!(needle, "++" | "||" | "~");
+    let nested = !matches!(needle, "]" | "~");
+    let mut open_label = false;
     while i < bytes.len() {
         if bytes[i] == b'\\' && i + 1 < bytes.len() {
             let next_len = haystack[i + 1..].chars().next().map_or(1, char::len_utf8);
@@ -949,13 +1068,29 @@ fn find_unescaped(haystack: &str, needle: &str, display: bool) -> Option<usize> 
         if haystack[i..].starts_with(needle) {
             return Some(i);
         }
-        if display
-            && can_contain_math
-            && bytes[i] == b']'
-            && let Some(len) = link_suffix_len(&haystack[i + 1..])
-        {
-            i += 1 + len;
+        if bytes[i] == b'`' && needle != "~" {
+            let width = haystack[i..].bytes().take_while(|&b| b == b'`').count();
+            i += code_content(&haystack[i..], width).map_or(width, |r| r.end + width);
             continue;
+        }
+        if nested && bytes[i] == b'[' {
+            open_label = true;
+        } else if open_label && bytes[i] == b']' {
+            open_label = false;
+            if let Some(len) = link_suffix_len(&haystack[i + 1..]) {
+                i += 1 + len;
+                continue;
+            }
+        }
+        if can_contain_math && matches!(bytes[i], b'+' | b'|') {
+            let delimiter = if bytes[i] == b'+' { "++" } else { "||" };
+            if haystack[i..].starts_with(delimiter)
+                && let Some(end) = find_unescaped(&haystack[i + 2..], delimiter)
+                && end > 0
+            {
+                i += end + 4;
+                continue;
+            }
         }
         if can_contain_math && bytes[i] == b'$' {
             let width = haystack[i..].bytes().take_while(|&c| c == b'$').count();
@@ -988,7 +1123,7 @@ pub fn markdown_destinations(source: &str) -> Vec<Range<usize>> {
     let mut base = 0;
     let mut ranges = Vec::new();
     for line in source.split('\n') {
-        let kind = blocks.classify(line, base);
+        let kind = blocks.classify_markdown(line, base);
         if line.contains("](")
             && !matches!(
                 kind,
@@ -999,19 +1134,8 @@ pub fn markdown_destinations(source: &str) -> Vec<Range<usize>> {
             // prefixes into ordinary labels without moving any byte offsets.
             let normalized = line.replace("![](", "[_](").replace("![", " [");
             for span in display_links(&normalized) {
-                let inner = span.content_range.end + 2..span.full_range.end - 1;
-                let raw = &line[inner.clone()];
-                let mut url = raw.trim();
-                if let Some(q) = url.chars().next_back().filter(|q| matches!(q, '\'' | '"'))
-                    && let Some(at) = url[..url.len() - 1].rfind(q)
-                    && url[..at].ends_with(char::is_whitespace)
-                {
-                    url = url[..at].trim_end();
-                }
-                if let Some(body) = url.strip_prefix('<').and_then(|s| s.strip_suffix('>')) {
-                    url = body;
-                }
-                if !url.is_empty() {
+                let suffix = &line[span.content_range.end + 1..span.full_range.end];
+                if let Some(url) = markdown_link_target(suffix) {
                     let start = base + (url.as_ptr() as usize - line.as_ptr() as usize);
                     ranges.push(start..start + url.len());
                 }
@@ -1305,5 +1429,40 @@ mod tests {
             .map(|r| &source[r])
             .collect::<Vec<_>>();
         assert_eq!(found, ["a b", "a(b).txt", "img.png", "other.png"]);
+    }
+
+    #[test]
+    fn markdown_resource_ranges_skip_tilde_and_indented_code() {
+        let source = concat!(
+            "> ~~~markdown\n> [example](skip.txt)\n> ~~~\n>     [skip](skip.txt)\n",
+            "Sample ``[code](skip.txt) and `literal``` here`` [body](body.txt)\n",
+            "~~~markdown\n> [example](skip.txt)\n    ~~~\n[still code](skip.txt)\n~~~~\n",
+            "\n    ![](skip.png)\n\t[example](skip.txt)\n\n",
+            "- ~~~~md\n  ~~~\n  [example](skip.txt)\n  ~~~~\n",
+            "  [real](<a b.png> \"title\")\n",
+            "~~~\n[unclosed](skip.txt)",
+        );
+        let found = markdown_destinations(source)
+            .into_iter()
+            .map(|r| &source[r])
+            .collect::<Vec<_>>();
+        assert_eq!(found, ["body.txt", "a b.png"]);
+    }
+
+    #[test]
+    fn image_target_and_migration_share_complete_suffix_boundaries() {
+        for (suffix, target) in [
+            (r#"(<a b.png> "title )")"#, "a b.png"),
+            (r#"(<a b.png> "title \"with\" escapes")"#, "a b.png"),
+            ("(image(1).png 'title')", "image(1).png"),
+            ("(folder/图 1.png)", "folder/图 1.png"),
+        ] {
+            assert_eq!(markdown_link_target(suffix), Some(target));
+            let line = format!("前缀 ![插图]{suffix}");
+            assert_eq!(&line[markdown_destinations(&line)[0].clone()], target);
+        }
+        for invalid in ["()", "(<>)", "(a.png) trailing", "(a.png", "(a\nb)"] {
+            assert_eq!(markdown_link_target(invalid), None);
+        }
     }
 }

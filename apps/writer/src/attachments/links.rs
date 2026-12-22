@@ -148,7 +148,10 @@ pub(super) fn scan(sheet: &SheetSnapshot, base: &Path, store: &WriterStore) -> V
                     .split('.')
                     .next()
                     .unwrap_or("");
-                Some(store.assets().verify_blob(hash).unwrap_or(false))
+                Some(
+                    sheet.bound_assets.contains(hash)
+                        && store.assets().verify_blob(hash).unwrap_or(false),
+                )
             }
             _ => Some(
                 path.as_ref()

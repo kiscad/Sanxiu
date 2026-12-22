@@ -370,7 +370,7 @@ fn trash_never_retriggers_upgrade_and_restore_recreates_only_final_copies() {
         }
         repo.restore_trashed_sheet(&id, 3).unwrap();
         let restored = read_document(repo.db_path(), &id).unwrap();
-        assert_eq!(restored.format_version, 2);
+        assert_eq!(restored.format_version, 3);
         assert_eq!(restored.markdown, "# 留下");
         let editor = WriterStore::open(dir.path()).unwrap();
         assert_eq!(
@@ -406,7 +406,7 @@ fn old_projection_is_rebuilt_from_source_once_even_with_two_editors() {
                 barrier.wait();
                 let editor = WriterStore::open(dir.path()).unwrap();
                 let doc = read_document(editor.db_path(), &id).unwrap();
-                assert_eq!(doc.format_version, 2);
+                assert_eq!(doc.format_version, 3);
                 assert_eq!(doc.title, "公开");
                 assert_eq!(doc.markdown, "# 公开\n正文");
                 assert_eq!(
@@ -442,6 +442,34 @@ fn old_projection_is_rebuilt_from_source_once_even_with_two_editors() {
             .unwrap(),
         1
     );
+}
+
+#[test]
+fn v2_link_comment_leak_is_rebuilt_before_reading() {
+    let (dir, store, repo) = setup();
+    let source = "# [Example](https://host/a_b) ++private_data++\n_正文 ||private_data||_";
+    let id = add(&store, "a", source);
+    drop(store);
+    Connection::open(repo.db_path())
+        .unwrap()
+        .execute(
+            "UPDATE note_documents SET format_version=2,markdown=?1 WHERE sheet_id='a'",
+            [source],
+        )
+        .unwrap();
+    assert!(read_document(repo.db_path(), &id).is_err());
+    for _ in 0..2 {
+        let editor = WriterStore::open(dir.path()).unwrap();
+        let doc = read_document(editor.db_path(), &id).unwrap();
+        assert_eq!(doc.format_version, 3);
+        assert_eq!(doc.title, "[Example](https://host/a_b)");
+        assert_eq!(doc.markdown, "# [Example](https://host/a_b) \n_正文 _");
+        assert_eq!(editor.load_sheet(&id).unwrap().text_string(), source);
+    }
+    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
+    let before = backups.list_backups().unwrap();
+    assert_eq!(before.len(), 1);
+    assert!(backups.verify_backup(&before[0].id).unwrap().is_protected());
 }
 
 #[test]

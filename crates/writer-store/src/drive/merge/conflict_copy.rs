@@ -111,6 +111,13 @@ pub(super) fn copy(
         ])?;
     }
 
+    db.execute(
+        &format!(
+            "INSERT INTO main.unbound_asset_uris(sheet_id,rev,sha256)
+                  SELECT ?2,rev,sha256 FROM {src}.unbound_asset_uris WHERE sheet_id=?1"
+        ),
+        params![old, new],
+    )?;
     let mut changes = db.prepare(&format!(
         "SELECT rev,base_rev,tx_id,tx_json,created_at FROM {src}.changes WHERE sheet_id=?1 ORDER BY rev"
     ))?;
@@ -161,7 +168,8 @@ pub(super) fn copy(
     db.execute(
         "INSERT INTO main.versions(id,sheet_id,rev,label,source,objects_json,created_at)
          SELECT ?2,s.id,c.rev,'同步冲突副本 · Sync conflict copy',c.source,c.objects_json,s.updated_at
-         FROM main.sheets s JOIN main.checkpoints c ON c.sheet_id=s.id AND c.rev=s.head_rev WHERE s.id=?1",
+         FROM main.sheets s JOIN main.checkpoints c ON c.sheet_id=s.id AND c.rev=s.head_rev WHERE s.id=?1
+           AND NOT EXISTS (SELECT 1 FROM main.unbound_asset_uris u WHERE u.sheet_id=s.id AND u.rev=c.rev)",
         params![new,derived(&new,"origin",old)],
     )?;
     Ok(SheetId(new))

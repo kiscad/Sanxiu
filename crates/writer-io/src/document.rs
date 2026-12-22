@@ -602,7 +602,13 @@ pub(super) fn text(inlines: &[Inline], markdown: bool) -> String {
     for item in inlines {
         match item {
             Inline::Text(s) => out.push_str(s),
-            Inline::Code(s) if markdown => out.push_str(&format!("`{s}`")),
+            Inline::Code(s) if markdown => {
+                let longest = s.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+                let fence = "`".repeat(longest + 1);
+                out.push_str(&fence);
+                out.push_str(s);
+                out.push_str(&fence);
+            }
             Inline::Math { latex, style } if markdown => {
                 let marker = if *style == MathStyle::Single {
                     "$"

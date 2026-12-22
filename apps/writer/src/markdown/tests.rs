@@ -102,6 +102,188 @@ fn roundtrip_and_duplicate_strategies() {
 }
 
 #[test]
+fn resource_rewrites_ignore_code_and_preserve_extensions_across_roundtrips() {
+    let temp = tempfile::tempdir().unwrap();
+    let src = temp.path().join("source");
+    fs::create_dir(&src).unwrap();
+    let png = include_bytes!("../../assets/sanxiu-128.png");
+    fs::write(src.join("first.png"), png).unwrap();
+    fs::write(src.join("second.bin"), png).unwrap();
+    fs::write(src.join("example.txt"), "must not import").unwrap();
+    let code = "~~~markdown\n[x](example.txt)\n~~~\n\n    [y](missing.txt)\n\n";
+    let images = "![img](<first.png> \"caption\")\n\n[file](second.bin)";
+    fs::write(src.join("sample.md"), format!("# 样例\n\n{code}{images}")).unwrap();
+    fs::write(
+        src.join("shared.md"),
+        "# 共用\n\n[file](second.bin) ![](first.png)",
+    )
+    .unwrap();
+    let hash = digest(png);
+    let first = temp.path().join("first");
+    let out = temp.path().join("out");
+    let second = temp.path().join("second");
+    for (source, vault) in [(&src, &first), (&out, &second)] {
+        let plan = preview_import(vault, source, false).unwrap();
+        assert!(plan.can_apply(), "{:?}", plan.report.items);
+        assert_eq!(plan.report.assets, 2);
+        let store = WriterStore::open_exclusive(vault).unwrap();
+        plan.apply(Some(&store)).unwrap();
+        let snapshot = LibraryRepository::new(store.db_path())
+            .markdown_snapshot()
+            .unwrap();
+        assert_eq!(snapshot.assets.len(), 1);
+        assert!(snapshot.assets[&hash].ends_with(".png"));
+        assert_eq!(snapshot.notes.len(), 2);
+        let sheets: Vec<_> = snapshot.notes.into_iter().map(|n| n.sheet).collect();
+        let bodies: Vec<_> = sheets.iter().map(SheetSnapshot::text_string).collect();
+        assert!(bodies.contains(&format!(
+            "# 共用\n\n[file](asset://{hash}.bin) ![](asset://{hash}.png)"
+        )));
+        let text = bodies.iter().find(|s| s.starts_with("# 样例")).unwrap();
+        assert_eq!(
+            *text,
+            format!(
+                "# 样例\n\n{code}![img](<asset://{hash}.png> \"caption\")\n\n[file](asset://{hash}.bin)"
+            )
+        );
+        if vault == &first {
+            let plan = preview_export(vault, &out).unwrap();
+            assert_eq!(plan.report.assets, 2);
+            plan.apply(None).unwrap();
+            for suffix in ["png", "bin"] {
+                assert_eq!(
+                    fs::read(out.join(format!("assets/{hash}.{suffix}"))).unwrap(),
+                    png
+                );
+            }
+            let copy = crate::recovery::save(temp.path(), &sheets, store.assets()).unwrap();
+            let recovered = temp.path().join("recovered");
+            crate::recovery::restore(&copy, &recovered).unwrap();
+            let restored = WriterStore::open_exclusive(&recovered).unwrap();
+            let inventory = restored.asset_inventory(true).unwrap();
+            assert_eq!(inventory.len(), 1);
+            assert_eq!(inventory[0].name, "first.png");
+            assert_eq!(inventory[0].mime, "image/png");
+            assert_eq!(inventory[0].locations.len(), 2);
+            let from_recovery = temp.path().join("from-recovery");
+            preview_export(&recovered, &from_recovery)
+                .unwrap()
+                .apply(None)
+                .unwrap();
+            for suffix in ["png", "bin"] {
+                assert_eq!(
+                    fs::read(from_recovery.join(format!("assets/{hash}.{suffix}"))).unwrap(),
+                    png
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn unresolved_current_attachment_blocks_markdown_publication() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let store = WriterStore::open_exclusive(&vault).unwrap();
+    let hash = digest(b"not present");
+    let sheet = SheetSnapshot::new(
+        SheetId("unbound".into()),
+        GroupId("inbox".into()),
+        &format!("![missing](asset://{hash}.png)"),
+    );
+    store.create_sheet(sheet, 1).unwrap();
+    let target = temp.path().join("unpublished");
+    let plan = preview_export(&vault, &target).unwrap();
+    assert!(plan.report.failed());
+    assert!(
+        plan.report.items[0]
+            .details
+            .iter()
+            .any(|d| d.contains(&hash))
+    );
+    assert!(plan.apply(None).is_err());
+    assert!(!target.exists());
+    // A second sheet can own those bytes without satisfying this one.
+    let owner = SheetId("other".into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(owner.clone(), GroupId("inbox".into()), "Other"),
+            2,
+        )
+        .unwrap();
+    let path = temp.path().join("other.bin");
+    fs::write(&path, b"not present").unwrap();
+    let actual = store
+        .import_asset_for_sheet(&owner, path, "application/octet-stream", "attachment", 3)
+        .unwrap();
+    assert_eq!(actual.0, hash);
+    assert!(preview_export(&vault, &target).unwrap().report.failed());
+}
+
+#[test]
+fn standalone_attachments_are_exported_only_for_live_bindings() {
+    let temp = tempfile::tempdir().unwrap();
+    let vault = temp.path().join("vault");
+    let store = WriterStore::open_exclusive(&vault).unwrap();
+    let repo = LibraryRepository::new(store.db_path());
+    let attach = |note: &str, payload: &str, role: &str| {
+        let id = SheetId(note.into());
+        store
+            .create_sheet(
+                SheetSnapshot::new(id.clone(), GroupId("inbox".into()), note),
+                1,
+            )
+            .unwrap();
+        let path = temp.path().join("payload.txt");
+        fs::write(&path, payload).unwrap();
+        store
+            .import_asset_for_sheet(&id, path, "text/plain", role, 2)
+            .unwrap();
+        id
+    };
+    attach("live", "shared", "attachment");
+    attach("also live", "shared", "attachment");
+    attach("no current attachment", "history only", "history");
+    let removed = attach("removed", "trashed", "attachment");
+    repo.trash_sheet(&removed, 3).unwrap();
+    let out = temp.path().join("out");
+    let plan = preview_export(&vault, &out).unwrap();
+    assert_eq!(plan.report.assets, 1);
+    assert_eq!(plan.report.notes, 3);
+    assert_eq!(
+        plan.report
+            .items
+            .iter()
+            .filter(|i| i.status == Status::Transformed)
+            .count(),
+        2
+    );
+    plan.apply(None).unwrap();
+    let hash = digest(b"shared");
+    assert_eq!(
+        fs::read(out.join(format!("assets/{hash}.txt"))).unwrap(),
+        b"shared"
+    );
+    let target = temp.path().join("restored");
+    let restored = WriterStore::open_exclusive(&target).unwrap();
+    preview_import(&target, &out, false)
+        .unwrap()
+        .apply(Some(&restored))
+        .unwrap();
+    let snapshot = LibraryRepository::new(restored.db_path())
+        .markdown_snapshot()
+        .unwrap();
+    for note in snapshot.notes {
+        let count = usize::from(note.title.contains("live"));
+        assert_eq!(note.attachments.len(), count);
+        assert_eq!(note.sheet.text_string().matches(&hash).count(), count);
+    }
+    fs::remove_file(store.assets().path_for(&hash)).unwrap();
+    let plan = preview_export(&vault, &temp.path().join("missing")).unwrap();
+    assert!(plan.report.failed() && !plan.can_apply());
+}
+
+#[test]
 fn invalid_paths_bad_encoding_attachment_swap_and_competing_publish_are_safe() {
     let dir = tempfile::tempdir().unwrap();
     let source = dir.path().join("markdown");

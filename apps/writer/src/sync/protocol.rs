@@ -66,19 +66,21 @@ impl Settings {
     pub fn path(vault: &Path) -> Result<PathBuf> {
         // Only the local user's config can opt into background SSH. Merely
         // opening a downloaded Vault must never initiate a connection.
+        let binding = Self::binding_key(vault, &VaultBundle::local_id(vault).map_err(err)?)?;
+        Ok(crate::drive::config_dir()?
+            .with_file_name("sync")
+            .join(format!("{binding}.json")))
+    }
+    fn binding_key(vault: &Path, id: &str) -> Result<String> {
         use std::os::unix::fs::MetadataExt;
         let vault = vault.canonicalize().map_err(err)?;
         let db = vault.join("library.sqlite").metadata().map_err(err)?;
-        let id = VaultBundle::local_id(&vault).map_err(err)?;
-        let key = format!(
+        Ok(hash(format!(
             "{}-{}-{}",
             hash(vault.as_os_str().as_encoded_bytes()),
             db.ino(),
             id
-        );
-        Ok(crate::drive::config_dir()?
-            .with_file_name("sync")
-            .join(format!("{}.json", hash(key))))
+        )))
     }
     pub fn load(path: &Path) -> Result<Self> {
         match fs::read(path) {
@@ -110,6 +112,23 @@ impl Settings {
         }
     }
     pub fn save(&self, path: &Path) -> Result<()> {
+        self.write(path, false)
+    }
+    /// A committed enrollment has a fresh local identity. Keep the previous
+    /// settings check even though the destination path has changed.
+    pub fn save_after_enrollment(
+        &self,
+        vault: &Path,
+        previous: &Self,
+        old_path: &Path,
+    ) -> Result<()> {
+        let path = Self::path(vault)?;
+        if old_path == path || &Self::load(old_path)? != previous || self.base().is_none() {
+            return Err(CHANGED.into());
+        }
+        self.write(&path, true)
+    }
+    fn write(&self, path: &Path, fresh: bool) -> Result<()> {
         use std::os::unix::fs::DirBuilderExt;
         let parent = path.parent().ok_or("No configuration directory")?;
         fs::DirBuilder::new()
@@ -121,7 +140,11 @@ impl Settings {
         file.write_all(&serde_json::to_vec_pretty(self).map_err(err)?)
             .map_err(err)?;
         file.as_file().sync_all().map_err(err)?;
-        file.persist(path).map_err(err)?;
+        if fresh {
+            file.persist_noclobber(path).map_err(err)?;
+        } else {
+            file.persist(path).map_err(err)?;
+        }
         File::open(parent).and_then(|f| f.sync_all()).map_err(err)
     }
     fn namespace(&self) -> String {
@@ -148,7 +171,9 @@ impl Settings {
     }
     pub fn require_enrollment(&mut self) {
         self.automatic = false;
-        self.bases.remove(&self.key());
+        // The draft must not carry any prior destination's publishing
+        // authority into the new binding, even on a subsequent switch back.
+        self.bases.clear();
     }
     pub fn base(&self) -> Option<&Base> {
         self.bases.get(&self.key())
@@ -562,6 +587,24 @@ fn exchange(
     decision: Option<Decision>,
     cancel: &AtomicBool,
 ) -> Result<Outcome> {
+    let enrolling = settings.base().is_none() && decision.is_some();
+    let outcome = transfer_snapshot(store, settings, remote, decision, cancel)?;
+    // Incoming joins switch identity in the same commit as their content.
+    // Do this on the worker before reporting success for a first upload
+    // or a join that didn't have to replace any content.
+    if enrolling && matches!(outcome, Outcome::Published(_) | Outcome::Current(_)) {
+        VaultBundle::renew_sync_identity(store).map_err(err)?;
+    }
+    Ok(outcome)
+}
+
+fn transfer_snapshot(
+    store: &WriterStore,
+    settings: &Settings,
+    remote: &dyn Remote,
+    decision: Option<Decision>,
+    cancel: &AtomicBool,
+) -> Result<Outcome> {
     if store.is_read_only() {
         return Err("Read-only vault · 文库只读".into());
     }
@@ -826,6 +869,9 @@ fn exchange(
     };
     if matches!(choice, Choice::Cloud(_)) && tip.digest != local {
         Ok(incoming(tip, false, false))
+    } else if base.is_none() && matches!(choice, Choice::Cloud(_)) {
+        // An approved join with identical content did not upload anything.
+        Ok(Outcome::Current(tip))
     } else {
         Ok(Outcome::Published(tip))
     }

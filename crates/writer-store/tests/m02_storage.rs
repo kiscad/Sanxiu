@@ -460,3 +460,122 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
         Err(StoreError::IntegrityFailed(_))
     ));
 }
+
+#[test]
+fn automatic_checkpoints_are_bounded_and_retire_only_on_a_durable_revision() {
+    use writer_store::drive::VaultBundle;
+    let dir = TempDir::new().unwrap();
+    let root = dir.path().join("vault");
+    let store = WriterStore::open(&root).unwrap();
+    let id = SheetId("large".into());
+    let original = "a".repeat(65536);
+    let snap = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), &original);
+    store.create_sheet(snap.clone(), 1).unwrap();
+    let version = store.create_version(&id, "manual", 2).unwrap();
+    let make_edit = |snap: &SheetSnapshot| {
+        EditTransaction::simple_text(
+            snap,
+            TextEdit::insert(ByteOffset(0), "x"),
+            Selection::default(),
+            Selection::default(),
+            false,
+            "type",
+        )
+    };
+    let first = make_edit(&snap);
+    store
+        .commit_transaction(id.clone(), first.clone(), 3)
+        .unwrap();
+    let db = rusqlite::Connection::open(store.db_path()).unwrap();
+    let stats = || {
+        db.query_row(
+        "SELECT count(*),sum(length(source)),min(rev),max(rev) FROM checkpoints WHERE sheet_id='large'",
+        [], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?))
+    ).unwrap()
+    };
+    // Emulate a previous writer retaining full copies for every commit.
+    db.execute_batch("CREATE TEMP TABLE old AS SELECT * FROM checkpoints WHERE rev=0")
+        .unwrap();
+    let next = make_edit(&store.load_sheet(&id).unwrap());
+    store.commit_transaction(id.clone(), next, 4).unwrap();
+    db.execute("INSERT INTO checkpoints SELECT * FROM old", [])
+        .unwrap();
+    let digest = VaultBundle::logical_digest(&store).unwrap();
+    drop(store);
+    let store = WriterStore::open(&root).unwrap();
+    assert_eq!(VaultBundle::logical_digest(&store).unwrap(), digest);
+    assert_eq!(stats(), (3, 196611, 0, 2));
+    store.set_faults(FaultInjector {
+        fail_before_commit: true,
+        ..Default::default()
+    });
+    let third = make_edit(&store.load_sheet(&id).unwrap());
+    assert!(
+        store
+            .commit_transaction(id.clone(), third.clone(), 5)
+            .is_err()
+    );
+    assert_eq!(stats(), (3, 196611, 0, 2));
+    assert_eq!(VaultBundle::logical_digest(&store).unwrap(), digest);
+    store.set_faults(FaultInjector {
+        fail_after_commit_before_ack: true,
+        ..Default::default()
+    });
+    assert!(
+        store
+            .commit_transaction(id.clone(), third.clone(), 5)
+            .is_err()
+    );
+    assert_eq!(stats(), (2, 131077, 2, 3));
+    store.set_faults(FaultInjector::default());
+    assert_eq!(
+        store.commit_transaction(id.clone(), third, 6).unwrap().rev,
+        Revision(3)
+    );
+    for _ in 3..100 {
+        let edit = make_edit(&store.load_sheet(&id).unwrap());
+        store.commit_transaction(id.clone(), edit, 7).unwrap();
+    }
+    assert_eq!(stats(), (2, 131271, 99, 100));
+    assert_eq!(
+        db.query_row("SELECT count(*) FROM changes", [], |r| r.get::<_, i64>(0))
+            .unwrap(),
+        100
+    );
+    drop(store);
+    let store = WriterStore::open(&root).unwrap();
+    // The original receipt still works after the checkpoint and process are gone.
+    assert_eq!(
+        store.commit_transaction(id.clone(), first, 8).unwrap().rev,
+        Revision(1)
+    );
+    assert_eq!(store.load_sheet(&id).unwrap().rev, Revision(100));
+    let current = format!("{}{original}", "x".repeat(100));
+    assert_eq!(store.load_sheet(&id).unwrap().text_string(), current);
+    let archive = dir.path().join("portable.bundle");
+    let info = VaultBundle::create(&store, &archive, 9).unwrap();
+    let backup = BackupManager::new(dir.path().join("backups")).unwrap();
+    let saved = backup.create_backup(&store, 10, true).unwrap();
+    let restored = backup
+        .restore_full_library(&saved.id, dir.path().join("restored"))
+        .unwrap();
+    assert_eq!(VaultBundle::logical_digest(&restored).unwrap(), info.digest);
+    assert_eq!(
+        restored
+            .restore_version(&id, &version, 11)
+            .unwrap()
+            .text_string(),
+        original
+    );
+    let versions = LibraryRepository::new(restored.db_path())
+        .list_versions(&id)
+        .unwrap();
+    let before = versions.iter().find(|v| v.2 == "Before restore").unwrap();
+    assert_eq!(
+        restored
+            .restore_version(&id, &before.0, 12)
+            .unwrap()
+            .text_string(),
+        current
+    );
+}

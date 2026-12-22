@@ -144,7 +144,7 @@ class LearningCase(Case):
                     "Wrong document",
                 )
                 require(
-                    result["format_version"] == 2 and "中文 ABC 混排" in body,
+                    result["format_version"] == 3 and "中文 ABC 混排" in body,
                     "Wrong text",
                 )
                 for marker in ("私下备注", "删去的草稿", "\U0010fffd"):

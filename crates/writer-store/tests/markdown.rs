@@ -61,6 +61,45 @@ fn one_commit_covers_all_folders_notes_and_bindings() {
 }
 
 #[test]
+fn draft_asset_binding_requires_matching_bytes_and_rolls_back_with_note() {
+    let temp = tempfile::tempdir().unwrap();
+    let store = WriterStore::open(temp.path()).unwrap();
+    let repo = LibraryRepository::new(store.db_path());
+    let file = store
+        .stage_editor_asset(b"portable", "text/plain", "a.txt")
+        .unwrap();
+    let id = SheetId("draft".into());
+    let sheet = SheetSnapshot::new(
+        id.clone(),
+        GroupId("inbox".into()),
+        &format!("[file](asset://{}.txt)", file.hash()),
+    );
+    assert!(
+        store
+            .create_sheet_with_assets(sheet.clone(), vec![], 1)
+            .is_err()
+    );
+    store.set_faults(FaultInjector {
+        fail_before_commit: true,
+        ..Default::default()
+    });
+    assert!(
+        store
+            .create_sheet_with_assets(sheet.clone(), vec![file.clone()], 1)
+            .is_err()
+    );
+    store.set_faults(Default::default());
+    fs::write(store.assets().path_for(file.hash()), "damaged").unwrap();
+    assert!(
+        store
+            .create_sheet_with_assets(sheet, vec![file], 1)
+            .is_err()
+    );
+    let snapshot = repo.markdown_snapshot().unwrap();
+    assert!(snapshot.notes.is_empty() && snapshot.assets.is_empty());
+}
+
+#[test]
 fn refuses_swapped_parent_final_symlink_and_escaping_path() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path().join("books");

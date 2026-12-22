@@ -25,6 +25,8 @@ pub struct Note {
     pub sheet: SheetSnapshot,
     pub title: String,
     pub created: i64,
+    /// Includes independent attachments which have no inline token.
+    pub attachments: Vec<String>,
 }
 
 pub struct Snapshot {
@@ -51,6 +53,18 @@ impl LibraryRepository {
                 })
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        let mut attachments: HashMap<String, Vec<String>> = HashMap::new();
+        let mut refs = tx.prepare(
+            "SELECT r.owner_id,r.sha256 FROM asset_refs r JOIN sheets s ON s.id=r.owner_id
+             WHERE r.owner_kind='sheet' AND r.role<>'history' AND s.deleted=0",
+        )?;
+        let mut rows = refs.query([])?;
+        while let Some(row) = rows.next()? {
+            attachments
+                .entry(row.get(0)?)
+                .or_default()
+                .push(row.get(1)?);
+        }
         let mut notes = Vec::new();
         let mut stmt = tx.prepare(
             "SELECT s.id, s.created_at, coalesce(i.title,'Untitled') FROM sheets s
@@ -61,6 +75,7 @@ impl LibraryRepository {
         while let Some(row) = rows.next()? {
             let sheet = load_sheet_from_conn(&tx, &SheetId(row.get(0)?))?;
             notes.push(Note {
+                attachments: attachments.remove(&sheet.id.0).unwrap_or_default(),
                 sheet,
                 created: row.get(1)?,
                 title: row.get(2)?,

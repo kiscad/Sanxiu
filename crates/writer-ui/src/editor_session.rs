@@ -1,3 +1,4 @@
+mod drafts;
 mod numbering;
 pub(crate) mod outline;
 pub use crate::editor_element::tracking::TextGeometry;
@@ -26,6 +27,14 @@ pub struct DroppedFiles {
     pub block: usize,
 }
 impl gpui_kit::EventEmitter<DroppedFiles> for EditorSession {}
+
+/// The alert handles its own clicks, so the workspace needs to know when to
+/// activate its pane or show the empty state again.
+pub enum DraftResolved {
+    Inserted,
+    Discarded,
+}
+impl gpui_kit::EventEmitter<DraftResolved> for EditorSession {}
 
 struct LocalFragment {
     scope: String,
@@ -90,8 +99,11 @@ fn has_asset_references(objects: &[writer_core::InlineObject]) -> bool {
 
 fn regenerate_object_ids(object: &mut writer_core::InlineObject) {
     object.id = ObjectId::generate();
-    if let ObjectKind::Footnote { body } | ObjectKind::Annotation { note: body } = &mut object.kind
-    {
+    regenerate_nested_ids(&mut object.kind);
+}
+
+fn regenerate_nested_ids(kind: &mut ObjectKind) {
+    if let ObjectKind::Footnote { body } | ObjectKind::Annotation { note: body } = kind {
         for child in &mut body.objects {
             regenerate_object_ids(child);
         }
@@ -360,6 +372,8 @@ pub struct EditorSession {
     /// Draft of a child removed or changed by another view. Never apply it
     /// automatically to a different object.
     pub interrupted_draft: Option<ObjectKind>,
+    draft_origin: Option<drafts::Origin>,
+    queued_drafts: std::collections::VecDeque<(Option<drafts::Origin>, ObjectKind)>,
 }
 
 impl EditorSession {
@@ -401,6 +415,8 @@ impl EditorSession {
             smart_list_continuation: true,
             auto_pair_brackets: true,
             interrupted_draft: None,
+            draft_origin: None,
+            queued_drafts: Default::default(),
         }
     }
 
@@ -1029,6 +1045,10 @@ impl EditorSession {
     }
 
     pub fn copy_or_cut(&mut self, cut: bool, cx: &mut Context<Self>) -> bool {
+        // As in child_key, leave the preedit and its source selection to the IME.
+        if self.ime_state.is_some() {
+            return false;
+        }
         let child = self.child_active();
         let (text, range, objects) = if child {
             let range = self.child_selection.ordered_usize();
@@ -1149,7 +1169,7 @@ impl EditorSession {
     }
 
     pub fn paste(&mut self, plain: bool, cx: &mut Context<Self>) -> bool {
-        if self.read_only {
+        if self.read_only || self.ime_state.is_some() {
             return false;
         }
         let Some(item) = cx.read_from_clipboard() else {
@@ -1157,7 +1177,6 @@ impl EditorSession {
         };
         if !plain
             && !self.child_active()
-            && self.ime_state.is_none()
             && item
                 .entries()
                 .iter()
@@ -1284,7 +1303,7 @@ impl EditorSession {
 
     /// Cut current selection and return the cut text.
     pub fn cut_selection(&mut self) -> Option<String> {
-        if self.selection.is_collapsed() {
+        if self.ime_state.is_some() || self.selection.is_collapsed() {
             return None;
         }
         let text = self.selected_text();
@@ -2095,7 +2114,7 @@ impl EditorSession {
         text: &str,
         object_ops: Vec<ObjectOp>,
     ) -> bool {
-        if self.read_only {
+        if self.read_only || self.ime_state.is_some() {
             return false;
         }
         let Some(src) = self.child_text() else {
@@ -2283,18 +2302,23 @@ impl EditorSession {
         self.select_child_range(anchor..target);
     }
 
+    fn apply_preedit(&self, text: &mut String) -> Option<&PreeditOverlay> {
+        let overlay = &self.ime_state.as_ref()?.overlay;
+        // A stale input callback must not make a paint or accessibility query panic.
+        text.get(overlay.replace_source_range.clone())?;
+        text.replace_range(overlay.replace_source_range.clone(), &overlay.text);
+        Some(overlay)
+    }
+
     pub(crate) fn child_display(&self) -> (String, Selection) {
         let mut text = self.child_text().unwrap_or_default().to_owned();
-        let cursor = if let Some(state) = &self.ime_state {
-            let range = state.overlay.replace_source_range.clone();
-            text.replace_range(range.clone(), &state.overlay.text);
-            let selection = bytes_for_utf16(
-                &state.overlay.text,
-                state.overlay.selected_utf16_in_preedit.clone(),
-            );
+        let cursor = if let Some(overlay) = self.apply_preedit(&mut text) {
+            let start = overlay.replace_source_range.start;
+            let selection =
+                bytes_for_utf16(&overlay.text, overlay.selected_utf16_in_preedit.clone());
             Selection::range(
-                ByteOffset(range.start + selection.start),
-                ByteOffset(range.start + selection.end),
+                ByteOffset(start + selection.start),
+                ByteOffset(start + selection.end),
             )
         } else {
             self.child_selection
@@ -2373,22 +2397,6 @@ impl EditorSession {
         true
     }
 
-    pub(crate) fn child_title(&self) -> &'static str {
-        match self
-            .active_footnote
-            .as_ref()
-            .and_then(|n| self.snapshot.object_by_id(&n.object_id))
-            .map(|o| &o.kind)
-        {
-            Some(ObjectKind::Annotation { .. }) => "Annotation",
-            Some(ObjectKind::Link { .. }) => "Link · URL or #heading",
-            Some(ObjectKind::Image { .. }) => "Image caption",
-            Some(ObjectKind::Video { .. }) => "Video URL",
-            Some(ObjectKind::Equation { .. }) => "Equation · LaTeX",
-            _ => "Footnote",
-        }
-    }
-
     fn edited_kind(&self, note: &ActiveFootnotePopover) -> Option<ObjectKind> {
         let mut kind = self.snapshot.object_by_id(&note.object_id)?.kind.clone();
         let text = note.draft_body.clone();
@@ -2431,7 +2439,7 @@ impl EditorSession {
                 base_content: Some(self.snapshot.content_id()),
                 edits: Vec::new(),
                 object_ops: vec![ObjectOp::UpdateKind {
-                    id: popover.object_id,
+                    id: popover.object_id.clone(),
                     kind: kind.clone(),
                 }],
                 selection_before: self.selection,
@@ -2440,47 +2448,12 @@ impl EditorSession {
                 label: "Edit object".into(),
             };
             if !self.commit_transaction(tx) {
-                self.interrupted_draft = Some(kind);
+                self.keep_interrupted(&popover.object_id, kind);
             }
         }
         self.set_selection(after_sel);
         self.reset_child();
         self.focus_generation += 1;
-    }
-
-    pub(crate) fn copy_interrupted(&mut self, cx: &mut Context<Self>) {
-        let Some(kind) = self.interrupted_draft.take() else {
-            return;
-        };
-        let source = match &kind {
-            ObjectKind::Footnote { .. } => "(fn)".to_owned(),
-            ObjectKind::Table { .. } => "(tbl)".to_owned(),
-            ObjectKind::Annotation { .. } => "{Note}".to_owned(),
-            ObjectKind::Link { fallback_label, .. } => format!("[{fallback_label}]"),
-            ObjectKind::Equation { latex, is_block } => {
-                let delim = if *is_block { "$$" } else { "$" };
-                format!("{delim}{latex}{delim}")
-            }
-            ObjectKind::Image { caption, .. } => format!("![{caption}]"),
-            ObjectKind::Video { url, .. } => url.clone(),
-        };
-        let token = format!("writer/v1/{}", ObjectId::generate().0);
-        let objects = vec![writer_core::InlineObject {
-            id: ObjectId::generate(),
-            start: ByteOffset::ZERO,
-            end: ByteOffset(source.len()),
-            kind,
-        }];
-        cx.set_global(LocalFragment {
-            scope: self.clipboard_scope.clone(),
-            token: token.clone(),
-            text: source.clone(),
-            objects,
-        });
-        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string_with_metadata(
-            source, token,
-        ));
-        cx.notify();
     }
 
     /// Open interactive Table editor popover for a `(tbl)` object (O04).
@@ -2558,7 +2531,7 @@ impl EditorSession {
                 base_content: Some(self.snapshot.content_id()),
                 edits: Vec::new(),
                 object_ops: vec![ObjectOp::UpdateKind {
-                    id: tbl.object_id,
+                    id: tbl.object_id.clone(),
                     kind: kind.clone(),
                 }],
                 selection_before: self.selection,
@@ -2567,7 +2540,7 @@ impl EditorSession {
                 label: "edit table".to_string(),
             };
             if !self.commit_transaction(tx) {
-                self.interrupted_draft = Some(kind);
+                self.keep_interrupted(&tbl.object_id, kind);
             }
         }
         self.set_selection(after_sel);
@@ -2680,11 +2653,7 @@ impl EditorSession {
     /// Switch active sheet safely: converge any active IME session first so late events cannot leak.
     pub fn switch_sheet(&mut self, next: SheetSnapshot) {
         self.cancel_ime_composition();
-        self.reset_child();
-        self.active_footnote = None;
-        self.active_table = None;
-        self.slash_menu = None;
-        self.paste_options = None;
+        self.interrupt_child();
         self.next_block_id = next.text_string().split('\n').count() as u64;
         self.block_ids = (0..self.next_block_id).collect();
         self.snapshot = next;
@@ -2754,34 +2723,7 @@ impl EditorSession {
         self.cancel_ime_composition();
         let mut sel = self.selection;
         let base_rev = self.snapshot.rev;
-        let unchanged = |snapshot: &SheetSnapshot, id: &ObjectId| {
-            let new = next_snapshot.object_by_id(id)?;
-            (snapshot.object_by_id(id)?.kind == new.kind)
-                .then(|| Selection::range(new.start, new.end))
-        };
-        if let Some(mut note) = self.active_footnote.take() {
-            if let Some(range) = unchanged(&self.snapshot, &note.object_id) {
-                note.return_selection = range;
-                self.active_footnote = Some(note);
-            } else {
-                self.interrupted_draft = self.edited_kind(&note);
-                self.reset_child();
-                self.focus_generation += 1;
-            }
-        }
-        if let Some(mut table) = self.active_table.take() {
-            if let Some(range) = unchanged(&self.snapshot, &table.object_id) {
-                table.return_selection = range;
-                self.active_table = Some(table);
-            } else {
-                self.interrupted_draft = Some(ObjectKind::Table {
-                    caption: table.caption,
-                    rows: table.rows,
-                });
-                self.reset_child();
-                self.focus_generation += 1;
-            }
-        }
+        self.rebase_child(&next_snapshot);
         let edits: Vec<_> = peer_txs
             .iter()
             .filter(|tx| tx.base_rev >= base_rev)
@@ -2995,12 +2937,7 @@ impl EntityInputHandler for EditorSession {
             .child_text()
             .map(str::to_string)
             .unwrap_or_else(|| self.snapshot.text_string());
-        if let Some(state) = &self.ime_state {
-            text.replace_range(
-                state.overlay.replace_source_range.clone(),
-                &state.overlay.text,
-            );
-        }
+        self.apply_preedit(&mut text);
         let bytes = bytes_for_utf16(&text, range_utf16);
         let start = text[..bytes.start].encode_utf16().count();
         let selected = &text[bytes];

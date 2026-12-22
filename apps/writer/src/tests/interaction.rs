@@ -1232,3 +1232,60 @@ fn rejected_same_revision_draft_survives_retry_and_reopens_without_overwriting(
     );
     assert_eq!(remote.load_sheet(&id).unwrap().text_string(), "from Abc");
 }
+
+#[gpui_kit::test]
+fn removing_active_favorite_waits_for_the_child_draft(cx: &mut TestAppContext) {
+    use gpui_kit::EntityInputHandler;
+    let (ws, v, _root) = setup(cx);
+    v.simulate_resize(size(px(1360.), px(840.)));
+    let text = "保留脚注正文";
+    v.update(|w, c| {
+        ws.update(c, |ws, c| {
+            let id = ws.active_sheet_id.clone().unwrap();
+            ws.set_favorite(&id, true, c);
+            ws.select_library_view(LibraryFilterView::Favorites, c);
+            ws.editor_session.update(c, |s, c| {
+                assert!(s.insert_footnote());
+                s.replace_text_in_range(None, text, w, c);
+            });
+        })
+    });
+    v.run_until_parked();
+    let row = v.debug_bounds("sheet-alpha").unwrap().center();
+    v.simulate_mouse_down(row, MouseButton::Right, Default::default());
+    v.simulate_mouse_up(row, MouseButton::Right, Default::default());
+    v.run_until_parked();
+    let favorite = v.debug_bounds("ctx-sheet-fav").unwrap();
+    v.simulate_click(favorite.center(), Default::default());
+    v.run_until_parked();
+    v.update(|_, c| {
+        ws.update(c, |ws, c| {
+            assert!(ws.context_menu.is_none());
+            let id = ws.active_sheet_id.clone().unwrap();
+            let beta = SheetId("beta".into());
+            for count in [1, 2] {
+                if count == 2 {
+                    ws.set_favorite(&beta, true, c);
+                    ws.handle_dashboard_action(DashboardAction::ToggleFavorite, c);
+                }
+                assert_eq!(ws.sheets.len(), count);
+                assert_eq!(ws.active_sheet_id.as_ref(), Some(&id));
+                assert!(ws.repo.sheet_summary(&id).unwrap().favorite);
+                let s = ws.editor_session.read(c);
+                assert!(s.snapshot.favorite);
+                assert!(s.child_dirty());
+                assert_eq!(s.active_footnote.as_ref().unwrap().draft_body, text);
+            }
+            ws.set_favorite(&beta, false, c);
+            assert_eq!(ws.sheets.len(), 1);
+            ws.editor_session.update(c, |s, _| s.close_footnote(true));
+            ws.set_favorite(&id, false, c);
+            assert!(ws.sheets.is_empty());
+            assert!(ws.active_sheet_id.is_none());
+            let saved = ws.store.load_sheet(&id).unwrap();
+            assert!(!saved.favorite);
+            assert!(matches!(&saved.objects[0].kind,
+                writer_core::ObjectKind::Footnote {body} if body.source == text));
+        })
+    });
+}

@@ -14,7 +14,12 @@ impl WriterWorkspace {
             || self.importing_attachments()
             || std::iter::once(&self.editor_session)
                 .chain(&self.secondary_session)
-                .any(|e| e.read(cx).child_active() || e.read(cx).ime_state.is_some())
+                .any(|e| e.read(cx).has_pending_input())
+    }
+    pub(super) fn has_interrupted_draft(&self, cx: &Context<Self>) -> bool {
+        std::iter::once(&self.editor_session)
+            .chain(&self.secondary_session)
+            .any(|e| e.read(cx).interrupted_draft.is_some())
     }
     pub(super) fn focus_editor(&self, window: &mut Window, cx: &mut Context<Self>) {
         let target = self.target_editor_session(self.active_editor_pane);
@@ -368,6 +373,25 @@ impl WriterWorkspace {
         cx.notify();
     }
     pub(super) fn set_favorite(&mut self, id: &SheetId, favorite: bool, cx: &mut Context<Self>) {
+        // Leaving Favorites may switch to the next note or clear the editor.
+        // Check before changing either the persisted flag or the visible list.
+        let removing = self.library_view == LibraryFilterView::Favorites && !favorite;
+        if removing && self.active_sheet_id.as_ref() == Some(id) {
+            if !self.saved(cx) {
+                return;
+            }
+            if self.has_child(cx) {
+                self.status_banner = self
+                    .ui
+                    .text(
+                        "Finish editing before removing this favorite",
+                        "请先完成编辑，再取消收藏",
+                    )
+                    .into();
+                cx.notify();
+                return;
+            }
+        }
         if let Err(e) = self.repo.set_sheet_flags(id, Some(favorite), None) {
             self.status_banner = e.to_string();
             cx.notify();
@@ -381,7 +405,7 @@ impl WriterWorkspace {
                 });
             }
         }
-        if self.library_view == LibraryFilterView::Favorites && !favorite {
+        if removing {
             self.reconcile_deleted(cx);
         } else {
             self.refresh_lists();

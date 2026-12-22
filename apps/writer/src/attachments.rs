@@ -235,6 +235,12 @@ impl WriterWorkspace {
         let changed = target.editor.update(cx, |s, cx| {
             let changed = s.commit_transaction(tx);
             if changed {
+                // These bytes were explicitly imported for this edit and
+                // have a staging lease until the writer sends its receipt.
+                if !import.assets.is_empty() {
+                    std::sync::Arc::make_mut(&mut s.snapshot.bound_assets)
+                        .extend(import.assets.iter().map(|a| a.hash().to_owned()));
+                }
                 cx.notify();
             }
             changed

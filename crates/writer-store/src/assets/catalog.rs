@@ -8,7 +8,139 @@ use std::{
     os::unix::fs::MetadataExt,
     time::SystemTime,
 };
-use writer_core::SheetId;
+use writer_core::{SheetId, model::AssetMetadata};
+
+impl AssetStore {
+    /// Separate explicit staged imports and managed files from literal URLs.
+    /// A file with the same digest can belong to a different draft or vault.
+    pub fn recovery_assets(
+        &self,
+        draft: &writer_core::SheetSnapshot,
+        base: Option<(writer_core::Revision, [u8; 32])>,
+        pending: &[PendingAsset],
+    ) -> Result<(BTreeMap<String, AssetMetadata>, Vec<String>), StoreError> {
+        use rusqlite::OptionalExtension;
+        let source = draft.text_string();
+        let refs = references::collect(&source, &draft.objects);
+        let mut files = BTreeMap::new();
+        let mut literals = Vec::new();
+        if refs.is_empty() {
+            return Ok((files, literals));
+        }
+        let objects = references::collect("", &draft.objects);
+        let db = self
+            .root
+            .parent()
+            .filter(|_| self.root.ends_with("assets"))
+            .and_then(|dir| {
+                crate::library::LibraryRepository::read_only(dir.join("library.sqlite"))
+                    .open_conn()
+                    .ok()
+            });
+        let tx = db
+            .as_ref()
+            .map(|db| db.unchecked_transaction())
+            .transpose()?;
+        let saved = if let Some(conn) = &tx {
+            let checksum =
+                crate::writer_queue::sha256_str(&source, &serde_json::to_string(&draft.objects)?);
+            conn.prepare(
+                "SELECT 1 FROM sheets s JOIN checkpoints c ON s.id=c.sheet_id
+                 WHERE s.id=?1 AND c.rev=?2 AND c.checksum=?3 AND s.markup=?4 AND s.created_at=?5",
+            )?
+            .exists(params![
+                draft.id.0,
+                draft.rev.0,
+                checksum,
+                draft.markup,
+                draft.created_at
+            ])?
+        } else {
+            false
+        };
+        // A draft ahead of storage may inherit literal links from its exact
+        // edit base. A replaced note or a different edit at the same revision
+        // must not lend its marks to this draft.
+        let previous = if let (Some(conn), Some((rev, content))) = (&tx, base)
+            && !saved
+            && rev < draft.rev
+        {
+            crate::writer_queue::load_snapshot_including_trash(conn, &draft.id)
+                .ok()
+                .filter(|s| {
+                    s.rev == rev && s.created_at == draft.created_at && s.content_id() == content
+                })
+        } else {
+            None
+        };
+        let marked_rev = saved
+            .then_some(draft.rev)
+            .or_else(|| previous.as_ref().map(|s| s.rev));
+        let inherited = previous
+            .map(|s| references::collect(&s.text_string(), &s.objects))
+            .unwrap_or_default();
+        let tracked = tx
+            .as_deref()
+            .map(tracks_unbound)
+            .transpose()?
+            .unwrap_or(false);
+        for hash in refs.into_keys() {
+            if let Some(asset) = pending.iter().find(|a| a.hash() == hash) {
+                asset.check_vault(self)?;
+                files.insert(hash, asset.metadata.clone());
+                continue;
+            }
+            let plain = !objects.contains_key(&hash);
+            if let Some(conn) = &tx {
+                if plain && tracked && let Some(rev) = marked_rev && conn.prepare_cached(
+                    "SELECT 1 FROM unbound_asset_uris WHERE sheet_id=?1 AND rev=?2 AND sha256=?3"
+                )?.exists(params![draft.id.0, rev.0, hash])? {
+                    literals.push(hash);
+                    continue;
+                }
+                if let Some(meta) = conn
+                    .prepare_cached("SELECT original_name,mime FROM assets WHERE sha256=?1")?
+                    .query_row([&hash], |r| {
+                        Ok(AssetMetadata {
+                            name: r.get(0)?,
+                            mime: r.get(1)?,
+                        })
+                    })
+                    .optional()?
+                {
+                    files.insert(hash, meta);
+                    continue;
+                }
+                // A new URL in an unsaved edit has no checkpoint mark yet.
+                // Even stray files must not turn it into an attachment.
+                if plain
+                    && !saved
+                    && !inherited.contains_key(&hash)
+                    && !conn
+                        .prepare_cached("SELECT 1 FROM asset_refs WHERE sha256=?1")?
+                        .exists([&hash])?
+                {
+                    literals.push(hash);
+                    continue;
+                }
+            } else if plain && self.root.ends_with("assets") {
+                return Err(StoreError::IntegrityFailed(
+                    "Cannot verify draft attachment ownership · 无法核实草稿附件的归属".into(),
+                ));
+            }
+            // A detached draft can have a private blob store but no database.
+            // The caller rechecks every required file before publishing.
+            files.insert(
+                hash.clone(),
+                AssetMetadata {
+                    name: hash,
+                    mime: "application/octet-stream".into(),
+                },
+            );
+        }
+        Ok((files, literals))
+    }
+}
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AssetFile {
@@ -59,7 +191,10 @@ impl AssetStore {
                     && (matches!(
                         suffix,
                         "" | ".poster.png" | ".preview.gif" | ".preview.thorvg"
-                    ) || suffix.starts_with(".frame-"))
+                    ) || suffix
+                        .strip_prefix(".frame-")
+                        .and_then(|s| s.strip_suffix(".png"))
+                        .is_some_and(|s| s.len() == 5 && s.bytes().all(|b| b.is_ascii_digit())))
                     && file.file_type()?.is_file()
                 {
                     let metadata = file.metadata()?;

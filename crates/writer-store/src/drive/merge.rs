@@ -9,7 +9,7 @@ use super::{
     snapshot_assets, staging_dir, unpack, validate_content,
 };
 use crate::schema::{self, StoreError};
-use crate::writer_queue::WriterStore;
+use crate::writer_queue::{CHECKPOINT_WINDOW, WriterStore};
 use rusqlite::{Connection, ErrorCode};
 use std::{fs, io, path::Path};
 
@@ -258,8 +258,8 @@ fn incompatible(error: &StoreError) -> bool {
 fn owner(table: &str) -> Result<Option<&'static str>, StoreError> {
     Ok(match table {
         "sheets" => Some("id"),
-        "checkpoints" | "changes" | "versions" | "objects" | "sheet_goals" | "sheet_pins"
-        | "sheet_keywords" => Some("sheet_id"),
+        "checkpoints" | "unbound_asset_uris" | "changes" | "versions" | "objects"
+        | "sheet_goals" | "sheet_pins" | "sheet_keywords" => Some("sheet_id"),
         "asset_refs" => Some("owner_id"),
         "trash" => Some("entity_id"),
         "spaces" | "nodes" | "glue_members" | "keywords" | "assets" | "filters" => None,
@@ -305,7 +305,11 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
                 ("different", _) | (_, "sheets") => String::new(),
                 (_, "sheet_keywords") => format!(", {flag}_tags=1"),
                 (_, "sheet_pins") => format!(", {flag}_pins=1"),
-                (_, "changes" | "checkpoints" | "versions" | "objects" | "asset_refs") => {
+                (
+                    _,
+                    "changes" | "checkpoints" | "unbound_asset_uris" | "versions" | "objects"
+                    | "asset_refs",
+                ) => {
                     format!(", {flag}_content=1")
                 }
                 _ => format!(", {flag}_other=1"),
@@ -375,6 +379,91 @@ fn compare(db: &Connection) -> Result<MergeReport, StoreError> {
     })
 }
 
+/// When the common head has aged out, a sequence of revision numbers alone
+/// cannot establish that two notes have the same origin. Replay the journal
+/// from the verified ancestor and compare the result with the retained tail.
+/// Missing or non-replayable edits require whole-vault review, never a guess.
+fn matches_pruned_ancestry(db: &Connection, branch: &str) -> Result<bool, StoreError> {
+    use writer_core::{
+        EditTransaction, GroupId, Revision, SheetId, SheetSnapshot, apply_transaction,
+    };
+
+    #[derive(serde::Deserialize)]
+    struct JournalEntry {
+        #[serde(flatten)]
+        tx: EditTransaction,
+        journal_base: Option<[u8; 32]>,
+    }
+
+    let mut bases = db.prepare(&format!(
+        "SELECT b.id,b.group_id,b.head_rev,k.source,k.objects_json,s.head_rev,b.markup,
+            EXISTS (SELECT 1 FROM {branch}.checkpoints c
+                    WHERE c.sheet_id=b.id AND c.rev=b.head_rev)
+         FROM ancestor.sheets b JOIN {branch}.sheets s ON s.id=b.id
+         JOIN ancestor.checkpoints k ON k.sheet_id=b.id AND k.rev=b.head_rev
+         WHERE s.head_rev>b.head_rev AND s.head_rev-b.head_rev+1<>(
+             SELECT count(*) FROM {branch}.checkpoints c
+              WHERE c.sheet_id=b.id AND c.rev BETWEEN b.head_rev AND s.head_rev)"
+    ))?;
+    let mut changes = db.prepare(&format!(
+        "SELECT c.tx_id,c.tx_json,k.source,k.objects_json
+         FROM {branch}.changes c LEFT JOIN {branch}.checkpoints k
+         ON k.sheet_id=c.sheet_id AND k.rev=c.rev
+         WHERE c.sheet_id=?1 AND c.rev>?2 AND c.rev<=?3 ORDER BY c.rev"
+    ))?;
+    let mut rows = bases.query([])?;
+    while let Some(row) = rows.next()? {
+        let id = SheetId(row.get(0)?);
+        let mut sheet =
+            SheetSnapshot::new(id.clone(), GroupId(row.get(1)?), &row.get::<_, String>(3)?);
+        sheet.rev = Revision(row.get(2)?);
+        sheet.objects = serde_json::from_str(&row.get::<_, String>(4)?)?;
+        let head: u64 = row.get(5)?;
+        sheet.markup = row.get(6)?;
+        // The overlapping row was already compared byte for byte. Without
+        // it, require the first edit to identify its preimage: a replacement
+        // can otherwise replay successfully over unrelated text of equal length.
+        let mut anchored: bool = row.get(7)?;
+        let mut content = sheet.content_id();
+        let mut edits = changes.query(rusqlite::params![id.0, sheet.rev.0, head])?;
+        while let Some(edit) = edits.next()? {
+            let Ok(JournalEntry { tx, journal_base }) =
+                serde_json::from_str(&edit.get::<_, String>(1)?)
+            else {
+                return Ok(false);
+            };
+            if tx.id.0 != edit.get::<_, String>(0)?
+                || journal_base.map_or(!anchored, |base| base != content)
+            {
+                return Ok(false);
+            }
+            let Ok((next, history)) = apply_transaction(&sheet, &tx) else {
+                return Ok(false);
+            };
+            anchored = true;
+            // apply_transaction has already hashed the post-edit state for undo.
+            let Some(next_content) = history.inverse_base else {
+                return Ok(false);
+            };
+            content = next_content;
+            sheet = next;
+            if let Some(source) = edit.get::<_, Option<String>>(2)?
+                && (sheet.text_string() != source
+                    || sheet.objects
+                        != serde_json::from_str::<Vec<writer_core::InlineObject>>(
+                            &edit.get::<_, String>(3)?,
+                        )?)
+            {
+                return Ok(false);
+            }
+        }
+        if sheet.rev.0 != head {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
 fn independent(db: &Connection) -> Result<bool, StoreError> {
     // Cross-sheet operations cannot be split safely. Existing structure and
     // order must stay fixed, except for renames and append-only moves.
@@ -409,16 +498,27 @@ fn independent(db: &Connection) -> Result<bool, StoreError> {
                 {
                     return Ok(false);
                 }
-            } else if matches!(table, "checkpoints" | "changes" | "versions") {
-                // An existing sheet must still contain the complete history we
-                // agreed on. A missing sheet, however, can be a deliberate purge.
+            } else if matches!(
+                table,
+                "checkpoints" | "unbound_asset_uris" | "changes" | "versions"
+            ) {
+                // Journal entries and named versions must survive unchanged.
+                // An advanced branch can retire old automatic copies, but
+                // every overlapping row must still match byte for byte.
+                let retained = if matches!(table, "checkpoints" | "unbound_asset_uris") {
+                    format!("AND (s.head_rev=base.head_rev OR a.rev>s.head_rev-{CHECKPOINT_WINDOW}
+                       OR EXISTS(SELECT 1 FROM {branch}.checkpoints k WHERE k.sheet_id=a.sheet_id AND k.rev=a.rev))")
+                } else {
+                    String::new()
+                };
                 let equal = equality(columns);
                 if db
                     .prepare(&format!(
                         "SELECT 1 FROM ancestor.{table} a
                      JOIN plan p ON p.id=a.sheet_id AND p.{dirty}
                      JOIN {branch}.sheets s ON s.id=a.sheet_id
-                     WHERE NOT EXISTS (SELECT 1 FROM {branch}.{table} b WHERE {equal})"
+                     JOIN ancestor.sheets base ON base.id=a.sheet_id
+                     WHERE NOT EXISTS (SELECT 1 FROM {branch}.{table} b WHERE {equal}) {retained}"
                     ))?
                     .exists([])?
                 {
@@ -430,7 +530,8 @@ fn independent(db: &Connection) -> Result<bool, StoreError> {
         // transaction. Combining just one half could duplicate or lose content.
         if db.prepare(&format!(
             "SELECT 1 FROM {branch}.sheets s JOIN ancestor.sheets b ON b.id=s.id
-             WHERE (s.group_id=b.group_id AND s.manual_order<>b.manual_order)
+             WHERE s.created_at<>b.created_at
+                OR (s.group_id=b.group_id AND s.manual_order<>b.manual_order)
                 OR (s.group_id<>b.group_id AND (
                     s.deleted<>0 OR b.deleted<>0 OR NOT EXISTS(
                         SELECT 1 FROM {branch}.nodes n WHERE n.id=s.group_id AND n.deleted=0 AND n.archived=0)
@@ -438,14 +539,14 @@ fn independent(db: &Connection) -> Result<bool, StoreError> {
                               WHERE t.group_id=s.group_id AND t.manual_order>=s.manual_order)))
                 OR s.head_rev-b.head_rev<>(SELECT count(*) FROM {branch}.changes c
                     WHERE c.sheet_id=s.id AND c.rev>b.head_rev AND c.rev<=s.head_rev
-                      AND c.base_rev=c.rev-1 AND EXISTS (
-                          SELECT 1 FROM {branch}.checkpoints k WHERE k.sheet_id=s.id AND k.rev=c.rev))
+                      AND c.base_rev=c.rev-1 AND (c.rev<=s.head_rev-{CHECKPOINT_WINDOW} OR EXISTS (
+                          SELECT 1 FROM {branch}.checkpoints k WHERE k.sheet_id=s.id AND k.rev=c.rev)))
              UNION ALL SELECT 1 FROM {branch}.asset_refs a
                 WHERE owner_kind<>'sheet' OR NOT EXISTS(SELECT 1 FROM {branch}.sheets WHERE id=a.owner_id)
              UNION ALL SELECT 1 FROM {branch}.trash t
                 WHERE entity_kind<>'sheet' OR NOT EXISTS(
                      SELECT 1 FROM {branch}.sheets WHERE id=t.entity_id AND deleted<>0)"
-        ))?.exists([])? {
+        ))?.exists([])? || !matches_pruned_ancestry(db, branch)? {
             return Ok(false);
         }
     }

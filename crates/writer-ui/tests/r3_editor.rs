@@ -681,3 +681,145 @@ fn provisional_tall_window_cannot_lose_saved_bottom_offset(cx: &mut TestAppConte
         assert!((actual - saved).abs() <= 1., "{actual} vs {saved}");
     });
 }
+
+#[gpui_kit::test]
+fn child_clipboard_shortcuts_do_not_mutate_ime_selection(cx: &mut TestAppContext) {
+    use writer_ui::editor_session::SlashCommandKind::*;
+    let (session, _view, v) = setup(cx, sheet("ime", ""));
+    let original = "中文e\u{301}";
+    for kind in [Footnote, Annotation, Table] {
+        v.update(|w, cx| {
+            session.update(cx, |s, cx| {
+                s.insert_newline();
+                s.replace_text_in_range(None, "/", w, cx);
+                assert!(s.apply_slash_command(kind));
+                s.replace_text_in_range(None, original, w, cx);
+                s.select_child_range(0..original.len());
+                s.replace_and_mark_text_in_range(None, "pinyin", None, w, cx);
+                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("sentinel".into()));
+            })
+        });
+        redraw(v);
+        v.simulate_keystrokes("ctrl-x ctrl-c ctrl-v ctrl-shift-v");
+        redraw(v);
+        v.update(|w, cx| {
+            session.update(cx, |s, cx| {
+                assert_eq!(
+                    cx.read_from_clipboard().unwrap().text().as_deref(),
+                    Some("sentinel")
+                );
+                assert_eq!(s.marked_text_range(w, cx), Some(0..6));
+                assert_eq!(
+                    s.text_for_range(0..99, &mut None, w, cx).as_deref(),
+                    Some("pinyin")
+                );
+                s.replace_text_in_range(None, "新", w, cx);
+                assert_eq!(
+                    s.text_for_range(0..99, &mut None, w, cx).as_deref(),
+                    Some("新")
+                );
+            })
+        });
+        v.simulate_keystrokes("ctrl-z");
+        v.update(|w, cx| {
+            session.update(cx, |s, cx| {
+                assert_eq!(
+                    s.text_for_range(0..99, &mut None, w, cx).as_deref(),
+                    Some(original)
+                );
+                s.select_child_range(original.len()..original.len());
+                s.replace_and_mark_text_in_range(None, "ni", None, w, cx);
+            })
+        });
+        v.simulate_keystrokes("ctrl-x ctrl-v escape");
+        redraw(v);
+        v.update(|w, cx| {
+            session.update(cx, |s, cx| {
+                assert_eq!(s.marked_text_range(w, cx), None);
+                s.unmark_text(w, cx);
+                assert_eq!(
+                    s.text_for_range(0..99, &mut None, w, cx).as_deref(),
+                    Some(original)
+                );
+                if s.active_table.is_some() {
+                    s.close_table(true);
+                } else {
+                    s.close_footnote(true);
+                }
+                cx.notify();
+            })
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn interrupted_table_draft_keeps_shape_and_never_overwrites_the_peer(cx: &mut TestAppContext) {
+    let mut snap = sheet("table", "(tbl)");
+    let id = ObjectId("table".into());
+    snap.objects.push(InlineObject::default_editor_table(
+        id.clone(),
+        ByteOffset(0),
+        ByteOffset(5),
+    ));
+    let (session, _view, v) = setup(cx, snap.clone());
+    v.update(|_, cx| {
+        let other = cx.new(|cx| EditorSession::new(snap, cx));
+        let (updated, history, tx) = other.update(cx, |peer, _| {
+            assert!(peer.open_table(&id));
+            assert!(peer.table_input_text("对方"));
+            peer.close_table(true);
+            (
+                peer.snapshot.clone(),
+                peer.history.clone(),
+                peer.last_tx.take().unwrap(),
+            )
+        });
+        session.update(cx, |s, cx| {
+            assert!(s.open_table(&id));
+            assert!(s.table_input_text("这边"));
+            s.table_add_row();
+            assert!(s.table_input_text("末行"));
+            s.apply_peer_sync(updated.clone(), history, &tx);
+            s.read_only = true;
+            assert!(!s.restore_interrupted());
+            assert!(s.interrupted_draft.is_some());
+            s.read_only = false;
+            s.set_selection(Selection::caret(ByteOffset(5)));
+            assert!(s.restore_interrupted());
+            assert_eq!(s.snapshot.objects[0], updated.objects[0]);
+            assert_ne!(s.snapshot.objects[1].id, id);
+            let ObjectKind::Table { rows, .. } = &s.snapshot.objects[1].kind else {
+                panic!()
+            };
+            assert_eq!(rows[0][0].text, "这边");
+            assert_eq!(rows.last().unwrap()[0].text, "末行");
+            assert!(s.undo());
+            assert_eq!(s.snapshot.objects, updated.objects);
+            cx.notify();
+        });
+    });
+}
+
+#[gpui_kit::test]
+fn stale_preedit_range_cannot_panic_during_redraw_or_input_query(cx: &mut TestAppContext) {
+    let (session, _view, v) = setup(cx, fixture());
+    v.update(|w, c| {
+        session.update(c, |s, c| {
+            assert!(s.open_footnote(&ObjectId("note".into())));
+            s.replace_and_mark_text_in_range(None, "ni", None, w, c);
+        });
+    });
+    for range in [1..3, 0..100] {
+        v.update(|w, c| {
+            session.update(c, |s, c| {
+                s.ime_state.as_mut().unwrap().overlay.replace_source_range = range;
+                assert_eq!(
+                    s.text_for_range(0..99, &mut None, w, c).as_deref(),
+                    Some("旁注")
+                );
+                c.notify();
+            })
+        });
+        redraw(v);
+    }
+}

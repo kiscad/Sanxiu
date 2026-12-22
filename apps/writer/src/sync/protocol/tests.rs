@@ -247,6 +247,246 @@ fn database_replacement_at_the_same_path_does_not_inherit_auto_sync() {
     assert_ne!(config, Settings::path(&path).unwrap());
 }
 
+fn isolated_enrollment_test(name: &str) -> bool {
+    // Settings::path uses the real per-profile config directory. Keep every
+    // write inside a disposable HOME, even when run by a developer directly.
+    if std::env::var_os("SANXIU_TEST_JOIN_CHILD").is_none() {
+        let dir = tempfile::tempdir().unwrap();
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", &format!("sync::protocol::tests::{name}")])
+            .env_clear()
+            .env("HOME", dir.path())
+            .env("SANXIU_PROFILE", "dev")
+            .env("SANXIU_TEST_JOIN_CHILD", "1")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success() && String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+            "{output:?}"
+        );
+        return true;
+    }
+    false
+}
+
+#[test]
+fn joining_a_new_channel_revokes_the_old_grant_at_commit_even_before_settings_save() {
+    use writer_store::writer_queue::FaultInjector;
+    if isolated_enrollment_test(
+        "joining_a_new_channel_revokes_the_old_grant_at_commit_even_before_settings_save",
+    ) {
+        return;
+    }
+    let (remote, b, old_peer, old_tip) = pair();
+    let mut other = Peer::new();
+    other.cfg.channel = "private".into();
+    other.edit("private-other");
+    let private_tip = other.sync(&remote, Some(Choice::Local));
+    let vault = b.dir.path().join("vault");
+    let old_path = Settings::path(&vault).unwrap();
+    b.cfg.save(&old_path).unwrap();
+    assert!(b.cfg.background_allowed(true));
+    let mut draft = b.cfg.clone();
+    draft.channel = other.cfg.channel.clone();
+    draft.require_enrollment();
+    let cancel = AtomicBool::new(false);
+    let join = || {
+        let (review, _) =
+            enroll::inspect(&b.store, &draft, &remote, enroll::Mode::Join, &cancel).unwrap();
+        let Outcome::Incoming(incoming) = exchange(
+            &b.store,
+            &draft,
+            &remote,
+            Some(Decision(review, Choice::Cloud(0))),
+            &cancel,
+        )
+        .unwrap() else {
+            panic!("missing join")
+        };
+        incoming.apply(&b.store)
+    };
+
+    b.store.set_faults(FaultInjector {
+        fail_before_commit: true,
+        ..Default::default()
+    });
+    assert!(join().is_err());
+    assert_eq!(Settings::path(&vault).unwrap(), old_path);
+    assert_eq!(b.digest(), old_tip.digest);
+    b.store.set_faults(FaultInjector {
+        fail_after_commit_before_ack: true,
+        ..Default::default()
+    });
+    let tip = join().unwrap();
+    assert_eq!(tip, private_tip);
+    // Simulate losing the UI callback immediately after a committed join.
+    drop(b.store);
+    let reopened = WriterStore::open_exclusive(&vault).unwrap();
+    assert_eq!(
+        VaultBundle::logical_digest(&reopened).unwrap(),
+        private_tip.digest
+    );
+    let new_path = Settings::path(&vault).unwrap();
+    assert_ne!(new_path, old_path);
+    assert_eq!(
+        VaultBundle::local_id(&vault).unwrap(),
+        VaultBundle::sync_origin_id(&vault).unwrap()
+    );
+    let saved = Settings::load(&new_path).unwrap();
+    assert!(!saved.background_allowed(true));
+    assert!(saved.base().is_none());
+    assert!(matches!(
+        exchange(&reopened, &saved, &remote, None, &cancel),
+        Ok(Outcome::Review(_))
+    ));
+    assert!(matches!(old_peer.check(&remote, None), Ok(Outcome::Current(t)) if t == old_tip));
+
+    // A race while writing settings must not overwrite another file.
+    draft.record(&tip);
+    fs::create_dir(&new_path).unwrap();
+    assert!(
+        draft
+            .save_after_enrollment(&vault, &b.cfg, &old_path)
+            .is_err()
+    );
+    fs::remove_dir(&new_path).unwrap();
+    assert!(!Settings::load(&new_path).unwrap().background_allowed(true));
+    assert_eq!(Settings::load(&old_path).unwrap(), b.cfg);
+    draft
+        .save_after_enrollment(&vault, &b.cfg, &old_path)
+        .unwrap();
+    assert!(
+        draft
+            .save_after_enrollment(&vault, &b.cfg, &old_path)
+            .is_err()
+    );
+    let fresh = Settings::load(&new_path).unwrap();
+    assert!(fresh.background_allowed(true));
+    assert_eq!(fresh.bases.len(), 1);
+    assert_eq!(fresh.channel, "private");
+    assert!(
+        matches!(exchange(&reopened, &fresh, &remote, None, &cancel), Ok(Outcome::Current(t)) if t == private_tip)
+    );
+    assert_eq!(remote.list().unwrap().len(), 2);
+}
+
+#[test]
+fn first_publication_and_identical_join_revoke_every_profiles_prior_grant() {
+    use writer_store::{profile::Profile, writer_queue::FaultInjector};
+    if isolated_enrollment_test(
+        "first_publication_and_identical_join_revoke_every_profiles_prior_grant",
+    ) {
+        return;
+    }
+    struct Labelled(Folder);
+    impl Remote for Labelled {
+        fn label_publications(&self) -> bool {
+            true
+        }
+        fn list(&self) -> Result<Vec<String>> {
+            self.0.list()
+        }
+        fn upload(&self, path: &Path, name: &str) -> Result<()> {
+            self.0.upload(path, name)
+        }
+        fn download(&self, name: &str, path: &Path, limit: u64) -> Result<()> {
+            self.0.download(name, path, limit)
+        }
+    }
+    let daily = |path: &Path| {
+        Profile::Daily
+            .config_dir()
+            .unwrap()
+            .join("sync")
+            .join(path.file_name().unwrap())
+    };
+    let (old_remote, owner, other, prior_tip) = pair();
+    let vault = owner.dir.path().join("vault");
+    let source_id = VaultBundle::sync_origin_id(&vault).unwrap();
+    let digest = owner.digest();
+    let remote = Labelled(Folder::new());
+    let cancel = AtomicBool::new(false);
+    for mode in [enroll::Mode::Create, enroll::Mode::Join] {
+        let old = Settings::path(&vault).unwrap();
+        // The same physical vault has another profile with active grants.
+        owner.cfg.save(&daily(&old)).unwrap();
+        assert!(
+            Settings::load(&daily(&old))
+                .unwrap()
+                .background_allowed(true)
+        );
+        let previous = Settings::load(&old).unwrap();
+        let mut draft = previous.clone();
+        draft.require_enrollment();
+        draft.channel = "new".into();
+        let label = draft.device_label(&vault).unwrap();
+        let (review, _) = enroll::inspect(&owner.store, &draft, &remote, mode, &cancel).unwrap();
+        let choice = match mode {
+            enroll::Mode::Create => Choice::Local,
+            enroll::Mode::Join => Choice::Cloud(0),
+        };
+        let approve = || {
+            exchange(
+                &owner.store,
+                &draft,
+                &remote,
+                Some(Decision(review.clone(), choice.clone())),
+                &cancel,
+            )
+        };
+        if mode == enroll::Mode::Join {
+            // Even a verified equality check without user approval is read-only.
+            assert!(matches!(
+                exchange(&owner.store, &draft, &remote, None, &cancel),
+                Ok(Outcome::Current(_))
+            ));
+            owner.store.set_faults(FaultInjector {
+                fail_before_commit: true,
+                ..Default::default()
+            });
+            assert!(approve().is_err());
+        }
+        assert_eq!(Settings::path(&vault).unwrap(), old);
+        owner.store.set_faults(FaultInjector {
+            fail_after_commit_before_ack: true,
+            ..Default::default()
+        });
+        let tip = match (mode, approve().unwrap()) {
+            (enroll::Mode::Create, Outcome::Published(t))
+            | (enroll::Mode::Join, Outcome::Current(t)) => t,
+            _ => panic!("expected an enrollment without replacement"),
+        };
+        owner.store.set_faults(FaultInjector::default());
+        let new = Settings::path(&vault).unwrap();
+        assert_ne!(new, old);
+        assert_eq!(owner.digest(), digest);
+        assert_eq!(tip.source.as_deref(), Some(label.as_str()));
+        assert_eq!(draft.device_label(&vault), Some(label));
+        assert_eq!(VaultBundle::sync_origin_id(&vault).unwrap(), source_id);
+        // Crash window before saving the new settings: neither grant is active.
+        for path in [&new, &daily(&new)] {
+            assert!(!Settings::load(path).unwrap().background_allowed(true));
+        }
+        draft.record(&tip);
+        draft
+            .save_after_enrollment(&vault, &previous, &old)
+            .unwrap();
+        assert_eq!(Settings::load(&new).unwrap(), draft);
+        assert!(
+            !Settings::load(&daily(&new))
+                .unwrap()
+                .background_allowed(true)
+        );
+        assert!(matches!(
+            exchange(&owner.store, &draft, &remote, None, &cancel),
+            Ok(Outcome::Current(_))
+        ));
+        assert_eq!(Settings::path(&vault).unwrap(), new);
+    }
+    assert_eq!(remote.list().unwrap().len(), 2); // one commit and its origin
+    assert!(matches!(other.check(&old_remote, None), Ok(Outcome::Current(t)) if t == prior_tip));
+}
+
 #[test]
 fn corrupted_settings_cannot_trigger_auto_sync_or_invalid_slice_offsets() {
     let (_remote, mut a, _b, _tip) = pair();
@@ -696,6 +936,7 @@ fn joins_and_conflicts_are_protected_but_fast_forwards_rotate() {
     use writer_store::backup::BackupManager;
     let (remote, mut a, mut b, _) = pair();
     let backups = BackupManager::new(b.dir.path().join("vault/backups")).unwrap();
+    let config = Settings::path(&b.dir.path().join("vault")).unwrap();
     let first = backups.list_backups().unwrap().pop().unwrap();
     assert_eq!(first.source, BackupSource::BeforeJoin);
     assert!(first.is_protected());
@@ -706,6 +947,7 @@ fn joins_and_conflicts_are_protected_but_fast_forwards_rotate() {
     b.add_text("中文", "b2");
     a.sync(&remote, None);
     b.sync(&remote, Some(Choice::Cloud(0)));
+    assert_eq!(config, Settings::path(&b.dir.path().join("vault")).unwrap());
     let entries = backups.list_backups().unwrap();
     assert!(
         entries

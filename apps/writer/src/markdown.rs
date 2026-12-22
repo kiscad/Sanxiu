@@ -211,8 +211,17 @@ impl Plan {
                             .sum::<u64>(),
                 )
                 .map_err(message)?;
-                for blob in self.blobs.values() {
+                // Stage each digest once with its previewable name when
+                // available, but recheck every alias against the preview.
+                let mut resources: Vec<_> = self.blobs.values().collect();
+                resources.sort_by_cached_key(|b| {
+                    writer_ui::preview::asset_mime_for_path(&b.path).is_none()
+                });
+                for blob in resources {
                     let data = blob.verified(&self.root)?;
+                    if pending.contains_key(&blob.hash) {
+                        continue;
+                    }
                     let name = blob.path.file_name().unwrap().to_string_lossy();
                     let asset = store
                         .stage_editor_asset(&data, blob.mime, &name)

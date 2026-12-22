@@ -915,3 +915,307 @@ fn verified_title_samples_are_bounded_and_exclude_trash() {
     fs::write(p.file("a"), b"broken").unwrap();
     assert!(VaultBundle::title_sample(p.file("a"), MAX_BUNDLE_BYTES).is_err());
 }
+
+#[test]
+fn offline_edits_can_outlive_the_common_checkpoints_but_not_the_journal() {
+    for damage in ["none", "gap", "rewrite", "partial", "missing_tail", "split"] {
+        let p = Pair::new(|s| {
+            insert(s, "one", "base ");
+            s.create_version(&id("one"), "saved", 15).unwrap();
+        });
+        let db = Connection::open(p.a.db_path()).unwrap();
+        if damage == "partial" {
+            db.execute_batch(
+                "CREATE TEMP TABLE saved_base AS SELECT * FROM checkpoints WHERE sheet_id='one' AND rev=1"
+            ).unwrap();
+        }
+        if damage == "split" {
+            p.a.split_sheet(&id("one"), 4, false, 16).unwrap();
+        }
+        for _ in 0..7 {
+            insert(&p.a, "one", "甲");
+            insert(&p.b, "two", "乙");
+        }
+        let sql = match damage {
+            "gap" => "DELETE FROM changes WHERE sheet_id='one' AND rev=3",
+            "rewrite" | "partial" => {
+                if damage == "partial" {
+                    db.execute_batch(
+                        "INSERT INTO checkpoints SELECT * FROM saved_base; DROP TABLE saved_base",
+                    )
+                    .unwrap();
+                }
+                "UPDATE changes SET tx_json=replace(tx_json,'甲','伪') WHERE sheet_id='one' AND rev=3"
+            }
+            "missing_tail" => "DELETE FROM checkpoints WHERE sheet_id='one' AND rev=7",
+            _ => "",
+        };
+        if !sql.is_empty() {
+            assert_eq!(db.execute(sql, []).unwrap(), 1);
+        }
+        p.freeze();
+        let report = p.merge("offline", MergePolicy::Auto);
+        if damage == "none" {
+            assert!(report.merged.is_some() && !report.structural_conflict);
+            let merged = p.load("offline");
+            assert_eq!(
+                merged.load_sheet(&id("one")).unwrap().text_string(),
+                "甲甲甲甲甲甲甲base one"
+            );
+            assert_eq!(
+                merged.load_sheet(&id("two")).unwrap().text_string(),
+                "乙乙乙乙乙乙乙two"
+            );
+            let (version, _, _, _) = repo(&merged)
+                .list_versions(&id("one"))
+                .unwrap()
+                .pop()
+                .unwrap();
+            assert_eq!(
+                merged
+                    .restore_version(&id("one"), &version, 42)
+                    .unwrap()
+                    .text_string(),
+                "base one"
+            );
+        } else {
+            assert!(
+                report.structural_conflict && report.merged.is_none(),
+                "{damage}"
+            );
+        }
+    }
+}
+
+#[test]
+fn both_branches_can_keep_distinct_versions_after_automatic_checkpoint_pruning() {
+    let p = Pair::new(|s| insert(s, "one", "base "));
+    for (s, prefix) in [(&p.a, "a"), (&p.b, "b")] {
+        for _ in 0..4 {
+            insert(s, "one", prefix);
+        }
+    }
+    p.freeze();
+    let review = p.merge("review", MergePolicy::Auto);
+    assert!(review.merged.is_none() && !review.structural_conflict);
+    assert_eq!(review.conflicts.len(), 1);
+    assert!(p.merge("both", MergePolicy::KeepBoth).merged.is_some());
+    let store = p.load("both");
+    let notes = repo(&store).list_all_sheet_summaries().unwrap();
+    for title in ["aaaabase one", "bbbbbase one"] {
+        let note = notes.iter().find(|n| n.title == title).unwrap();
+        assert_eq!(store.load_sheet(&note.id).unwrap().text_string(), title);
+        insert(&store, &note.id.0, "edited ");
+    }
+    store.verify_integrity().unwrap();
+}
+
+#[test]
+fn recreated_id_does_not_establish_a_common_ancestor_even_if_replay_matches() {
+    for (created, body) in [(15, "three"), (10, "thXXX")] {
+        let p = Pair::new(|_| {});
+        repo(&p.a).trash_sheet(&id("three"), 13).unwrap();
+        p.a.expire_trash(14).unwrap();
+        let sheet = SheetSnapshot::new(id("three"), inbox(), body);
+        p.a.create_sheet(sheet.clone(), created).unwrap();
+        // Both "three" and "thXXX" become "thing". Even comparing the
+        // replay with every surviving checkpoint cannot tell them apart.
+        let tx = EditTransaction::simple_text(
+            &sheet,
+            TextEdit::replace(ByteOffset(2), ByteOffset(5), "ing"),
+            Selection::default(),
+            Selection::default(),
+            false,
+            "replace",
+        );
+        p.a.commit_transaction(id("three"), tx, 16).unwrap();
+        insert(&p.a, "three", "new ");
+        insert(&p.b, "two", "remote ");
+        p.freeze();
+        let report = p.merge("review", MergePolicy::Auto);
+        assert!(
+            report.structural_conflict && report.merged.is_none(),
+            "{body}"
+        );
+    }
+}
+
+#[test]
+fn journal_receipts_retain_the_preimage_without_reviving_historical_intents() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("legacy");
+    let s = WriterStore::open_exclusive(&root).unwrap();
+    let sheet = note("one");
+    s.create_sheet(sheet.clone(), 1).unwrap();
+    let tx = EditTransaction::simple_text(
+        &sheet,
+        TextEdit::insert(ByteOffset(0), "new "),
+        Selection::default(),
+        Selection::default(),
+        false,
+        "edit",
+    );
+    let receipt = s
+        .commit_transaction(sheet.id.clone(), tx.clone(), 2)
+        .unwrap();
+    let db = Connection::open(s.db_path()).unwrap();
+    let bound: String = db
+        .query_row("SELECT tx_json FROM changes", [], |r| r.get(0))
+        .unwrap();
+    let journal: serde_json::Value = serde_json::from_str(&bound).unwrap();
+    assert_eq!(
+        journal["journal_base"],
+        serde_json::json!(sheet.content_id())
+    );
+    let replay: EditTransaction = serde_json::from_str(&bound).unwrap();
+    assert!(replay.base_content.is_none());
+    assert!(s.commit_transaction(sheet.id.clone(), replay, 3).is_err());
+    let mut mismatch = tx.clone();
+    mismatch.base_content = Some([0; 32]);
+    assert!(s.commit_transaction(sheet.id.clone(), mismatch, 3).is_err());
+    assert_eq!(
+        s.commit_transaction(sheet.id.clone(), tx.clone(), 3)
+            .unwrap(),
+        receipt
+    );
+
+    // Simulate an acknowledgement lost before upgrading from an old binary.
+    let old = serde_json::to_string(&tx).unwrap();
+    db.execute("UPDATE changes SET tx_json=?1", [&old]).unwrap();
+    drop(s);
+    let reopened = WriterStore::open_exclusive(&root).unwrap();
+    insert(&reopened, "one", "later ");
+    insert(&reopened, "one", "again ");
+    let before = digest(&reopened);
+    assert_eq!(
+        reopened
+            .commit_transaction(sheet.id.clone(), tx.clone(), 5)
+            .unwrap(),
+        receipt
+    );
+    let mut conflict = tx;
+    conflict.label = "different".into();
+    assert!(reopened.commit_transaction(sheet.id, conflict, 6).is_err());
+    assert_eq!(digest(&reopened), before);
+    let stored: String = db
+        .query_row("SELECT tx_json FROM changes WHERE rev=1", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(stored, old);
+}
+
+#[test]
+fn mixed_writer_histories_require_a_proven_common_base_and_check_each_recorded_preimage() {
+    for case in [
+        "legacy",
+        "old_base",
+        "old_first",
+        "old_first_retained",
+        "old_tail",
+        "bad_middle",
+        "nondefault_markup",
+    ] {
+        let p = Pair::new(|store| {
+            if case == "nondefault_markup" {
+                let mut sheet = note("custom");
+                sheet.markup = "legacy-format".into();
+                store.create_sheet(sheet, 10).unwrap();
+            }
+            if case == "old_base" {
+                insert(store, "one", "base ");
+                let db = Connection::open(store.db_path()).unwrap();
+                db.execute(
+                    "UPDATE changes SET tx_json=json_remove(tx_json,'$.journal_base')",
+                    [],
+                )
+                .unwrap();
+            }
+        });
+        let name = if case == "nondefault_markup" {
+            "custom"
+        } else {
+            "one"
+        };
+        let db = Connection::open(p.a.db_path()).unwrap();
+        if case == "old_first_retained" {
+            db.execute_batch(
+                "CREATE TEMP TABLE saved_base AS
+                 SELECT * FROM checkpoints WHERE sheet_id='one' AND rev=0",
+            )
+            .unwrap();
+        }
+        // A legacy writer kept the common checkpoint. Simulate one such
+        // edit, and longer histories across upgrades in both directions.
+        let count = if case == "legacy" { 1 } else { 4 };
+        for rev in 1..=count {
+            insert(&p.a, name, "a");
+            if case == "legacy"
+                || (matches!(case, "old_first" | "old_first_retained") && rev == 1)
+                || (case == "old_tail" && rev > 1)
+            {
+                let changed = db.execute(
+                    "UPDATE changes SET tx_json=json_remove(tx_json,'$.journal_base') WHERE rev=?1",
+                    [rev],
+                ).unwrap();
+                assert_eq!(changed, 1);
+            }
+        }
+        if case == "old_first_retained" {
+            db.execute("INSERT INTO checkpoints SELECT * FROM saved_base", [])
+                .unwrap();
+        }
+        if case == "bad_middle" {
+            db.execute(
+                "UPDATE changes SET tx_json=json_set(tx_json,'$.journal_base',json(?1)) WHERE rev=2",
+                [serde_json::to_string(&[0; 32]).unwrap()],
+            ).unwrap();
+        }
+        insert(&p.b, "two", "remote ");
+        p.freeze();
+        let report = p.merge("mixed", MergePolicy::Auto);
+        let blocked = matches!(case, "old_first" | "bad_middle");
+        assert_eq!(report.structural_conflict, blocked, "{case}");
+        assert_eq!(report.merged.is_none(), blocked, "{case}");
+        if !blocked {
+            let merged = p.load("mixed");
+            assert_eq!(
+                merged.load_sheet(&id(name)).unwrap().text_string(),
+                p.a.load_sheet(&id(name)).unwrap().text_string()
+            );
+            assert_eq!(
+                merged.load_sheet(&id("two")).unwrap().text_string(),
+                "remote two"
+            );
+        }
+    }
+}
+
+#[test]
+fn unbound_uri_survives_independent_merge_and_conflict_copy() {
+    let uri = format!("![](asset://{}.png) ", "b".repeat(64));
+    for conflict in [false, true] {
+        let p = Pair::new(|s| insert(s, "one", &uri));
+        insert(&p.a, if conflict { "one" } else { "two" }, "local ");
+        insert(&p.b, "one", "remote ");
+        insert(&p.b, "one", "new ");
+        p.freeze();
+        let policy = if conflict {
+            MergePolicy::KeepBoth
+        } else {
+            MergePolicy::Auto
+        };
+        let result = p.merge("merged", policy);
+        assert!(!result.structural_conflict);
+        assert_eq!(result.merged.unwrap().assets, 0);
+        let m = p.load("merged");
+        let expected = format!("new remote {uri}one");
+        let summaries = repo(&m).list_all_sheet_summaries().unwrap();
+        assert_eq!(summaries.len(), if conflict { 4 } else { 3 });
+        let remote = summaries
+            .iter()
+            .find(|s| m.load_sheet(&s.id).unwrap().text_string() == expected)
+            .unwrap();
+        assert_eq!(remote.id != id("one"), conflict);
+        assert_eq!(m.verify_integrity().unwrap(), 0);
+        assert!(m.create_version(&remote.id, "unbound", 42).is_err());
+    }
+}

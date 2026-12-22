@@ -189,10 +189,9 @@ impl WriterWorkspace {
             if !path.is_absolute() {
                 return Err("Enter an absolute vault path".to_string());
             }
-            writer_store::profile::create_private_dir(&path).map_err(|e| e.to_string())?;
-            let path = path.canonicalize().map_err(|e| e.to_string())?;
             WriterPreferences::try_load_from_vault(&path).map_err(|e| e.to_string())?;
             let store = Arc::new(WriterStore::open_exclusive(&path).map_err(|e| e.to_string())?);
+            let path = path.canonicalize().map_err(|e| e.to_string())?;
             let repo = LibraryRepository::new(store.db_path());
             let backups = BackupManager::for_vault(path.join("backups"), store.is_read_only())
                 .map_err(|e| e.to_string())?;

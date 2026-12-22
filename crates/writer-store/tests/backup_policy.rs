@@ -130,7 +130,9 @@ fn budget_preview_rechecks_the_catalog_reclaims_only_orphans_and_recovers_retire
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path().join("backups");
     let backups = BackupManager::new(&root).unwrap();
-    let cache = tmp.path().join(".sync-cache");
+    let cache = tmp
+        .path()
+        .join(writer_store::profile::Profile::current().cache_name());
     fs::create_dir(&cache).unwrap();
     fs::write(cache.join("sanxiu-v2.cache"), b"").unwrap();
     fs::write(cache.join("0".repeat(64)), b"cached").unwrap();
@@ -218,4 +220,309 @@ fn damaged_last_point_or_unknown_manifest_prevents_destructive_rotation() {
     assert!(backups.preview_cleanup(policy).is_err());
     assert!(backups.rotate_backups().is_err());
     backups.verify_backup(&good.id).unwrap();
+}
+
+#[test]
+fn reopening_a_rotated_snapshot_does_not_recreate_it_or_block_cleanup() {
+    use writer_store::schema::StoreError;
+    let tmp = tempfile::tempdir().unwrap();
+    let catalog = tmp.path().join("backups");
+    let backups = BackupManager::new(&catalog).unwrap();
+    let store = WriterStore::open(tmp.path().join("new/nested/vault")).unwrap();
+    let first = backups.create_backup(&store, 1, false).unwrap();
+    let second = backups.create_backup(&store, 2, false).unwrap();
+    let alias = tmp.path().join("catalog-alias");
+    std::os::unix::fs::symlink(&catalog, &alias).unwrap();
+    for path in [catalog.join(&first.id), alias.join(&first.id)] {
+        assert!(!path.exists());
+        assert!(matches!(
+            WriterStore::open(&path),
+            Err(StoreError::BackupSnapshot)
+        ));
+        assert!(matches!(
+            WriterStore::open_exclusive(&path),
+            Err(StoreError::BackupSnapshot)
+        ));
+        assert!(matches!(
+            backups.restore_full_library(&second.id, &path),
+            Err(StoreError::BackupSnapshot)
+        ));
+        assert!(!path.exists());
+    }
+    backups.create_backup(&store, 3, false).unwrap();
+    assert!(!catalog.join(second.id).exists());
+}
+
+#[test]
+fn restoring_to_a_previous_path_always_revokes_the_old_sync_identity() {
+    use writer_store::drive::VaultBundle;
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    let store = WriterStore::open(&vault).unwrap();
+    let backups = BackupManager::new(tmp.path().join("backups")).unwrap();
+    let original = VaultBundle::local_id(&vault).unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute(
+            "INSERT INTO schema_meta(key,value) VALUES ('sync_origin_id',?1)",
+            [&original],
+        )
+        .unwrap();
+    let manifest = backups.create_backup(&store, 1, true).unwrap();
+    drop(store);
+    fs::rename(&vault, tmp.path().join("old")).unwrap();
+    let copy = backups.restore_full_library(&manifest.id, &vault).unwrap();
+    let restored = VaultBundle::local_id(&vault).unwrap();
+    assert_ne!(restored, original);
+    assert!(
+        !rusqlite::Connection::open(copy.db_path())
+            .unwrap()
+            .prepare("SELECT 1 FROM schema_meta WHERE key='sync_origin_id'")
+            .unwrap()
+            .exists([])
+            .unwrap()
+    );
+    drop(copy);
+    let _reopened = WriterStore::open_exclusive(&vault).unwrap();
+    assert_eq!(VaultBundle::local_id(&vault).unwrap(), restored);
+    assert_eq!(backups.verify_backup(&manifest.id).unwrap(), manifest);
+}
+
+#[test]
+fn a_failed_identity_reset_cannot_publish_the_restore() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = WriterStore::open(tmp.path().join("vault")).unwrap();
+    let backups = BackupManager::new(tmp.path().join("backups")).unwrap();
+    rusqlite::Connection::open(store.db_path())
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER refuse_reset BEFORE INSERT ON schema_meta
+             WHEN NEW.key='local_id' BEGIN SELECT RAISE(IGNORE); END;",
+        )
+        .unwrap();
+    let manifest = backups.create_backup(&store, 1, true).unwrap();
+    let target = tmp.path().join("restored");
+    assert!(backups.restore_full_library(&manifest.id, &target).is_err());
+    assert!(!target.exists());
+    assert_eq!(backups.verify_backup(&manifest.id).unwrap(), manifest);
+}
+
+#[test]
+fn open_backup_for_reading_or_restore_only_including_via_aliases() {
+    use writer_store::{library::LibraryRepository, schema::StoreError};
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    let store = WriterStore::open_exclusive(&vault).unwrap();
+    let root = vault.join("backups");
+    let backups = BackupManager::new(&root).unwrap();
+    for manual in [false, true] {
+        let m = backups.create_backup(&store, 1, manual).unwrap();
+        let path = root.join(&m.id);
+        let alias = tmp.path().join(format!("alias-{manual}"));
+        std::os::unix::fs::symlink(&path, &alias).unwrap();
+        for p in [&path, &alias] {
+            assert!(matches!(
+                WriterStore::open_exclusive(p),
+                Err(StoreError::BackupSnapshot)
+            ));
+            assert!(matches!(
+                WriterStore::open(p),
+                Err(StoreError::BackupSnapshot)
+            ));
+            let db = p.join("library.sqlite");
+            assert!(matches!(
+                LibraryRepository::new(&db).list_groups(),
+                Err(StoreError::BackupSnapshot)
+            ));
+            assert!(
+                !LibraryRepository::read_only(db)
+                    .list_groups()
+                    .unwrap()
+                    .is_empty()
+            );
+        }
+        assert_eq!(backups.verify_backup(&m.id).unwrap(), m);
+        let restored = backups
+            .restore_full_library(&m.id, tmp.path().join(format!("copy-{manual}")))
+            .unwrap();
+        assert!(!restored.is_read_only());
+    }
+}
+
+#[test]
+fn preview_refuses_incomplete_or_replaced_snapshots_and_unsafe_destinations() {
+    use writer_store::{backup::OpenBackup, schema::StoreError};
+    let tmp = tempfile::tempdir().unwrap();
+    let vault = tmp.path().join("vault");
+    let store = WriterStore::open_exclusive(&vault).unwrap();
+    let root = vault.join("backups");
+    let backups = BackupManager::new(&root).unwrap();
+    let mut m = backups.create_backup(&store, 1, false).unwrap();
+    let path = root.join(&m.id);
+    let file = path.join("manifest.json");
+    let missing = || {
+        assert!(matches!(
+            WriterStore::open(&path),
+            Err(StoreError::BackupSnapshot)
+        ));
+        assert!(OpenBackup::open(&path).is_err());
+    };
+    fs::remove_file(&file).unwrap();
+    missing();
+    fs::write(&file, "not a manifest").unwrap();
+    missing();
+    fs::write(&file, serde_json::to_vec(&m).unwrap()).unwrap();
+    let renamed = tmp.path().join("renamed");
+    fs::rename(&path, &renamed).unwrap();
+    assert!(matches!(
+        WriterStore::open(&renamed),
+        Err(StoreError::BackupSnapshot)
+    ));
+    assert!(OpenBackup::open(&renamed).is_err());
+    fs::rename(&renamed, &path).unwrap();
+    let preview = OpenBackup::open(&path).unwrap();
+    assert!(preview.restore_to_new(&root.join("nested")).is_err());
+    assert!(preview.restore_to_new(&path.join("nested")).is_err());
+    let restored = tmp.path().join("out");
+    m.created_at_secs += 1;
+    fs::write(&file, serde_json::to_vec(&m).unwrap()).unwrap();
+    assert!(preview.restore_to_new(&restored).is_err());
+    assert!(!restored.exists());
+    drop(preview);
+    fs::write(path.join("library.sqlite-wal"), "uncommitted").unwrap();
+    missing();
+}
+
+#[test]
+fn rotation_leaves_occupied_and_modified_snapshots_and_rechecks_before_deletion() {
+    use writer_store::backup::BackupPolicy;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("backups");
+    let backups = BackupManager::new(&root).unwrap();
+    let store = WriterStore::open(tmp.path().join("vault")).unwrap();
+    let m = backups.create_backup(&store, 1, false).unwrap();
+    let dir = root.join(&m.id);
+    // An older editor already holds its own independent directory lease.
+    let legacy = fs::File::open(&dir).unwrap();
+    legacy.try_lock().unwrap();
+    let next = backups.create_backup(&store, 2, false).unwrap();
+    assert!(dir.is_dir());
+    let check_skipped = || {
+        let plan = backups.preview_cleanup(BackupPolicy::default()).unwrap();
+        assert_eq!(plan.skipped, std::slice::from_ref(&m.id));
+        assert!(!plan.can_clean());
+        assert_eq!(plan.reclaim_bytes, 0);
+        assert_eq!(backups.rotate_backups().unwrap(), 0);
+        assert!(dir.is_dir());
+    };
+    check_skipped();
+    legacy.unlock().unwrap();
+    let removable = backups.preview_cleanup(BackupPolicy::default()).unwrap();
+    assert_eq!(removable.remove, std::slice::from_ref(&m));
+    legacy.try_lock().unwrap();
+    assert!(backups.apply_cleanup(&removable).is_err());
+    legacy.unlock().unwrap();
+
+    fs::write(dir.join("extra.txt"), "keep me").unwrap();
+    check_skipped();
+    fs::remove_file(dir.join("extra.txt")).unwrap();
+    fs::write(dir.join("assets/new"), "keep this too").unwrap();
+    check_skipped();
+    fs::remove_file(dir.join("assets/new")).unwrap();
+    let db = dir.join("library.sqlite");
+    let before = fs::read(&db).unwrap();
+    let connection = rusqlite::Connection::open(&db).unwrap();
+    connection
+        .execute_batch("PRAGMA journal_mode=WAL; CREATE TABLE extra(body TEXT)")
+        .unwrap();
+    assert_eq!(fs::read(&db).unwrap(), before);
+    assert!(dir.join("library.sqlite-wal").metadata().unwrap().len() > 0);
+    check_skipped();
+    drop(connection);
+    assert_ne!(fs::read(&db).unwrap(), before);
+    check_skipped();
+    assert_eq!(backups.verify_backup(&next.id).unwrap(), next);
+}
+
+#[test]
+fn skipped_backup_keeps_its_shared_objects_even_after_interrupted_retirement() {
+    use writer_core::{GroupId, SheetId, SheetSnapshot};
+    use writer_store::backup::BackupPolicy;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path().join("backups");
+    let backups = BackupManager::new(&root).unwrap();
+    let store = WriterStore::open(tmp.path().join("vault")).unwrap();
+    let id = SheetId("one".into());
+    store
+        .create_sheet(
+            SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "A"),
+            1,
+        )
+        .unwrap();
+    let attachment = tmp.path().join("attachment");
+    fs::write(&attachment, "test").unwrap();
+    let hash = store
+        .import_asset_for_sheet(&id, &attachment, "text/plain", "attachment", 1)
+        .unwrap()
+        .0;
+    let blob = root.join("objects-v1").join(&hash[..2]).join(&hash);
+    let first = backups.create_backup(&store, 1, false).unwrap();
+    let empty = WriterStore::open(tmp.path().join("empty")).unwrap();
+    let dir = root.join(&first.id);
+    let legacy = fs::File::open(&dir).unwrap();
+    legacy.try_lock().unwrap();
+    backups.create_backup(&empty, 2, false).unwrap();
+    assert!(dir.exists() && blob.exists());
+    let trash = root.join(".retired-v1");
+    fs::create_dir(&trash).unwrap();
+    fs::write(trash.join(".sanxiu-backup-retired"), b"").unwrap();
+    let retired = trash.join(&first.id);
+    fs::rename(dir, &retired).unwrap();
+    let preview = backups.preview_cleanup(BackupPolicy::default()).unwrap();
+    assert_eq!(preview.skipped, [first.id]);
+    backups.apply_cleanup(&preview).unwrap();
+    assert!(retired.exists() && blob.exists());
+    legacy.unlock().unwrap();
+    backups.rotate_backups().unwrap();
+    assert!(!retired.exists() && !blob.exists());
+}
+
+#[test]
+fn cache_usage_counts_only_the_active_profile_with_a_valid_marker() {
+    use writer_store::profile::Profile;
+    let tmp = tempfile::tempdir().unwrap();
+    let backups = BackupManager::new(tmp.path().join("backups")).unwrap();
+    let usage = || {
+        backups
+            .preview_cleanup(Default::default())
+            .unwrap()
+            .cache_bytes
+    };
+    for profile in [Profile::Dev, Profile::Daily] {
+        let path = tmp.path().join(profile.cache_name());
+        fs::create_dir(&path).unwrap();
+        fs::write(
+            path.join("0".repeat(64)),
+            vec![1; if profile.is_dev() { 4096 } else { 2048 }],
+        )
+        .unwrap();
+    }
+    assert_eq!(usage(), 0);
+    for profile in [Profile::Dev, Profile::Daily] {
+        fs::write(
+            tmp.path()
+                .join(profile.cache_name())
+                .join("sanxiu-v2.cache"),
+            b"",
+        )
+        .unwrap();
+    }
+    assert_eq!(
+        usage(),
+        if Profile::current().is_dev() {
+            4096
+        } else {
+            2048
+        }
+    );
 }

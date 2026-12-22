@@ -1,10 +1,13 @@
 //! New editor attachments are staged before inserting their URI. The owning
 //! note and its metadata then become visible in one SQLite transaction.
 use super::{AssetStore, LeaseGuard, references};
-use crate::{schema::StoreError, writer_queue::WriterStore};
+use crate::{
+    schema::StoreError,
+    writer_queue::{DurableReceipt, WriterStore, insert_sheet},
+};
 use rusqlite::{Connection, params};
 use std::{path::PathBuf, sync::Arc};
-use writer_core::SheetSnapshot;
+use writer_core::{SheetSnapshot, model::AssetMetadata};
 
 #[derive(Clone)]
 pub struct PendingAsset {
@@ -12,8 +15,7 @@ pub struct PendingAsset {
     root: PathBuf,
     hash: String,
     len: u64,
-    name: String,
-    mime: String,
+    pub(super) metadata: AssetMetadata,
 }
 
 /// Open an explicitly chosen file without following a swapped symlink or
@@ -50,6 +52,45 @@ impl PendingAsset {
 }
 
 impl WriterStore {
+    /// Restoring a draft must bind all referenced bytes in the first
+    /// checkpoint transaction, including inline objects and nested notes.
+    pub fn create_sheet_with_assets(
+        &self,
+        sheet: SheetSnapshot,
+        assets: Vec<PendingAsset>,
+        created: i64,
+    ) -> Result<DurableReceipt, StoreError> {
+        self.create_recovery_sheet(sheet, assets, vec![], created)
+    }
+
+    pub fn create_recovery_sheet(
+        &self,
+        sheet: SheetSnapshot,
+        assets: Vec<PendingAsset>,
+        unbound: Vec<String>,
+        created: i64,
+    ) -> Result<DurableReceipt, StoreError> {
+        let mut missing = references::collect(&sheet.text_string(), &sheet.objects);
+        for asset in &assets {
+            asset.check_vault(self.assets())?;
+            missing.remove(asset.hash());
+        }
+        if missing.len() != unbound.len() || !unbound.iter().all(|h| missing.remove(h).is_some()) {
+            return Err(StoreError::IntegrityFailed(
+                "draft attachment missing".into(),
+            ));
+        }
+        self.write(move |conn| {
+            bind_pending(conn, &sheet, &assets, created)?;
+            let mut receipt = insert_sheet(conn, &sheet, created)?;
+            if !unbound.is_empty() {
+                super::mark_unbound(conn, &sheet, &unbound)?;
+                receipt.bound_assets = super::bound_assets(conn, &sheet.id, sheet.rev.0)?;
+            }
+            Ok(receipt)
+        })
+    }
+
     /// Uncommitted imports own a GC lease. Cancelling the operation leaves no
     /// database rows and releases the unreferenced blob for ordinary cleanup.
     pub fn stage_editor_asset(
@@ -69,8 +110,10 @@ impl WriterStore {
             root: assets.root().to_owned(),
             hash,
             len: bytes.len() as u64,
-            mime: mime.to_owned(),
-            name: name.to_owned(),
+            metadata: AssetMetadata {
+                mime: mime.to_owned(),
+                name: name.to_owned(),
+            },
         })
     }
 }
@@ -97,7 +140,13 @@ pub(crate) fn bind_pending(
         conn.execute(
             "INSERT OR IGNORE INTO assets (sha256,mime,byte_len,original_name,created_at)
             VALUES (?1,?2,?3,?4,?5)",
-            params![asset.hash, asset.mime, asset.len, asset.name, now],
+            params![
+                asset.hash,
+                asset.metadata.mime,
+                asset.len,
+                asset.metadata.name,
+                now
+            ],
         )?;
         let bytes: u64 = conn.query_row(
             "SELECT byte_len FROM assets WHERE sha256=?1",
@@ -109,7 +158,13 @@ pub(crate) fn bind_pending(
                 "asset metadata length mismatch".into(),
             ));
         }
+        // Explicitly attaching a previously pasted URI on this sheet clears
+        // its literal status on the new revision. New sheets bind on insert.
+        conn.execute(
+            "INSERT OR IGNORE INTO asset_refs(sha256,owner_kind,owner_id,role)
+             SELECT ?1,'sheet',?2,?3 FROM sheets WHERE id=?2",
+            params![asset.hash, next.id.0, refs[&asset.hash]],
+        )?;
     }
-    // save_revision records only references actually present in this new checkpoint.
     Ok(())
 }

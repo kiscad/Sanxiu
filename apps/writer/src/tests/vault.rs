@@ -383,6 +383,30 @@ fn quick_open_never_reuses_a_page_across_vaults(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn switching_to_a_retired_snapshot_does_not_recreate_it(cx: &mut TestAppContext) {
+    if run_isolated("switching_to_a_retired_snapshot_does_not_recreate_it") {
+        return;
+    }
+    cx.update(gpui_kit::init);
+    let (a, _, store, repo, backups) = setup();
+    let old = backups.create_backup(&store, 1, false).unwrap();
+    backups.create_backup(&store, 2, false).unwrap();
+    let path = a.join("backups").join(old.id);
+    assert!(!path.exists());
+    let (ws, v) =
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+    v.update(|w, c| ws.update(c, |s, c| switch(s, &path, w, c)));
+    v.run_until_parked();
+    v.update(|_, c| {
+        let s = ws.read(c);
+        assert_eq!(s.data_root, a);
+        assert!(s.prefs_notice.contains("Restore this backup"));
+        assert!(!path.exists());
+        assert_eq!(body(&s.store), "Alpha");
+    });
+}
+
+#[gpui_kit::test]
 fn occupied_destination_preserves_source_and_its_lease(cx: &mut TestAppContext) {
     if run_isolated("occupied_destination_preserves_source_and_its_lease") {
         return;

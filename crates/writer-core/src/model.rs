@@ -1,7 +1,9 @@
 use crate::coords::{ByteOffset, CaretAffinity};
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::ops::Range;
+use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -39,6 +41,13 @@ impl HeadingId {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct AssetHash(pub String);
+
+/// Presentation hints for content-addressed bytes. Neither field is a path.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AssetMetadata {
+    pub name: String,
+    pub mime: String,
+}
 
 /// Monotonically increasing sheet revision. Undo ALWAYS advances the revision.
 #[derive(
@@ -236,6 +245,12 @@ impl Selection {
 #[derive(Debug, Clone)]
 pub struct SheetSnapshot {
     pub id: SheetId,
+    /// Part of the persisted note link identity. New, detached snapshots
+    /// acquire this on insertion and ordinary text edits preserve it.
+    pub created_at: Option<i64>,
+    /// Local preview permissions provided by the store. They are neither
+    /// editable content nor evidence that a file exists on another machine.
+    pub bound_assets: Arc<BTreeSet<String>>,
     pub group_id: GroupId,
     pub rev: Revision,
     pub markup: String,
@@ -249,6 +264,8 @@ impl SheetSnapshot {
     pub fn new(id: SheetId, group_id: GroupId, source: &str) -> Self {
         Self {
             id,
+            created_at: None,
+            bound_assets: Default::default(),
             group_id,
             rev: Revision(0),
             markup: "xl-v1".to_string(),

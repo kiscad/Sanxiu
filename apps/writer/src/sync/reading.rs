@@ -1,5 +1,5 @@
-//! Carry local reading positions, never a previous snapshot or undo stack,
-//! across an incoming database replacement.
+//! Carry reading positions and uncommitted object drafts across an incoming
+//! database replacement. The replacement supplies the snapshot and history.
 use super::*;
 use gpui_kit::App;
 
@@ -85,6 +85,28 @@ impl WriterWorkspace {
             self.split_ratio = old.split_ratio;
             if let (Some(editor), Some(view)) = (&self.secondary_session, &self.secondary_view) {
                 pos.restore(editor, view, cx);
+            }
+        }
+        // Normal receives wait for explicit draft resolution. If a replacement
+        // has already happened, keep every draft visible even if a pane or
+        // its underlying note disappeared. Never apply it to the new snapshot.
+        for (from, to) in std::iter::once((&old.editor_session, &self.editor_session)).chain(
+            old.secondary_session.as_ref().map(|old_peer| {
+                (
+                    old_peer,
+                    self.secondary_session
+                        .as_ref()
+                        .unwrap_or(&self.editor_session),
+                )
+            }),
+        ) {
+            if from.read(cx).has_pending_input() {
+                from.update(cx, |previous, cx| {
+                    to.update(cx, |editor, cx| {
+                        editor.take_interrupted_from(previous);
+                        cx.notify();
+                    });
+                });
             }
         }
         if old.hidden_restore_stack.is_some() {
@@ -255,6 +277,182 @@ mod tests {
                         assert!(s.sync_idle(cx));
                     }
                 }
+            })
+        });
+    }
+    fn interrupt_note(
+        s: &mut WriterWorkspace,
+        text: &str,
+        w: &mut Window,
+        cx: &mut Context<WriterWorkspace>,
+    ) {
+        s.secondary_session
+            .as_ref()
+            .unwrap()
+            .update(cx, |peer, cx| {
+                let id = peer.snapshot.objects.last().unwrap().id.clone();
+                assert!(peer.open_footnote(&id));
+                peer.replace_text_in_range(None, text, w, cx);
+                assert!(peer.child_dirty());
+            });
+        s.editor_session.update(cx, |left, cx| {
+            assert!(left.backspace());
+            cx.notify();
+        });
+        s.drain_edits(cx);
+    }
+
+    #[gpui_kit::test]
+    fn interrupted_drafts_survive_split_close_and_forced_reload(cx: &mut TestAppContext) {
+        use writer_core::ObjectKind;
+        let (ws, v, _root) = setup(cx);
+        v.update(|w, cx| {
+            ws.update(cx, |s, cx| {
+                s.editor_session.update(cx, |left, cx| {
+                    for _ in 0..2 {
+                        assert!(left.insert_footnote());
+                        left.close_footnote(true);
+                    }
+                    cx.notify();
+                });
+                s.toggle_split_editor(cx);
+                interrupt_note(s, "第一份", w, cx);
+                interrupt_note(s, "第二份", w, cx);
+                assert!(!s.saved(cx));
+                assert!(s.has_child(cx));
+                s.sync.last_edit = Instant::now() - Duration::from_secs(3);
+                assert!(!s.sync_idle(cx));
+                s.toggle_split_editor(cx);
+                assert!(s.secondary_session.is_some());
+                s.close_window(w, cx);
+                assert!(!s.waiting_for_save);
+                s.reload_replaced_vault(true, w, cx);
+                let peer = s.secondary_session.as_ref().unwrap();
+                assert!(matches!(&peer.read(cx).interrupted_draft,
+                    Some(ObjectKind::Footnote {body}) if body.source == "第一份"));
+                peer.update(cx, |ed, c| {
+                    assert!(ed.snapshot.objects.is_empty());
+                    ed.set_selection(Selection::range(ByteOffset(1), ByteOffset(4)));
+                    c.notify();
+                });
+            })
+        });
+        v.run_until_parked();
+        let button = v.debug_bounds("restore-draft").unwrap();
+        v.simulate_click(button.center(), Default::default());
+        v.run_until_parked();
+        v.update(|w, cx| {
+            assert_eq!(ws.read(cx).active_editor_pane, EditorPaneSide::Secondary);
+            let ed = ws.read(cx).secondary_session.as_ref().unwrap().read(cx);
+            assert!(ed.focus_handle.is_focused(w));
+            assert!(matches!(&ed.snapshot.objects[0].kind,
+                ObjectKind::Footnote {body} if body.source == "第一份"));
+            assert!(matches!(&ed.interrupted_draft,
+                Some(ObjectKind::Footnote {body}) if body.source == "第二份"));
+        });
+        v.simulate_keystrokes("ctrl-z");
+        v.run_until_parked();
+        v.update(|_, cx| {
+            ws.update(cx, |s, cx| {
+                let peer = s.secondary_session.as_ref().unwrap();
+                peer.update(cx, |ed, c| {
+                    assert_eq!(ed.snapshot.text_string(), "alpha");
+                    assert!(ed.snapshot.objects.is_empty());
+                    assert_eq!(ed.selection, Selection::range(ByteOffset(1), ByteOffset(4)));
+                    assert!(ed.redo());
+                    assert!(ed.restore_interrupted());
+                    assert!(ed.interrupted_draft.is_none());
+                    c.notify();
+                });
+                assert!(s.saved(cx));
+                assert!(!s.has_child(cx));
+                s.toggle_split_editor(cx);
+                assert!(s.secondary_session.is_none());
+                let note = s
+                    .store
+                    .load_sheet(s.active_sheet_id.as_ref().unwrap())
+                    .unwrap();
+                assert_eq!(note.text_string(), "alph(fn)(fn)a");
+                assert!(matches!(&note.objects[1].kind,
+                    ObjectKind::Footnote {body} if body.source == "第二份"));
+            })
+        });
+    }
+
+    #[gpui_kit::test]
+    fn orphaned_draft_can_be_copied_without_writing_another_note(cx: &mut TestAppContext) {
+        let (ws, v, _root) = setup(cx);
+        v.update(|w, cx| {
+            ws.update(cx, |s, cx| {
+                s.editor_session.update(cx, |left, _| {
+                    assert!(left.insert_footnote());
+                    left.close_footnote(true);
+                });
+                s.toggle_split_editor(cx);
+                interrupt_note(s, "留下的文字", w, cx);
+                assert!(!s.saved(cx));
+                s.repo
+                    .trash_sheet(&SheetId("alpha".into()), now_secs())
+                    .unwrap();
+                s.reload_replaced_vault(true, w, cx);
+                assert!(s.secondary_session.is_none());
+                s.editor_session.update(cx, |ed, _| {
+                    assert!(!ed.restore_interrupted());
+                    assert!(ed.snapshot.objects.is_empty());
+                    assert!(ed.interrupted_draft.is_some());
+                });
+                for id in ["beta", "gamma"] {
+                    s.repo.trash_sheet(&SheetId(id.into()), now_secs()).unwrap();
+                }
+                s.reload_replaced_vault(true, w, cx);
+                assert!(s.active_sheet_id.is_none());
+                assert!(s.editor_session.read(cx).read_only);
+                cx.notify();
+            });
+        });
+        v.run_until_parked();
+        assert!(v.debug_bounds("restore-draft").is_none());
+        let copy = v.debug_bounds("copy-draft").unwrap();
+        v.simulate_click(copy.center(), Default::default());
+        v.run_until_parked();
+        v.update(|_, cx| {
+            assert_eq!(
+                cx.read_from_clipboard().unwrap().text().as_deref(),
+                Some("留下的文字")
+            );
+            assert!(
+                ws.read(cx)
+                    .editor_session
+                    .read(cx)
+                    .interrupted_draft
+                    .is_some()
+            );
+        });
+        let discard = v.debug_bounds("discard-draft").unwrap();
+        v.simulate_click(discard.center(), Default::default());
+        v.run_until_parked();
+        v.update(|_, cx| ws.update(cx, |s, cx| assert!(s.saved(cx))));
+        assert!(v.debug_bounds("copy-draft").is_none());
+    }
+
+    #[gpui_kit::test]
+    fn forced_replacement_detaches_a_dirty_child_without_editing_the_new_note(
+        cx: &mut TestAppContext,
+    ) {
+        let (ws, v, _root) = setup(cx);
+        v.update(|w, cx| {
+            ws.update(cx, |s, cx| {
+                s.editor_session.update(cx, |ed, cx| {
+                    assert!(ed.insert_footnote());
+                    ed.replace_text_in_range(None, "未提交正文", w, cx);
+                });
+                s.reload_replaced_vault(true, w, cx);
+                let current = s.editor_session.read(cx);
+                assert!(current.snapshot.objects.is_empty());
+                assert_eq!(current.snapshot.text_string(), "alpha");
+                assert!(matches!(&current.interrupted_draft,
+                Some(writer_core::ObjectKind::Footnote { body }) if body.source == "未提交正文"));
+                assert!(s.has_child(cx));
             })
         });
     }

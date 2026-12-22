@@ -375,10 +375,13 @@ fn examples_and_external_paths_are_not_assets_and_unrelated_files_are_not_garbag
         &store,
         &note(),
         &format!(
-            "{example}\n![remote](https://example.org/?url={uri})\n![local](file:///tmp/{example}.png)\n`![example]({uri})`\n```md\n![sample]({uri})\n```\n"
+            "{example}\n![remote](https://example.org/?url={uri})\n![local](file:///tmp/{example}.png)\n`![example]({uri})`\n```md\n![sample]({uri})\n```\n~~~md\n![sample]({uri})\n~~~\n\n    ![sample]({uri})\n"
         ),
     );
     assert_eq!(store.verify_integrity().unwrap(), 0);
+    assert!(
+        writer_store::assets::referenced_hashes(&store.load_sheet(&note()).unwrap()).is_empty()
+    );
     let orphan = store.assets().write_blob(b"orphan").unwrap();
     let prefix = store
         .assets()
@@ -388,12 +391,15 @@ fn examples_and_external_paths_are_not_assets_and_unrelated_files_are_not_garbag
         .to_path_buf();
     let extra = prefix.join(format!("{}个人备份", "x".repeat(63)));
     fs::write(&extra, b"keep").unwrap();
+    let poster = prefix.join(format!("{}.frame-intro.poster.png", orphan.0));
+    fs::write(&poster, b"not a frame").unwrap();
     let guard = store.assets().acquire_lease("in-flight");
     assert_eq!(store.gc_orphan_assets().unwrap(), 0);
     assert!(store.assets().verify_blob(&orphan.0).unwrap());
     drop(guard);
     assert_eq!(store.gc_orphan_assets().unwrap(), 1);
     assert_eq!(fs::read(&extra).unwrap(), b"keep");
+    assert_eq!(fs::read(&poster).unwrap(), b"not a frame");
 }
 
 #[test]
@@ -734,4 +740,224 @@ fn overlapping_leases_protect_files_across_independent_store_handles() {
     assert!(other.assets().verify_blob(&orphan.0).unwrap());
     drop(second);
     assert_eq!(other.gc_orphan_assets().unwrap(), 1);
+}
+
+#[test]
+fn pasted_foreign_uri_survives_upgrade_undo_backup_sync_and_expiry_as_text() {
+    let (_other_dir, other) = fixture();
+    let hash = import(&other, b"only in the source vault", "image");
+    let uri = format!("![](asset://{hash}.png)");
+    let (dir, store) = fixture();
+    let snap = store.load_sheet(&note()).unwrap();
+    let mut history = writer_core::HistoryStack::new();
+    let edit = EditTransaction::simple_text(
+        &snap,
+        TextEdit::insert(ByteOffset(0), &uri),
+        Selection::default(),
+        Selection::default(),
+        false,
+        "paste",
+    );
+    let (next, entry) = writer_core::apply_transaction(&snap, &edit).unwrap();
+    history.push(entry);
+    store.commit_transaction(note(), edit, 3).unwrap();
+    assert!(store.create_version(&note(), "unrestorable", 4).is_err());
+    // A v2 reading-copy upgrade must still allow removal of the broken link.
+    let db = Connection::open(store.db_path()).unwrap();
+    drop(store);
+    db.execute_batch("DROP TABLE unbound_asset_uris; UPDATE note_documents SET format_version=2;")
+        .unwrap();
+    let store = WriterStore::open(dir.path().join("vault")).unwrap();
+    assert!(!store.is_read_only());
+    assert_eq!(
+        store.load_sheet(&note()).unwrap().text_string(),
+        next.text_string()
+    );
+    let (_, _, undo) = history.undo(&next).unwrap().unwrap();
+    store.commit_transaction(note(), undo, 5).unwrap();
+    drop(store);
+    // The immediately previous checkpoint still contains the URI.
+    assert_eq!(
+        db.query_row(
+            "SELECT count(*) FROM checkpoints WHERE instr(source,?1)>0",
+            [&hash],
+            |r| r.get::<_, i64>(0)
+        )
+        .unwrap(),
+        1
+    );
+    let store = WriterStore::open(dir.path().join("vault")).unwrap();
+    let clean = snap.text_string();
+    assert_eq!(store.load_sheet(&note()).unwrap().text_string(), clean);
+    assert_eq!(store.verify_integrity().unwrap(), 0);
+    let backups = BackupManager::new(dir.path().join("snapshots")).unwrap();
+    let save = backups.create_backup(&store, 6, true).unwrap();
+    let restored = backups
+        .restore_full_library(&save.id, dir.path().join("restored"))
+        .unwrap();
+    assert_eq!(restored.load_sheet(&note()).unwrap().text_string(), clean);
+    let synced = roundtrip(&dir, &store, 0);
+    assert_eq!(synced.load_sheet(&note()).unwrap().text_string(), clean);
+    LibraryRepository::new(store.db_path())
+        .trash_sheet(&note(), 7)
+        .unwrap();
+    assert_eq!(store.expire_trash(8).unwrap(), 1);
+    assert!(other.assets().verify_blob(&hash).unwrap());
+}
+
+#[test]
+fn orphan_payload_and_missing_managed_files_are_never_treated_as_pasted_text() {
+    let (dir, store) = fixture();
+    let hash = import(&store, b"data", "image");
+    replace(&store, &note(), &format!("![](asset://{hash}.png)"));
+    replace(&store, &note(), "after removal");
+    let manager = BackupManager::new(dir.path().join("backup")).unwrap();
+    let db = Connection::open(store.db_path()).unwrap();
+    db.execute_batch("DELETE FROM asset_refs; DELETE FROM assets;")
+        .unwrap();
+    assert!(store.verify_integrity().is_err());
+    assert!(manager.create_backup(&store, 6, true).is_err());
+    assert!(store.gc_orphan_assets().is_err());
+    drop(store);
+    let store = WriterStore::open(dir.path().join("vault")).unwrap();
+    assert_eq!(roles(&store, &note(), &hash), ["history"]);
+    replace(&store, &note(), "older checkpoint now retired");
+    assert_eq!(store.gc_orphan_assets().unwrap(), 0);
+    fs::remove_file(store.assets().path_for(&hash)).unwrap();
+    assert!(store.verify_integrity().is_err());
+    assert!(manager.create_backup(&store, 7, true).is_err());
+    assert!(VaultBundle::create(&store, dir.path().join("reject"), 8).is_err());
+}
+
+#[test]
+fn joining_a_vault_never_attaches_residual_bytes_to_a_foreign_uri() {
+    let (dir, local) = fixture();
+    let hash = import(&local, b"private", "image");
+    let (remote_dir, remote) = fixture();
+    let uri = format!("![](asset://{hash}.png)");
+    replace(&remote, &note(), &uri);
+    let path = remote_dir.path().join("published");
+    let published = VaultBundle::create(&remote, &path, 10).unwrap();
+    assert_eq!(published.assets, 0);
+    VaultBundle::apply_with_source(
+        &local,
+        &path,
+        &VaultBundle::logical_digest(&local).unwrap(),
+        MAX_BUNDLE_BYTES,
+        writer_store::backup::BackupSource::BeforeJoin,
+    )
+    .unwrap();
+    drop(local);
+    let store = WriterStore::open(dir.path().join("vault")).unwrap();
+    assert!(store.assets().verify_blob(&hash).unwrap());
+    assert_eq!(store.verify_integrity().unwrap(), 0);
+    assert!(store.load_sheet(&note()).unwrap().bound_assets.is_empty());
+    assert!(roles(&store, &note(), &hash).is_empty());
+    assert_eq!(
+        VaultBundle::logical_digest(&store).unwrap(),
+        published.digest
+    );
+    let repo = LibraryRepository::new(store.db_path());
+    repo.trash_sheet(&note(), 11).unwrap();
+    repo.restore_trashed_sheet(&note(), 12).unwrap();
+    replace(&store, &note(), &format!("{uri}\nmore text"));
+    assert!(roles(&store, &note(), &hash).is_empty());
+    assert_eq!(
+        VaultBundle::create(&store, dir.path().join("new"), 13)
+            .unwrap()
+            .assets,
+        0
+    );
+    assert!(store.create_version(&note(), "unbound", 14).is_err());
+    let other = SheetId("other".into());
+    store
+        .create_sheet(SheetSnapshot::new(other.clone(), inbox(), "other"), 14)
+        .unwrap();
+    let file = dir.path().join("private");
+    fs::write(&file, b"private").unwrap();
+    store
+        .import_asset_for_sheet(&other, &file, "image/png", "attachment", 14)
+        .unwrap();
+    replace(&store, &note(), &format!("{uri}\nstill unbound"));
+    assert!(roles(&store, &note(), &hash).is_empty());
+    assert!(store.load_sheet(&note()).unwrap().bound_assets.is_empty());
+    assert!(store.create_version(&note(), "still unbound", 14).is_err());
+    // An explicit import into this note can bind the URL on its next save.
+    assert_eq!(import(&store, b"private", "image"), hash);
+    replace(&store, &note(), &format!("{uri}\nbound"));
+    assert_eq!(roles(&store, &note(), &hash), ["image"]);
+    assert!(
+        store
+            .load_sheet(&note())
+            .unwrap()
+            .bound_assets
+            .contains(&hash)
+    );
+    store.create_version(&note(), "bound", 15).unwrap();
+    assert_eq!(store.verify_integrity().unwrap(), 1);
+}
+
+#[test]
+fn saving_cannot_reclassify_a_lost_managed_image_as_foreign_text() {
+    let (_dir, store) = fixture();
+    let hash = import(&store, b"managed", "image");
+    replace(&store, &note(), &format!("![](asset://{hash}.png)"));
+    let sheet = store.load_sheet(&note()).unwrap();
+    Connection::open(store.db_path())
+        .unwrap()
+        .execute_batch("DELETE FROM asset_refs; DELETE FROM assets;")
+        .unwrap();
+    fs::remove_file(store.assets().path_for(&hash)).unwrap();
+    let edit = EditTransaction::simple_text(
+        &sheet,
+        TextEdit::insert(ByteOffset(0), "edit"),
+        Selection::default(),
+        Selection::default(),
+        false,
+        "edit",
+    );
+    assert!(store.commit_transaction(note(), edit, 11).is_err());
+    assert_eq!(store.load_sheet(&note()).unwrap().rev, sheet.rev);
+    assert!(store.verify_integrity().is_err());
+}
+
+#[test]
+fn duplicates_splits_merges_and_backup_copies_preserve_attachment_ownership() {
+    let (dir, store) = fixture();
+    let hash = format!("{:x}", Sha256::digest(b"other"));
+    let uri = format!("![](asset://{hash}.png)");
+    replace(&store, &note(), &format!("head\n{uri}"));
+    let repo = LibraryRepository::new(store.db_path());
+    let owner = repo.duplicate_sheet(&note(), 11).unwrap();
+    let file = dir.path().join("other.png");
+    fs::write(&file, b"other").unwrap();
+    store
+        .import_asset_for_sheet(&owner, &file, "image/png", "image", 12)
+        .unwrap();
+    replace(&store, &owner, &format!("bound\n{uri}"));
+    let copy = repo.duplicate_sheet(&note(), 13).unwrap();
+    assert!(roles(&store, &copy, &hash).is_empty());
+    let (_, right, _) = store.split_sheet(&copy, 5, true, 14).unwrap();
+    assert!(roles(&store, &right.id, &hash).is_empty());
+    store.merge_sheets(&copy, &right.id, "", 15).unwrap();
+    assert!(roles(&store, &copy, &hash).is_empty());
+    assert!(store.create_version(&copy, "literal", 16).is_err());
+    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
+    let backup = backups.create_backup(&store, 17, true).unwrap();
+    let clean = WriterStore::open(dir.path().join("clean")).unwrap();
+    let bound = backups
+        .import_sheet_copy(&clean, &backup.id, &owner, inbox(), 18)
+        .unwrap();
+    assert_eq!(roles(&clean, &bound.id, &hash), ["image"]);
+    clean.create_version(&bound.id, "restorable", 19).unwrap();
+    let literal = backups
+        .import_sheet_copy(&clean, &backup.id, &copy, inbox(), 20)
+        .unwrap();
+    assert!(roles(&clean, &literal.id, &hash).is_empty());
+    assert!(clean.create_version(&literal.id, "literal", 21).is_err());
+    clean
+        .merge_sheets(&literal.id, &bound.id, "\n", 22)
+        .unwrap();
+    clean.create_version(&literal.id, "both", 23).unwrap();
+    assert_eq!(clean.verify_integrity().unwrap(), 1);
 }

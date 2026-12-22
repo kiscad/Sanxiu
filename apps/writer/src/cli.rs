@@ -147,7 +147,7 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                     std::path::Path::new(&paths[0]),
                     std::path::Path::new(&paths[1]),
                 )
-                .map(|_| println!("Restored drafts · 已恢复到独立文库"))
+                .map(|warning| println!("Restored drafts · 已恢复到独立文库{warning}"))
                 .map_err(|e| e.to_string())
             } else {
                 sync::recovery_command(cmd, paths)

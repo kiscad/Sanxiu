@@ -21,8 +21,8 @@ pub(super) fn parse(name: &str) -> Option<(&str, &str, &str)> {
 pub(super) fn device(vault: &Path, space: &str) -> Result<String> {
     // The local binding key includes the vault UUID, its path digest and inode.
     // Scope the label to a sync name. Never publish a login, hostname or path.
-    let key = Settings::path(vault)?;
-    let binding = key.file_stem().ok_or(DAMAGED)?.to_str().ok_or(DAMAGED)?;
+    let id = VaultBundle::sync_origin_id(vault).map_err(err)?;
+    let binding = Settings::binding_key(vault, &id)?;
     Ok(hash(format!("sanxiu-origin-v1/{space}/{binding}"))[..12].to_owned())
 }
 

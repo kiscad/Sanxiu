@@ -41,6 +41,44 @@ fn nested_xl_final() {
 }
 
 #[test]
+fn links_cannot_hide_review_markers_from_final_output() {
+    let src = concat!(
+        "(toc)\n# [Example](https://host/a_b(1)) ++private_data++\n",
+        "**_[link](<https://host/a_b> \"caption )\") ||deleted_data||_**\n",
+        "`[literal](a_b) ++code_data++` and ``literal `tick` [file](a_b)``",
+    );
+    let sheet = SheetSnapshot::new(SheetId("A".into()), GroupId("G".into()), src);
+    let render = |mode| {
+        let plan = build_export_plan(
+            std::slice::from_ref(&sheet.id),
+            std::slice::from_ref(&sheet),
+            &[],
+            ExportScope::SingleSheet,
+            "markdown",
+            "review",
+        );
+        render_export_ir(plan, std::slice::from_ref(&sheet), mode)
+    };
+    let clean = render(ExportMode::Final);
+    let revision = render(ExportMode::Revision);
+    for text in [&clean.markdown, &clean.plain_text, &clean.toc_titles[0]] {
+        assert!(
+            !text.contains("private") && !text.contains("deleted"),
+            "{text}"
+        );
+        assert!(text.contains("a_b(1)"), "{text}");
+    }
+    assert!(clean.markdown.contains("++code_data++"));
+    assert!(clean.markdown.contains("``literal `tick` [file](a_b)``"));
+    for text in [&revision.markdown, &revision.plain_text] {
+        assert!(
+            text.contains("private_data") && text.contains("deleted_data"),
+            "{text}"
+        );
+    }
+}
+
+#[test]
 fn final_footnote_xl() {
     let ir = final_output("正文(fn)", Some("注正文++内评++"));
     assert!(

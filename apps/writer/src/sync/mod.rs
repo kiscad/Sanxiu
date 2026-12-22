@@ -61,8 +61,8 @@ enum Reply {
     Auth,
     UnchangedOnClose,
     Preview(Box<(Review, Details)>),
-    Transfer(Outcome),
-    Applied(Tip, bool),
+    Transfer(Outcome, Option<PathBuf>),
+    Applied(Tip, bool, Option<PathBuf>),
     Verified(usize, usize),
 }
 
@@ -206,8 +206,24 @@ impl Panel {
         }
         next
     }
-    fn store_settings(&mut self, vault: &Path, next: Settings) -> Result<()> {
-        if next != self.settings {
+    fn store_settings(
+        &mut self,
+        vault: &Path,
+        next: Settings,
+        before_enrollment: Option<&Path>,
+    ) -> Result<()> {
+        if let Some(old_path) = before_enrollment {
+            if let Err(error) = next.save_after_enrollment(vault, &self.settings, old_path) {
+                // A first upload may leave this workspace running. Drop the
+                // old in-memory binding even if the new settings could not be saved.
+                self.settings = Settings::path(vault)
+                    .and_then(|path| Settings::load(&path))
+                    .unwrap_or_default();
+                self.settings.require_enrollment();
+                self.device = self.settings.device_label(vault);
+                return Err(error);
+            }
+        } else if next != self.settings {
             let path = Settings::path(vault)?;
             if Settings::load(&path)? != self.settings {
                 return Err(
@@ -215,9 +231,11 @@ impl Panel {
                 );
             }
             next.save(&path)?;
-            self.device = next.device_label(vault);
-            self.settings = next;
+        } else {
+            return Ok(());
         }
+        self.device = next.device_label(vault);
+        self.settings = next;
         Ok(())
     }
 }
@@ -317,7 +335,7 @@ impl WriterWorkspace {
                         self.sync.schedule.request();
                     }
                 }
-                match self.sync.store_settings(&self.data_root, prefs) {
+                match self.sync.store_settings(&self.data_root, prefs, None) {
                     Ok(()) => {
                         self.sync.retry_at = None;
                         self.sync.reset();
@@ -534,7 +552,9 @@ impl WriterWorkspace {
                         }
                         None
                     };
-                    protocol::run(&store, &settings, decision, cancel).map(Reply::Transfer)
+                    let previous = settings.base().is_none().then_some(path);
+                    protocol::run(&store, &settings, decision, cancel)
+                        .map(|outcome| Reply::Transfer(outcome, previous))
                 }
             }
         });
@@ -680,7 +700,7 @@ impl WriterWorkspace {
                 }
                 .into();
             }
-            Ok(Reply::Transfer(Outcome::Review(review))) => {
+            Ok(Reply::Transfer(Outcome::Review(review), _)) => {
                 self.sync.retry_at = None;
                 self.sync.observation.problem = Some(Problem::Conflict);
                 self.sync.warning = !review.first || review.heads.len() > 1;
@@ -699,7 +719,7 @@ impl WriterWorkspace {
                     self.open_sync(w, cx);
                 }
             }
-            Ok(Reply::Transfer(Outcome::Incoming(incoming))) => {
+            Ok(Reply::Transfer(Outcome::Incoming(incoming), previous)) => {
                 if run.cancel.load(Ordering::Acquire)
                     || (auto && !run.closing && !self.sync_idle(cx))
                     || self.unsubmitted_transactions(cx)
@@ -741,7 +761,7 @@ impl WriterWorkspace {
                 let task = cx.background_spawn(async move {
                     incoming
                         .apply(&store)
-                        .map(|tip| Reply::Applied(tip, merged))
+                        .map(|tip| Reply::Applied(tip, merged, previous))
                 });
                 cx.spawn_in(w, async move |this, cx| {
                     let result = task.await;
@@ -753,17 +773,18 @@ impl WriterWorkspace {
             }
             Ok(outcome) => {
                 self.sync.retry_at = None;
-                let (tip, text) = match outcome {
-                    Reply::Transfer(Outcome::Current(t)) => {
+                let (tip, text, before_enrollment) = match outcome {
+                    Reply::Transfer(Outcome::Current(t), previous) => {
                         notice = false;
-                        (t, self.ui.text("Already in sync", "已是最新版本"))
+                        (t, self.ui.text("Already in sync", "已是最新版本"), previous)
                     }
-                    Reply::Transfer(Outcome::Published(t)) => (
+                    Reply::Transfer(Outcome::Published(t), previous) => (
                         t,
                         self.ui
                             .text("Uploaded a verified snapshot", "已上传文库快照"),
+                        previous,
                     ),
-                    Reply::Applied(t, merged) => {
+                    Reply::Applied(t, merged, previous) => {
                         reload = true;
                         (
                             t,
@@ -778,6 +799,7 @@ impl WriterWorkspace {
                                     "已应用远端版本，原文库已备份",
                                 )
                             },
+                            previous,
                         )
                     }
                     _ => unreachable!(),
@@ -793,13 +815,24 @@ impl WriterWorkspace {
                 }) {
                     cfg.record(&tip);
                 }
-                if let Err(e) = self.sync.store_settings(&self.data_root, cfg) {
+                if let Err(e) =
+                    self.sync
+                        .store_settings(&self.data_root, cfg, before_enrollment.as_deref())
+                {
                     self.sync.paused = true;
                     if run.closing {
                         w.focus(&self.shell_focus, cx);
                     }
                     self.sync.observation.problem = Some(Problem::Failed);
-                    self.sync_error(format!("{text} · {e}"), cx);
+                    let warning = if before_enrollment.is_some() {
+                        self.ui.text(
+                            "Check the sync destination again before publishing",
+                            "同步绑定未确认，发布前请重新核对目标",
+                        )
+                    } else {
+                        text
+                    };
+                    self.sync_error(format!("{warning} · {e}"), cx);
                 } else {
                     self.sync.observation.reset_after_transfer();
                     if !run.closing && !reload {

@@ -16,8 +16,9 @@ pub(crate) use pending::bind_pending;
 pub use pending::{PendingAsset, open_regular};
 pub use references::referenced_hashes;
 pub(crate) use references::{
-    needs_recovery, record_current, recovery_keys, repair_in_transaction, repair_references,
-    validate_references, verify_sheet_blobs,
+    backfill_unbound, bound_assets, current_unbound, mark_unbound, needs_recovery, record_current,
+    recovery_keys, repair_in_transaction, repair_references, tracks_unbound, validate_references,
+    validate_references_with_assets, verify_merged_blobs, verify_sheet_blobs, verify_version_blobs,
 };
 
 pub(crate) fn valid_hash(hash: &str) -> bool {
@@ -192,7 +193,7 @@ impl AssetStore {
             return Err(StoreError::ReadOnly);
         }
         let objects = references::current_objects(conn, sheet_id)?;
-        record_current(conn, sheet_id, source, &objects, true)
+        record_current(conn, sheet_id, source, &objects, None)
     }
 
     /// Verify that a stored blob exists and matches its SHA-256 hash.

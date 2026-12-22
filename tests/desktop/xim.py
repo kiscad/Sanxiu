@@ -65,19 +65,25 @@ class XimCase(Case):
                 return ""
             raise
 
+    def candidates(self, label):
+        # Fcitx can map a small status window first while loading dictionaries.
+        deadline = monotonic() + 8
+        while monotonic() < deadline:
+            popup = self.input_window()
+            if popup.isdecimal():
+                data = self.run("xdotool", "getwindowgeometry", "--shell", popup)
+                geometry = dict(line.split("=", 1) for line in data.splitlines())
+                if int(geometry["WIDTH"]) > 160 and int(geometry["HEIGHT"]) >= 24:
+                    return geometry
+            sleep(0.06)
+        raise AssertionError(f"{label} expected one full Fcitx5 candidate window")
+
     def popup(self, label, image):
         """Measure candidate origin and the teal insertion bar separately."""
-        popup = self.input_window()
-        require(
-            popup and popup.isdecimal(),
-            f"{label} expected one mapped Fcitx5 candidate window",
-        )
-        data = self.run("xdotool", "getwindowgeometry", "--shell", popup)
-        geometry = dict(line.split("=", 1) for line in data.splitlines())
+        geometry = self.candidates(label)
         ox, oy, _, _ = self.geometry()
         left, top = int(geometry["X"]) - ox, int(geometry["Y"]) - oy
         width, height = int(geometry["WIDTH"]), int(geometry["HEIGHT"])
-        require(width > 160 and height >= 24, f"{label} candidate window too small")
         # The table now spans the entire window, so its first cell can
         # appear to the left of the writing column. Ignore the sidebar
         # for the article and footnote cases.
@@ -202,6 +208,32 @@ class XimCase(Case):
                 "XIMClientError during the Writer/Fcitx5 session",
             )
 
+    def footnote_cut(self):
+        """Cut during preedit must leave the selected text and IME range valid."""
+        with self.input_method():
+            self.seed("abc")
+            with self.open():
+                self.key("End", "Return", "slash", *["Down"] * 4, "Return")
+                text = "abc\n(fn)"
+                self.snapshot("footnote", 3, text, "")
+                self.pinyin(True)
+                self.type_text("zhongwen")
+                self.candidates("original")
+                self.key("space")
+                self.pinyin(False)
+                self.key("ctrl+a")
+                self.pinyin(True)
+                self.type_text("nihao")
+                self.candidates("replacement")
+                self.key("ctrl+x")
+                self.snapshot("after-cut", 3, text, "")
+                self.key("space")
+                self.pinyin(False)
+                self.key("ctrl+Return")
+                self.snapshot("saved", 4, text, "你好")
+            with self.open():
+                self.snapshot("reopen", 4, text, "你好")
+
     def xim(self):
         with self.input_method() as ime:
             self.seed("abc")
@@ -226,30 +258,30 @@ class XimCase(Case):
                     {"step": "cancel_restores_pixels", "ok": True}
                 )
                 self.pinyin(False)
-                self.click(1081, 817)
-                text += "(fn)"
-                self.snapshot("note", 2, text, "")
+                self.key("Return", "slash", *["Down"] * 4, "Return")
+                text += "\n(fn)"
+                self.snapshot("note", 4, text, "")
                 self.pinyin(True)
                 self.type_text("nihao")
-                self.snapshot("note-preedit", 2, text, "")
+                self.snapshot("note-preedit", 4, text, "")
                 self.key("space")
-                self.snapshot("note-draft", 2, text, "")
+                self.snapshot("note-draft", 4, text, "")
                 self.pinyin(False)
                 self.key("ctrl+Return")
-                self.snapshot("note-saved", 3, text, "你好")
-                self.key("Return", "slash", *["Down"] * 5, "Return")
+                self.snapshot("note-saved", 5, text, "你好")
+                self.key("Return", "slash", "Return")
                 text += "\n(tbl)"
-                self.snapshot("table", 6, text, "你好", ["示例1-1", "示例1-2"])
+                self.snapshot("table", 8, text, "你好", ["示例1-1", "示例1-2"])
                 self.pinyin(True)
                 self.type_text("zhongwen")
-                self.snapshot("table-preedit", 6, text, "你好", ["示例1-1", "示例1-2"])
+                self.snapshot("table-preedit", 8, text, "你好", ["示例1-1", "示例1-2"])
                 self.key("space")
-                self.snapshot("table-draft", 6, text, "你好", ["示例1-1", "示例1-2"])
+                self.snapshot("table-draft", 8, text, "你好", ["示例1-1", "示例1-2"])
                 self.pinyin(False)
                 self.key("Tab", "x", "ctrl+Return")
-                self.snapshot("table-saved", 7, text, "你好", ["中文", "x"])
+                self.snapshot("table-saved", 9, text, "你好", ["中文", "x"])
             with self.open():
-                self.snapshot("reopened", 7, text, "你好", ["中文", "x"])
+                self.snapshot("reopened", 9, text, "你好", ["中文", "x"])
                 require(ime.poll() is None, "Fcitx5 exited before restart")
                 self.key("End")
                 self.pinyin(True)
@@ -341,4 +373,4 @@ class XimCase(Case):
 
 
 if __name__ == "__main__":
-    raise SystemExit(main(XimCase, ("xim", "outline", "equations")))
+    raise SystemExit(main(XimCase, ("xim", "footnote_cut", "outline", "equations")))

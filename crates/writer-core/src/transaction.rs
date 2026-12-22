@@ -391,6 +391,8 @@ pub fn apply_transaction(
 
     let next_snapshot = SheetSnapshot {
         id: snapshot.id.clone(),
+        created_at: snapshot.created_at,
+        bound_assets: snapshot.bound_assets.clone(),
         group_id: snapshot.group_id.clone(),
         rev: snapshot.rev.next(),
         markup: snapshot.markup.clone(),
@@ -538,6 +540,8 @@ pub fn split_sheet(
 
     let left = SheetSnapshot {
         id: sheet.id.clone(),
+        created_at: sheet.created_at,
+        bound_assets: sheet.bound_assets.clone(),
         group_id: sheet.group_id.clone(),
         rev: sheet.rev.next(),
         markup: sheet.markup.clone(),
@@ -549,6 +553,8 @@ pub fn split_sheet(
 
     let right = SheetSnapshot {
         id: SheetId::generate(),
+        created_at: None,
+        bound_assets: Default::default(),
         group_id: sheet.group_id.clone(),
         rev: Revision(0),
         markup: sheet.markup.clone(),
@@ -601,6 +607,8 @@ pub fn merge_sheets(
 
     let merged = SheetSnapshot {
         id: left.id.clone(),
+        created_at: left.created_at,
+        bound_assets: left.bound_assets.clone(),
         group_id: left.group_id.clone(),
         rev: left.rev.next(),
         markup: left.markup.clone(),

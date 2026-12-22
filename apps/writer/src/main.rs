@@ -82,7 +82,7 @@ use writer_ui::{
     code_highlight::{installed_cjk_fonts, installed_code_fonts, installed_latin_fonts},
     dashboard::{DashboardAction, DashboardProps, SidebarSection, render_dashboard_panel},
     editor_element::EditorView,
-    editor_session::EditorSession,
+    editor_session::{DraftResolved, EditorSession},
     split_view::InterfaceVisibility,
     theme::WriterTheme,
 };
@@ -433,6 +433,7 @@ impl WriterWorkspace {
         }
 
         cx.subscribe(&editor_session, Self::paste_images).detach();
+        cx.subscribe(&editor_session, Self::draft_resolved).detach();
         cx.observe(&editor_session, Self::observe_edits).detach();
         let weak = cx.weak_entity();
         window.on_window_should_close(cx, move |w, cx| {
@@ -1024,6 +1025,7 @@ impl WriterWorkspace {
         Self::install_note_links(&sec_view, EditorPaneSide::Secondary, cx);
         cx.subscribe(&sec_session, Self::request_drop).detach();
         cx.subscribe(&sec_session, Self::paste_images).detach();
+        cx.subscribe(&sec_session, Self::draft_resolved).detach();
         cx.observe(&sec_session, Self::observe_edits).detach();
         self.secondary_id = Some(sec_session.read(cx).snapshot.id.clone());
         self.secondary_session = Some(sec_session);
@@ -1882,7 +1884,9 @@ impl Render for WriterWorkspace {
 
         // 3. EDITOR AREA (Empty State, Single, or Resizable Split View with per-pane routing)
         let multi_proj = project_multi_selection(&self.selected_sheets);
-        let primary_content = if self.active_sheet_id.is_none() {
+        let primary_content = if self.active_sheet_id.is_none()
+            && self.editor_session.read(cx).interrupted_draft.is_none()
+        {
             div()
                 .flex()
                 .flex_col()
@@ -2412,6 +2416,7 @@ impl Render for WriterWorkspace {
                             .child(
                                 div()
                                     .id("ctx-sheet-fav")
+                                    .debug_selector(|| "ctx-sheet-fav".into())
                                     .role(gpui_kit::Role::MenuItem)
                                     .flex_shrink_0()
                                     .px(px(10.0))

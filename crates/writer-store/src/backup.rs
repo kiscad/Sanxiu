@@ -70,6 +70,65 @@ pub struct BackupManager {
     read_only: bool,
 }
 
+/// A verified, read-only snapshot held open in the startup preview. Rotation
+/// must skip the directory (and its pooled attachments) until the preview closes.
+pub struct OpenBackup {
+    manager: BackupManager,
+    manifest: BackupManifest,
+    lease: crate::vault_lock::Lease,
+}
+
+impl OpenBackup {
+    pub fn open(path: &Path) -> Result<Self, StoreError> {
+        let path = path.canonicalize()?;
+        let invalid = || StoreError::IntegrityFailed("invalid backup directory".into());
+        let id = path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(invalid)?;
+        let manager = BackupManager::for_vault(path.parent().ok_or_else(invalid)?, true)?;
+        let lease = crate::vault_lock::Lease::lock(File::open(&path)?)?;
+        if !lease.matches(&path)? {
+            return Err(invalid());
+        }
+        let manifest = manager.verify_backup(id)?;
+        Ok(Self {
+            manager,
+            manifest,
+            lease,
+        })
+    }
+
+    pub fn path(&self) -> PathBuf {
+        self.manager.backup_root.join(&self.manifest.id)
+    }
+
+    pub fn restore_to_new(&self, target: &Path) -> Result<(), StoreError> {
+        let path = self.path();
+        if !self.lease.matches(&path)? {
+            return Err(StoreError::IntegrityFailed(
+                "backup changed during preview".into(),
+            ));
+        }
+        let parent = target
+            .parent()
+            .ok_or_else(|| StoreError::IntegrityFailed("invalid destination".into()))?;
+        if target.try_exists()?
+            || parent
+                .canonicalize()?
+                .starts_with(&self.manager.backup_root)
+        {
+            return Err(StoreError::IntegrityFailed(
+                "choose a new folder outside the backups directory · 请选择备份目录之外的新目录"
+                    .into(),
+            ));
+        }
+        self.manager
+            .restore(&self.manifest.id, target, Some(&self.manifest))?;
+        Ok(())
+    }
+}
+
 impl BackupManager {
     pub fn new(backup_root: impl AsRef<Path>) -> Result<Self, StoreError> {
         Self::for_vault(backup_root, false)
@@ -168,7 +227,13 @@ impl BackupManager {
             }
         }
 
-        let asset_hashes = snapshot_assets(&dst_db_path)?;
+        // The snapshot does not have a populated assets directory yet.
+        // Check the source for orphaned payloads before treating any missing
+        // Markdown references as pasted text.
+        let asset_hashes = checked_assets(
+            &Connection::open_with_flags(&dst_db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?,
+            Some(assets),
+        )?;
         let _guard = self.lock_catalog()?;
         let layout = self.snapshot_blobs(assets, &tmp_dir, &asset_hashes, source)?;
         File::open(&dst_db_path)?.sync_all()?;
@@ -267,6 +332,7 @@ impl BackupManager {
             Connection::open_with_flags(&db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
         let mut snap = crate::writer_queue::load_snapshot_including_trash(&conn, sheet_id)?;
         snap.id = SheetId::generate();
+        snap.created_at = None;
         snap.group_id = target_group;
         snap.rev = writer_core::Revision(0);
         remap_objects(&mut snap.objects);
@@ -328,6 +394,16 @@ impl BackupManager {
                 ))
             })?
             .collect::<Result<Vec<_>, _>>()?;
+        // A verified legacy backup can predate explicit literal markers.
+        // In that case only its own live bindings can supply attachments.
+        let literals = if crate::assets::tracks_unbound(&backup)? {
+            crate::assets::current_unbound(&backup, id)?
+        } else {
+            crate::assets::referenced_hashes(&copy)
+                .into_iter()
+                .filter(|hash| !rows.iter().any(|row| &row.0 == hash))
+                .collect()
+        };
         let assets = store.assets().clone();
         // A second process may have upgraded the target since the preview.
         // Check under the writer lock before copying any blobs into it.
@@ -346,7 +422,8 @@ impl BackupManager {
                     ));
                 }
             }
-            crate::writer_queue::insert_sheet(conn, &copy, now_secs)?;
+            // Register verified bytes before the checkpoint classifies its
+            // links. Both steps are part of this same transaction.
             for (hash, mime, size, name, role) in rows {
                 crate::assets::AssetStore::register_asset_ref(
                     conn,
@@ -360,6 +437,8 @@ impl BackupManager {
                     now_secs,
                 )?;
             }
+            crate::writer_queue::insert_sheet(conn, &copy, now_secs)?;
+            crate::assets::mark_unbound(conn, &copy, &literals)?;
             load_sheet_from_conn(conn, &copy.id)
         })
     }
@@ -371,9 +450,22 @@ impl BackupManager {
         backup_id: &str,
         target_dir: impl AsRef<Path>,
     ) -> Result<WriterStore, StoreError> {
+        self.restore(backup_id, target_dir.as_ref(), None)
+    }
+
+    fn restore(
+        &self,
+        backup_id: &str,
+        dst: &Path,
+        preview: Option<&BackupManifest>,
+    ) -> Result<WriterStore, StoreError> {
         let manifest = self.verify_backup(backup_id)?;
+        if preview.is_some_and(|expected| expected != &manifest) {
+            return Err(StoreError::IntegrityFailed(
+                "backup changed during preview".into(),
+            ));
+        }
         let src_dir = self.backup_root.join(backup_id);
-        let dst = target_dir.as_ref();
         if dst.exists()
             && (!dst.symlink_metadata()?.is_dir() || fs::read_dir(dst)?.next().is_some())
         {
@@ -381,6 +473,7 @@ impl BackupManager {
                 "restore requires a clean destination".into(),
             ));
         }
+        reject_snapshot_as_vault(dst)?;
         let parent = dst
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
@@ -401,11 +494,35 @@ impl BackupManager {
         let restored = &stage.0;
         let assets = restored.join("assets");
         fs::create_dir(&assets)?;
+        let staged_db = restored.join("library.sqlite");
         copy_blob(
             &src_dir.join("library.sqlite"),
-            &restored.join("library.sqlite"),
+            &staged_db,
             &manifest.db_sha256,
         )?;
+        // Restoring to the old location can reuse both the path and inode.
+        // Detach the copy from any saved sync grant before it becomes visible,
+        // including on a crash between publication and the first writer open.
+        let identity = uuid::Uuid::new_v4().to_string();
+        {
+            let copy = Connection::open_with_flags(
+                &staged_db,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
+            )?;
+            copy.execute_batch(
+                "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA journal_mode=DELETE",
+            )?;
+            copy.execute("DELETE FROM schema_meta WHERE key='sync_origin_id'", [])?;
+            copy.execute(
+                "INSERT OR REPLACE INTO schema_meta(key,value) VALUES ('local_id',?1)",
+                [&identity],
+            )?;
+        }
+        if crate::drive::VaultBundle::local_id(restored)? != identity {
+            return Err(StoreError::IntegrityFailed(
+                "failed to reset restored library identity".into(),
+            ));
+        }
         let asset_dir = manifest.assets_root(&src_dir)?;
         for sha in &manifest.assets {
             let prefix = &sha[..2];
@@ -416,7 +533,12 @@ impl BackupManager {
         }
         sync_dir(&assets)?;
         sync_dir(restored)?;
-        stage.publish(dst)?;
+        if preview.is_some() {
+            // A folder selected in the preview must still be absent at publish.
+            stage.publish_new(dst)?;
+        } else {
+            stage.publish(dst)?;
+        }
         sync_dir(parent)?;
         WriterStore::open(dst)
     }
@@ -432,6 +554,13 @@ impl StagingDirectory {
     }
     fn publish(mut self, target: &Path) -> Result<(), StoreError> {
         fs::rename(&self.0, target)?;
+        self.0.clear();
+        Ok(())
+    }
+    fn publish_new(mut self, target: &Path) -> Result<(), StoreError> {
+        use rustix::fs::{CWD, RenameFlags, renameat_with};
+        renameat_with(CWD, &self.0, CWD, target, RenameFlags::NOREPLACE)
+            .map_err(std::io::Error::from)?;
         self.0.clear();
         Ok(())
     }
@@ -451,6 +580,48 @@ fn sync_dir(path: &Path) -> Result<(), StoreError> {
 
 fn is_backup_id(id: &str) -> bool {
     id.starts_with("bk-") && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+}
+
+/// A backup may be retired by a different vault. Reject it before SQLite
+/// can change any files (including during upgrades or short CLI writes).
+pub fn reject_snapshot_as_vault(root: &Path) -> Result<(), StoreError> {
+    let root = match root.canonicalize() {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Before mkdir, resolve aliases of an existing backup catalog.
+            // Ordinary new vaults may also have missing parent directories.
+            let Some(name) = root.file_name() else {
+                return Ok(());
+            };
+            let parent = root
+                .parent()
+                .filter(|p| !p.as_os_str().is_empty())
+                .unwrap_or(Path::new("."));
+            match parent.canonicalize() {
+                Ok(path) => path.join(name),
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => root.to_owned(),
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Err(e) => return Err(e.into()),
+    };
+    let reserved = matches!(
+        root.parent()
+            .and_then(Path::file_name)
+            .and_then(|n| n.to_str()),
+        Some("backups" | ".retired-v1")
+    );
+    let named = root
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(is_backup_id);
+    if (named && reserved)
+        || (root.join("manifest.json").try_exists()?
+            && (named || read_manifest(&root).is_ok_and(|m| is_backup_id(&m.id))))
+    {
+        return Err(StoreError::BackupSnapshot);
+    }
+    Ok(())
 }
 
 impl WriterStore {
@@ -475,7 +646,7 @@ fn verify_local(db: &Path, assets: &AssetStore) -> Result<usize, StoreError> {
     let mut conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
     let tx = conn.transaction()?;
-    checked_assets(&tx)?;
+    checked_assets(&tx, Some(assets))?;
     // Old backups may predate the pin table used by the v2 validator.
     if crate::schema::schema_version(&tx)? == Some(crate::schema::CURRENT_SCHEMA_VERSION) {
         crate::drive::validate_content(&tx)?;
@@ -487,10 +658,13 @@ fn verify_local(db: &Path, assets: &AssetStore) -> Result<usize, StoreError> {
 
 pub(crate) fn snapshot_assets(db: &Path) -> Result<Vec<String>, StoreError> {
     let conn = Connection::open_with_flags(db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    checked_assets(&conn)
+    checked_assets(&conn, None)
 }
 
-fn checked_assets(conn: &Connection) -> Result<Vec<String>, StoreError> {
+fn checked_assets(
+    conn: &Connection,
+    source_assets: Option<&AssetStore>,
+) -> Result<Vec<String>, StoreError> {
     if crate::schema::has_newer_schema(conn)? {
         return Err(StoreError::ReadOnly);
     }
@@ -500,7 +674,7 @@ fn checked_assets(conn: &Connection) -> Result<Vec<String>, StoreError> {
             "backup integrity or foreign key check failed: {integrity}"
         )));
     }
-    crate::assets::validate_references(conn)?;
+    crate::assets::validate_references_with_assets(conn, source_assets)?;
     let assets = conn
         .prepare("SELECT DISTINCT sha256 FROM asset_refs ORDER BY sha256")?
         .query_map([], |row| row.get(0))?
@@ -511,17 +685,43 @@ fn checked_assets(conn: &Connection) -> Result<Vec<String>, StoreError> {
     Ok(assets)
 }
 
+fn read_manifest(dir: &Path) -> Result<BackupManifest, StoreError> {
+    let path = dir.join("manifest.json");
+    if !path.symlink_metadata()?.is_file() {
+        return Err(StoreError::IntegrityFailed("unsafe backup manifest".into()));
+    }
+    Ok(serde_json::from_slice(&fs::read(path)?)?)
+}
+
 fn verify_dir(dir: &Path, id: &str) -> Result<BackupManifest, StoreError> {
-    let manifest: BackupManifest = serde_json::from_slice(&fs::read(dir.join("manifest.json"))?)?;
+    let manifest = read_manifest(dir)?;
     let db = dir.join("library.sqlite");
-    if manifest.id != id || sha256_file(&db)? != manifest.db_sha256 {
+    for sidecar in [
+        "library.sqlite-wal",
+        "library.sqlite-shm",
+        "library.sqlite-journal",
+    ] {
+        match dir.join(sidecar).symlink_metadata() {
+            Ok(meta) if meta.is_file() && (sidecar == "library.sqlite-shm" || meta.len() == 0) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            _ => {
+                return Err(StoreError::IntegrityFailed(
+                    "unexpected backup journal".into(),
+                ));
+            }
+        }
+    }
+    if manifest.id != id
+        || !db.symlink_metadata()?.is_file()
+        || sha256_file(&db)? != manifest.db_sha256
+    {
         return Err(StoreError::IntegrityFailed(
             "backup id or database hash mismatch".into(),
         ));
     }
     let conn = Connection::open_with_flags(&db, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     conn.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
-    let hashes = checked_assets(&conn)?;
+    let hashes = checked_assets(&conn, None)?;
     let mut listed = manifest.assets.clone();
     listed.sort();
     if hashes != listed {

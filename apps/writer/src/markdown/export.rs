@@ -1,5 +1,41 @@
 use super::*;
 
+// A digest identifies bytes, not a filename. The same blob may appear as
+// both a picture and a generic download. Each spelling needs a compatible
+// extension when exported. Restrict paths to a digest and a short suffix.
+fn export_resource(
+    vault: &Path,
+    blobs: &mut BTreeMap<PathBuf, Blob>,
+    names: &HashMap<String, String>,
+    hash: &str,
+    suffix: Option<&str>,
+) -> Outcome<PathBuf> {
+    if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err("Invalid attachment ID · 附件标识无效".into());
+    }
+    let name = names
+        .get(hash)
+        .ok_or_else(|| format!("Missing asset · 缺失附件 {hash}"))?;
+    let ext = suffix
+        .into_iter()
+        .chain(Path::new(name).extension().and_then(|v| v.to_str()))
+        .find(|s| !s.is_empty() && s.len() <= 16 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .unwrap_or("bin")
+        .to_ascii_lowercase();
+    let resource = PathBuf::from(format!("assets/{hash}.{ext}"));
+    if !blobs.contains_key(&resource) {
+        let mut blob = Blob {
+            path: PathBuf::from(format!("assets/{}/{hash}", &hash[..2])),
+            hash: hash.to_owned(),
+            mime: "",
+            len: 0,
+        };
+        blob.len = blob.verified(vault)?.len() as u64;
+        blobs.insert(resource.clone(), blob);
+    }
+    Ok(resource)
+}
+
 pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
     let vault = vault.canonicalize().map_err(message)?;
     let parent = target
@@ -69,50 +105,34 @@ pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
             );
         }
         let mut text = portable_body(&note.sheet, &mut row);
-        let mut unlinked: BTreeSet<_> = referenced_hashes(&note.sheet).into_iter().collect();
-        let mut resources = HashMap::new();
-        for hash in &unlinked {
-            if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+        let mut linked: BTreeMap<_, _> = note
+            .attachments
+            .into_iter()
+            .map(|hash| (hash, false))
+            .collect();
+        // A shared digest in another note or a historical binding cannot
+        // supply a missing current relationship for this note.
+        for hash in referenced_hashes(&note.sheet) {
+            if !linked.contains_key(&hash) {
                 row.status = Status::Failed;
                 row.details
-                    .push("Invalid attachment ID · 附件标识无效".into());
-                continue;
+                    .push(format!("Unresolved attachment · 附件未绑定 {hash}"));
             }
-            let Some(name) = snapshot.assets.get(hash) else {
-                row.status = Status::Failed;
-                row.details.push(format!("Missing asset · 缺失附件 {hash}"));
-                continue;
-            };
-            let ext = Path::new(name)
-                .extension()
-                .and_then(|s| s.to_str())
-                .filter(|s| {
-                    s.len() <= 16 && !s.is_empty() && s.bytes().all(|b| b.is_ascii_alphanumeric())
-                })
-                .unwrap_or("bin")
-                .to_ascii_lowercase();
-            let resource = PathBuf::from(format!("assets/{hash}.{ext}"));
-            if !blobs.contains_key(&resource) {
-                let mut blob = Blob {
-                    path: PathBuf::from(format!("assets/{}/{hash}", &hash[..2])),
-                    hash: hash.clone(),
-                    mime: "",
-                    len: 0,
-                };
-                match blob.verified(&vault) {
-                    Ok(data) => {
-                        blob.len = data.len() as u64;
-                        blobs.insert(resource.clone(), blob);
-                    }
-                    Err(e) => {
-                        row.status = Status::Failed;
-                        row.details.push(e);
-                        continue;
-                    }
-                }
-            }
-            resources.insert(hash.clone(), relative(path, &resource));
         }
+        let mut resource = |hash: &str, suffix: Option<&str>, row: &mut Item| match export_resource(
+            &vault,
+            &mut blobs,
+            &snapshot.assets,
+            hash,
+            suffix,
+        ) {
+            Ok(resource) => Some(relative(path, &resource)),
+            Err(e) => {
+                row.status = Status::Failed;
+                row.details.push(e);
+                None
+            }
+        };
         for range in markdown_destinations(&text).into_iter().rev() {
             let raw = &text[range.clone()];
             if let Some(dest) = NoteLink::parse(raw) {
@@ -125,14 +145,22 @@ pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
                 } else {
                     warn(&mut row, "Unresolved note link · 笔记链接失效");
                 }
-            } else if let Some(hash) = raw
-                .strip_prefix("asset://")
-                .and_then(|v| v.split('.').next())
-            {
-                if let Some(to) = resources.get(hash) {
-                    unlinked.remove(hash);
-                    text.replace_range(range, to);
-                    warn(&mut row, "Relative links · 已转为相对链接");
+            } else if let Some(target) = raw.strip_prefix("asset://") {
+                let (hash, suffix) = target
+                    .split_once('.')
+                    .map_or((target, None), |(h, ext)| (h, Some(ext)));
+                if let Some(used) = linked.get_mut(hash) {
+                    *used = true;
+                    if let Some(to) = resource(hash, suffix, &mut row) {
+                        text.replace_range(range, &to);
+                        warn(&mut row, "Relative links · 已转为相对链接");
+                    }
+                } else {
+                    row.status = Status::Failed;
+                    let reason = format!("Unresolved attachment · 附件未绑定 {hash}");
+                    if !row.details.contains(&reason) {
+                        row.details.push(reason);
+                    }
                 }
             } else if raw.starts_with("file:") || (!raw.contains(':') && !raw.starts_with('#')) {
                 warn(
@@ -141,8 +169,8 @@ pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
                 );
             }
         }
-        for hash in unlinked {
-            if let Some(to) = resources.get(&hash) {
+        for (hash, used) in linked {
+            if !used && let Some(to) = resource(&hash, None, &mut row) {
                 text.push_str(&format!("\n\n[Attachment]({to})\n"));
                 warn(
                     &mut row,

@@ -213,7 +213,10 @@ fn recovery_copy_cli_never_uses_the_active_vault_or_overwrites_a_destination() {
         &Default::default(),
     )
     .unwrap();
-    cli(dir.path(), "restore-drafts", &[&copy, &target], 0);
+    assert!(
+        cli(dir.path(), "restore-drafts", &[&copy, &target], 0)
+            .contains("Original creation time missing")
+    );
     cli(dir.path(), "restore-drafts", &[&copy, &target], 1);
     let restored = WriterStore::open_exclusive(target).unwrap();
     assert_eq!(

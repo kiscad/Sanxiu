@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
-use writer_core::{GroupId, InlineObject, Revision, SheetId, SheetSnapshot};
+use writer_core::{GroupId, InlineObject, Revision, SheetId, SheetSnapshot, model::AssetMetadata};
 pub mod markdown;
 
 #[derive(Debug, Error)]
@@ -167,11 +167,18 @@ pub struct ExchangeManifest {
     #[serde(default)]
     pub sheet_checksums: BTreeMap<String, String>,
     pub asset_checksums: BTreeMap<String, usize>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub asset_metadata: BTreeMap<String, AssetMetadata>,
+    /// Populated from the checksummed sheet records only.
+    #[serde(skip)]
+    pub unbound_asset_uris: BTreeMap<SheetId, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangeSheetRecord {
     pub id: SheetId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub created_at: Option<i64>,
     pub group_id: GroupId,
     pub rev: Revision,
     pub markup: String,
@@ -179,6 +186,8 @@ pub struct ExchangeSheetRecord {
     pub favorite: bool,
     pub source: String,
     pub objects: Vec<InlineObject>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unbound_asset_uris: Vec<String>,
 }
 
 /// I06: Export sheets + binary assets into a lossless exchange directory bundle.
@@ -188,6 +197,29 @@ pub fn export_native_exchange_bundle(
     sheets: &[SheetSnapshot],
     assets: &HashMap<String, Vec<u8>>,
 ) -> Result<ExchangeManifest, ExchangeError> {
+    export_native_exchange_bundle_with_metadata(
+        out_dir,
+        source_library_id,
+        sheets,
+        assets,
+        BTreeMap::new(),
+        BTreeMap::new(),
+    )
+}
+
+/// Metadata is optional for legacy exports and pending editor attachments.
+/// Blobs are always addressed by their verified content hash.
+pub fn export_native_exchange_bundle_with_metadata(
+    out_dir: impl AsRef<Path>,
+    source_library_id: &str,
+    sheets: &[SheetSnapshot],
+    assets: &HashMap<String, Vec<u8>>,
+    asset_metadata: BTreeMap<String, AssetMetadata>,
+    unbound_asset_uris: BTreeMap<SheetId, Vec<String>>,
+) -> Result<ExchangeManifest, ExchangeError> {
+    if let Some(hash) = asset_metadata.keys().find(|k| !assets.contains_key(*k)) {
+        return Err(ExchangeError::MissingFile(hash.clone()));
+    }
     let root = out_dir.as_ref();
     fs::create_dir_all(root.join("sheets"))?;
     fs::create_dir_all(root.join("assets"))?;
@@ -197,6 +229,7 @@ pub fn export_native_exchange_bundle(
     for snap in sheets {
         let rec = ExchangeSheetRecord {
             id: snap.id.clone(),
+            created_at: snap.created_at,
             group_id: snap.group_id.clone(),
             rev: snap.rev,
             markup: snap.markup.clone(),
@@ -204,6 +237,10 @@ pub fn export_native_exchange_bundle(
             favorite: snap.favorite,
             source: snap.text_string(),
             objects: snap.objects.clone(),
+            unbound_asset_uris: unbound_asset_uris
+                .get(&snap.id)
+                .cloned()
+                .unwrap_or_default(),
         };
         let filename = format!("{}.json", snap.id.0);
         validate_safe_relative_path(Path::new(&filename))?;
@@ -237,6 +274,8 @@ pub fn export_native_exchange_bundle(
         sheet_order,
         sheet_checksums,
         asset_checksums,
+        asset_metadata,
+        unbound_asset_uris,
     };
     fs::write(
         root.join("manifest.json"),
@@ -262,8 +301,13 @@ pub fn import_native_exchange_bundle(
         }
         Ok(fs::read(path)?)
     };
-    let manifest: ExchangeManifest = serde_json::from_slice(&read(root.join("manifest.json"))?)?;
+    let mut manifest: ExchangeManifest =
+        serde_json::from_slice(&read(root.join("manifest.json"))?)?;
     if manifest.schema != 1
+        || manifest
+            .asset_metadata
+            .keys()
+            .any(|k| !manifest.asset_checksums.contains_key(k))
         || !root.join("sheets").symlink_metadata()?.is_dir()
         || !root.join("assets").symlink_metadata()?.is_dir()
         || (!manifest.sheet_checksums.is_empty()
@@ -292,7 +336,16 @@ pub fn import_native_exchange_bundle(
         if &rec.id.0 != sid {
             return Err(ExchangeError::ChecksumMismatch(sid.clone()));
         }
+        if !rec.unbound_asset_uris.is_empty() {
+            if manifest.sheet_checksums.is_empty() {
+                return Err(ExchangeError::ChecksumMismatch(sid.clone()));
+            }
+            manifest
+                .unbound_asset_uris
+                .insert(rec.id.clone(), rec.unbound_asset_uris);
+        }
         let mut snap = SheetSnapshot::new(rec.id, rec.group_id, &rec.source);
+        snap.created_at = rec.created_at;
         snap.rev = rec.rev;
         snap.markup = rec.markup;
         snap.material = rec.material;

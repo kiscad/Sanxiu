@@ -2,7 +2,7 @@
 //! including its idempotency key, until the writer acknowledges it.
 use super::*;
 use std::collections::{BTreeMap, VecDeque};
-use writer_store::writer_queue::PendingCommit;
+use writer_store::writer_queue::{DurableReceipt, PendingCommit};
 
 /// Keep the user's intent attached to this one close request. Cancelling the
 /// save barrier or the final exchange drops it along with the continuation.
@@ -82,7 +82,7 @@ impl Saves {
         &mut self,
         generation: u64,
         trace: &mut diagnostics::Trace,
-    ) -> (Vec<SheetId>, Option<String>) {
+    ) -> (Vec<DurableReceipt>, Option<String>) {
         let mut changed = Vec::new();
         let mut failure = None;
         for (sid, queue) in &mut self.by_sheet {
@@ -106,6 +106,9 @@ impl Saves {
                         self.committed += 1;
                         self.last_rev = Some(receipt.rev.0);
                         queue.pop_front();
+                        if queue.is_empty() {
+                            changed.push(receipt);
+                        }
                     }
                     result => {
                         trace.push(
@@ -130,13 +133,10 @@ impl Saves {
                     }
                 }
             }
-            if queue.is_empty() {
-                changed.push(sid.clone());
-            }
         }
-        for id in &changed {
-            self.by_sheet.remove(id);
-            self.drafts.remove(id);
+        for receipt in &changed {
+            self.by_sheet.remove(&receipt.sheet_id);
+            self.drafts.remove(&receipt.sheet_id);
         }
         (changed, failure)
     }
@@ -161,6 +161,25 @@ impl Saves {
 }
 
 impl WriterWorkspace {
+    pub(super) fn draft_resolved(
+        &mut self,
+        entity: Entity<EditorSession>,
+        event: &DraftResolved,
+        cx: &mut Context<Self>,
+    ) {
+        let pane = if entity == self.editor_session {
+            EditorPaneSide::Primary
+        } else if self.secondary_session.as_ref() == Some(&entity) {
+            EditorPaneSide::Secondary
+        } else {
+            return;
+        };
+        if matches!(event, DraftResolved::Inserted) {
+            self.active_editor_pane = pane;
+        }
+        cx.notify();
+    }
+
     pub(super) fn observe_edits(&mut self, entity: Entity<EditorSession>, cx: &mut Context<Self>) {
         let primary = entity == self.editor_session;
         if !primary && self.secondary_session.as_ref() != Some(&entity) {
@@ -249,7 +268,22 @@ impl WriterWorkspace {
         if !changed.is_empty() {
             self.sync.schedule.saved();
             self.invalidate_quick_open();
-            self.changed_sheets.extend(changed);
+            for saved in changed {
+                for session in std::iter::once(&self.editor_session).chain(&self.secondary_session)
+                {
+                    let sheet = &session.read(cx).snapshot;
+                    if sheet.id == saved.sheet_id
+                        && sheet.rev == saved.rev
+                        && sheet.bound_assets != saved.bound_assets
+                    {
+                        session.update(cx, |editor, cx| {
+                            editor.snapshot.bound_assets = saved.bound_assets.clone();
+                            cx.notify();
+                        });
+                    }
+                }
+                self.changed_sheets.insert(saved.sheet_id);
+            }
             self.schedule_debounced_sidebar_sync(self.editor_session.read(cx).selection.head.0, cx);
         }
     }
@@ -330,6 +364,25 @@ impl WriterWorkspace {
             return;
         }
         let drafts = self.saves.drafts.values().cloned().collect::<Vec<_>>();
+        let pending = self
+            .saves
+            .by_sheet
+            .iter()
+            .map(|(id, writes)| {
+                (
+                    id.clone(),
+                    recovery::PendingDraft {
+                        base: writes
+                            .front()
+                            .and_then(|write| Some((write.tx.base_rev, write.tx.base_content?))),
+                        assets: writes
+                            .iter()
+                            .flat_map(|write| write.assets.iter().cloned())
+                            .collect(),
+                    },
+                )
+            })
+            .collect();
         let assets = self.store.assets().clone();
         let generation = self.generation;
         self.saves.recovering = true;
@@ -339,7 +392,7 @@ impl WriterWorkspace {
             .into();
         cx.notify();
         let job = cx.background_spawn(async move {
-            let result = recovery::save(&parent, &drafts, &assets);
+            let result = recovery::save_with_pending(&parent, &drafts, &assets, &pending);
             (result, drafts)
         });
         cx.spawn(async move |this, cx| {
@@ -414,8 +467,11 @@ impl WriterWorkspace {
                                 cx,
                             );
                             next.generation = generation + 1;
-                            next.status_banner =
-                                format!("Independent copy · 独立副本 · {}", ready.target.display());
+                            next.status_banner = format!(
+                                "Independent copy · 独立副本{} · {}",
+                                ready.link_warning,
+                                ready.target.display()
+                            );
                             *s = next;
                             s.focus_editor(w, cx);
                         }
@@ -445,6 +501,17 @@ impl WriterWorkspace {
         }
         if self.save_error.is_some() || self.saves.pending() {
             self.status_banner = "Resolve unsaved edits before continuing".into();
+            cx.notify();
+            return false;
+        }
+        if self.has_interrupted_draft(cx) {
+            self.status_banner = self
+                .ui
+                .text(
+                    "Resolve the unsaved draft before continuing",
+                    "请先处理未保存的草稿",
+                )
+                .into();
             cx.notify();
             return false;
         }
@@ -545,6 +612,11 @@ impl WriterWorkspace {
                 self.ui.text(
                     "Wait for the backup operation before closing",
                     "请等待备份操作完成后再关闭",
+                )
+            } else if self.has_interrupted_draft(cx) {
+                self.ui.text(
+                    "Resolve the unsaved draft before closing",
+                    "请先处理未保存的草稿，再关闭窗口",
                 )
             } else {
                 self.ui.text(

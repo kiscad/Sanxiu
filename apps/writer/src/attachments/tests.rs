@@ -30,21 +30,31 @@ fn screenshots_mixed_paste_undo_redo_reopen_and_offline_handoff(cx: &mut TestApp
             s.status_banner
         );
         assert!(text.ends_with(".png)\n"));
+        let editor = s.editor_session.read(app);
+        let rows = links::scan(&editor.snapshot, &s.data_root, &s.store);
+        assert!(
+            rows.iter()
+                .any(|r| r.kind == links::Kind::Asset && r.found == Some(true))
+        );
         assert_eq!(s.store.verify_integrity().unwrap(), 1);
         text
     });
     view.simulate_keystrokes("ctrl-z");
     view.run_until_parked();
     view.update(|_, app| {
+        workspace.update(app, |s, cx| assert!(s.saved(cx)));
         let s = workspace.read(app);
         assert_eq!(s.store.load_sheet(&id).unwrap().text_string(), original);
+        assert!(s.editor_session.read(app).snapshot.bound_assets.is_empty());
         assert_eq!(s.store.verify_integrity().unwrap(), 1);
     });
     view.simulate_keystrokes("ctrl-shift-z");
     view.run_until_parked();
     view.update(|_, app| {
+        workspace.update(app, |s, cx| assert!(s.saved(cx)));
         let s = workspace.read(app);
         assert_eq!(s.store.load_sheet(&id).unwrap().text_string(), saved);
+        assert_eq!(s.editor_session.read(app).snapshot.bound_assets.len(), 1);
         app.write_to_clipboard(ClipboardItem {
             entries: vec![
                 "甲".to_owned().into(),
@@ -216,6 +226,15 @@ fn link_scan_is_scoped_to_the_current_vault_and_does_not_fetch_urls() {
     let a = tempfile::tempdir().unwrap();
     let b = tempfile::tempdir().unwrap();
     let store = WriterStore::open(a.path()).unwrap();
+    let stray = store.assets().write_blob(b"unrelated").unwrap();
+    let literal = SheetSnapshot::new(
+        SheetId("missing".into()),
+        GroupId("inbox".into()),
+        &format!("![not mine](asset://{}.png)", stray.0),
+    );
+    store.create_sheet(literal.clone(), 1).unwrap();
+    let saved = store.load_sheet(&literal.id).unwrap();
+    assert_eq!(scan(&saved, a.path(), &store)[0].found, Some(false));
     std::fs::write(a.path().join("local note.txt"), b"text").unwrap();
     let mut sheet = SheetSnapshot::new(
         SheetId("one".into()),

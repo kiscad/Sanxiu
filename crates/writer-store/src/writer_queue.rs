@@ -25,6 +25,19 @@ pub struct FaultInjector {
 pub struct DurableReceipt {
     pub sheet_id: SheetId,
     pub rev: Revision,
+    pub bound_assets: Arc<std::collections::BTreeSet<String>>,
+}
+
+fn receipt(
+    conn: &Connection,
+    sheet: &SheetId,
+    rev: Revision,
+) -> Result<DurableReceipt, StoreError> {
+    Ok(DurableReceipt {
+        sheet_id: sheet.clone(),
+        rev,
+        bound_assets: crate::assets::bound_assets(conn, sheet, rev.0)?,
+    })
 }
 
 /// Resolves only after the SQLite transaction has committed or failed. This
@@ -99,7 +112,7 @@ pub struct WriterStore {
     read_only: bool,
     new_library: bool,
     worker: Option<thread::JoinHandle<()>>,
-    _vault_lease: Arc<std::fs::File>,
+    _vault_lease: Arc<crate::vault_lock::Lease>,
 }
 
 impl WriterStore {
@@ -113,7 +126,12 @@ impl WriterStore {
     }
 
     fn open_inner(root: &Path, independent: bool) -> Result<Self, StoreError> {
-        crate::profile::create_private_dir(root)?;
+        if !root.try_exists()? {
+            // A stale launch path must not recreate a retired backup. An
+            // empty bk-* directory would block future catalog cleanups.
+            crate::backup::reject_snapshot_as_vault(root)?;
+            crate::profile::create_private_dir(root)?;
+        }
         let lease = crate::vault_lock::acquire(root, independent)?;
         let root = root.canonicalize()?;
         let db_path = root.join("library.sqlite");
@@ -726,8 +744,10 @@ pub(crate) fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Resu
     let objects_json = serde_json::to_string(&sheet.objects)?;
     let checksum = sha256_str(&source, &objects_json);
     conn.execute(
-        "INSERT OR REPLACE INTO checkpoints (sheet_id, rev, source, objects_json, checksum)
-         VALUES (?1, ?2, ?3, ?4, ?5)",
+        "INSERT INTO checkpoints (sheet_id, rev, source, objects_json, checksum)
+         VALUES (?1, ?2, ?3, ?4, ?5)
+         ON CONFLICT(sheet_id,rev) DO UPDATE SET source=excluded.source,
+             objects_json=excluded.objects_json, checksum=excluded.checksum",
         params![
             sheet.id.0,
             sheet.rev.0 as i64,
@@ -736,7 +756,13 @@ pub(crate) fn write_checkpoint(conn: &Connection, sheet: &SheetSnapshot) -> Resu
             checksum
         ],
     )?;
-    crate::assets::record_current(conn, &sheet.id.0, &source, &sheet.objects, false)?;
+    crate::assets::record_current(
+        conn,
+        &sheet.id.0,
+        &source,
+        &sheet.objects,
+        Some(sheet.rev.0),
+    )?;
     crate::documents::persist(
         conn,
         &sheet.id,
@@ -817,10 +843,7 @@ fn insert_sheet_at(
         params![sheet.id.0,sheet.group_id.0,order,sheet.markup,sheet.material,sheet.favorite,now_secs,sheet.rev.0 as i64],
     )?;
     write_checkpoint(conn, sheet)?;
-    Ok(DurableReceipt {
-        sheet_id: sheet.id.clone(),
-        rev: sheet.rev,
-    })
+    receipt(conn, &sheet.id, sheet.rev)
 }
 
 pub(crate) fn ensure_group_writable(conn: &Connection, group: &GroupId) -> Result<(), StoreError> {
@@ -907,10 +930,19 @@ fn handle_commit_tx(
     ensure_sheet_writable(&txn, sheet_id)?;
     // An unbound historical transaction is valid only for read-side replay.
     // Never infer the user's editing base from a freshly loaded database row.
-    if tx.base_content.is_none() {
+    let Some(journal_base) = tx.base_content else {
         return Err(writer_core::CoreError::ReplacedContent.into());
+    };
+    // Store the verified preimage separately from the live intent. Legacy
+    // readers ignore the extra key, and decoding an EditTransaction never
+    // grants permission to resubmit a historical edit.
+    #[derive(serde::Serialize)]
+    struct JournalEntry<'a> {
+        #[serde(flatten)]
+        tx: &'a EditTransaction,
+        journal_base: [u8; 32],
     }
-    let tx_json = serde_json::to_string(tx)?;
+    let tx_json = serde_json::to_string(&JournalEntry { tx, journal_base })?;
     if let Some((id, rev, payload)) = txn
         .query_row(
             "SELECT sheet_id,rev,tx_json FROM changes WHERE tx_id=?1",
@@ -925,15 +957,14 @@ fn handle_commit_tx(
         )
         .optional()?
     {
-        if id != sheet_id.0 || payload != tx_json {
+        // A lost acknowledgement may be retried across an upgrade. Only
+        // accept the exact old encoding, never strip a conflicting preimage.
+        if id != sheet_id.0 || (payload != tx_json && payload != serde_json::to_string(tx)?) {
             return Err(StoreError::IntegrityFailed(
                 "conflicting transaction id".into(),
             ));
         }
-        return Ok(DurableReceipt {
-            sheet_id: sheet_id.clone(),
-            rev: Revision(rev as u64),
-        });
+        return receipt(&txn, sheet_id, Revision(rev as u64));
     }
     let current = load_sheet_from_conn(&txn, sheet_id)?;
     let (next, _) = apply_transaction(&current, tx)?;
@@ -951,6 +982,7 @@ fn handle_commit_tx(
         ],
     )?;
     save_revision(&txn, &next, now_secs)?;
+    let saved = receipt(&txn, sheet_id, next.rev)?;
     if faults.lock().unwrap().fail_before_commit {
         return Err(StoreError::InjectedFault("before_commit".into()));
     }
@@ -958,11 +990,12 @@ fn handle_commit_tx(
     if faults.lock().unwrap().fail_after_commit_before_ack {
         return Err(StoreError::InjectedFault("after_commit_before_ack".into()));
     }
-    Ok(DurableReceipt {
-        sheet_id: sheet_id.clone(),
-        rev: next.rev,
-    })
+    Ok(saved)
 }
+
+/// Automatic full copies only. The transaction journal supplies durable
+/// receipts and merge ancestry. Named versions have an independent lifetime.
+pub(crate) const CHECKPOINT_WINDOW: i64 = 2;
 
 pub(crate) fn save_revision(
     conn: &Connection,
@@ -973,6 +1006,13 @@ pub(crate) fn save_revision(
     conn.execute(
         "UPDATE sheets SET head_rev=?1,checkpoint_rev=?1,updated_at=?2 WHERE id=?3",
         params![sheet.rev.0 as i64, now_secs, sheet.id.0],
+    )?;
+    // Bind any removed attachments to history before dropping the old text.
+    // They may still be used by live undo, a named version or a conflict copy.
+    // Never alter the logical digest on open, import or a failed commit.
+    conn.execute(
+        "DELETE FROM checkpoints WHERE sheet_id=?1 AND rev<=?2",
+        params![sheet.id.0, sheet.rev.0 as i64 - CHECKPOINT_WINDOW],
     )?;
     Ok(())
 }
@@ -998,9 +1038,17 @@ fn read_snapshot(
     sheet_id: &SheetId,
     include_trash: bool,
 ) -> Result<SheetSnapshot, StoreError> {
+    // A second handle can advance the head and retire the checkpoint
+    // between the metadata and content reads. Pin one consistent view.
+    if conn.is_autocommit() {
+        let view = conn.unchecked_transaction()?;
+        let snapshot = read_snapshot(&view, sheet_id, include_trash)?;
+        view.commit()?;
+        return Ok(snapshot);
+    }
     let row = conn
         .query_row(
-            "SELECT group_id, markup, material, favorite, head_rev, checkpoint_rev
+            "SELECT group_id, markup, material, favorite, head_rev, checkpoint_rev, created_at
              FROM sheets WHERE id = ?1 AND (deleted = 0 OR ?2)",
             params![sheet_id.0, include_trash],
             |r| {
@@ -1011,13 +1059,14 @@ fn read_snapshot(
                     r.get::<_, i64>(3)? != 0,
                     r.get::<_, i64>(4)? as u64,
                     r.get::<_, i64>(5)? as u64,
+                    r.get::<_, i64>(6)?,
                 ))
             },
         )
         .optional()?
         .ok_or_else(|| StoreError::NotFound(sheet_id.0.clone()))?;
 
-    let (group_id, markup, material, favorite, head_rev, checkpoint_rev) = row;
+    let (group_id, markup, material, favorite, head_rev, checkpoint_rev, created_at) = row;
 
     let (source, objects_json, stored_checksum): (String, String, String) = conn.query_row(
         "SELECT source, objects_json, checksum FROM checkpoints WHERE sheet_id = ?1 AND rev = ?2",
@@ -1035,6 +1084,12 @@ fn read_snapshot(
     let objects: Vec<InlineObject> = serde_json::from_str(&objects_json)?;
     let mut snapshot = SheetSnapshot {
         id: sheet_id.clone(),
+        created_at: Some(created_at),
+        bound_assets: if source.contains("asset://") || objects_json.contains("asset://") {
+            crate::assets::bound_assets(conn, sheet_id, checkpoint_rev)?
+        } else {
+            Default::default()
+        },
         group_id: GroupId(group_id),
         rev: Revision(checkpoint_rev),
         markup,
@@ -1131,10 +1186,12 @@ pub(crate) fn copy_sheet(
     let mut sheet = load_sheet_from_conn(conn, old)?;
     crate::assets::verify_sheet_blobs(conn, &sheet)?;
     sheet.id = SheetId::generate();
+    sheet.created_at = Some(now_secs);
     sheet.group_id = target.clone();
     sheet.rev = Revision(0);
     remap_objects(&mut sheet.objects);
     insert_sheet(conn, &sheet, now_secs)?;
+    crate::assets::mark_unbound(conn, &sheet, &crate::assets::current_unbound(conn, old)?)?;
     copy_references(conn, old, &sheet.id, false)?;
     conn.execute("INSERT INTO sheet_goals (sheet_id,words,direction) SELECT ?2,words,direction FROM sheet_goals WHERE sheet_id=?1", params![old.0,sheet.id.0])?;
     Ok(sheet.id)
@@ -1266,15 +1323,25 @@ fn handle_split_sheet(
         conn.query_row("SELECT sort_mode FROM nodes WHERE id=?1", [&group.0], |r| {
             r.get(0)
         })?;
-    let split = split_sheet(
+    let mut split = split_sheet(
         &current,
         writer_core::ByteOffset(split_byte),
         manual_order_group && mode == "manual",
     )?;
     let mut order = ordered_ids(conn, &group)?;
+    let mut literals = crate::assets::current_unbound(conn, id)?;
+    if !literals.is_empty() {
+        let right = crate::assets::referenced_hashes(&split.right);
+        literals.retain(|hash| right.binary_search(hash).is_ok());
+    }
     save_revision(conn, &split.left, now_secs)?;
     insert_sheet(conn, &split.right, now_secs)?;
+    crate::assets::mark_unbound(conn, &split.right, &literals)?;
+    split.right.created_at = Some(now_secs);
     copy_references(conn, id, &split.right.id, true)?;
+    split.left.bound_assets = crate::assets::bound_assets(conn, id, split.left.rev.0)?;
+    split.right.bound_assets =
+        crate::assets::bound_assets(conn, &split.right.id, split.right.rev.0)?;
     let insert_after = |ids: &mut Vec<SheetId>| -> Result<(), StoreError> {
         let at = ids
             .iter()
@@ -1310,13 +1377,14 @@ fn handle_merge_many(
     selection_group(conn, ids)?;
     let mut merged = load_sheet_from_conn(conn, &ids[0])?;
     let next = merged.rev.next();
+    let mut literals = crate::assets::current_unbound(conn, &ids[0])?;
     for id in &ids[1..] {
         let rhs = load_sheet_from_conn(conn, id)?;
+        literals.extend(crate::assets::current_unbound(conn, id)?);
         merged = merge_sheets(&merged, &rhs, separator)?.merged;
     }
     // A multi-sheet operation produces one new, observable revision.
     merged.rev = next;
-    crate::assets::verify_sheet_blobs(conn, &merged)?;
     let batch = uuid::Uuid::new_v4().to_string();
     detach_sheet(conn, &ids[0])?;
     for id in &ids[1..] {
@@ -1324,7 +1392,25 @@ fn handle_merge_many(
         conn.execute("DELETE FROM objects WHERE sheet_id=?1", [&id.0])?;
         trash_one(conn, id, &batch, now_secs)?;
     }
+    if !literals.is_empty() {
+        // A real attachment in either half takes precedence in the new
+        // single note. Do not accidentally adopt a third note's attachment.
+        let refs = crate::assets::referenced_hashes(&merged);
+        let mut bound = conn.prepare_cached(
+            "SELECT 1 FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1 AND sha256=?2 AND role<>'history'"
+        )?;
+        let mut unbound = Vec::new();
+        for hash in literals {
+            if refs.binary_search(&hash).is_ok() && !bound.exists(params![merged.id.0, hash])? {
+                unbound.push(hash);
+            }
+        }
+        literals = unbound;
+    }
+    crate::assets::verify_merged_blobs(conn, &merged, &literals)?;
     save_revision(conn, &merged, now_secs)?;
+    crate::assets::mark_unbound(conn, &merged, &literals)?;
+    merged.bound_assets = crate::assets::bound_assets(conn, &merged.id, merged.rev.0)?;
     Ok(merged)
 }
 
@@ -1364,10 +1450,7 @@ fn handle_restore_snapshot(
     handle_create_version(conn, &sheet.id, "Before restore", now_secs)?;
     sheet.rev = current.rev.next();
     save_revision(conn, &sheet, now_secs)?;
-    Ok(DurableReceipt {
-        sheet_id: sheet.id,
-        rev: sheet.rev,
-    })
+    receipt(conn, &sheet.id, sheet.rev)
 }
 
 pub(crate) fn list_glued_sheets_conn(
@@ -1389,7 +1472,16 @@ fn handle_create_version(
     now_secs: i64,
 ) -> Result<String, StoreError> {
     let snap = load_sheet_from_conn(conn, sheet_id)?;
-    crate::assets::record_current(conn, &sheet_id.0, &snap.text_string(), &snap.objects, false)?;
+    // Do not freeze an unresolved pasted URI in a permanent version that
+    // would fail both integrity checks and a subsequent restore.
+    crate::assets::verify_version_blobs(conn, &snap)?;
+    crate::assets::record_current(
+        conn,
+        &sheet_id.0,
+        &snap.text_string(),
+        &snap.objects,
+        Some(snap.rev.0),
+    )?;
     let version_id = format!("ver-{}", uuid::Uuid::new_v4());
     let objects_json = serde_json::to_string(&snap.objects)?;
     conn.execute(
@@ -1428,6 +1520,8 @@ fn handle_restore_version(
     // Restoring a version creates a NEW monotonic revision (never rolls back revision).
     let mut restored = SheetSnapshot {
         id: current.id.clone(),
+        created_at: current.created_at,
+        bound_assets: Default::default(),
         group_id: current.group_id.clone(),
         rev: current.rev.next(),
         markup: current.markup.clone(),
@@ -1437,9 +1531,10 @@ fn handle_restore_version(
         objects,
     };
 
-    crate::assets::verify_sheet_blobs(conn, &restored)?;
+    crate::assets::verify_version_blobs(conn, &restored)?;
     resolve_object_conflicts(conn, &mut restored)?;
     handle_create_version(conn, sheet_id, "Before restore", now_secs)?;
     save_revision(conn, &restored, now_secs)?;
+    restored.bound_assets = crate::assets::bound_assets(conn, &restored.id, restored.rev.0)?;
     Ok(restored)
 }

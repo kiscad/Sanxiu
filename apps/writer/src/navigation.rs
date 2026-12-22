@@ -433,11 +433,16 @@ impl WriterWorkspace {
     }
 
     pub(super) fn open_sheet(&mut self, id: SheetId, cx: &mut Context<Self>) {
-        if (self.editor_session.read(cx).child_active()
-            || self.editor_session.read(cx).ime_state.is_some())
+        if self.editor_session.read(cx).has_pending_input()
             && self.active_sheet_id.as_ref() != Some(&id)
         {
-            self.status_banner = "Confirm or cancel the open note or cell first".into();
+            self.status_banner = self
+                .ui
+                .text(
+                    "Finish editing or resolve the unsaved draft first",
+                    "请先完成编辑或处理未保存的草稿",
+                )
+                .into();
             cx.notify();
             return;
         }

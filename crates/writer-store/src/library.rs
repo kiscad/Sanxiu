@@ -181,7 +181,7 @@ pub struct LibraryRepository {
 // that use a standalone repository rather than an editor's store.
 pub(crate) struct RepoConnection {
     db: Connection,
-    _lease: Option<Arc<std::fs::File>>,
+    _lease: Option<Arc<crate::vault_lock::Lease>>,
 }
 impl std::ops::Deref for RepoConnection {
     type Target = Connection;

@@ -20,7 +20,7 @@ fn collect_source(source: &str, refs: &mut Refs) {
     let mut blocks = BlockScanner::default();
     let mut offset = 0;
     for line in source.split('\n') {
-        let kind = blocks.classify(line, offset);
+        let kind = blocks.classify_markdown(line, offset);
         offset += line.len() + 1;
         if !line.contains("asset://")
             || matches!(
@@ -144,14 +144,182 @@ pub fn referenced_hashes(sheet: &SheetSnapshot) -> Vec<String> {
 }
 
 fn insert_ref(conn: &Connection, sheet: &str, hash: &str, role: &str) -> Result<(), StoreError> {
-    // Keep otherwise editable text if a pasted URI refers to an unavailable
-    // blob. Integrity checks reject the incomplete graph before GC or export.
+    // A pasted Markdown URI alone does not register a blob. Preserve it
+    // verbatim so the link checker can still find and relink it.
     conn.execute(
         "INSERT OR IGNORE INTO asset_refs (sha256,owner_kind,owner_id,role)
          SELECT sha256,'sheet',?1,?2 FROM assets WHERE sha256=?3",
         params![sheet, role, hash],
     )?;
     Ok(())
+}
+
+pub(crate) fn tracks_unbound(conn: &Connection) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare("SELECT 1 FROM sqlite_master WHERE type='table' AND name='unbound_asset_uris'")?
+        .exists([])?)
+}
+
+/// Older v2 vaults have no explicit distinction. Only classify a plain URI
+/// as unbound if neither registration, payload nor object survives. The v1
+/// recovery path and named versions always require the original attachments.
+pub(crate) fn backfill_unbound(conn: &Connection) -> Result<(), StoreError> {
+    let assets = local_assets(conn)?;
+    let mut stmt = conn.prepare(
+        "SELECT sheet_id,rev,source,objects_json FROM checkpoints WHERE instr(source,'asset://')>0",
+    )?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        let source: String = row.get(2)?;
+        let objects: Vec<InlineObject> = serde_json::from_str(&row.get::<_, String>(3)?)?;
+        let mut refs = Refs::new();
+        collect_source(&source, &mut refs);
+        let structured = collect("", &objects);
+        for hash in refs.keys() {
+            if !structured.contains_key(hash) && unknown_uri(conn, &assets, hash)? {
+                conn.execute(
+                    "INSERT INTO unbound_asset_uris(sheet_id,rev,sha256) VALUES(?1,?2,?3)",
+                    params![row.get::<_, String>(0)?, row.get::<_, i64>(1)?, hash],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn local_assets(conn: &Connection) -> Result<AssetStore, StoreError> {
+    let parent = conn
+        .path()
+        .and_then(|p| std::path::Path::new(p).parent())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    AssetStore::for_vault(parent.join("assets"), true)
+}
+
+fn unknown_uri(conn: &Connection, assets: &AssetStore, hash: &str) -> Result<bool, StoreError> {
+    Ok(!conn.prepare_cached(
+        "SELECT 1 FROM assets WHERE sha256=?1 UNION ALL SELECT 1 FROM asset_refs WHERE sha256=?1"
+    )?.exists([hash])? && assets.existing_blob(hash)?.is_none())
+}
+
+pub(crate) fn current_unbound(
+    conn: &Connection,
+    id: &writer_core::SheetId,
+) -> Result<Vec<String>, StoreError> {
+    Ok(conn.prepare_cached(
+        "SELECT u.sha256 FROM unbound_asset_uris u JOIN sheets s ON s.id=u.sheet_id AND s.checkpoint_rev=u.rev WHERE s.id=?1"
+    )?.query_map([&id.0], |row| row.get(0))?.collect::<Result<_,_>>()?)
+}
+
+/// Resolve preview rights once, in the same database view as the content.
+/// Image rendering must not do per-frame SQLite reads or probe other vaults'
+/// residual blobs. Legacy read-only snapshots can lack the marker table.
+pub(crate) fn bound_assets(
+    conn: &Connection,
+    sheet: &writer_core::SheetId,
+    rev: u64,
+) -> Result<std::sync::Arc<BTreeSet<String>>, StoreError> {
+    let mut hashes = conn
+        .prepare_cached(
+            "SELECT r.sha256 FROM asset_refs r JOIN assets a ON a.sha256=r.sha256
+         JOIN sheets s ON s.id=r.owner_id AND s.checkpoint_rev=?2
+         WHERE r.owner_kind='sheet' AND r.owner_id=?1 AND r.role<>'history'",
+        )?
+        .query_map(params![sheet.0, rev], |r| r.get(0))?
+        .collect::<Result<BTreeSet<String>, _>>()?;
+    if !hashes.is_empty() && tracks_unbound(conn)? {
+        for literal in current_unbound(conn, sheet)? {
+            hashes.remove(&literal);
+        }
+    }
+    Ok(hashes.into())
+}
+
+/// Propagate verified literal links when re-keying a note. The destination
+/// may already hold the same hash on a different note.
+pub(crate) fn mark_unbound(
+    conn: &Connection,
+    sheet: &SheetSnapshot,
+    hashes: &[String],
+) -> Result<(), StoreError> {
+    if hashes.is_empty() {
+        return Ok(());
+    }
+    let mut refs = Refs::new();
+    collect_source(&sheet.text_string(), &mut refs);
+    let structured = collect("", &sheet.objects);
+    for hash in hashes {
+        if !refs.contains_key(hash) || structured.contains_key(hash) {
+            return Err(StoreError::IntegrityFailed(
+                "invalid literal attachment link".into(),
+            ));
+        }
+        conn.execute(
+            "INSERT OR IGNORE INTO unbound_asset_uris(sheet_id,rev,sha256) VALUES(?1,?2,?3)",
+            params![sheet.id.0, sheet.rev.0, hash],
+        )?;
+        conn.execute(
+            "DELETE FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1 AND sha256=?2
+             AND role IN ('image','dotlottie','file')",
+            params![sheet.id.0, hash],
+        )?;
+    }
+    Ok(())
+}
+
+fn literal(conn: &Connection, sheet: &str, rev: u64, hash: &str) -> Result<bool, StoreError> {
+    Ok(conn
+        .prepare_cached(
+            "SELECT 1 FROM unbound_asset_uris WHERE sheet_id=?1 AND rev=?2 AND sha256=?3",
+        )?
+        .exists(params![sheet, rev, hash])?)
+}
+
+/// A foreign URI stays text across edits, even if another note imports
+/// matching bytes. A verified import on this note can bind it explicitly.
+fn unbound_on_save(
+    conn: &Connection,
+    sheet: &str,
+    rev: u64,
+    hash: &str,
+) -> Result<bool, StoreError> {
+    if literal(conn, sheet, rev, hash)? {
+        return Ok(true);
+    }
+    let registered = conn
+        .prepare_cached("SELECT 1 FROM assets WHERE sha256=?1")?
+        .exists([hash])?;
+    let inherited = conn.prepare_cached(
+        "SELECT 1 FROM unbound_asset_uris u JOIN sheets s ON s.id=u.sheet_id AND s.checkpoint_rev=u.rev
+         WHERE s.id=?1 AND u.sha256=?2"
+    )?.exists(params![sheet, hash])?;
+    if registered {
+        return Ok(inherited && !conn.prepare_cached(
+            "SELECT 1 FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1 AND sha256=?2 AND role<>'history'"
+        )?.exists(params![sheet, hash])?);
+    }
+    if !inherited {
+        // A previously managed link cannot turn into plain text just because
+        // its metadata was damaged. Only inspect the old body on first paste.
+        let previous = conn
+            .prepare_cached(
+                "SELECT c.source,c.objects_json FROM sheets s JOIN checkpoints c
+             ON s.id=c.sheet_id AND s.checkpoint_rev=c.rev WHERE s.id=?1 AND c.rev<>?2
+             AND (instr(c.source,?3)>0 OR instr(c.objects_json,?3)>0)",
+            )?
+            .query_row(params![sheet, rev, hash], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .optional()?;
+        if let Some((source, objects)) = previous {
+            let objects: Vec<InlineObject> = serde_json::from_str(&objects)?;
+            if collect(&source, &objects).contains_key(hash) {
+                return Err(StoreError::IntegrityFailed(format!(
+                    "lost asset metadata for {hash}"
+                )));
+            }
+        }
+    }
+    Ok(true)
 }
 
 /// Called in the checkpoint transaction, before advancing checkpoint_rev.
@@ -161,9 +329,27 @@ pub(crate) fn record_current(
     sheet: &str,
     source: &str,
     objects: &[InlineObject],
-    prune_unused: bool,
+    revision: Option<u64>,
 ) -> Result<usize, StoreError> {
-    let current = collect(source, objects);
+    let mut current = collect(source, objects);
+    if let Some(rev) = revision
+        && !current.is_empty()
+    {
+        let structured = collect("", objects);
+        let mut unbound = Vec::new();
+        for hash in current.keys() {
+            if !structured.contains_key(hash) && unbound_on_save(conn, sheet, rev, hash)? {
+                conn.execute(
+                    "INSERT OR IGNORE INTO unbound_asset_uris(sheet_id,rev,sha256) VALUES(?1,?2,?3)",
+                    params![sheet, rev, hash],
+                )?;
+                unbound.push(hash.to_owned());
+            }
+        }
+        for hash in unbound {
+            current.remove(&hash);
+        }
+    }
     let managed = conn
         .prepare(
             "SELECT sha256,role FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1
@@ -188,7 +374,7 @@ pub(crate) fn record_current(
         if !current.contains_key(&hash) {
             if retained_by_sheet(conn, sheet, &hash)? {
                 insert_ref(conn, sheet, &hash, "history")?;
-            } else if !prune_unused {
+            } else if revision.is_some() {
                 // Importing a file and committing its URI are separate writer
                 // jobs. An intervening save must not unpin a pending import.
                 continue;
@@ -231,11 +417,16 @@ type MissingRefs = BTreeMap<(String, String), Missing>;
 
 /// Read before writing. A reference owned by another sheet is insufficient:
 /// purging that sheet must not make this checkpoint unrestorable.
-fn scan(conn: &Connection, full: bool) -> Result<MissingRefs, StoreError> {
+fn scan(
+    conn: &Connection,
+    full: bool,
+    source_assets: Option<&AssetStore>,
+) -> Result<MissingRefs, StoreError> {
+    let legacy = schema::schema_version(conn)? == Some(1);
     if conn.prepare(
         "SELECT 1 FROM sheets s LEFT JOIN checkpoints c ON c.sheet_id=s.id AND c.rev=s.checkpoint_rev
          WHERE c.sheet_id IS NULL OR (?1 AND s.head_rev <> s.checkpoint_rev)",
-    )?.exists([schema::schema_version(conn)? != Some(1)])? {
+    )?.exists([!legacy])? {
         return Err(StoreError::IntegrityFailed("missing or stale current checkpoint".into()));
     }
     let mut stmt = conn.prepare(
@@ -250,6 +441,14 @@ fn scan(conn: &Connection, full: bool) -> Result<MissingRefs, StoreError> {
         "SELECT 1 FROM asset_refs r JOIN assets a ON a.sha256=r.sha256
           WHERE r.owner_kind='sheet' AND r.owner_id=?1 AND r.sha256=?2 AND (?3=0 OR r.role<>'history')",
     )?;
+    let tracked = tracks_unbound(conn)?;
+    let local;
+    let assets = if let Some(assets) = source_assets {
+        assets
+    } else {
+        local = local_assets(conn)?;
+        &local
+    };
     let mut missing = MissingRefs::new();
     let mut rows = stmt.query([full])?;
     while let Some(row) = rows.next()? {
@@ -266,13 +465,38 @@ fn scan(conn: &Connection, full: bool) -> Result<MissingRefs, StoreError> {
             )));
         }
         let objects: Vec<InlineObject> = serde_json::from_str(&json)?;
-        for (hash, role) in collect(&source, &objects) {
+        let mut refs = collect(&source, &objects);
+        if tracked && version.is_none() && !legacy {
+            let mut literals = conn.prepare_cached(
+                "SELECT sha256 FROM unbound_asset_uris WHERE sheet_id=?1 AND rev=?2",
+            )?;
+            let mut marked = literals.query(params![sheet, revision])?;
+            while let Some(mark) = marked.next()? {
+                let hash: String = mark.get(0)?;
+                if refs.remove(&hash).is_none() || collect("", &objects).contains_key(&hash) {
+                    return Err(StoreError::IntegrityFailed(format!(
+                        "invalid literal asset URI for sheet {sheet} revision {revision}"
+                    )));
+                }
+            }
+        }
+        for (hash, role) in refs {
             if !valid_hash(&hash) {
                 return Err(StoreError::IntegrityFailed(format!(
                     "invalid image hash for sheet {sheet} revision {revision}"
                 )));
             }
             if linked.exists(params![sheet, hash, current])? {
+                continue;
+            }
+            // Pre-upgrade safety copies must be readable without modifying
+            // the source. Once tracked, never guess from the filesystem.
+            if !tracked
+                && !legacy
+                && version.is_none()
+                && !collect("", &objects).contains_key(&hash)
+                && unknown_uri(conn, assets, &hash)?
+            {
                 continue;
             }
             let key = (sheet.clone(), hash);
@@ -295,7 +519,14 @@ fn scan(conn: &Connection, full: bool) -> Result<MissingRefs, StoreError> {
 }
 
 pub(crate) fn validate_references(conn: &Connection) -> Result<(), StoreError> {
-    if let Some(((sheet, hash), info)) = scan(conn, true)?.into_iter().next() {
+    validate_references_with_assets(conn, None)
+}
+
+pub(crate) fn validate_references_with_assets(
+    conn: &Connection,
+    source_assets: Option<&AssetStore>,
+) -> Result<(), StoreError> {
+    if let Some(((sheet, hash), info)) = scan(conn, true, source_assets)?.into_iter().next() {
         return Err(StoreError::IntegrityFailed(format!(
             "missing asset reference {hash} for sheet {sheet} {}",
             info.origin
@@ -326,18 +557,18 @@ pub(crate) fn recovery_keys(conn: &Connection) -> Result<BTreeSet<String>, Store
     if hashes.iter().any(|hash| !valid_hash(hash)) {
         return Err(StoreError::IntegrityFailed("invalid asset key".into()));
     }
-    hashes.extend(scan(conn, true)?.into_keys().map(|(_, hash)| hash));
+    hashes.extend(scan(conn, true, None)?.into_keys().map(|(_, hash)| hash));
     Ok(hashes)
 }
 
 pub(crate) fn needs_recovery(conn: &Connection, assets: &AssetStore) -> Result<bool, StoreError> {
-    Ok(!scan(conn, false)?.is_empty() || assets.verify_files(conn).is_err())
+    Ok(!scan(conn, false, Some(assets))?.is_empty() || assets.verify_files(conn).is_err())
 }
 
 /// Only add missing records for existing, verified local bytes. No deletion,
 /// revision rewrite or schema marker. Reopening a healthy library is a no-op.
 pub(crate) fn repair_references(conn: &Connection, assets: &AssetStore) -> Result<(), StoreError> {
-    if scan(conn, false)?.is_empty() {
+    if scan(conn, false, Some(assets))?.is_empty() {
         return Ok(());
     }
     let tx = schema::write_transaction(conn)?;
@@ -351,7 +582,7 @@ pub(crate) fn repair_in_transaction(
     assets: &AssetStore,
 ) -> Result<(), StoreError> {
     let mut verified = BTreeSet::new();
-    for ((sheet, hash), info) in scan(tx, false)? {
+    for ((sheet, hash), info) in scan(tx, false, Some(assets))? {
         if verified.insert(hash.clone()) {
             let len = assets.checked_len(&hash)?.ok_or_else(|| {
                 StoreError::IntegrityFailed(format!(
@@ -391,16 +622,45 @@ pub(crate) fn verify_sheet_blobs(
     conn: &Connection,
     sheet: &SheetSnapshot,
 ) -> Result<(), StoreError> {
+    verify_blobs(conn, sheet, true, &[])
+}
+
+pub(crate) fn verify_version_blobs(
+    conn: &Connection,
+    sheet: &SheetSnapshot,
+) -> Result<(), StoreError> {
+    verify_blobs(conn, sheet, false, &[])
+}
+
+pub(crate) fn verify_merged_blobs(
+    conn: &Connection,
+    sheet: &SheetSnapshot,
+    inherited: &[String],
+) -> Result<(), StoreError> {
+    verify_blobs(conn, sheet, true, inherited)
+}
+
+fn verify_blobs(
+    conn: &Connection,
+    sheet: &SheetSnapshot,
+    allow_literal: bool,
+    inherited: &[String],
+) -> Result<(), StoreError> {
     let refs = collect(&sheet.text_string(), &sheet.objects);
     if refs.is_empty() {
         return Ok(());
     }
-    let root = conn
-        .path()
-        .and_then(|p| std::path::Path::new(p).parent())
-        .ok_or_else(|| StoreError::IntegrityFailed("missing vault path".into()))?;
-    let assets = AssetStore::for_vault(root.join("assets"), true)?;
+    let assets = local_assets(conn)?;
     for hash in refs.keys() {
+        if inherited.contains(hash) || literal(conn, &sheet.id.0, sheet.rev.0, hash)? {
+            if allow_literal && !collect("", &sheet.objects).contains_key(hash) {
+                continue;
+            }
+            return Err(StoreError::IntegrityFailed(format!(
+                "unresolved asset {hash} for sheet {} revision {}",
+                sheet.id.0, sheet.rev.0
+            )));
+        }
         let len = assets.checked_len(hash)?.ok_or_else(|| {
             StoreError::IntegrityFailed(format!(
                 "missing or damaged asset {hash} for sheet {}",

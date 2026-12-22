@@ -154,6 +154,16 @@ impl WriterWorkspace {
             text("Sync cache (excluded)", "同步缓存（不清理）"),
             size(plan.cache_bytes)
         ));
+        if !plan.skipped.is_empty() {
+            summary.push(
+                text(
+                    "Changed or busy backups kept. Shared file cleanup postponed.",
+                    "已保留被修改或正在使用的备份，暂缓清理共享附件。",
+                )
+                .to_owned(),
+            );
+            summary.extend(plan.skipped.iter().cloned());
+        }
         summary.push(String::new());
         summary.push(text("Automatic points have a 2 GiB default budget. Choose a one-time limit below. Locked backups and the last recovery point are protected.","自动备份的默认预算为 2 GiB。可在下方选择本次清理预算。锁定备份和最后的恢复点受保护。").to_owned());
         summary.push(format!(

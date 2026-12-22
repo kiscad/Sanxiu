@@ -40,6 +40,14 @@ class EditorCase(Case):
     def open_note(self, label):
         # Locate the purple note badge inside the article, excluding chrome.
         frame = self.shot(label)
+        # On a busy software renderer the window can be mapped before its
+        # first presentation. Retry only an entirely black frame.
+        deadline = monotonic() + 4
+        attempt = 0
+        while not frame.convert("RGB").getbbox() and monotonic() < deadline:
+            sleep(0.2)
+            attempt += 1
+            frame = self.shot(f"{label}-paint-{attempt}")
         roi = frame.crop((560, 140, 1180, 245))
 
         def purple(color):
@@ -116,7 +124,7 @@ class EditorCase(Case):
     def table(self):
         self.seed("text")
         with self.open():
-            self.key("End", "Return", "slash", *["Down"] * 5, "Return")
+            self.key("End", "Return", "slash", "Return")
             sleep(0.2)
             self.shot("open")
             source, initial = self.snapshot("insert", 3)

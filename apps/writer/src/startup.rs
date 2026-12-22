@@ -1,6 +1,7 @@
 //! Open no writer until the user resolves competing vaults. An explicit CLI
 //! target is handled separately. Inspect old libraries via read-only connections.
 use super::*;
+use writer_store::{backup::OpenBackup, schema::StoreError};
 
 #[derive(Default)]
 struct Opening(bool);
@@ -62,6 +63,7 @@ struct Candidate {
 pub(super) struct Startup {
     choices: Vec<Candidate>,
     error: String,
+    busy: bool,
     focus: FocusHandle,
     workspace: Option<Entity<WriterWorkspace>>,
     preview: Option<Preview>,
@@ -74,7 +76,12 @@ impl Startup {
             .map(|path| {
                 let db = path.join("library.sqlite");
                 let shared = writer_store::profile::needs_confirmation(&path);
-                let count = if !shared && db.is_file() {
+                // Even a read-only SQLite connection can create WAL sidecars.
+                // Leave every snapshot untouched until OpenBackup verifies it.
+                let count = if !shared
+                    && db.symlink_metadata().is_ok_and(|m| m.is_file())
+                    && writer_store::backup::reject_snapshot_as_vault(&path).is_ok()
+                {
                     LibraryRepository::new(&db).inspect_sheet_count().ok()
                 } else {
                     None
@@ -100,6 +107,7 @@ impl Startup {
         let mut s = Self {
             choices,
             error: String::new(),
+            busy: false,
             focus: cx.focus_handle(),
             workspace: None,
             preview: None,
@@ -118,6 +126,9 @@ impl Startup {
     }
 
     fn choose(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
         let Some(candidate) = self.choices.get(i) else {
             return;
         };
@@ -125,8 +136,43 @@ impl Startup {
         let selected = self.preview.take().map_or(0, |p| p.selected);
         let store = match WriterStore::open_exclusive(&path) {
             Ok(store) => Arc::new(store),
-            Err(writer_store::schema::StoreError::VaultBusy) => {
-                self.preview = Some(Preview::open(i, path.join("library.sqlite"), selected));
+            Err(StoreError::BackupSnapshot) => {
+                self.busy = true;
+                self.error = "Verifying backup… · 正在校验备份…".into();
+                let job = cx.background_spawn(async move {
+                    let backup = OpenBackup::open(&path)?;
+                    let db = backup.path().join("library.sqlite");
+                    Ok::<_, StoreError>(Preview::open(i, db, selected, Some(Arc::new(backup))))
+                });
+                cx.spawn(async move |this, cx| {
+                    let result = job.await;
+                    let _ = this.update(cx, |s, cx| {
+                        s.busy = false;
+                        match result {
+                            Ok(p) => {
+                                s.error.clear();
+                                s.preview = Some(p);
+                            }
+                            Err(e) => {
+                                s.error = format!("Backup verification failed · 备份校验失败 · {e}")
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+                w.set_window_title("Sanxiu · Read only · 备份只读预览");
+                w.focus(&self.focus, cx);
+                cx.notify();
+                return;
+            }
+            Err(StoreError::VaultBusy) => {
+                self.preview = Some(Preview::open(
+                    i,
+                    path.join("library.sqlite"),
+                    selected,
+                    None,
+                ));
                 w.set_window_title("Sanxiu · Read only · 已打开文库的只读预览");
                 w.focus(&self.focus, cx);
                 cx.notify();
@@ -158,6 +204,40 @@ impl Startup {
         }
         cx.notify();
     }
+
+    fn restore_backup(&mut self, cx: &mut Context<Self>) {
+        let Some(backup) = self.preview.as_ref().and_then(|p| p.backup.clone()) else {
+            return;
+        };
+        if self.busy {
+            return;
+        }
+        let source = backup.path();
+        let parent = source.ancestors().nth(3).unwrap_or(&source);
+        let picked = cx.prompt_for_new_path(parent, Some("Sanxiu-Recovered"));
+        self.busy = true;
+        self.error = "Restoring… · 正在恢复…".into();
+        let job = cx.background_spawn(async move {
+            match picked.await {
+                Ok(Ok(Some(path))) => match backup.restore_to_new(&path) {
+                    Ok(()) => format!("Restored · 已恢复到 {}", path.display()),
+                    Err(e) => format!("Restore failed · 恢复失败 · {e}"),
+                },
+                Ok(Ok(None)) => String::new(),
+                _ => "Cannot select a destination · 无法选择目标位置".into(),
+            }
+        });
+        cx.spawn(async move |this, cx| {
+            let message = job.await;
+            let _ = this.update(cx, |s, cx| {
+                s.busy = false;
+                s.error = message;
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
 }
 impl Render for Startup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -167,11 +247,6 @@ impl Render for Startup {
         let theme = WriterTheme::for_mode(false);
         if let Some(preview) = &self.preview {
             let i = preview.candidate;
-            let title = preview
-                .notes
-                .get(preview.selected)
-                .map(|row| row.title.clone())
-                .unwrap_or_default();
             return div()
                 .id("busy-preview")
                 .track_focus(&self.focus)
@@ -191,7 +266,12 @@ impl Render for Startup {
                 .gap(px(12.))
                 .bg(theme.bg_library)
                 .text_color(theme.fg_primary)
-                .child("Read only · 此文库已在其他窗口打开。这里只显示已保存的内容。")
+                .child(if preview.backup.is_some() {
+                    "Read-only backup · 备份只读，请恢复到新目录后再编辑。"
+                } else {
+                    "Read only · 此文库已在其他窗口打开。这里只显示已保存的内容。"
+                })
+                .when(!self.error.is_empty(), |el| el.child(self.error.clone()))
                 .child(
                     div()
                         .flex()
@@ -217,16 +297,30 @@ impl Render for Startup {
                                     cx.listener(|s, _, _, cx| s.navigate(1, cx)),
                                 ),
                         )
-                        .child(
-                            div()
-                                .id("retry")
-                                .cursor_pointer()
-                                .child("Enter · 重新打开")
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(move |s, _, w, cx| s.choose(i, w, cx)),
-                                ),
-                        )
+                        .when(preview.backup.is_some() && !self.busy, |row| {
+                            row.child(
+                                div()
+                                    .id("restore-backup")
+                                    .cursor_pointer()
+                                    .child("R · Restore to new folder… · 恢复到新目录…")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(|s, _, _, cx| s.restore_backup(cx)),
+                                    ),
+                            )
+                        })
+                        .when(preview.backup.is_none(), |row| {
+                            row.child(
+                                div()
+                                    .id("retry")
+                                    .cursor_pointer()
+                                    .child("Enter · 重新打开")
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        cx.listener(move |s, _, w, cx| s.choose(i, w, cx)),
+                                    ),
+                            )
+                        })
                         .child(
                             div()
                                 .id("close")
@@ -239,7 +333,7 @@ impl Render for Startup {
                     "{} / {}   {}",
                     (preview.selected + 1).min(preview.notes.len()),
                     preview.notes.len(),
-                    title
+                    preview.title
                 ))
                 .child(
                     div()
@@ -255,7 +349,10 @@ impl Render for Startup {
                     match ev.keystroke.key.as_str() {
                         "left" => s.navigate(-1, cx),
                         "right" => s.navigate(1, cx),
-                        "enter" => s.choose(i, w, cx),
+                        "r" => s.restore_backup(cx),
+                        "enter" if s.preview.as_ref().is_some_and(|p| p.backup.is_none()) => {
+                            s.choose(i, w, cx)
+                        }
                         "escape" => w.remove_window(),
                         _ if keys::command(ev, cx) == Some(Cmd::Close) => w.remove_window(),
                         _ => {}
@@ -360,25 +457,35 @@ impl Render for Startup {
 }
 
 // No editing workspace, sync timer, saved layout or writable SQLite connection
-// is constructed for a duplicate launch. Retry acquires a new lease first.
+// is constructed for a duplicate launch or a backup. Only a duplicate
+// launch can retry opening a writer, which acquires a new lease first.
 struct Preview {
     candidate: usize,
+    backup: Option<Arc<OpenBackup>>,
     db: PathBuf,
-    notes: Vec<SheetSummary>,
+    notes: Vec<SheetId>,
     selected: usize,
+    title: String,
     body: String,
 }
 
 impl Preview {
-    fn open(candidate: usize, db: PathBuf, selected: usize) -> Self {
+    fn open(
+        candidate: usize,
+        db: PathBuf,
+        selected: usize,
+        backup: Option<Arc<OpenBackup>>,
+    ) -> Self {
         let mut preview = Self {
             candidate,
+            backup,
             db,
             notes: Vec::new(),
             selected: 0,
+            title: String::new(),
             body: String::new(),
         };
-        match LibraryRepository::read_only(&preview.db).list_all_sheet_summaries() {
+        match writer_store::documents::preview_ids(&preview.db) {
             Ok(notes) => {
                 preview.notes = notes;
                 preview.select(selected);
@@ -390,12 +497,119 @@ impl Preview {
 
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.notes.len().saturating_sub(1));
-        if let Some(note) = self.notes.get(self.selected) {
-            self.body = writer_store::documents::read_document(&self.db, &note.id)
-                .map(|doc| doc.markdown)
-                .unwrap_or_else(|e| format!("Cannot read note · 无法预览 · {e}"));
+        if let Some(id) = self.notes.get(self.selected) {
+            let result = if let Some(backup) = &self.backup {
+                writer_store::documents::preview_backup(backup, id)
+            } else {
+                writer_store::documents::read_document(&self.db, id)
+                    .map(|doc| (doc.title, doc.markdown))
+            };
+            (self.title, self.body) = result
+                .unwrap_or_else(|e| (String::new(), format!("Cannot read note · 无法预览 · {e}")));
         } else if self.body.is_empty() {
             self.body = "No saved notes · 暂无已保存的笔记".into();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::TestAppContext;
+
+    #[test]
+    fn legacy_backup_previews_use_the_current_final_copy_without_upgrading() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = WriterStore::open(tmp.path().join("vault")).unwrap();
+        let id = SheetId("legacy".into());
+        let source = "# [Example](https://host/a_b) ++private_data++\n_正文 ||private_data||_";
+        store
+            .create_sheet(
+                SheetSnapshot::new(id.clone(), GroupId("inbox".into()), source),
+                1,
+            )
+            .unwrap();
+        let backups = BackupManager::new(tmp.path().join("backups")).unwrap();
+        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
+        conn.execute(
+            "UPDATE note_documents SET format_version=2,markdown=?1",
+            [source],
+        )
+        .unwrap();
+        conn.execute("UPDATE sheet_index SET title=?1", [source])
+            .unwrap();
+        for schema in [2, 1] {
+            if schema == 1 {
+                conn.execute_batch(
+                    "DROP TRIGGER remove_trashed_note_document;
+                     DROP TABLE note_documents;
+                     DROP TABLE sheet_index;
+                     UPDATE schema_meta SET value='1' WHERE key='schema_version';",
+                )
+                .unwrap();
+            }
+            let manifest = backups.create_backup(&store, 1, true).unwrap();
+            let path = tmp.path().join("backups").join(&manifest.id);
+            let db = path.join("library.sqlite");
+            assert!(writer_store::documents::read_document(&db, &id).is_err());
+            let backup = OpenBackup::open(&path).unwrap();
+            let preview = Preview::open(0, db, 0, Some(Arc::new(backup)));
+            assert_eq!(preview.body, "# [Example](https://host/a_b) \n_正文 _");
+            assert_eq!(preview.title, "[Example](https://host/a_b)");
+            assert_eq!(backups.verify_backup(&manifest.id).unwrap(), manifest);
+        }
+    }
+
+    #[gpui_kit::test]
+    fn backup_launch_only_previews_and_can_restore_to_a_fresh_folder(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("vault");
+        let store = WriterStore::open(&vault).unwrap();
+        let id = SheetId("preview".into());
+        store
+            .create_sheet(
+                SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "只读备份"),
+                1,
+            )
+            .unwrap();
+        let backups = BackupManager::new(vault.join("backups")).unwrap();
+        let manifest = backups.create_backup(&store, 1, false).unwrap();
+        let source = vault.join("backups").join(&manifest.id);
+        let (startup, v) = cx.add_window_view(|w, cx| Startup::new(vec![source.clone()], w, cx));
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let view = startup.read(cx);
+            assert!(view.workspace.is_none());
+            assert!(view.choices[0].details.is_empty());
+            let preview = view
+                .preview
+                .as_ref()
+                .unwrap_or_else(|| panic!("{}", view.error));
+            assert!(preview.backup.is_some());
+            assert!(preview.body.contains("只读备份"), "{}", preview.body);
+        });
+        backups.create_backup(&store, 2, false).unwrap();
+        assert!(source.is_dir());
+        v.simulate_keystrokes("enter r");
+        v.simulate_new_path_selection(|_| Some(vault.clone()));
+        v.run_until_parked();
+        v.update(|_, cx| assert!(startup.read(cx).error.contains("恢复失败")));
+        let restored = tmp.path().join("new");
+        v.simulate_keystrokes("r");
+        v.simulate_new_path_selection(|_| Some(restored.clone()));
+        v.run_until_parked();
+        v.update(|_, cx| {
+            let view = startup.read(cx);
+            assert!(view.workspace.is_none());
+            assert!(view.error.contains("已恢复到"), "{}", view.error);
+        });
+        let fresh = WriterStore::open_exclusive(&restored).unwrap();
+        assert_eq!(fresh.load_sheet(&id).unwrap().text_string(), "只读备份");
+        assert_ne!(
+            writer_store::drive::VaultBundle::local_id(&restored).unwrap(),
+            writer_store::drive::VaultBundle::local_id(&vault).unwrap(),
+        );
+        assert_eq!(backups.verify_backup(&manifest.id).unwrap(), manifest);
     }
 }

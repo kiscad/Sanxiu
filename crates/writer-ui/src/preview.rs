@@ -246,15 +246,7 @@ pub fn parse_markdown_image_line(line: &str) -> Option<ParsedImageLine> {
     let rest = trimmed.strip_prefix("![")?;
     let close_bracket = rest.find("](")?;
     let alt = rest[..close_bracket].trim().to_string();
-    let after = &rest[close_bracket + 2..];
-    let close_paren = after.rfind(')')?;
-    if !after[close_paren + 1..].trim().is_empty() {
-        return None;
-    }
-    let src = after[..close_paren].trim().to_string();
-    if src.is_empty() {
-        return None;
-    }
+    let src = writer_core::xl::markdown_link_target(&rest[close_bracket + 1..])?.to_owned();
     Some(ParsedImageLine { alt, src })
 }
 
@@ -779,10 +771,46 @@ mod link_tests {
         let path = dir.join(&hash[..2]).join(hash);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(&path, b"png").unwrap();
+        let uri = format!("asset://{hash}.png");
+        for suffix in [
+            format!("({uri})"),
+            format!("(<{uri}> \"caption (1)\")"),
+            format!("({uri} '说明')"),
+        ] {
+            let image = parse_markdown_image_line(&format!("![图]{suffix}")).unwrap();
+            assert_eq!(image.alt, "图");
+            assert_eq!(image.src, uri);
+            assert_eq!(
+                resolve_asset_path(&image.src, Some(&dir)).as_ref(),
+                Some(&path)
+            );
+        }
         assert_eq!(
-            resolve_asset_path(&format!("asset://{hash}.png"), Some(&dir)),
-            Some(path)
+            parse_markdown_image_line("![图](a(b).png \"标题\")")
+                .unwrap()
+                .src,
+            "a(b).png"
         );
+        assert_eq!(
+            parse_markdown_image_line("![图](<a b.png> '说明')")
+                .unwrap()
+                .src,
+            "a b.png"
+        );
+        assert_eq!(
+            parse_markdown_image_line(r#"![图](a\(b\).png "说明")"#)
+                .unwrap()
+                .src,
+            r"a\(b\).png"
+        );
+        for bad in [
+            "![xy]()",
+            "![xy](img.png) (text)",
+            "![xy](a(b.png)",
+            "![xy](<>)",
+        ] {
+            assert!(parse_markdown_image_line(bad).is_none(), "{bad}");
+        }
         assert_eq!(
             asset_mime_for_path(Path::new("figure.JPEG")),
             Some("image/jpeg")

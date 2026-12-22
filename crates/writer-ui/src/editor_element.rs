@@ -2,7 +2,7 @@ use crate::code_highlight::{
     StyledCodeSpan, code_ligature_features, code_no_ligature_features, display_language_name,
     highlight_code_lines_styled, resolve_code_font_family, resolve_installed_font_family,
 };
-use crate::editor_session::{EditorSession, SlashCommandKind};
+use crate::editor_session::{DraftResolved, EditorSession, SlashCommandKind};
 use crate::preview::{
     image_dimensions, is_dotlottie_path, parse_markdown_image_line, resolve_asset_path,
     resolve_image_path,
@@ -1574,21 +1574,27 @@ impl EditorView {
     }
 
     fn child_label(&self, session: &EditorSession) -> &'static str {
-        if !self.chinese {
-            return session.child_title();
-        }
-        match session
-            .active_footnote
-            .as_ref()
-            .and_then(|n| session.snapshot.object_by_id(&n.object_id))
-            .map(|o| &o.kind)
-        {
-            Some(writer_core::ObjectKind::Link { .. }) => "链接 · 网址或 #标题",
-            Some(writer_core::ObjectKind::Image { .. }) => "图片说明",
-            Some(writer_core::ObjectKind::Equation { .. }) => "公式 · LaTeX",
-            Some(writer_core::ObjectKind::Video { .. }) => "视频网址",
-            Some(writer_core::ObjectKind::Annotation { .. }) => "批注",
-            _ => "脚注",
+        self.object_label(
+            session
+                .active_footnote
+                .as_ref()
+                .and_then(|n| session.snapshot.object_by_id(&n.object_id))
+                .map(|o| &o.kind),
+        )
+    }
+
+    fn object_label(&self, kind: Option<&writer_core::ObjectKind>) -> &'static str {
+        use writer_core::ObjectKind;
+        match kind {
+            Some(ObjectKind::Link { .. }) => {
+                self.tr("Link · URL or #heading", "链接 · 网址或 #标题")
+            }
+            Some(ObjectKind::Image { .. }) => self.tr("Image caption", "图片说明"),
+            Some(ObjectKind::Equation { .. }) => self.tr("Equation · LaTeX", "公式 · LaTeX"),
+            Some(ObjectKind::Video { .. }) => self.tr("Video URL", "视频网址"),
+            Some(ObjectKind::Annotation { .. }) => self.tr("Annotation", "批注"),
+            Some(ObjectKind::Table { .. }) => self.tr("Table", "表格"),
+            _ => self.tr("Footnote", "脚注"),
         }
     }
 
@@ -2356,7 +2362,14 @@ impl EditorView {
                     // cannot authorize fetching an external image or probing
                     // arbitrary host paths mentioned in its Markdown.
                     let resolved_path = match self.asset_root.as_deref() {
-                        Some(root) => resolve_asset_path(&parsed_img.src, Some(root)),
+                        Some(root) => parsed_img
+                            .src
+                            .strip_prefix("asset://")
+                            .and_then(|uri| uri.split_once('.'))
+                            .filter(|(hash, _)| {
+                                self.session.read(cx).snapshot.bound_assets.contains(*hash)
+                            })
+                            .and_then(|_| resolve_asset_path(&parsed_img.src, Some(root))),
                         None => resolve_image_path(&parsed_img.src),
                     };
                     let is_dotlottie = is_dotlottie_path(std::path::Path::new(&parsed_img.src));
@@ -4114,31 +4127,63 @@ impl Render for EditorView {
                     }),
             );
 
-        if self.session.read(cx).interrupted_draft.is_some() {
+        let session = self.session.read(cx);
+        if let Some(draft) = &session.interrupted_draft {
+            let label = self.tr("Unsaved draft", "未保存的草稿");
+            let kind = self.object_label(Some(draft));
+            let draft_count = session.interrupted_count();
+            let recoverable = session.can_restore_interrupted();
             root = root.child(
                 div()
                     .id("draft-interrupted")
                     .role(Role::Alert)
-                    .aria_label(self.tr("Object changed in other pane", "另一窗格更改了此对象"))
+                    .aria_label(label)
                     .absolute()
                     .bottom(px(50.))
                     .right(px(20.))
+                    .max_w(gpui_kit::relative(0.95))
+                    .occlude()
                     .bg(ui_theme.bg_popover)
+                    .text_color(text_color)
                     .text_sm()
                     .rounded(px(8.))
                     .p(px(12.))
                     .shadow_md()
                     .flex()
+                    .flex_wrap()
                     .gap(px(12.))
-                    .child(self.tr("Object changed in other pane", "另一窗格更改了此对象"))
+                    .child(format!("{label} · {kind} ({draft_count})"))
+                    .when(recoverable, |alert| {
+                        alert.child(
+                            div()
+                                .id("restore-draft")
+                                .debug_selector(|| "restore-draft".into())
+                                .role(Role::Button)
+                                .aria_label(self.tr("Insert at caret", "在光标处插入"))
+                                .text_color(ui_theme.accent)
+                                .cursor_pointer()
+                                .child(self.tr("Insert at caret", "在光标处插入"))
+                                .on_editor_action(cx.listener(|this, _, window, cx| {
+                                    cx.stop_propagation();
+                                    this.session.update(cx, |s, cx| {
+                                        if s.restore_interrupted() {
+                                            window.focus(&s.focus_handle, cx);
+                                            cx.emit(DraftResolved::Inserted);
+                                        }
+                                        cx.notify();
+                                    });
+                                })),
+                        )
+                    })
                     .child(
                         div()
                             .id("copy-draft")
+                            .debug_selector(|| "copy-draft".into())
                             .role(Role::Button)
-                            .aria_label(self.tr("Copy draft", "复制草稿"))
+                            .aria_label(self.tr("Copy text", "复制文字"))
                             .text_color(ui_theme.accent)
                             .cursor_pointer()
-                            .child(self.tr("Copy draft", "复制草稿"))
+                            .child(self.tr("Copy text", "复制文字"))
                             .on_editor_action(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.session.update(cx, |s, cx| s.copy_interrupted(cx));
@@ -4147,14 +4192,16 @@ impl Render for EditorView {
                     .child(
                         div()
                             .id("discard-draft")
+                            .debug_selector(|| "discard-draft".into())
                             .role(Role::Button)
-                            .aria_label(self.tr("Dismiss", "关闭提示"))
+                            .aria_label(self.tr("Discard draft", "舍弃草稿"))
                             .cursor_pointer()
-                            .child(self.tr("Dismiss", "关闭提示"))
+                            .child(self.tr("Discard draft", "舍弃草稿"))
                             .on_editor_action(cx.listener(|this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.session.update(cx, |s, cx| {
-                                    s.interrupted_draft = None;
+                                    s.discard_interrupted();
+                                    cx.emit(DraftResolved::Discarded);
                                     cx.notify();
                                 });
                             })),
@@ -4497,5 +4544,63 @@ mod accessibility {
                 "{tree}"
             );
         });
+    }
+}
+
+#[cfg(test)]
+mod image_tests {
+    use super::*;
+    use gpui_kit::{AppContext, TestAppContext};
+    use writer_core::{GroupId, SheetSnapshot};
+
+    #[gpui_kit::test]
+    fn titled_image_previews_only_the_managed_file(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let dir = std::env::temp_dir().join(SheetId::generate().0);
+        let hash = "a".repeat(64);
+        let blob = dir.join("aa").join(&hash);
+        std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
+        let external = dir.join("outside.png");
+        let png = resvg::tiny_skia::Pixmap::new(8, 4)
+            .unwrap()
+            .encode_png()
+            .unwrap();
+        std::fs::write(&blob, &png).unwrap();
+        std::fs::write(&external, &png).unwrap();
+        let text = format!(
+            "正文\n![图](<asset://{hash}.png> \"说明\")\n![外部](<{}> '本机')",
+            external.display()
+        );
+        let snapshot = SheetSnapshot::new(SheetId::generate(), GroupId("g".into()), &text);
+        let session = cx.new(|c| EditorSession::new(snapshot, c));
+        let (editor, v) = cx.add_window_view(|_, c| {
+            let mut view = EditorView::new_observing(session.clone(), 480., c);
+            view.asset_root = Some(dir.clone());
+            view
+        });
+        v.run_until_parked();
+        v.update(|w, c| {
+            w.draw(c).clear(c);
+            assert!(
+                !editor
+                    .read(c)
+                    .image_dimensions_cache
+                    .borrow()
+                    .contains_key(&blob)
+            );
+            session.update(c, |s, cx| {
+                s.snapshot.bound_assets = std::collections::BTreeSet::from([hash.clone()]).into();
+                cx.notify();
+            });
+        });
+        v.run_until_parked();
+        v.update(|w, c| {
+            w.draw(c).clear(c);
+            let cache = editor.read(c).image_dimensions_cache.borrow();
+            assert_eq!(cache.get(&blob), Some(&Some((8, 4))));
+            assert!(!cache.contains_key(&external));
+            assert_eq!(session.read(c).snapshot.text_string(), text);
+        });
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

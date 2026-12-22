@@ -336,8 +336,11 @@ fn render_pixels_to_png(
     height: u32,
     pixels: &[u8],
 ) -> Result<(), DotLottieError> {
-    let file = File::create(path)?;
-    let mut encoder = png::Encoder::new(BufWriter::new(file), width, height);
+    let file = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(Path::new(".")))?;
+    let mut encoder = png::Encoder::new(BufWriter::new(file.as_file()), width, height);
+    encoder
+        .add_text_chunk("Software".into(), FRAME_GENERATOR.into())
+        .map_err(|error| DotLottieError::Render(error.to_string()))?;
     encoder.set_color(png::ColorType::Rgba);
     encoder.set_depth(png::BitDepth::Eight);
     let mut writer = encoder
@@ -345,7 +348,10 @@ fn render_pixels_to_png(
         .map_err(|error| DotLottieError::Render(error.to_string()))?;
     writer
         .write_image_data(pixels)
-        .map_err(|error| DotLottieError::Render(error.to_string()))
+        .and_then(|_| writer.finish())
+        .map_err(|error| DotLottieError::Render(error.to_string()))?;
+    file.persist(path).map_err(|error| error.error)?;
+    Ok(())
 }
 
 fn frame_metrics(pixels: &[u8], width: u32, height: u32) -> DotLottieFrameMetrics {
@@ -479,7 +485,10 @@ pub fn render_dotlottie(
     if let Some(parent) = output_base.parent() {
         fs::create_dir_all(parent)?;
     }
-    let stem = output_base.to_string_lossy();
+    let stem = output_base
+        .file_name()
+        .and_then(|s| s.to_str())
+        .ok_or_else(|| DotLottieError::Invalid("invalid frame output name".into()))?;
     let mut rendered = Vec::with_capacity(selected.len());
     let delays_for_positions = |positions: &[usize]| {
         positions
@@ -556,7 +565,7 @@ pub fn render_dotlottie(
         for pixel in &scratch {
             pixels.extend_from_slice(&pixel.to_le_bytes());
         }
-        let frame_path = PathBuf::from(format!("{stem}.frame-{frame:05}.png"));
+        let frame_path = output_base.with_file_name(format!("{stem}.frame-{frame:05}.png"));
         render_pixels_to_png(&frame_path, width, height, &pixels)?;
         let metrics = frame_metrics(&pixels, width, height);
         rendered.push(DotLottieRenderedFrame {
@@ -604,26 +613,7 @@ pub fn render_dotlottie(
     // A build may change its frame budget between runs. Remove stale sidecars
     // only after the new render has completed successfully, so a failed render
     // never destroys the last usable output.
-    if let Some(parent) = output_base.parent()
-        && let Some(prefix) = output_base.file_name().and_then(|value| value.to_str())
-    {
-        let prefix = format!("{prefix}.frame-");
-        let keep = rendered
-            .iter()
-            .map(|frame| format!("{prefix}{:05}.png", frame.frame))
-            .collect::<HashSet<_>>();
-        if let Ok(entries) = fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let candidate = entry.path();
-                let Some(name) = candidate.file_name().and_then(|value| value.to_str()) else {
-                    continue;
-                };
-                if name.starts_with(&prefix) && name.ends_with(".png") && !keep.contains(name) {
-                    let _ = fs::remove_file(candidate);
-                }
-            }
-        }
-    }
+    remove_stale_frames(output_base, |index| selected.binary_search(&index).is_ok());
     let unique_frame_count = rendered
         .iter()
         .map(|frame| frame.metrics.sha256.as_str())
@@ -646,30 +636,81 @@ pub fn render_dotlottie(
     })
 }
 
-fn raw_frame_paths(path: &Path) -> Vec<PathBuf> {
-    let Some(parent) = path.parent() else {
+// Output stems can themselves contain ".frame-". Exact numbering alone is
+// insufficient proof of ownership in a shared output directory. Tag new PNGs
+// and leave untagged legacy frames (or hand-made replacements) alone.
+const FRAME_GENERATOR: &str = "Sanxiu ThorVG frame v1";
+
+fn frame_files(base: &Path) -> Vec<(u32, PathBuf)> {
+    let Some(stem) = base.file_name().and_then(|s| s.to_str()) else {
         return Vec::new();
     };
-    let Some(stem) = path.file_stem().and_then(|value| value.to_str()) else {
-        return Vec::new();
-    };
+    let parent = base
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
     let prefix = format!("{stem}.frame-");
-    let mut frames = fs::read_dir(parent)
+    fs::read_dir(parent)
         .ok()
         .into_iter()
         .flatten()
         .filter_map(Result::ok)
         .filter_map(|entry| {
-            let candidate = entry.path();
-            let name = candidate.file_name()?.to_str()?;
-            let suffix = name.strip_prefix(&prefix)?.strip_suffix(".png")?;
-            let index = suffix.parse::<u32>().ok()?;
-            let metadata = candidate.metadata().ok()?;
+            let name = entry.file_name();
+            let digits = name.to_str()?.strip_prefix(&prefix)?.strip_suffix(".png")?;
+            if digits.len() != 5 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let metadata = entry.metadata().ok()?;
             (metadata.is_file() && metadata.len() <= MAX_PREVIEW_BYTES)
-                .then_some((index, candidate))
+                .then_some((digits.parse().ok()?, entry.path()))
         })
-        .collect::<Vec<_>>();
+        .collect()
+}
+
+fn generated_frame(path: &Path) -> bool {
+    // The tEXt chunk is emitted before the first IDAT. Never decode pixels
+    // or read arbitrary-sized files just to identify a stale cache entry.
+    let mut header = Vec::new();
+    let Ok(mut file) = File::open(path).map(|f| f.take(4096)) else {
+        return false;
+    };
+    if file.read_to_end(&mut header).is_err() {
+        return false;
+    }
+    let mut decoder = png::Decoder::new(Cursor::new(header));
+    decoder.set_limits(png::Limits { bytes: 65536 });
+    decoder.read_info().is_ok_and(|reader| {
+        reader
+            .info()
+            .uncompressed_latin1_text
+            .iter()
+            .any(|t| t.keyword == "Software" && t.text == FRAME_GENERATOR)
+    })
+}
+
+fn remove_stale_frames(base: &Path, keep: impl Fn(u32) -> bool) {
+    for (index, path) in frame_files(base) {
+        if !keep(index) && generated_frame(&path) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn raw_frame_paths(path: &Path) -> Vec<PathBuf> {
+    let mut frames = frame_files(&path.with_extension(""));
     frames.sort_by_key(|(index, _)| *index);
+    // New previews record their sample count so an unrelated numeric file
+    // or an untagged older frame cannot enter playback. Old markers still work.
+    if let Some(count) = fs::read_to_string(thorvg_marker_path(path))
+        .ok()
+        .and_then(|marker| marker.split_once('\n')?.1.parse::<u32>().ok())
+    {
+        frames.retain(|(index, _)| *index < count);
+        if frames.len() as u64 != u64::from(count) {
+            return Vec::new();
+        }
+    }
     frames.into_iter().map(|(_, path)| path).collect()
 }
 
@@ -692,7 +733,7 @@ fn native_cache_ready(path: &Path) -> bool {
     };
     let marker = fs::read_to_string(thorvg_marker_path(path)).ok();
     let preview = path.with_extension("preview.gif");
-    marker.as_deref() == Some(expected.as_str())
+    marker.as_deref().and_then(|value| value.lines().next()) == Some(expected.as_str())
         && preview.is_file()
         && preview
             .metadata()
@@ -704,7 +745,7 @@ fn native_cache_ready(path: &Path) -> bool {
 ///
 /// This is intentionally a background-friendly operation. The `.lottie` ZIP
 /// remains the source of truth, while the GIF is a disposable display cache.
-/// Existing sidecars are never overwritten. The renderer uses a modest output
+/// The renderer replaces its generated sidecars and uses a modest output
 /// scale and frame budget so an untrusted archive cannot turn a drag operation
 /// into an unbounded allocation.
 pub fn ensure_dotlottie_preview(path: impl AsRef<Path>) -> Result<PathBuf, DotLottieError> {
@@ -863,18 +904,7 @@ pub fn ensure_dotlottie_preview(path: impl AsRef<Path>) -> Result<PathBuf, DotLo
                 pixels.extend_from_slice(&pixel.to_le_bytes()[..]);
             }
             let frame_path = temporary_dir.path().join(format!("frame-{index:05}.png"));
-            {
-                let frame_file = File::create(&frame_path)?;
-                let mut png_encoder = png::Encoder::new(frame_file, target_width, target_height);
-                png_encoder.set_color(png::ColorType::Rgba);
-                png_encoder.set_depth(png::BitDepth::Eight);
-                let mut writer = png_encoder
-                    .write_header()
-                    .map_err(|error| DotLottieError::Render(error.to_string()))?;
-                writer
-                    .write_image_data(&pixels)
-                    .map_err(|error| DotLottieError::Render(error.to_string()))?;
-            }
+            render_pixels_to_png(&frame_path, target_width, target_height, &pixels)?;
             // Publish the first rendered frame as a poster before the full
             // animation cache is finished. This gives the reader an immediate
             // visual response while the remaining frames are generated in the
@@ -912,29 +942,21 @@ pub fn ensure_dotlottie_preview(path: impl AsRef<Path>) -> Result<PathBuf, DotLo
     fs::write(&temporary, gif_bytes)?;
     fs::rename(&temporary, &output)?;
     if let Some(stem) = path.file_stem().and_then(|value| value.to_str()) {
-        let prefix = format!("{stem}.frame-");
-        if let Ok(entries) = fs::read_dir(parent) {
-            for entry in entries.flatten() {
-                let candidate = entry.path();
-                let Some(name) = candidate.file_name().and_then(|value| value.to_str()) else {
-                    continue;
-                };
-                if name.starts_with(&prefix) && name.ends_with(".png") {
-                    let _ = fs::remove_file(candidate);
-                }
-            }
-        }
         for index in 0..rendered_frames {
             let frame_path = path.with_file_name(format!("{stem}.frame-{index:05}.png"));
-            let frame_tmp = frame_path.with_extension("png.tmp");
-            fs::copy(
+            fs::rename(
                 temporary_dir.path().join(format!("frame-{index:05}.png")),
-                &frame_tmp,
+                frame_path,
             )?;
-            fs::rename(frame_tmp, frame_path)?;
         }
+        remove_stale_frames(&path.with_extension(""), |index| {
+            (index as usize) < rendered_frames
+        });
     }
-    fs::write(thorvg_marker_path(path), source_digest_bytes(&bytes))?;
+    fs::write(
+        thorvg_marker_path(path),
+        format!("{}\n{rendered_frames}", source_digest_bytes(&bytes)),
+    )?;
     Ok(output)
 }
 
@@ -1008,7 +1030,35 @@ mod tests {
             .unwrap();
         zip.finish().unwrap();
 
+        let main = dir.path().join("demo");
+        let sibling = dir.path().join("demo.frame-intro");
+        render_dotlottie(&asset, &[0], &sibling, None).unwrap();
+        let neighbor = dir.path().join("demo.frame-intro.frame-00000.png");
+        let original = fs::read(&neighbor).unwrap();
+        let unrelated = [
+            "demo.frame-intro.poster.png",
+            "demo.frame-1.png",
+            "demo.frame-00042.png",
+        ];
+        for name in unrelated {
+            fs::write(dir.path().join(name), b"keep").unwrap();
+        }
+        render_dotlottie(&asset, &[0, 1], &main, None).unwrap();
+        let stale = dir.path().join("demo.frame-00001.png");
+        assert!(stale.exists());
+        assert!(render_dotlottie(&asset, &[0], &main, Some(&asset.join("fail.gif"))).is_err());
+        assert!(stale.exists());
+        render_dotlottie(&asset, &[0], &main, None).unwrap();
+        assert!(!stale.exists());
+        let old = dir.path().join("demo.frame-00008.png");
+        render_pixels_to_png(&old, 1, 1, &[0; 4]).unwrap();
         let preview = ensure_dotlottie_preview(&asset).unwrap();
+        assert!(!old.exists());
+        assert_eq!(dotlottie_frame_paths(&asset).len(), 4);
+        assert_eq!(fs::read(&neighbor).unwrap(), original);
+        for name in unrelated {
+            assert_eq!(fs::read(dir.path().join(name)).unwrap(), b"keep");
+        }
         assert_eq!(
             preview.extension().and_then(|ext| ext.to_str()),
             Some("gif")
