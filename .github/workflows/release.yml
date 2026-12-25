@@ -113,7 +113,7 @@ jobs:
             | sudo tar -xz -C /usr/local/bin nfpm
           nfpm --version
 
-      - name: Build and verify Linux candidate
+      - name: Build and verify Linux packages (.deb & Arch .pkg.tar.zst)
         id: package
         env:
           SANXIU_VERSION: ${{ needs.validate.outputs.version }}
@@ -124,37 +124,29 @@ jobs:
           dist/candidate-linux/writer --version
           dist/candidate-linux/writer doctor
 
-          mkdir -p dist/out
-          python3 -B apps/writer/packaging/publish_release.py pack-linux \
-            dist/candidate-linux \
-            "dist/out/sanxiu-${SANXIU_TAG}-linux-x86_64.tar.gz"
-
-          python3 -B apps/writer/packaging/publish_release.py render-pkgbuild \
-            --version "${SANXIU_VERSION}" \
-            --repo "${GITHUB_REPOSITORY}" \
-            --linux-tar "dist/out/sanxiu-${SANXIU_TAG}-linux-x86_64.tar.gz" \
-            --output "dist/out/PKGBUILD"
-
-          # Stage files for nFPM (.deb + Arch .pkg.tar.zst)
-          mkdir -p dist/nfpm-stage
+          mkdir -p dist/out dist/nfpm-stage
           cp -p dist/candidate-linux/writer dist/nfpm-stage/writer
           cp -p dist/candidate-linux/release.json dist/nfpm-stage/release.json
           cp -p dist/candidate-linux/io.github.kiscad.Sanxiu.desktop dist/nfpm-stage/io.github.kiscad.Sanxiu.desktop
           cp -p dist/candidate-linux/sanxiu.svg dist/nfpm-stage/sanxiu.svg
           cp -p dist/candidate-linux/sanxiu-128.png dist/nfpm-stage/sanxiu-128.png
           cp -p dist/candidate-linux/sanxiu-512.png dist/nfpm-stage/sanxiu-512.png
-          printf 'deb\n' > dist/nfpm-stage/install-mode.deb
-          printf 'arch\n' > dist/nfpm-stage/install-mode.arch
 
           export SANXIU_STAGE="$PWD/dist/nfpm-stage"
           python3 -c 'import os, pathlib; p = pathlib.Path("apps/writer/packaging/nfpm.yaml").read_text(); p = p.replace("${SANXIU_VERSION}", os.environ["SANXIU_VERSION"]).replace("${SANXIU_STAGE}", os.environ["SANXIU_STAGE"]); pathlib.Path("dist/nfpm.yaml").write_text(p)'
-          nfpm package -f dist/nfpm.yaml -p deb \
-            -t "dist/out/sanxiu_${SANXIU_VERSION}_amd64.deb"
-          nfpm package -f dist/nfpm.yaml -p archlinux \
-            -t "dist/out/sanxiu-${SANXIU_VERSION}-1-x86_64.pkg.tar.zst"
 
-          cp -p apps/writer/packaging/install.sh dist/out/install.sh
-          chmod 755 dist/out/install.sh
+          printf 'deb\n' > dist/nfpm-stage/install-mode
+          DEB_OUT="dist/out/sanxiu_${SANXIU_VERSION}_amd64.deb"
+          nfpm package -f dist/nfpm.yaml -p deb -t "$DEB_OUT"
+
+          printf 'arch\n' > dist/nfpm-stage/install-mode
+          ARCH_OUT="dist/out/sanxiu-${SANXIU_VERSION}-1-x86_64.pkg.tar.zst"
+          nfpm package -f dist/nfpm.yaml -p archlinux -t "$ARCH_OUT"
+
+          # Guard against accidentally packaging empty archives
+          test "$(stat -c%s "$DEB_OUT")" -gt 5000000
+          test "$(stat -c%s "$ARCH_OUT")" -gt 5000000
+          ls -lh dist/out
 
           FORMATS="$(python3 -c 'import json; print(json.load(open("dist/candidate-linux/release.json"))["formats"])')"
           echo "formats=${FORMATS}" >> "$GITHUB_OUTPUT"
@@ -177,23 +169,18 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
 
-      - name: Build and package macOS ARM64 (.dmg & .tar.gz)
+      - name: Build and package macOS ARM64 (.dmg)
         env:
           SANXIU_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
           python3 -B apps/writer/packaging/candidate.py build dist/candidate-macos --profile daily
-          mkdir -p dist/out dist/bundle
-
-          python3 -B apps/writer/packaging/mac_bundle.py dist/candidate-macos dist/bundle
-          python3 -B apps/writer/packaging/publish_release.py pack-macos \
-            dist/bundle/Sanxiu.app \
-            dist/candidate-macos/release.json \
-            "dist/out/sanxiu-${SANXIU_TAG}-macos-arm64.tar.gz"
+          mkdir -p dist/out
 
           python3 -B apps/writer/packaging/mac_dmg.py \
             dist/candidate-macos \
             "dist/out/sanxiu-${SANXIU_TAG}-macos-arm64.dmg"
+          ls -lh dist/out
 
       - uses: actions/upload-artifact@v4
         with:
@@ -242,12 +229,16 @@ jobs:
 
           ls -la dist/artifacts
 
-      - name: Publish GitHub Release
+      - name: Publish GitHub Release (3 installers only)
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ needs.validate.outputs.tag }}
           name: "Sanxiu ${{ needs.validate.outputs.tag }}"
+          body_path: dist/artifacts/release-body.md
           draft: ${{ needs.validate.outputs.is_draft == 'true' }}
           prerelease: ${{ needs.validate.outputs.is_prerelease == 'true' }}
           generate_release_notes: true
-          files: dist/artifacts/*
+          files: |
+            dist/artifacts/*.deb
+            dist/artifacts/*.pkg.tar.zst
+            dist/artifacts/*.dmg

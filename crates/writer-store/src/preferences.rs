@@ -261,6 +261,11 @@ pub fn resolve_active_vault_dir() -> PathBuf {
     })
 }
 
+/// Returns `true` when the user has already saved a vault location in `vault.json`.
+pub fn has_saved_vault_dir() -> bool {
+    bootstrap_config_path().is_file()
+}
+
 /// Persist the chosen Vault directory path to the global bootstrap pointer so future launches
 /// open the same Vault automatically.
 pub fn save_active_vault_dir(vault_dir: &Path) -> Result<(), std::io::Error> {

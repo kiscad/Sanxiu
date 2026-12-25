@@ -122,7 +122,7 @@ impl Startup {
         let is_first_setup = choices.len() == 1
             && !choices[0].path.join("FORMAT").is_file()
             && std::env::var_os("WRITER_DATA_DIR").is_none()
-            && writer_store::preferences::load_active_vault_dir().is_none();
+            && !writer_store::preferences::has_saved_vault_dir();
         let mut s = Self {
             choices,
             custom_path_input,

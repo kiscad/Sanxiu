@@ -169,27 +169,29 @@ def build_manifest(
         }
 
     targets = {}
+    deb = asset_entry(f"sanxiu_{version}_amd64.deb")
+    arch = asset_entry(f"sanxiu-{version}-1-x86_64.pkg.tar.zst")
     linux_tar = asset_entry(f"sanxiu-{tag}-linux-x86_64.tar.gz")
-    if linux_tar:
-        entry = dict(linux_tar)
-        deb = asset_entry(f"sanxiu_{version}_amd64.deb")
+    if linux_tar or deb or arch:
+        primary = linux_tar or deb or arch
+        entry = dict(primary)
         if deb:
             entry["deb"] = deb
-        arch = asset_entry(f"sanxiu-{version}-1-x86_64.pkg.tar.zst")
         if arch:
             entry["arch"] = arch
         targets["x86_64-unknown-linux-gnu"] = entry
 
+    dmg = asset_entry(f"sanxiu-{tag}-macos-arm64.dmg")
     mac_tar = asset_entry(f"sanxiu-{tag}-macos-arm64.tar.gz")
-    if mac_tar:
-        entry = dict(mac_tar)
-        dmg = asset_entry(f"sanxiu-{tag}-macos-arm64.dmg")
+    if mac_tar or dmg:
+        primary = mac_tar or dmg
+        entry = dict(primary)
         if dmg:
             entry["dmg"] = dmg
         targets["aarch64-apple-darwin"] = entry
 
     if not targets:
-        raise ValueError(f"No release tarballs found in {dist_dir}")
+        raise ValueError(f"No release packages found in {dist_dir}")
 
     manifest = {
         "schema": 1,
@@ -204,13 +206,26 @@ def build_manifest(
     }
 
     manifest_path = dist_dir / "latest.json"
-    manifest_path.write_text(
-        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n",
-        encoding="utf-8",
-    )
+    manifest_bytes = (
+        json.dumps(manifest, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+    manifest_path.write_bytes(manifest_bytes)
 
+    sig_b64 = ""
     if signing_key is not None:
         sign_ed25519(manifest_path, signing_key, dist_dir / "latest.json.sig")
+        sig_b64 = (dist_dir / "latest.json.sig").read_text(encoding="utf-8").strip()
+
+    # Also write an invisible release-body footer comment so GitHub Releases only needs
+    # to attach the 3 user-facing installers (.deb, .pkg.tar.zst, .dmg).
+    manifest_b64 = base64.b64encode(manifest_bytes).decode("ascii")
+    footer = f"<!-- sanxiu-release-manifest {manifest_b64} {sig_b64} -->\n"
+    body_lines = []
+    if notes.strip():
+        body_lines.append(notes.strip())
+        body_lines.append("")
+    body_lines.append(footer)
+    (dist_dir / "release-body.md").write_text("\n".join(body_lines), encoding="utf-8")
 
     # Compute SHA256SUMS for all release artifacts (excluding SHA256SUMS itself)
     checksums = []
