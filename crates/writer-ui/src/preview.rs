@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 /// Read the intrinsic display size of a local image without decoding its full
 /// pixel buffer. SVG uses its declared view box or width/height through usvg,
-/// while raster formats use the `imagesize` header parser. Vault blobs are
+/// while raster formats use the `imagesize` header parser. Legacy Vault blobs are
 /// extensionless, so SVG is attempted as a fallback when raster sniffing fails.
 pub fn image_dimensions(path: &Path) -> Option<(u32, u32)> {
     let is_svg = path
@@ -107,8 +107,8 @@ pub fn is_dotlottie_path(path: &Path) -> bool {
 
 /// Return the MIME type used when importing a supported editor asset.
 ///
-/// The vault stores bytes without an extension, so the URI preserves the
-/// original extension and this metadata lets backup/export consumers identify
+/// The URI preserves the original extension independently of the on-disk
+/// name. This metadata lets backup/export consumers identify
 /// the payload without guessing from its content.
 pub fn asset_mime_for_path(path: &Path) -> Option<&'static str> {
     if is_dotlottie_path(path) {
@@ -131,9 +131,12 @@ pub fn asset_mime_for_path(path: &Path) -> Option<&'static str> {
 }
 
 /// Resolve a content-addressed vault asset URI into its immutable blob path.
-/// The hash is the on-disk filename, while the extension is retained only in
-/// the URI so normal image and dotLottie readers can classify the bytes.
+/// The URI identifies the content and its type independently of its local name.
 pub fn resolve_asset_path(src: &str, asset_root: Option<&Path>) -> Option<PathBuf> {
+    writer_store::assets::resolve_blob_path(asset_root?, image_asset_hash(src)?)
+}
+
+pub(crate) fn image_asset_hash(src: &str) -> Option<&str> {
     let value = src.strip_prefix("asset://")?;
     let (hash, extension) = value.rsplit_once('.')?;
     if hash.len() != 64 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
@@ -158,60 +161,22 @@ pub fn resolve_asset_path(src: &str, asset_root: Option<&Path>) -> Option<PathBu
     ) {
         return None;
     }
-    let root = asset_root?;
-    let prefix = root.join(&hash[..2]);
-    let path = prefix.join(hash);
-    (root.symlink_metadata().ok()?.is_dir()
-        && prefix.symlink_metadata().ok()?.is_dir()
-        && path.symlink_metadata().ok()?.is_file())
-    .then_some(path)
+    Some(hash)
 }
 
-/// Lightweight metadata used by the editor's animation preview card.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct DotLottiePreview {
-    pub path: PathBuf,
-    pub animated_preview: Option<PathBuf>,
-    pub poster: Option<PathBuf>,
-    pub frame_paths: Vec<PathBuf>,
-    pub animation_id: String,
-    pub width: u32,
-    pub height: u32,
-    pub fps: u32,
-    pub total_frames: u32,
-}
+/// Inspection never looks for or generates display files next to the archive.
+pub type DotLottiePreview = writer_io::dotlottie::DotLottieAnimationInfo;
 
-/// Inspect a local dotLottie v2 archive without executing animation code or
-/// fetching external resources. ThorVG emits a disposable display cache beside
-/// the archive, with a deterministic poster fallback while it is preparing.
 pub fn inspect_dotlottie(path: &Path) -> Option<DotLottiePreview> {
-    // Content-addressed Vault blobs intentionally have no filename extension.
-    // The editor has already classified the source URI as `.lottie` before
-    // resolving it, so inspection must accept the extensionless blob path.
-    if !path.is_file() {
-        return None;
-    }
-    let info = writer_io::dotlottie::inspect_dotlottie_path(path).ok()?;
-    let animation = info
-        .animations
-        .iter()
-        .find(|animation| animation.id == info.initial_animation)
-        .or_else(|| info.animations.first())?;
-    Some(DotLottiePreview {
-        path: path.to_path_buf(),
-        animated_preview: writer_io::dotlottie::dotlottie_preview_path(path),
-        poster: writer_io::dotlottie::dotlottie_poster_path(path),
-        frame_paths: writer_io::dotlottie::dotlottie_frame_paths(path),
-        animation_id: animation.id.clone(),
-        width: animation.width,
-        height: animation.height,
-        fps: animation.fps,
-        total_frames: animation.total_frames,
-    })
+    let file = writer_store::assets::open_regular(path).ok()?;
+    let info = writer_io::dotlottie::inspect_dotlottie_reader(file).ok()?;
+    info.animations
+        .into_iter()
+        .find(|a| a.id == info.initial_animation)
 }
 
 /// Format a local dotLottie asset as a standalone Markdown image-like line.
-/// The editor treats the `.lottie` extension specially and uses its poster.
+/// The editor renders `.lottie` content directly from the archive.
 pub fn format_markdown_dotlottie_for_path(path: &Path) -> String {
     let alt = path
         .file_stem()

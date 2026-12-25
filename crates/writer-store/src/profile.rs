@@ -1,5 +1,5 @@
 //! Installation-level storage. Developer builds have no implicit route to a
-//! daily vault, its saved bindings, or the rclone token, even in release mode.
+//! daily vault or its saved sync bindings, even in release mode.
 use std::{
     env, fs, io,
     os::unix::fs::{DirBuilderExt, PermissionsExt},

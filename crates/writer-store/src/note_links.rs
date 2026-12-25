@@ -2,11 +2,11 @@
 //! distinguishes legacy IDs reused in independently initialized libraries.
 //! Neither machine-local identity nor a title participates in resolution.
 use crate::{
+    file_library::fast::FastView,
     library::{LibraryRepository, SheetSummary},
     schema::StoreError,
     sync_privacy::{LocalDeepLink, parse_deep_link},
 };
-use rusqlite::{Connection, OptionalExtension};
 use std::collections::HashSet;
 use writer_core::{InlineObject, ObjectKind, SheetId, xl::markdown_destinations};
 
@@ -63,13 +63,7 @@ pub struct Relations {
     pub incoming: Vec<Destination>,
 }
 
-fn collect(source: &str, objects: &[InlineObject]) -> Vec<NoteLink> {
-    let mut links = Vec::new();
-    let mut insert = |raw: &str| {
-        if let Some(link) = NoteLink::parse(raw) {
-            links.push(link);
-        }
-    };
+fn visit_links(source: &str, objects: &[InlineObject], mut insert: impl FnMut(&str)) {
     let mut stack = vec![(source, objects)];
     while let Some((body, objects)) = stack.pop() {
         for r in markdown_destinations(body) {
@@ -90,21 +84,21 @@ fn collect(source: &str, objects: &[InlineObject]) -> Vec<NoteLink> {
             }
         }
     }
+}
+
+pub(crate) fn collect(source: &str, objects: &[InlineObject]) -> Vec<NoteLink> {
+    let mut links = Vec::new();
+    let mut insert = |raw: &str| {
+        if let Some(link) = NoteLink::parse(raw) {
+            links.push(link);
+        }
+    };
+    visit_links(source, objects, &mut insert);
     let mut seen = HashSet::new();
     links.retain(|l| seen.insert(l.clone()));
     links
 }
 
-fn active(db: &Connection, id: &SheetId) -> Result<Option<(i64, String)>, StoreError> {
-    Ok(db
-        .query_row(
-            "SELECT s.created_at,substr(c.source,1,256) FROM sheets s JOIN checkpoints c
-           ON c.sheet_id=s.id AND c.rev=s.checkpoint_rev WHERE s.id=?1 AND s.deleted=0",
-            [&id.0],
-            |row| Ok((row.get(0)?, row.get(1)?)),
-        )
-        .optional()?)
-}
 fn title(source: &str) -> String {
     source
         .lines()
@@ -115,7 +109,52 @@ fn title(source: &str) -> String {
         .trim()
         .to_owned()
 }
+
 impl LibraryRepository {
+    /// Inspect saved, live notes on demand from Plan B originals.
+    pub fn citation_backlinks(
+        &self,
+        anchor_ids: &HashSet<String>,
+    ) -> Result<Vec<Destination>, StoreError> {
+        if anchor_ids.is_empty() {
+            return Ok(vec![]);
+        }
+        const PREFIX: &str = "writer-local://citation/";
+        let view = self.view()?;
+        let mut rows = view.all_note_rows()?;
+        rows.sort_by(|a, b| {
+            b["updated_at"]
+                .as_i64()
+                .cmp(&a["updated_at"].as_i64())
+                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
+        let mut hits = Vec::new();
+        for row in rows {
+            if row["deleted"] != 0 {
+                continue;
+            }
+            let doc = view.load_note_doc(&row)?;
+            let snap = FastView::snapshot_from_doc(&row, &doc)?;
+            let body = snap.text_string();
+            let mut matches = false;
+            visit_links(&body, &snap.objects, |url| {
+                matches |= url
+                    .strip_prefix(PREFIX)
+                    .is_some_and(|id| anchor_ids.contains(id))
+            });
+            if matches {
+                hits.push(Destination {
+                    link: NoteLink {
+                        id: snap.id,
+                        created: Some(row["created_at"].as_i64().unwrap_or(0)),
+                    },
+                    title: Some(title(&body)),
+                });
+            }
+        }
+        Ok(hits)
+    }
+
     pub fn resolve_note_link(&self, target: &NoteLink) -> Result<SheetSummary, StoreError> {
         let row = self.sheet_summary(&target.id)?;
         if !target.matches(&row) {
@@ -124,31 +163,53 @@ impl LibraryRepository {
         Ok(row)
     }
 
-    /// Read all relations in one consistent SQLite snapshot. Only current
-    /// checkpoints can produce backlinks. The substring predicate is only a
-    /// prefilter; Markdown and structured objects decide each real edge.
+    /// Read all relations in one consistent Plan B snapshot.
     pub fn note_relations(&self, id: &SheetId) -> Result<Relations, StoreError> {
-        let db = self.open_conn()?;
-        let tx = db.unchecked_transaction()?;
-        let (created, _) = active(&tx, id)?.ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
-        let mut query=tx.prepare(
-            "SELECT s.id,s.created_at,c.source,c.objects_json FROM sheets s JOIN checkpoints c
-                ON c.sheet_id=s.id AND c.rev=s.checkpoint_rev WHERE s.deleted=0 AND
-                (s.id=?1 OR instr(c.source,?2)>0 OR instr(c.objects_json,?2)>0) ORDER BY s.updated_at DESC,s.id")?;
-        let needle = format!("writer-local://sheet/{}", id.0);
-        let mut rows = query.query([&id.0, &needle])?;
+        let view = self.view()?;
+        let target_row = view
+            .note_row(&id.0)?
+            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+        if target_row["deleted"] != 0 {
+            return Err(StoreError::NotFound(id.0.clone()));
+        }
+        let created = target_row["created_at"].as_i64().unwrap_or(0);
+        let mut rows = view.all_note_rows()?;
+        rows.sort_by(|a, b| {
+            b["updated_at"]
+                .as_i64()
+                .cmp(&a["updated_at"].as_i64())
+                .then_with(|| a["id"].as_str().cmp(&b["id"].as_str()))
+        });
         let mut result = Relations::default();
-        while let Some(row) = rows.next()? {
-            let sid = SheetId(row.get(0)?);
-            let source: String = row.get(2)?;
-            let objects: Vec<InlineObject> = serde_json::from_str(&row.get::<_, String>(3)?)?;
-            let links = collect(&source, &objects);
-            if &sid == id {
+        for row in &rows {
+            if row["deleted"] != 0 {
+                continue;
+            }
+            let Some(sid_str) = row["id"].as_str() else {
+                continue;
+            };
+            let doc = view.load_note_doc(row)?;
+            let snap = FastView::snapshot_from_doc(row, &doc)?;
+            let source = snap.text_string();
+            let links = collect(&source, &snap.objects);
+            if sid_str == id.0 {
                 for link in links {
-                    let title = active(&tx, &link.id)?
-                        .filter(|(t, _)| link.created.is_none_or(|n| &n == t))
-                        .map(|(_, src)| title(&src));
-                    result.outgoing.push(Destination { link, title });
+                    let link_title = if let Some(dest_row) = view.note_row(&link.id.0)?
+                        && dest_row["deleted"] == 0
+                        && link
+                            .created
+                            .is_none_or(|t| t == dest_row["created_at"].as_i64().unwrap_or(0))
+                    {
+                        let dest_doc = view.load_note_doc(&dest_row)?;
+                        let dest_snap = FastView::snapshot_from_doc(&dest_row, &dest_doc)?;
+                        Some(title(&dest_snap.text_string()))
+                    } else {
+                        None
+                    };
+                    result.outgoing.push(Destination {
+                        link,
+                        title: link_title,
+                    });
                 }
             } else if links
                 .iter()
@@ -156,8 +217,8 @@ impl LibraryRepository {
             {
                 result.incoming.push(Destination {
                     link: NoteLink {
-                        id: sid,
-                        created: Some(row.get(1)?),
+                        id: SheetId(sid_str.to_owned()),
+                        created: Some(row["created_at"].as_i64().unwrap_or(0)),
                     },
                     title: Some(title(&source)),
                 });

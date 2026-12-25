@@ -5,10 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "webp"] }
+unicode-segmentation.workspace = true
+url = "2.5"
 flate2 = "1"
 ropey.workspace = true
-rusqlite.workspace = true
-rustix = { version = "1", features = ["fs"] }
+rusqlite = { workspace = true, features = ["hooks", "functions"] }
+rustix = { version = "1", features = ["fs", "process"] }
 serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true

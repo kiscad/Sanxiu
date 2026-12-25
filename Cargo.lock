@@ -10094,6 +10094,7 @@ version = "0.1.0"
 dependencies = [
  "aes-siv",
  "age",
+ "base64 0.22.1",
  "data-encoding",
  "gpui-kit",
  "hkdf 0.12.4",
@@ -10101,12 +10102,14 @@ dependencies = [
  "libc",
  "resvg",
  "rusqlite",
+ "rustix",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tracing",
  "tracing-subscriber",
+ "unicode-segmentation",
  "uuid",
  "writer-core",
  "writer-io",
@@ -10151,7 +10154,9 @@ dependencies = [
 name = "writer-store"
 version = "0.1.0"
 dependencies = [
+ "base64 0.22.1",
  "flate2",
+ "image",
  "ropey 1.6.1",
  "rusqlite",
  "rustix",
@@ -10161,6 +10166,8 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "unicode-segmentation",
+ "url",
  "uuid",
  "writer-core",
 ]
@@ -10169,6 +10176,7 @@ dependencies = [
 name = "writer-ui"
 version = "0.1.0"
 dependencies = [
+ "async-channel",
  "async-io",
  "core-text",
  "gpui-kit",
@@ -10178,9 +10186,12 @@ dependencies = [
  "mermaid-rs-renderer",
  "resvg",
  "syntect",
+ "tempfile",
  "two-face",
  "writer-core",
  "writer-io",
+ "writer-store",
+ "zip",
 ]
 
 [[package]]

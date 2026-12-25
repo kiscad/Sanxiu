@@ -758,6 +758,16 @@ fn link_suffix(tail: &str) -> Option<(usize, &str)> {
     None
 }
 
+/// Exporters parse the label and the parenthesized destination separately.
+/// Keep the label but consume the entire local-only citation destination.
+pub fn local_citation_suffix(tail: &str) -> Option<usize> {
+    let (len, target) = link_suffix(tail)?;
+    target
+        .trim_start_matches('<')
+        .starts_with("writer-local://citation/")
+        .then_some(len)
+}
+
 fn link_suffix_len(tail: &str) -> Option<usize> {
     link_suffix(tail).map(|(len, _)| len)
 }

@@ -4,7 +4,7 @@ use crate::code_highlight::{
 };
 use crate::editor_session::{DraftResolved, EditorSession, SlashCommandKind};
 use crate::preview::{
-    image_dimensions, is_dotlottie_path, parse_markdown_image_line, resolve_asset_path,
+    image_asset_hash, image_dimensions, is_dotlottie_path, parse_markdown_image_line,
     resolve_image_path,
 };
 use crate::projection::{DocumentProjection, ProjectedSegment};
@@ -31,6 +31,7 @@ use writer_core::{
     SheetId, TextStatistics, xl::parse_for_display,
 };
 
+mod asset_paths;
 mod decoration;
 mod dotlottie;
 mod equations;
@@ -487,37 +488,6 @@ struct CachedRenderAnalysis {
     block_ids: Vec<u64>,
 }
 
-#[derive(Clone, Copy)]
-struct DotLottiePlayerState {
-    playing: bool,
-    frame: usize,
-    last_tick: Option<std::time::Instant>,
-}
-
-impl Default for DotLottiePlayerState {
-    fn default() -> Self {
-        Self {
-            playing: true,
-            frame: 0,
-            last_tick: None,
-        }
-    }
-}
-
-/// Convert a sampled cache index back to the source animation frame number.
-/// The renderer stores at most 24 images, while the source can contain hundreds
-/// of frames. Keeping this conversion in one place avoids showing `2/24` for a
-/// `150`-frame animation.
-fn dotlottie_source_frame(current: usize, sampled_count: usize, total_frames: u32) -> u32 {
-    let total = total_frames.max(1) as u64;
-    if sampled_count <= 1 || total <= 1 {
-        return 1;
-    }
-    let last_sample = (sampled_count - 1) as u64;
-    let sample = (current as u64).min(last_sample);
-    ((sample.saturating_mul(total - 1) / last_sample) + 1).min(total) as u32
-}
-
 /// Top-level GPUI view hosting an `EditorSession` with keyboard, drag-select, clipboard,
 /// heading folding, visible scrollbar, continuous group sheet stream, and Ulysses XL styling.
 pub struct EditorView {
@@ -574,8 +544,8 @@ pub struct EditorView {
     cached_analysis: Option<CachedRenderAnalysis>,
     math_cache: RefCell<equations::Cache>,
     diagrams: RefCell<mermaid::Cache>,
+    asset_paths: RefCell<asset_paths::Lookups>,
     dotlottie_cache: RefCell<dotlottie::Cache>,
-    dotlottie_players: RefCell<HashMap<std::path::PathBuf, DotLottiePlayerState>>,
     dotlottie_viewer: Option<std::path::PathBuf>,
     dotlottie_viewer_previous: Option<FocusHandle>,
     dotlottie_viewer_focus: Option<FocusHandle>,
@@ -634,8 +604,8 @@ impl EditorView {
             cached_analysis: None,
             math_cache: RefCell::default(),
             diagrams: RefCell::default(),
+            asset_paths: RefCell::default(),
             dotlottie_cache: RefCell::default(),
-            dotlottie_players: RefCell::default(),
             dotlottie_viewer: None,
             dotlottie_viewer_previous: None,
             dotlottie_viewer_focus: None,
@@ -2361,16 +2331,14 @@ impl EditorView {
                     // Imported notes are untrusted. Opening a managed vault
                     // cannot authorize fetching an external image or probing
                     // arbitrary host paths mentioned in its Markdown.
-                    let resolved_path = match self.asset_root.as_deref() {
-                        Some(root) => parsed_img
-                            .src
-                            .strip_prefix("asset://")
-                            .and_then(|uri| uri.split_once('.'))
-                            .filter(|(hash, _)| {
+                    let resolved = match self.asset_root.as_deref() {
+                        Some(root) => image_asset_hash(&parsed_img.src)
+                            .filter(|hash| {
                                 self.session.read(cx).snapshot.bound_assets.contains(*hash)
                             })
-                            .and_then(|_| resolve_asset_path(&parsed_img.src, Some(root))),
-                        None => resolve_image_path(&parsed_img.src),
+                            .map(|hash| self.asset_paths.borrow_mut().lookup(root, hash, cx))
+                            .unwrap_or(asset_paths::State::Missing),
+                        None => asset_paths::State::from(resolve_image_path(&parsed_img.src)),
                     };
                     let is_dotlottie = is_dotlottie_path(std::path::Path::new(&parsed_img.src));
                     let is_remote = parsed_img.src.starts_with("http://")
@@ -2402,152 +2370,83 @@ impl EditorView {
                             });
                         }));
 
-                    if let Some(path) = resolved_path {
+                    if let asset_paths::State::Ready(path) = resolved {
                         if is_dotlottie {
-                            // Keep the `RefMut` alive only for the metadata lookup. A `match`
-                            // scrutinee extends temporaries through its arm, so calling
-                            // `borrow_mut` again below would otherwise panic when a preview
-                            // needs its generated fallback image.
+                            // Drop the mutable borrow before reading the displayed frame.
                             let metadata_state = {
                                 let mut cache = self.dotlottie_cache.borrow_mut();
-                                cache.lookup_metadata(&path, cx.entity(), cx)
+                                cache.lookup_metadata(&path, cx)
                             };
                             match metadata_state {
                                 dotlottie::MetadataState::Ready(animation) => {
-                                    let mut players = self.dotlottie_players.borrow_mut();
-                                    let player = players.entry(path.clone()).or_default();
-                                    let frame_count = animation.frame_paths.len();
-                                    if frame_count > 0 && player.playing {
-                                        let now = std::time::Instant::now();
-                                        let frame_interval = std::time::Duration::from_secs_f32(
-                                            (animation.total_frames.max(1) as f32
-                                                / frame_count as f32)
-                                                / animation.fps.max(1) as f32,
-                                        );
-                                        if player.last_tick.is_none_or(|last| {
-                                            now.duration_since(last) >= frame_interval
-                                        }) {
-                                            player.frame = (player.frame + 1) % frame_count;
-                                            player.last_tick = Some(now);
-                                        }
-                                        window.request_animation_frame();
-                                    }
-                                    if frame_count > 0 {
-                                        player.frame %= frame_count;
-                                    } else {
-                                        player.frame = 0;
-                                    }
-                                    let current_frame = player.frame;
-                                    let playing = player.playing;
-                                    drop(players);
-
-                                    let generating_path = animation.frame_paths.is_empty();
-                                    let generated_preview = if generating_path {
-                                        self.dotlottie_cache.borrow_mut().lookup(
-                                            &path,
-                                            cx.entity(),
-                                            cx,
-                                        )
-                                    } else {
-                                        None
-                                    };
-                                    let generation_failed = generating_path
-                                        && self.dotlottie_cache.borrow().failed(&path);
-                                    // Keep the image box deterministic. Without an explicit
-                                    // height GPUI first lays out the intrinsic poster/GIF size,
-                                    // then relays out again for every decoded frame, which makes
-                                    // the whole editor visibly jump while a cache is warming.
+                                    let display = self.dotlottie_cache.borrow().display(&path);
+                                    let playing = display.playing;
                                     let frame_width = (max_width - 22.0).max(1.0);
-                                    let frame_height = frame_width * animation.height.max(1) as f32
-                                        / animation.width.max(1) as f32;
-                                    // The GIF is decoded and animated as one stable resource.
-                                    // Switching the `img` source for every sampled PNG causes a
-                                    // decode flash on each frame. Use sampled PNGs only when
-                                    // paused or stepping, while playback uses the GIF cache.
-                                    let preview = if playing {
-                                        generated_preview
-                                            .or_else(|| animation.animated_preview.clone())
-                                            .or_else(|| animation.poster.clone())
-                                            .or_else(|| {
-                                                writer_io::dotlottie::dotlottie_poster_path(&path)
-                                            })
+                                    let frame_height = frame_width * animation.height as f32
+                                        / animation.width as f32;
+                                    let frame = if let Some(preview) = display.image {
+                                        img(preview)
+                                            .id(ElementId::Name(
+                                                format!("dotlottie-preview-image-{idx}").into(),
+                                            ))
+                                            .w_full()
+                                            .h_full()
+                                            .object_fit(ObjectFit::Contain)
+                                            .rounded(px(4.0))
+                                            .into_any_element()
                                     } else {
-                                        animation
-                                            .frame_paths
-                                            .get(current_frame)
-                                            .cloned()
-                                            .or(generated_preview)
-                                            .or_else(|| animation.poster.clone())
-                                            .or_else(|| {
-                                                writer_io::dotlottie::dotlottie_poster_path(&path)
+                                        div()
+                                            .text_xs()
+                                            .text_color(preview_muted)
+                                            .child(if display.failed {
+                                                self.tr(
+                                                    "dotLottie preview unavailable",
+                                                    "dotLottie 预览不可用",
+                                                )
+                                            } else if display.limited {
+                                                self.tr("Open to view animation", "打开以查看动画")
+                                            } else {
+                                                self.tr("Loading animation…", "正在载入动图…")
                                             })
+                                            .into_any_element()
                                     };
-                                    if let Some(preview) = preview {
-                                        card = card.child(
-                                            div()
-                                                .w_full()
-                                                .h(px(frame_height))
-                                                .flex_shrink_0()
-                                                .flex()
-                                                .justify_center()
-                                                .child(
-                                                    img(preview)
-                                                        .id(ElementId::Name(
-                                                            format!(
-                                                                "dotlottie-preview-image-{idx}"
-                                                            )
-                                                            .into(),
-                                                        ))
-                                                        .w_full()
-                                                        .h(px(frame_height))
-                                                        .object_fit(ObjectFit::Contain)
-                                                        .rounded(px(4.0)),
-                                                ),
-                                        );
-                                    } else {
-                                        card = card.child(
-                                            div()
-                                                .px(px(12.0))
-                                                .py(px(18.0))
-                                                .text_xs()
-                                                .text_color(preview_muted)
-                                                .child(if generation_failed {
-                                                    self.tr(
-                                                        "dotLottie preview unavailable",
-                                                        "dotLottie 预览不可用",
-                                                    )
-                                                } else {
-                                                    self.tr(
-                                                        "Generating dotLottie preview…",
-                                                        "正在生成 dotLottie 预览…",
-                                                    )
-                                                }),
-                                        );
-                                    }
-
+                                    let active = self.dotlottie_viewer.is_none();
+                                    let bounds = dotlottie::fit(
+                                        &animation,
+                                        frame_width,
+                                        frame_height,
+                                        window.scale_factor(),
+                                        false,
+                                    );
+                                    let visible = display.visible;
+                                    let area = div()
+                                        .w_full()
+                                        .h(px(frame_height))
+                                        .flex_shrink_0()
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .child(frame);
+                                    card = card.child(
+                                        div().w_full().child(area).on_children_prepainted(
+                                            move |children, w, _| {
+                                                if active
+                                                    && children.first().is_some_and(|b| {
+                                                        b.intersects(&w.content_mask().bounds)
+                                                    })
+                                                {
+                                                    visible.set(Some(bounds));
+                                                }
+                                            },
+                                        ),
+                                    );
                                     let player_path = path.clone();
                                     let play_label = if playing { "Pause" } else { "Play" };
                                     let play_label_zh = if playing { "暂停" } else { "播放" };
-                                    let frame_status = if animation.frame_paths.is_empty() {
-                                        if generation_failed {
-                                            self.tr("Frames unavailable", "帧不可用").to_owned()
-                                        } else {
-                                            self.tr("Preparing frames…", "正在准备帧…").to_owned()
-                                        }
-                                    } else {
-                                        // The cache stores at most 24 sampled images. Report
-                                        // the corresponding source frame so the counter remains
-                                        // meaningful for a 150-frame animation.
-                                        let source_frame = dotlottie_source_frame(
-                                            current_frame,
-                                            animation.frame_paths.len(),
-                                            animation.total_frames,
-                                        );
-                                        format!(
-                                            "Frame {source_frame}/{}",
-                                            animation.total_frames.max(1)
-                                        )
-                                    };
+                                    let frame_status = format!(
+                                        "Frame {}/{}",
+                                        display.current, animation.total_frames
+                                    );
                                     let mut controls = div()
                                         .id(ElementId::Name(
                                             format!("dotlottie-controls-{idx}").into(),
@@ -2558,13 +2457,12 @@ impl EditorView {
                                         .gap(px(6.0))
                                         .text_xs()
                                         .child(div().text_color(preview_muted).child(frame_status));
-                                    for (label, label_zh, delta) in [
-                                        ("◀", "上一帧", -1isize),
-                                        (play_label, play_label_zh, 0isize),
-                                        ("▶", "下一帧", 1isize),
+                                    for (label, label_zh, action) in [
+                                        ("◀", "上一帧", dotlottie::Action::Previous),
+                                        (play_label, play_label_zh, dotlottie::Action::Toggle),
+                                        ("▶", "下一帧", dotlottie::Action::Next),
                                     ] {
                                         let key = player_path.clone();
-                                        let available = !animation.frame_paths.is_empty();
                                         controls = controls.child(
                                             div()
                                                 .id(ElementId::Name(
@@ -2577,37 +2475,13 @@ impl EditorView {
                                                 .py(px(3.0))
                                                 .rounded(px(4.0))
                                                 .bg(preview_border)
-                                                .opacity(if delta == 0 || available {
-                                                    1.0
-                                                } else {
-                                                    0.45
-                                                })
                                                 .cursor_pointer()
                                                 .on_editor_action(cx.listener(
                                                     move |this, _, _, cx| {
                                                         cx.stop_propagation();
-                                                        let mut players =
-                                                            this.dotlottie_players.borrow_mut();
-                                                        let state =
-                                                            players.entry(key.clone()).or_default();
-                                                        if delta == 0 {
-                                                            state.playing = !state.playing;
-                                                            state.last_tick =
-                                                                Some(std::time::Instant::now());
-                                                        } else {
-                                                            let len = writer_io::dotlottie::dotlottie_frame_paths(
-                                                                &key,
-                                                            )
-                                                            .len();
-                                                            if len > 0 {
-                                                                state.frame = if delta < 0 {
-                                                                    state.frame.saturating_sub(1)
-                                                                } else {
-                                                                    (state.frame + 1).min(len - 1)
-                                                                };
-                                                                state.playing = false;
-                                                            }
-                                                        }
+                                                        this.dotlottie_cache
+                                                            .get_mut()
+                                                            .act(&key, action);
                                                         cx.notify();
                                                     },
                                                 ))
@@ -2620,6 +2494,7 @@ impl EditorView {
                                             .id(ElementId::Name(
                                                 format!("dotlottie-expand-{idx}").into(),
                                             ))
+                                            .debug_selector(|| format!("dotlottie-expand-{idx}"))
                                             .role(Role::Button)
                                             .aria_label(self.tr("Maximize", "最大化"))
                                             .px(px(8.0))
@@ -2632,7 +2507,14 @@ impl EditorView {
                                                     cx.stop_propagation();
                                                     this.dotlottie_viewer = Some(key.clone());
                                                     this.dotlottie_viewer_previous =
-                                                        Some(cx.focus_handle());
+                                                        window.focused(cx).or_else(|| {
+                                                            Some(
+                                                                this.session
+                                                                    .read(cx)
+                                                                    .focus_handle
+                                                                    .clone(),
+                                                            )
+                                                        });
                                                     let focus = cx.focus_handle();
                                                     window.focus(&focus, cx);
                                                     this.dotlottie_viewer_focus = Some(focus);
@@ -2756,6 +2638,14 @@ impl EditorView {
                                     .rounded(px(4.0)),
                             );
                         }
+                    } else if matches!(resolved, asset_paths::State::Pending) {
+                        card = card.child(
+                            div()
+                                .py(px(18.))
+                                .text_xs()
+                                .text_color(preview_muted)
+                                .child(self.tr("Loading attachment…", "正在读取附件…")),
+                        );
                     } else if is_remote && self.asset_root.is_none() {
                         card = card.child(
                             img(parsed_img.src.clone())
@@ -3237,54 +3127,28 @@ impl EditorView {
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let path = self.dotlottie_viewer.clone()?;
-        let preview = self.dotlottie_cache.borrow().ready(&path)?;
-        let frames = preview.frame_paths.clone();
-        let frame_count = frames.len();
-        let player = self
-            .dotlottie_players
-            .get_mut()
-            .entry(path.clone())
-            .or_default();
-        if frame_count > 0 {
-            player.frame %= frame_count;
-            if player.playing {
-                let now = std::time::Instant::now();
-                let interval = std::time::Duration::from_secs_f32(
-                    (preview.total_frames.max(1) as f32 / frame_count as f32)
-                        / preview.fps.max(1) as f32,
-                );
-                if player
-                    .last_tick
-                    .is_none_or(|last| now.duration_since(last) >= interval)
-                {
-                    player.frame = (player.frame + 1) % frame_count;
-                    player.last_tick = Some(now);
-                }
-                window.request_animation_frame();
-            }
-        }
-        let current = player.frame;
-        let playing = player.playing;
-        // Keep playback on the single animated GIF resource. Replacing an image
-        // source with a newly decoded PNG on every tick causes visible flashing.
-        let source = if playing {
-            preview
-                .animated_preview
-                .clone()
-                .or_else(|| frames.get(current).cloned())
-                .or(preview.poster.clone())
-                .or_else(|| writer_io::dotlottie::dotlottie_poster_path(&path))
-        } else {
-            frames
-                .get(current)
-                .cloned()
-                .or(preview.poster.clone())
-                .or_else(|| writer_io::dotlottie::dotlottie_poster_path(&path))
+        let Some(preview) = self.dotlottie_cache.borrow().ready(&path) else {
+            self.dotlottie_viewer = None;
+            self.dotlottie_viewer_focus = None;
+            self.dotlottie_viewer_previous = None;
+            cx.notify();
+            return None;
         };
+        let display = self.dotlottie_cache.borrow().display(&path);
+        let viewport = window.viewport_size();
+        display.visible.set(Some(dotlottie::fit(
+            &preview,
+            viewport.width.into(),
+            (f32::from(viewport.height) - 48.).max(1.),
+            window.scale_factor(),
+            true,
+        )));
+        let playing = display.playing;
+        let source = display.image;
+        use dotlottie::Action;
         let focus = self.dotlottie_viewer_focus.clone()?;
         let theme =
             crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
-        let viewport = window.viewport_size();
         let close = |this: &mut EditorView, w: &mut Window, cx: &mut Context<EditorView>| {
             this.dotlottie_viewer = None;
             this.dotlottie_viewer_focus = None;
@@ -3293,7 +3157,7 @@ impl EditorView {
             }
             cx.notify();
         };
-        let button = |id: &'static str, label: &'static str, action: &'static str| {
+        let button = |id: &'static str, label: &'static str, action: Action| {
             let key = path.clone();
             div()
                 .id(id)
@@ -3306,32 +3170,7 @@ impl EditorView {
                 .hover(|d| d.bg(theme.bg_button_hover))
                 .on_editor_action(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    let mut players = this.dotlottie_players.borrow_mut();
-                    let state = players.entry(key.clone()).or_default();
-                    let len = writer_io::dotlottie::dotlottie_frame_paths(&key).len();
-                    match action {
-                        "first" if len > 0 => {
-                            state.frame = 0;
-                            state.playing = false;
-                        }
-                        "previous" if len > 0 => {
-                            state.frame = state.frame.saturating_sub(1);
-                            state.playing = false;
-                        }
-                        "next" if len > 0 => {
-                            state.frame = (state.frame + 1) % len;
-                            state.playing = false;
-                        }
-                        "last" if len > 0 => {
-                            state.frame = len - 1;
-                            state.playing = false;
-                        }
-                        "play" => {
-                            state.playing = !state.playing;
-                            state.last_tick = Some(std::time::Instant::now());
-                        }
-                        _ => {}
-                    }
+                    this.dotlottie_cache.get_mut().act(&key, action);
                     cx.notify();
                 }))
                 .child(label)
@@ -3346,18 +3185,18 @@ impl EditorView {
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme.hairline)
-            .child(button("dotlottie-viewer-first", "首帧", "first"))
-            .child(button("dotlottie-viewer-prev", "上一帧", "previous"))
+            .child(button("dotlottie-viewer-first", "首帧", Action::First))
+            .child(button("dotlottie-viewer-prev", "上一帧", Action::Previous))
             .child(button(
                 "dotlottie-viewer-play",
                 if playing { "暂停" } else { "播放" },
-                "play",
+                Action::Toggle,
             ))
-            .child(button("dotlottie-viewer-next", "下一帧", "next"))
-            .child(button("dotlottie-viewer-last", "末帧", "last"))
+            .child(button("dotlottie-viewer-next", "下一帧", Action::Next))
+            .child(button("dotlottie-viewer-last", "末帧", Action::Last))
             .child(div().text_xs().text_color(theme.fg_muted).child(format!(
                 "Frame {}/{}",
-                dotlottie_source_frame(current, frame_count, preview.total_frames),
+                display.current,
                 preview.total_frames.max(1)
             )))
             .child(
@@ -3380,8 +3219,8 @@ impl EditorView {
             );
         let image = source.map(|source| {
             img(source)
-                .max_w_full()
-                .max_h_full()
+                .w_full()
+                .h_full()
                 .object_fit(ObjectFit::Contain)
                 .rounded(px(4.))
         });
@@ -3390,7 +3229,11 @@ impl EditorView {
             None => div()
                 .text_sm()
                 .text_color(theme.fg_muted)
-                .child(self.tr("Preparing frames…", "正在准备帧…"))
+                .child(if display.failed || display.limited {
+                    self.tr("Preview unavailable", "预览不可用")
+                } else {
+                    self.tr("Loading animation…", "正在载入动图…")
+                })
                 .into_any_element(),
         };
         let panel = div()
@@ -3410,54 +3253,17 @@ impl EditorView {
             .on_any_mouse_down(|_, _, cx| cx.stop_propagation())
             .on_key_down(cx.listener(move |this, event: &KeyDownEvent, w, cx| {
                 cx.stop_propagation();
-                match event.keystroke.key.as_str() {
-                    "escape" => close(this, w, cx),
-                    "left" | "arrowleft" => {
-                        let mut players = this.dotlottie_players.borrow_mut();
-                        let state = players.entry(path.clone()).or_default();
-                        state.frame = state.frame.saturating_sub(1);
-                        state.playing = false;
-                        cx.notify();
-                    }
-                    "home" => {
-                        let len = writer_io::dotlottie::dotlottie_frame_paths(&path).len();
-                        if len > 0 {
-                            let mut players = this.dotlottie_players.borrow_mut();
-                            let state = players.entry(path.clone()).or_default();
-                            state.frame = 0;
-                            state.playing = false;
-                            cx.notify();
-                        }
-                    }
-                    "right" | "arrowright" => {
-                        let len = writer_io::dotlottie::dotlottie_frame_paths(&path).len();
-                        if len > 0 {
-                            let mut players = this.dotlottie_players.borrow_mut();
-                            let state = players.entry(path.clone()).or_default();
-                            state.frame = (state.frame + 1) % len;
-                            state.playing = false;
-                            cx.notify();
-                        }
-                    }
-                    "end" => {
-                        let len = writer_io::dotlottie::dotlottie_frame_paths(&path).len();
-                        if len > 0 {
-                            let mut players = this.dotlottie_players.borrow_mut();
-                            let state = players.entry(path.clone()).or_default();
-                            state.frame = len - 1;
-                            state.playing = false;
-                            cx.notify();
-                        }
-                    }
-                    "space" => {
-                        let mut players = this.dotlottie_players.borrow_mut();
-                        let state = players.entry(path.clone()).or_default();
-                        state.playing = !state.playing;
-                        state.last_tick = Some(std::time::Instant::now());
-                        cx.notify();
-                    }
-                    _ => {}
-                }
+                let action = match event.keystroke.key.as_str() {
+                    "escape" => return close(this, w, cx),
+                    "left" | "arrowleft" => Action::Previous,
+                    "home" => Action::First,
+                    "right" | "arrowright" => Action::Next,
+                    "end" => Action::Last,
+                    "space" => Action::Toggle,
+                    _ => return,
+                };
+                this.dotlottie_cache.get_mut().act(&path, action);
+                cx.notify();
             }))
             .child(toolbar)
             .child(
@@ -3688,6 +3494,14 @@ impl Render for EditorView {
                 cache.begin();
                 cache.finish(cx);
                 this.diagrams.get_mut().finish(cx);
+                this.dotlottie_cache.get_mut().release(cx);
+            })
+            .detach();
+            cx.observe_window_visibility(window, |view, visibility, _, cx| {
+                if !visibility.is_visible() {
+                    view.dotlottie_cache.get_mut().suspend(cx);
+                }
+                cx.notify();
             })
             .detach();
             let focus = self.session.read(cx).focus_handle.clone();
@@ -3710,8 +3524,10 @@ impl Render for EditorView {
             self.folded_keys.clear();
             self.rail_folds.clear();
             self.viewer = None;
+            self.dotlottie_cache.get_mut().release(cx);
             self.dotlottie_viewer = None;
             self.dotlottie_viewer_previous = None;
+            self.dotlottie_viewer_focus = None;
             self.image_viewer = None;
             self.image_viewer_previous = None;
             self.image_viewer_focus = None;
@@ -3719,6 +3535,7 @@ impl Render for EditorView {
             self.image_viewer_zoom = None;
             self.image_viewer_scroll.set_offset(Default::default());
             self.image_dimensions_cache.borrow_mut().clear();
+            self.asset_paths.get_mut().clear_missing();
             self.folded_sheet_id = Some(current_sheet_id);
         }
 
@@ -4476,24 +4293,16 @@ impl Render for EditorView {
             );
         }
 
+        if self.dotlottie_cache.get_mut().has_entries() {
+            // Prepaint supplies clipped bounds, including duplicate uses of a
+            // single asset. Only then decide which players need another frame.
+            cx.defer_in(window, |view, window, cx| {
+                view.dotlottie_cache.get_mut().finish(window, cx)
+            });
+        }
         root.children(self.diagram_viewer(window, cx))
             .children(self.dotlottie_viewer_element(window, cx))
             .children(self.image_viewer_element(window, cx))
-    }
-}
-
-#[cfg(test)]
-mod dotlottie_tests {
-    use super::dotlottie_source_frame;
-
-    #[test]
-    fn sampled_frame_maps_to_source_endpoints() {
-        assert_eq!(dotlottie_source_frame(0, 24, 150), 1);
-        assert_eq!(dotlottie_source_frame(1, 24, 150), 7);
-        assert_eq!(dotlottie_source_frame(23, 24, 150), 150);
-        assert_eq!(dotlottie_source_frame(99, 24, 150), 150);
-        assert_eq!(dotlottie_source_frame(0, 0, 150), 1);
-        assert_eq!(dotlottie_source_frame(0, 1, 1), 1);
     }
 }
 

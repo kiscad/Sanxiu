@@ -1,8 +1,10 @@
 //! Safe inspection helpers for dotLottie v2 assets.
 //!
-//! This module reads a `.lottie` ZIP manifest and selected animation metadata,
-//! and can generate a bounded raster preview cache. It deliberately does not
-//! execute scripts, fetch URLs, or write arbitrary archive entries.
+//! Inspect a `.lottie` ZIP and render editor frames in memory. File-based
+//! rendering remains available separately for explicit authoring exports.
+
+mod memory;
+pub use memory::MemoryPlayer;
 
 use dotlottie_rs::{ColorSpace, Player};
 use serde::{Deserialize, Serialize};
@@ -82,6 +84,8 @@ pub struct DotLottieAnimationInfo {
     pub width: u32,
     pub height: u32,
     pub fps: u32,
+    /// Source frame rate in thousandths of a frame per second, e.g. 29_970.
+    pub fps_milli: u32,
     pub total_frames: u32,
 }
 
@@ -268,6 +272,7 @@ fn inspect_archive<R: Read + std::io::Seek>(
             width: animation.w,
             height: animation.h,
             fps: animation.fr.round().clamp(1.0, u32::MAX as f64) as u32,
+            fps_milli: (animation.fr * 1000.0).round().max(1.0) as u32,
             total_frames: total_frames.ceil() as u32,
         });
     }
@@ -283,7 +288,11 @@ pub fn inspect_dotlottie_bytes(bytes: &[u8]) -> Result<DotLottieInfo, DotLottieE
 }
 
 pub fn inspect_dotlottie_path(path: impl AsRef<Path>) -> Result<DotLottieInfo, DotLottieError> {
-    inspect_archive(ZipArchive::new(File::open(path)?)?)
+    inspect_dotlottie_reader(File::open(path)?)
+}
+
+pub fn inspect_dotlottie_reader(file: File) -> Result<DotLottieInfo, DotLottieError> {
+    inspect_archive(ZipArchive::new(file)?)
 }
 
 /// Resolve the optional poster emitted by dotlottie-lab next to the asset.

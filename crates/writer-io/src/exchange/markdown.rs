@@ -2,10 +2,14 @@
 use super::{FidelityStatus, ImportItemReport};
 use crate::{ExportMode, ExportScope, build_export_plan, render_export_ir};
 use std::{
+    borrow::Cow,
     collections::HashSet,
     path::{Component, Path, PathBuf},
 };
-use writer_core::SheetSnapshot;
+use writer_core::{
+    SheetSnapshot,
+    xl::{display_links, local_citation_suffix},
+};
 
 #[derive(Default)]
 pub struct Names {
@@ -15,8 +19,22 @@ pub struct Names {
 impl Names {
     /// Files and directories share a single case-insensitive namespace.
     pub fn allocate(&mut self, parent: &Path, title: &str, extension: &str) -> PathBuf {
+        // A heading can itself contain a citation. Strip its destination
+        // before truncation, collision handling and recording the filename
+        // in the export report. The original title in the vault stays intact.
+        let mut label = Cow::Borrowed(title);
+        if title.contains("writer-local://citation/") {
+            for span in display_links(title).into_iter().rev() {
+                let suffix = &title[span.content_range.end + 1..span.full_range.end];
+                if local_citation_suffix(suffix).is_some() {
+                    label
+                        .to_mut()
+                        .replace_range(span.full_range, &title[span.content_range]);
+                }
+            }
+        }
         let mut base = String::new();
-        for c in title.trim().chars() {
+        for c in label.trim().chars() {
             if base.len() + c.len_utf8() > 160 {
                 break;
             }
@@ -133,6 +151,21 @@ pub fn portable_body(sheet: &SheetSnapshot, report: &mut ImportItemReport) -> St
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn citation_titles_collide_only_after_the_private_destinations_are_removed() {
+        let mut names = Names::default();
+        let first = names.allocate(
+            Path::new(""),
+            "读数 [初版](writer-local://citation/a) [修订](<writer-local://citation/b> \"标题\")",
+            ".md",
+        );
+        assert_eq!(first, Path::new("读数 初版 修订.md"));
+        assert_eq!(
+            names.allocate(Path::new(""), "读数 初版 修订", ".md"),
+            Path::new("读数 初版 修订 (2).md"),
+        );
+    }
+
     #[test]
     fn safe_case_collisions_unicode_and_traversal() {
         let mut n = Names::default();

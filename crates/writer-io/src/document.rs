@@ -536,7 +536,12 @@ impl Builder {
                             } else {
                                 None
                             };
-                            if let Some(tail) = src[cursor..end].strip_prefix('(')
+                            if let Some(len) =
+                                writer_core::xl::local_citation_suffix(&src[cursor..end])
+                            {
+                                cursor += len;
+                                url = None;
+                            } else if let Some(tail) = src[cursor..end].strip_prefix('(')
                                 && let Some((target, _)) = tail.split_once(')')
                                 && safe_link(target)
                             {

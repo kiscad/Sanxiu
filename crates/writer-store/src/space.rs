@@ -30,7 +30,10 @@ pub(crate) fn database_bytes(db: &Connection) -> Result<u64, StoreError> {
     Ok(bytes.saturating_mul(pages))
 }
 
-pub(crate) fn attachment_bytes(db: &Connection, pool: Option<&Path>) -> Result<u64, StoreError> {
+pub(crate) fn attachment_bytes(
+    db: &Connection,
+    pool: Option<&crate::assets::AssetStore>,
+) -> Result<u64, StoreError> {
     let mut size = 0u64;
     let mut query = db.prepare(
         "SELECT sha256,byte_len FROM assets WHERE sha256 IN (SELECT sha256 FROM asset_refs)",
@@ -39,11 +42,9 @@ pub(crate) fn attachment_bytes(db: &Connection, pool: Option<&Path>) -> Result<u
     while let Some(row) = rows.next()? {
         let hash: String = row.get(0)?;
         let len: u64 = row.get(1)?;
-        if let Some(root) = pool
-            && crate::assets::valid_hash(&hash)
-            && root
-                .join(&hash[..2])
-                .join(&hash)
+        if let Some(store) = pool
+            && let Some(path) = store.existing_blob(&hash)?
+            && path
                 .symlink_metadata()
                 .is_ok_and(|m| m.is_file() && m.len() == len)
         {

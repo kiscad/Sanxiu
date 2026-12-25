@@ -1,17 +1,19 @@
-//! M03 library queries & mutations built directly on SQLite:
-//! groups, sheet listing/summaries, glued chains, trash/restore, and workspace state persistence.
-
-use crate::schema::StoreError;
-use crate::schema::write_transaction;
-use crate::writer_queue::{
-    check_revisions, copy_sheet, ensure_group_writable, ensure_sheet_writable,
-    load_sheet_from_conn, ordered_ids, resolve_object_conflicts, save_revision, set_order,
-    trash_one,
+//! Library queries & mutations backed directly by Plan B (`file_library`):
+//! `FastView` + disposable `cache/index.sqlite` for reads, `file_library::Writer` for writes,
+//! and `local/workspace.json` for device-local UI state.
+use crate::file_library::{
+    Action, Attachment, Receipt, Request, Snapshot, Writer,
+    fast::FastView,
+    index::{self, IndexUpdater},
+    operations::Operation,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use crate::schema::StoreError;
+use crate::writer_queue::now_unix_secs;
 use serde::{Deserialize, Serialize};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::io::Write;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use writer_core::{
@@ -70,7 +72,6 @@ impl Default for WorkspaceState {
 }
 
 /// Optional navigation and pane layout for the same snapshot as WorkspaceState.
-/// Selection direction and affinity are preserved in both forward and back history.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceExtras {
@@ -78,6 +79,9 @@ pub struct WorkspaceExtras {
     pub scroll: HashMap<SheetId, f32>,
     /// Most recently opened first, separate from back/forward history.
     pub recent: Vec<SheetId>,
+    /// Device-local recency hints. Opaque source IDs only.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_captures: Vec<String>,
     pub nav_history: Vec<SheetId>,
     pub nav_history_index: usize,
     pub split_ratio: f32,
@@ -85,12 +89,14 @@ pub struct WorkspaceExtras {
     pub sheet_list_width: f32,
     pub dashboard_width: f32,
 }
+
 impl Default for WorkspaceExtras {
     fn default() -> Self {
         Self {
             anchors: HashMap::new(),
             scroll: HashMap::new(),
             recent: Vec::new(),
+            recent_captures: Vec::new(),
             nav_history: Vec::new(),
             nav_history_index: 0,
             split_ratio: 0.5,
@@ -100,11 +106,16 @@ impl Default for WorkspaceExtras {
         }
     }
 }
+
 impl WorkspaceExtras {
     fn normalized(mut self) -> Self {
         let mut seen = HashSet::new();
         self.recent.retain(|id| seen.insert(id.clone()));
         self.recent.truncate(100);
+        let mut captures = HashSet::new();
+        self.recent_captures
+            .retain(|id| uuid::Uuid::try_parse(id).is_ok() && captures.insert(id.clone()));
+        self.recent_captures.truncate(20);
         self.nav_history_index = self
             .nav_history_index
             .min(self.nav_history.len().saturating_sub(1));
@@ -137,8 +148,6 @@ struct ReadStats {
     search_rows: AtomicU64,
 }
 
-/// Cumulative high-level repository reads. Clones share counters. Source bytes
-/// exclude object payloads, SQLite pages and the writer's own reads for commits.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ReadStatsSnapshot {
     pub summary_queries: u64,
@@ -169,27 +178,6 @@ impl ReadStats {
     }
 }
 
-/// Read-only or short-transaction library helper backed by the same SQLite WAL database.
-#[derive(Debug, Clone)]
-pub struct LibraryRepository {
-    db_path: std::path::PathBuf,
-    stats: Arc<ReadStats>,
-    read_only: bool,
-}
-
-// Hold the same lease through the last SQLite operation, even for callers
-// that use a standalone repository rather than an editor's store.
-pub(crate) struct RepoConnection {
-    db: Connection,
-    _lease: Option<Arc<crate::vault_lock::Lease>>,
-}
-impl std::ops::Deref for RepoConnection {
-    type Target = Connection;
-    fn deref(&self) -> &Connection {
-        &self.db
-    }
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SearchScope {
     All,
@@ -197,226 +185,254 @@ pub enum SearchScope {
     Keywords,
 }
 
+/// Library query & mutation facade backed directly by Plan B (`file_library`).
+#[derive(Debug, Clone)]
+pub struct LibraryRepository {
+    root: PathBuf,
+    db_path: PathBuf,
+    stats: Arc<ReadStats>,
+    read_only: bool,
+}
+
+fn normalize_root(path: &Path) -> PathBuf {
+    if path
+        .file_name()
+        .is_some_and(|n| n == "FORMAT" || n == "library.sqlite")
+    {
+        path.parent().unwrap_or(path).to_path_buf()
+    } else {
+        path.to_path_buf()
+    }
+}
+
 impl LibraryRepository {
-    pub fn new(db_path: impl AsRef<Path>) -> Self {
+    pub fn new(path: impl AsRef<Path>) -> Self {
+        let root = normalize_root(path.as_ref());
+        let db_path = root.join("FORMAT");
         Self {
-            db_path: db_path.as_ref().to_path_buf(),
+            root,
+            db_path,
             stats: Arc::new(ReadStats::default()),
             read_only: false,
         }
     }
 
-    /// Return bounded, anonymous read counters for a measurement window.
-    /// Counters contain no sheet IDs, text, paths, or query terms.
+    pub fn read_only(path: impl AsRef<Path>) -> Self {
+        let root = normalize_root(path.as_ref());
+        let db_path = root.join("FORMAT");
+        Self {
+            root,
+            db_path,
+            stats: Arc::new(ReadStats::default()),
+            read_only: true,
+        }
+    }
+
     pub fn read_stats(&self) -> ReadStatsSnapshot {
         self.stats.snapshot()
     }
 
+    /// Returns `vault_root/FORMAT` so callers doing `.parent()` get `vault_root`.
     pub fn db_path(&self) -> &Path {
         &self.db_path
     }
 
-    pub fn read_only(db: impl AsRef<Path>) -> Self {
-        Self {
-            read_only: true,
-            ..Self::new(db)
+    pub fn vault_root(&self) -> &Path {
+        &self.root
+    }
+
+    pub(crate) fn view(&self) -> Result<FastView, StoreError> {
+        FastView::open(&self.root)
+    }
+
+    pub(crate) fn snapshot(&self) -> Result<Snapshot, StoreError> {
+        if let Some(writer) = Writer::active_for(&self.root) {
+            writer.snapshot()
+        } else {
+            Snapshot::open(&self.root)
         }
     }
 
-    pub(crate) fn open_conn(&self) -> Result<RepoConnection, StoreError> {
+    pub(crate) fn commit_op(
+        &self,
+        op: Operation,
+        now_secs: i64,
+        assets: Vec<Attachment>,
+    ) -> Result<Receipt, StoreError> {
         if self.read_only {
-            let db = Connection::open_with_flags(
-                &self.db_path,
-                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
-            )?;
-            db.execute_batch("PRAGMA trusted_schema=OFF; PRAGMA query_only=ON")?;
-            return Ok(RepoConnection { db, _lease: None });
+            return Err(StoreError::ReadOnly);
         }
-        let root = self
-            .db_path
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        let lease = crate::vault_lock::acquire(root, false)?;
-        let db = Connection::open(&self.db_path)?;
-        crate::schema::configure_connection(&db)?;
-        Ok(RepoConnection {
-            db,
-            _lease: Some(lease),
-        })
+        let (writer, temp_session) = if let Some(w) = Writer::active_for(&self.root) {
+            let s = w.begin()?;
+            (w, s)
+        } else {
+            let w = Writer::open(&self.root)?;
+            let s = w.begin()?;
+            (w, s)
+        };
+        let base = writer.snapshot()?.seq();
+        let key = writer.next(temp_session, None)?;
+        let req = Request {
+            key: key.clone(),
+            now: now_secs,
+            action: Action::Structure { base, op },
+            assets,
+        };
+        let res = writer.commit(&[req]);
+        let _ = writer.ack(&key);
+        let _ = writer.close(temp_session);
+        let replies = res?;
+        if let Ok(view) = FastView::open(&self.root)
+            && let Ok(mut updater) = IndexUpdater::open_or_create(&view)
+        {
+            let _ = updater.catch_up(&view);
+        }
+        replies
+            .into_iter()
+            .next()
+            .ok_or_else(|| StoreError::IntegrityFailed("missing commit receipt".into()))
     }
 
-    /// List all non-deleted groups ordered by `manual_order`, including active sheet counts.
     pub fn list_groups(&self) -> Result<Vec<GroupNode>, StoreError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT n.id, n.space_id, n.parent_id, n.name, n.manual_order, n.sort_mode,
-                    (SELECT COUNT(*) FROM sheets s WHERE s.group_id = n.id AND s.deleted = 0)
-             FROM nodes n
-             WHERE n.deleted = 0 AND n.kind IN ('group','extras_pending','extras_templates',
-                                                'study_sources','study_notes','study_practice')
-             ORDER BY n.manual_order ASC, n.name ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(GroupNode {
-                    id: GroupId(r.get(0)?),
-                    space_id: r.get(1)?,
-                    parent_id: r.get::<_, Option<String>>(2)?.map(GroupId),
-                    name: r.get(3)?,
-                    manual_order: r.get(4)?,
-                    sort_mode: r.get(5)?,
-                    sheet_count: r.get::<_, i64>(6)? as usize,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        let view = self.view()?;
+        let mut counts: HashMap<String, usize> = HashMap::new();
+        for row in view.all_note_rows()? {
+            if row["deleted"] == 0
+                && let Some(gid) = row["group_id"].as_str()
+            {
+                *counts.entry(gid.to_owned()).or_default() += 1;
+            }
+        }
+        let mut groups = Vec::new();
+        if let Some(nodes) = view.directory()["nodes"].as_array() {
+            for n in nodes {
+                if n["deleted"] != 0 {
+                    continue;
+                }
+                let id = n["id"].as_str().unwrap_or_default().to_owned();
+                let count = counts.get(&id).copied().unwrap_or(0);
+                groups.push(GroupNode {
+                    id: GroupId(id),
+                    space_id: n["space_id"].as_str().unwrap_or("notes").to_owned(),
+                    parent_id: n["parent_id"].as_str().map(|s| GroupId(s.to_owned())),
+                    name: n["name"].as_str().unwrap_or_default().to_owned(),
+                    manual_order: n["manual_order"].as_i64().unwrap_or(0),
+                    sort_mode: n["sort_mode"].as_str().unwrap_or("manual").to_owned(),
+                    sheet_count: count,
+                });
+            }
+        }
+        groups.sort_by(|a, b| {
+            a.space_id
+                .cmp(&b.space_id)
+                .then_with(|| a.manual_order.cmp(&b.manual_order))
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        Ok(groups)
     }
 
-    /// Create a new group under `space_id` (default `'notes'`).
     pub fn create_group(
         &self,
         id: GroupId,
         name: &str,
         parent_id: Option<GroupId>,
     ) -> Result<GroupNode, StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        let space = if let Some(parent) = parent_id.as_ref() {
-            ensure_group_writable(&txn, parent)?;
-            txn.query_row("SELECT space_id FROM nodes WHERE id=?1", [&parent.0], |r| {
-                r.get::<_, String>(0)
-            })?
-        } else {
-            "notes".to_owned()
-        };
-        let next_order: i64 = conn.query_row(
-            "SELECT COALESCE(MAX(manual_order), -1) + 1 FROM nodes",
-            [],
-            |r| r.get(0),
+        self.commit_op(
+            Operation::CreateGroup {
+                id: id.0.clone(),
+                parent: parent_id.as_ref().map(|p| p.0.clone()),
+                name: name.to_owned(),
+            },
+            now_unix_secs(),
+            Vec::new(),
         )?;
-        conn.execute(
-            "INSERT INTO nodes (id, space_id, parent_id, kind, name, manual_order, sort_mode, archived, deleted)
-             VALUES (?1, ?5, ?2, 'group', ?3, ?4, 'manual', 0, 0)",
-            params![id.0, parent_id.as_ref().map(|p| &p.0), name, next_order, space],
-        )?;
-        txn.commit()?;
-        Ok(GroupNode {
-            id,
-            space_id: space,
-            parent_id,
-            name: name.to_string(),
-            manual_order: next_order,
-            sort_mode: "manual".into(),
-            sheet_count: 0,
-        })
+        self.list_groups()?
+            .into_iter()
+            .find(|g| g.id == id)
+            .ok_or_else(|| StoreError::NotFound(id.0))
     }
 
-    /// Rename an existing group or project node (rejects empty names).
     pub fn rename_group(&self, group_id: &GroupId, new_name: &str) -> Result<(), StoreError> {
-        let trimmed = new_name.trim();
-        if trimmed.is_empty() {
-            return Err(StoreError::IntegrityFailed(
-                "group name cannot be empty".into(),
-            ));
-        }
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        ensure_group_writable(&txn, group_id)?;
-        conn.execute(
-            "UPDATE nodes SET name = ?1 WHERE id = ?2",
-            params![trimmed, group_id.0],
+        self.commit_op(
+            Operation::RenameGroup {
+                id: group_id.0.clone(),
+                name: new_name.to_owned(),
+            },
+            now_unix_secs(),
+            Vec::new(),
         )?;
-        txn.commit()?;
         Ok(())
     }
 
-    /// Soft-delete a group and all its descendant subgroups + sheets (moving sheets to Trash).
-    /// Protects built-in `inbox`.
     pub fn delete_group(&self, group_id: &GroupId, now_secs: i64) -> Result<(), StoreError> {
-        if group_id.0 == "inbox" {
-            return Err(StoreError::ReadOnly);
-        }
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        ensure_group_writable(&txn, group_id)?;
-        let descendants=txn.prepare(
-            "WITH RECURSIVE tree(id) AS (
-                SELECT ?1 UNION SELECT nodes.id FROM nodes JOIN tree ON nodes.parent_id=tree.id WHERE nodes.deleted=0
-            ) SELECT id FROM tree"
-        )?.query_map([&group_id.0],|r|Ok(GroupId(r.get(0)?)))?.collect::<Result<Vec<_>,_>>()?;
-        let batch = uuid::Uuid::new_v4().to_string();
-        for gid in &descendants {
-            ensure_group_writable(&txn, gid)?;
-            for sid in ordered_ids(&txn, gid)? {
-                trash_one(&txn, &sid, &batch, now_secs)?;
-            }
-        }
-        for gid in &descendants {
-            txn.execute("UPDATE nodes SET deleted=1 WHERE id=?1", [&gid.0])?;
-        }
-        txn.commit()?;
+        self.commit_op(
+            Operation::DeleteGroup {
+                id: group_id.0.clone(),
+            },
+            now_secs,
+            Vec::new(),
+        )?;
         Ok(())
     }
 
-    /// Duplicate a sheet within the same group, preserving text and inline objects with fresh
-    /// `SheetId` and freshly minted `ObjectId`s (B06: prevents `objects.id` UNIQUE collisions).
     pub fn duplicate_sheet(
         &self,
         sheet_id: &SheetId,
         now_secs: i64,
     ) -> Result<SheetId, StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        let group = ensure_sheet_writable(&txn, sheet_id)?;
-        let new_id = copy_sheet(&txn, sheet_id, &group, now_secs)?;
-        txn.commit()?;
-        Ok(new_id)
+        let view = self.view()?;
+        let row = view
+            .note_row(&sheet_id.0)?
+            .ok_or_else(|| StoreError::NotFound(sheet_id.0.clone()))?;
+        let target = row["group_id"]
+            .as_str()
+            .ok_or_else(|| StoreError::NotFound(sheet_id.0.clone()))?
+            .to_owned();
+        let receipt = self.commit_op(
+            Operation::Copy {
+                id: sheet_id.0.clone(),
+                target,
+            },
+            now_secs,
+            Vec::new(),
+        )?;
+        receipt
+            .created
+            .into_iter()
+            .next()
+            .map(SheetId)
+            .ok_or_else(|| StoreError::IntegrityFailed("missing duplicated sheet id".into()))
     }
 
-    /// Reorder an exact projection without changing the positions of hidden rows.
     pub fn reorder_sheets(&self, group: &GroupId, ids: &[SheetId]) -> Result<(), StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        ensure_group_writable(&txn, group)?;
-        let manual: bool = txn.query_row(
-            "SELECT sort_mode='manual' FROM nodes WHERE id=?1",
-            [&group.0],
-            |r| r.get(0),
+        self.commit_op(
+            Operation::Reorder {
+                group: group.0.clone(),
+                ids: ids.iter().map(|i| i.0.clone()).collect(),
+            },
+            now_unix_secs(),
+            Vec::new(),
         )?;
-        let mut order = ordered_ids(&txn, group)?;
-        let chosen = ids.iter().collect::<HashSet<_>>();
-        if !manual
-            || chosen.len() != ids.len()
-            || order.iter().filter(|s| chosen.contains(s)).count() != ids.len()
-        {
-            return Err(StoreError::IntegrityFailed(
-                "invalid manual sheet order".into(),
-            ));
-        }
-        for (slot, value) in order.iter_mut().filter(|s| chosen.contains(*s)).zip(ids) {
-            *slot = value.clone();
-        }
-        set_order(&txn, &order)?;
-        txn.commit()?;
         Ok(())
     }
 
     pub fn load_goals(&self) -> Result<HashMap<SheetId, (usize, GoalDirection)>, StoreError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn.prepare("SELECT sheet_id,words,direction FROM sheet_goals")?;
-        let mut result = HashMap::new();
-        let mut rows = stmt.query([])?;
-        while let Some(row) = rows.next()? {
-            let direction = match row.get::<_, String>(2)?.as_str() {
-                "at_least" => GoalDirection::AtLeast,
-                "about" => GoalDirection::About,
-                "at_most" => GoalDirection::AtMost,
-                _ => return Err(StoreError::IntegrityFailed("invalid goal direction".into())),
-            };
-            result.insert(SheetId(row.get(0)?), (row.get(1)?, direction));
+        let view = self.view()?;
+        let mut out = HashMap::new();
+        if let Some(goals) = view.relations()["sheet_goals"].as_array() {
+            for g in goals {
+                let Some(sid) = g["sheet_id"].as_str() else {
+                    continue;
+                };
+                let target = g["target_words"].as_u64().unwrap_or(0) as usize;
+                let dir = match g["direction"].as_str() {
+                    Some("at_most") => GoalDirection::AtMost,
+                    _ => GoalDirection::AtLeast,
+                };
+                out.insert(SheetId(sid.to_owned()), (target, dir));
+            }
         }
-        Ok(result)
+        Ok(out)
     }
 
     pub fn set_sheet_goal(
@@ -425,165 +441,156 @@ impl LibraryRepository {
         words: usize,
         direction: GoalDirection,
     ) -> Result<(), StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        ensure_sheet_writable(&txn, id)?;
-        let mode = match direction {
-            GoalDirection::AtLeast => "at_least",
-            GoalDirection::About => "about",
-            GoalDirection::AtMost => "at_most",
-        };
-        txn.execute(
-            "INSERT OR REPLACE INTO sheet_goals (sheet_id,words,direction) VALUES (?1,?2,?3)",
-            params![id.0, words, mode],
+        self.commit_op(
+            Operation::Goal {
+                id: id.0.clone(),
+                words: Some(words as i64),
+                direction,
+            },
+            now_unix_secs(),
+            Vec::new(),
         )?;
-        txn.commit()?;
         Ok(())
     }
 
     pub fn clear_sheet_goal(&self, id: &SheetId) -> Result<(), StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        ensure_sheet_writable(&txn, id)?;
-        txn.execute("DELETE FROM sheet_goals WHERE sheet_id=?1", [&id.0])?;
-        txn.commit()?;
+        self.commit_op(
+            Operation::Goal {
+                id: id.0.clone(),
+                words: None,
+                direction: GoalDirection::AtLeast,
+            },
+            now_unix_secs(),
+            Vec::new(),
+        )?;
         Ok(())
     }
 
-    /// Inspect a candidate vault before the user chooses which one to open.
-    /// This never creates the database or changes its schema or journal mode.
     pub fn inspect_sheet_count(&self) -> Result<usize, StoreError> {
-        let conn =
-            Connection::open_with_flags(&self.db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        Ok(conn.query_row("SELECT COUNT(*) FROM sheets", [], |r| r.get(0))?)
+        let view = self.view()?;
+        Ok(view
+            .all_note_rows()?
+            .into_iter()
+            .filter(|r| r["deleted"] == 0)
+            .count())
     }
 
-    /// Return the total number of sheets in the library (including trashed ones).
     pub fn total_sheet_count_including_trash(&self) -> Result<usize, StoreError> {
-        let conn = self.open_conn()?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM sheets", [], |r| r.get(0))?;
-        Ok(count.max(0) as usize)
+        let view = self.view()?;
+        Ok(view.all_note_rows()?.len())
     }
 
     pub fn list_sheets_in_group(
         &self,
         group_id: &GroupId,
     ) -> Result<Vec<SheetSummary>, StoreError> {
-        let mut rows = self.summaries(
-            "s.deleted=0 AND s.group_id=?1 ORDER BY s.manual_order,s.created_at,s.rowid",
-            [&group_id.0],
-        )?;
-        // Keep the indexed manual order for both partitions. Pinning must
-        // never rewrite the positions used by undo, split or unpin.
-        rows.sort_by_key(|row| !row.pinned);
-        Ok(rows)
-    }
-
-    pub fn sheet_summary(&self, id: &SheetId) -> Result<SheetSummary, StoreError> {
-        self.summaries("s.deleted=0 AND s.id=?1", [&id.0])?
-            .pop()
-            .ok_or_else(|| StoreError::NotFound(id.0.clone()))
-    }
-
-    pub fn list_all_sheet_summaries(&self) -> Result<Vec<SheetSummary>, StoreError> {
-        self.summaries("s.deleted=0 ORDER BY s.updated_at DESC,s.rowid", [])
-    }
-
-    /// Keep the caller's opening order. A deleted target can't be revived
-    /// by an old workspace snapshot, and titles reflect the current library.
-    pub fn recent_sheets(&self, ids: &[SheetId]) -> Result<Vec<SheetSummary>, StoreError> {
-        if ids.is_empty() {
-            return Ok(Vec::new());
-        }
-        let ids = &ids[..ids.len().min(100)];
-        let params = serde_json::to_string(ids)?;
-        self.summaries(
-            "s.deleted=0 AND s.id IN (SELECT value FROM json_each(?1))
-             ORDER BY (SELECT key FROM json_each(?1) WHERE value=s.id LIMIT 1)",
-            [params],
-        )
-    }
-
-    pub fn list_trashed_sheets(&self) -> Result<Vec<SheetSummary>, StoreError> {
-        self.summaries("s.deleted=1 ORDER BY s.updated_at DESC,s.rowid", [])
-    }
-
-    fn summaries(
-        &self,
-        filter: &'static str,
-        params: impl rusqlite::Params,
-    ) -> Result<Vec<SheetSummary>, StoreError> {
-        let conn = self.open_conn()?;
-        // Read-only vaults and older backups cannot run the additive DDL.
-        let pins = if conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='sheet_pins')",
-            [],
-            |r| r.get::<_, bool>(0),
-        )? {
-            "EXISTS(SELECT 1 FROM sheet_pins p WHERE p.sheet_id=s.id AND p.group_id=s.group_id)"
-        } else {
-            "0"
-        };
-        // Leave blank titles to the UI locale. Keep the stored index and any
-        // literal note named "Untitled" intact, including on older libraries.
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.id,s.group_id,s.manual_order,s.material,s.favorite,s.head_rev,
-                    s.created_at,s.updated_at,g.chain_id,
-                    CASE WHEN i.title='Untitled' AND i.body_folded='' THEN '' ELSE i.title END,
-                    i.preview,{pins}
-             FROM sheets s
-             LEFT JOIN glue_members g ON g.sheet_id=s.id
-             LEFT JOIN sheet_index i ON i.sheet_id=s.id AND i.rev=s.head_rev
-             WHERE {filter}"
-        ))?;
-        let summaries = stmt
-            .query_map(params, |r| {
-                Ok(SheetSummary {
-                    id: SheetId(r.get(0)?),
-                    group_id: GroupId(r.get(1)?),
-                    manual_order: r.get(2)?,
-                    material: r.get(3)?,
-                    favorite: r.get(4)?,
-                    head_rev: r.get(5)?,
-                    created_at: r.get(6)?,
-                    updated_at: r.get(7)?,
-                    glued_chain_id: r.get(8)?,
-                    title: r
-                        .get::<_, Option<String>>(9)?
-                        .unwrap_or_else(|| "[Unreadable sheet]".into()),
-                    preview: r.get::<_, Option<String>>(10)?.unwrap_or_default(),
-                    pinned: r.get(11)?,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
         self.stats.summary_queries.fetch_add(1, Ordering::Relaxed);
+        let view = self.view()?;
+        let (pins, chains) = relation_maps(&view);
+        let sort_mode = view.directory()["nodes"]
+            .as_array()
+            .and_then(|arr| arr.iter().find(|n| n["id"] == group_id.0.as_str()))
+            .and_then(|n| n["sort_mode"].as_str())
+            .unwrap_or("manual")
+            .to_owned();
+        let mut summaries = Vec::new();
+        for row in view.all_note_rows()? {
+            if row["deleted"] != 0 || row["group_id"].as_str() != Some(group_id.0.as_str()) {
+                continue;
+            }
+            summaries.push(summary_from_row(&view, &row, &pins, &chains)?);
+        }
+        sort_summaries(&mut summaries, &sort_mode);
         self.stats
             .summary_rows
             .fetch_add(summaries.len() as u64, Ordering::Relaxed);
         Ok(summaries)
     }
 
-    /// Exactly the requested IDs, from a single read snapshot. Explicitly fail
-    /// if any selected item cannot be read instead of exporting a partial list.
-    pub fn load_for_export(&self, ids: &[SheetId]) -> Result<Vec<SheetSnapshot>, StoreError> {
-        if ids.is_empty() {
-            return Err(StoreError::NotFound("empty export selection".into()));
+    pub fn sheet_summary(&self, id: &SheetId) -> Result<SheetSummary, StoreError> {
+        self.stats.summary_queries.fetch_add(1, Ordering::Relaxed);
+        let view = self.view()?;
+        let row = view
+            .note_row(&id.0)?
+            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+        if row["deleted"] != 0 {
+            return Err(StoreError::NotFound(id.0.clone()));
         }
-        let conn = self.open_conn()?;
-        let txn = conn.unchecked_transaction()?;
-        self.stats.sheet_batches.fetch_add(1, Ordering::Relaxed);
-        let snapshots: Vec<_> = ids
-            .iter()
-            .map(|id| load_sheet_from_conn(&txn, id))
-            .collect::<Result<_, _>>()?;
+        let (pins, chains) = relation_maps(&view);
+        self.stats.summary_rows.fetch_add(1, Ordering::Relaxed);
+        summary_from_row(&view, &row, &pins, &chains)
+    }
+
+    pub fn list_all_sheet_summaries(&self) -> Result<Vec<SheetSummary>, StoreError> {
+        self.stats.summary_queries.fetch_add(1, Ordering::Relaxed);
+        let view = self.view()?;
+        let (pins, chains) = relation_maps(&view);
+        let mut summaries = Vec::new();
+        for row in view.all_note_rows()? {
+            if row["deleted"] != 0 {
+                continue;
+            }
+            summaries.push(summary_from_row(&view, &row, &pins, &chains)?);
+        }
+        summaries.sort_by(|a, b| {
+            b.updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.id.0.cmp(&b.id.0))
+        });
         self.stats
-            .sheet_reads
-            .fetch_add(snapshots.len() as u64, Ordering::Relaxed);
-        self.stats.sheet_bytes.fetch_add(
-            snapshots.iter().map(|s| s.rope.len_bytes() as u64).sum(),
-            Ordering::Relaxed,
-        );
-        Ok(snapshots)
+            .summary_rows
+            .fetch_add(summaries.len() as u64, Ordering::Relaxed);
+        Ok(summaries)
+    }
+
+    pub fn recent_sheets(&self, ids: &[SheetId]) -> Result<Vec<SheetSummary>, StoreError> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let view = self.view()?;
+        let (pins, chains) = relation_maps(&view);
+        let mut out = Vec::new();
+        for id in ids {
+            if let Some(row) = view.note_row(&id.0)?
+                && row["deleted"] == 0
+            {
+                out.push(summary_from_row(&view, &row, &pins, &chains)?);
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn list_trashed_sheets(&self) -> Result<Vec<SheetSummary>, StoreError> {
+        let view = self.view()?;
+        let (pins, chains) = relation_maps(&view);
+        let mut out = Vec::new();
+        for row in view.all_note_rows()? {
+            if row["deleted"] == 0 {
+                continue;
+            }
+            out.push(summary_from_row(&view, &row, &pins, &chains)?);
+        }
+        out.sort_by(|a, b| b.updated_at.cmp(&a.updated_at));
+        Ok(out)
+    }
+
+    pub fn load_for_export(&self, ids: &[SheetId]) -> Result<Vec<SheetSnapshot>, StoreError> {
+        self.stats.sheet_batches.fetch_add(1, Ordering::Relaxed);
+        let view = self.view()?;
+        let mut out = Vec::with_capacity(ids.len());
+        for id in ids {
+            let row = view
+                .note_row(&id.0)?
+                .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+            let doc = view.load_note_doc(&row)?;
+            let snap = FastView::snapshot_from_doc(&row, &doc)?;
+            self.stats.sheet_reads.fetch_add(1, Ordering::Relaxed);
+            self.stats
+                .sheet_bytes
+                .fetch_add(snap.text_string().len() as u64, Ordering::Relaxed);
+            out.push(snap);
+        }
+        Ok(out)
     }
 
     pub fn quick_open(
@@ -594,168 +601,108 @@ impl LibraryRepository {
         Ok(self
             .quick_open_scoped(query, SearchScope::All, limit)?
             .into_iter()
-            .map(|(candidate, _)| candidate)
+            .map(|(c, _)| c)
             .collect())
     }
 
-    /// Rank every candidate in SQLite, then read original-case excerpts only
-    /// for the first page. Joining checkpoints after LIMIT avoids materializing
-    /// every matching document or decoding its objects for a common term.
     pub fn quick_open_scoped(
         &self,
         query: &str,
         scope: SearchScope,
         limit: usize,
     ) -> Result<Vec<(writer_core::QuickOpenCandidate, String)>, StoreError> {
-        let conn = self.open_conn()?;
         self.stats.quick_queries.fetch_add(1, Ordering::Relaxed);
-        let needle = query.trim().to_lowercase();
-        let (keywords, cond, extra) = match scope {
-            SearchScope::Title => ("", "instr(i.title_folded,?1)>0", "NULL"),
-            SearchScope::All => (
-                "",
-                "(instr(i.body_folded,?1)>0 OR instr(i.title_folded,?1)>0)",
-                "NULL",
-            ),
-            SearchScope::Keywords => (
-                "JOIN (SELECT sk.sheet_id, min(k.name) AS keyword FROM keywords k
-                   JOIN sheet_keywords sk ON sk.keyword_id=k.id
-                   WHERE instr(k.match_key,?1)>0 GROUP BY sk.sheet_id) hit ON hit.sheet_id=s.id",
-                "1",
-                "hit.keyword",
-            ),
+        let view = self.view()?;
+        let reader = index::IndexReader::open_for(&view).ok().flatten();
+        let qscope = match scope {
+            SearchScope::All => index::QueryScope::All,
+            SearchScope::Title => index::QueryScope::Title,
+            SearchScope::Keywords => index::QueryScope::Keywords,
         };
-        let mut stmt=conn.prepare(&format!(
-            "WITH RECURSIVE path(id,label) AS (
-                SELECT id, name FROM nodes WHERE parent_id IS NULL AND deleted=0
-                UNION ALL
-                SELECT n.id, path.label || ' / ' || n.name FROM nodes n JOIN path ON n.parent_id=path.id WHERE n.deleted=0
-             ), ranked AS MATERIALIZED (
-                SELECT i.sheet_id,s.group_id,s.checkpoint_rev,i.title,{extra} keyword,
-                    CASE WHEN ?1='' THEN 10 WHEN i.title_folded=?1 THEN 1000
-                         WHEN instr(i.title_folded,?1)=1 THEN 500
-                         WHEN instr(i.title_folded,?1)>0 THEN 250 ELSE 100 END score
-                FROM sheets s JOIN sheet_index i ON i.sheet_id=s.id AND i.rev=s.head_rev
-                {keywords}
-                WHERE s.deleted=0 AND {cond}
-                ORDER BY score DESC,i.sheet_id LIMIT ?2)
-             SELECT r.sheet_id,
-                    CASE WHEN r.title='Untitled' AND c.source='' THEN '' ELSE r.title END,
-                    path.label,r.score,r.keyword,
-                    CASE WHEN r.score>=250 OR r.keyword IS NOT NULL THEN '' ELSE c.source END,
-                    CASE WHEN r.score>=250 OR r.keyword IS NOT NULL THEN '' ELSE c.objects_json END
-             FROM ranked r JOIN path ON path.id=r.group_id
-             JOIN checkpoints c ON c.sheet_id=r.sheet_id AND c.rev=r.checkpoint_rev
-             ORDER BY r.score DESC,r.sheet_id"))?;
-        let mut rows = stmt.query(params![needle, limit.min(i64::MAX as usize) as i64])?;
-        let mut found = Vec::new();
-        while let Some(row) = rows.next()? {
-            let candidate = writer_core::QuickOpenCandidate {
-                sheet_id: SheetId(row.get(0)?),
-                title: row.get(1)?,
-                group_name: row.get(2)?,
-                score: row.get(3)?,
-            };
-            let context = if let Some(keyword) = row.get::<_, Option<String>>(4)? {
-                excerpt(&keyword, &needle)
-            } else if candidate.score >= 250 {
-                excerpt(&candidate.title, &needle)
-            } else {
-                let mut body: String = row.get(5)?;
-                if !needle.is_empty() && !body.to_lowercase().contains(&needle) {
-                    let objects: Vec<InlineObject> =
-                        serde_json::from_str(&row.get::<_, String>(6)?)?;
-                    append_object_text(&mut body, &objects);
-                }
-                excerpt(&body, &needle)
-            };
-            found.push((candidate, context));
+        let mut req = index::SearchRequest::new(query, qscope, limit);
+        req.compute_total = false;
+        let page = index::search(&view, reader.as_ref(), &req)?;
+        let mut results = Vec::with_capacity(page.hits.len());
+        for h in page.hits {
+            results.push((
+                writer_core::QuickOpenCandidate {
+                    sheet_id: SheetId(h.sheet_id),
+                    title: h.title,
+                    group_name: h.group_label,
+                    score: h.score.max(0) as u32,
+                },
+                h.snippet,
+            ));
         }
         self.stats
             .quick_rows
-            .fetch_add(found.len() as u64, Ordering::Relaxed);
-        Ok(found)
+            .fetch_add(results.len() as u64, Ordering::Relaxed);
+        Ok(results)
     }
 
-    /// Literal Unicode substring search, including one-character CJK terms.
     pub fn search_sheets(
         &self,
         query: &str,
         scope: SearchScope,
     ) -> Result<HashMap<SheetId, String>, StoreError> {
-        let conn = self.open_conn()?;
         self.stats.search_queries.fetch_add(1, Ordering::Relaxed);
-        let q = query.trim().to_lowercase();
-        let (source, condition) = match scope {
-            SearchScope::All => ("i.body_folded", "instr(i.body_folded,?1)>0"),
-            SearchScope::Title => ("i.title_folded", "instr(i.title_folded,?1)>0"),
-            SearchScope::Keywords => ("k.match_key", "instr(k.match_key,?1)>0"),
+        let view = self.view()?;
+        let reader = index::IndexReader::open_for(&view).ok().flatten();
+        let qscope = match scope {
+            SearchScope::All => index::QueryScope::All,
+            SearchScope::Title => index::QueryScope::Title,
+            SearchScope::Keywords => index::QueryScope::Keywords,
         };
-        let join = if scope == SearchScope::Keywords {
-            "JOIN sheet_keywords sk ON sk.sheet_id=s.id JOIN keywords k ON k.id=sk.keyword_id"
-        } else {
-            "JOIN sheet_index i ON i.sheet_id=s.id AND i.rev=s.head_rev"
-        };
-        let mut stmt = conn.prepare(&format!(
-            "SELECT s.id,substr({source},max(1,instr({source},?1)-24),max(80,length(?1)+48))
-             FROM sheets s {join} WHERE s.deleted=0 AND {condition}"
-        ))?;
-        let rows = stmt
-            .query_map([q], |r| {
-                Ok((
-                    SheetId(r.get(0)?),
-                    r.get::<_, String>(1)?
-                        .split_whitespace()
-                        .collect::<Vec<_>>()
-                        .join(" "),
-                ))
-            })?
-            .collect::<Result<HashMap<_, _>, _>>()?;
+        let mut req = index::SearchRequest::new(query, qscope, 10_000);
+        req.compute_total = false;
+        let page = index::search(&view, reader.as_ref(), &req)?;
+        let mut map = HashMap::with_capacity(page.hits.len());
+        for h in page.hits {
+            map.insert(SheetId(h.sheet_id), h.snippet);
+        }
         self.stats
             .search_rows
-            .fetch_add(rows.len() as u64, Ordering::Relaxed);
-        Ok(rows)
+            .fetch_add(map.len() as u64, Ordering::Relaxed);
+        Ok(map)
     }
 
-    /// Load all active sheets with their group display names (for S03 Quick Open and export).
     pub fn load_all_active_sheets(&self) -> Result<Vec<(SheetSnapshot, String)>, StoreError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT s.id, n.name
-             FROM sheets s
-             JOIN nodes n ON n.id = s.group_id
-             WHERE s.deleted = 0 AND n.deleted = 0
-             ORDER BY n.manual_order ASC, s.manual_order ASC",
-        )?;
-        let pairs = stmt
-            .query_map([], |r| Ok((SheetId(r.get(0)?), r.get::<_, String>(1)?)))?
-            .collect::<Result<Vec<_>, _>>()?;
-
-        self.stats.sheet_batches.fetch_add(1, Ordering::Relaxed);
-        let mut out = Vec::with_capacity(pairs.len());
-        for (sid, gname) in pairs {
-            let snap = load_sheet_from_conn(&conn, &sid)?;
-            self.stats.sheet_reads.fetch_add(1, Ordering::Relaxed);
-            self.stats
-                .sheet_bytes
-                .fetch_add(snap.len_bytes() as u64, Ordering::Relaxed);
-            out.push((snap, gname));
+        let view = self.view()?;
+        let mut out = Vec::new();
+        for row in view.all_note_rows()? {
+            if row["deleted"] != 0 {
+                continue;
+            }
+            let doc = view.load_note_doc(&row)?;
+            let snap = FastView::snapshot_from_doc(&row, &doc)?;
+            let (title, _) = derive_clean_title_and_preview(&snap);
+            out.push((snap, title));
         }
         Ok(out)
     }
 
-    /// Load all glued chains as ordered lists of `SheetId`.
     pub fn list_all_glued_chains(&self) -> Result<Vec<Vec<SheetId>>, StoreError> {
-        let conn = self.open_conn()?;
-        let mut stmt =
-            conn.prepare("SELECT chain_id, sheet_id FROM glue_members ORDER BY chain_id, seq ASC")?;
-        let mut map: HashMap<String, Vec<SheetId>> = HashMap::new();
-        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, SheetId(r.get(1)?))))?;
-        for row in rows {
-            let (cid, sid) = row?;
-            map.entry(cid).or_default().push(sid);
+        let view = self.view()?;
+        let mut by_chain: HashMap<String, Vec<(i64, SheetId)>> = HashMap::new();
+        if let Some(members) = view.relations()["glue_members"].as_array() {
+            for m in members {
+                if let (Some(cid), Some(sid)) = (m["chain_id"].as_str(), m["sheet_id"].as_str()) {
+                    by_chain
+                        .entry(cid.to_owned())
+                        .or_default()
+                        .push((m["seq"].as_i64().unwrap_or(0), SheetId(sid.to_owned())));
+                }
+            }
         }
-        Ok(map.into_values().collect())
+        let mut chains: Vec<Vec<SheetId>> = by_chain
+            .into_values()
+            .map(|mut members| {
+                members.sort_by_key(|(seq, _)| *seq);
+                members.into_iter().map(|(_, id)| id).collect()
+            })
+            .collect();
+        chains.sort();
+        Ok(chains)
     }
 
     pub fn trash_sheet(&self, id: &SheetId, now_secs: i64) -> Result<(), StoreError> {
@@ -763,7 +710,14 @@ impl LibraryRepository {
     }
 
     pub fn trash_sheets(&self, ids: &[SheetId], now_secs: i64) -> Result<(), StoreError> {
-        self.trash_selection(ids, None, now_secs)
+        self.commit_op(
+            Operation::Trash {
+                ids: ids.iter().map(|i| i.0.clone()).collect(),
+            },
+            now_secs,
+            Vec::new(),
+        )?;
+        Ok(())
     }
 
     pub fn trash_if_current(
@@ -772,26 +726,25 @@ impl LibraryRepository {
         revs: &[u64],
         now_secs: i64,
     ) -> Result<(), StoreError> {
-        self.trash_selection(ids, Some(revs), now_secs)
-    }
-
-    fn trash_selection(
-        &self,
-        ids: &[SheetId],
-        expected: Option<&[u64]>,
-        now_secs: i64,
-    ) -> Result<(), StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        if let Some(revs) = expected {
-            check_revisions(&txn, ids, revs)?;
+        if ids.len() != revs.len() {
+            return Err(StoreError::IntegrityFailed(
+                "revision list length mismatch".into(),
+            ));
         }
-        let batch = uuid::Uuid::new_v4().to_string();
-        for id in ids {
-            trash_one(&txn, id, &batch, now_secs)?;
+        let view = self.view()?;
+        for (id, &exp) in ids.iter().zip(revs.iter()) {
+            let row = view
+                .note_row(&id.0)?
+                .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+            let actual = row["head_rev"].as_u64().unwrap_or(0);
+            if actual != exp {
+                return Err(StoreError::Core(writer_core::CoreError::RevisionMismatch {
+                    expected: writer_core::Revision(exp),
+                    actual: writer_core::Revision(actual),
+                }));
+            }
         }
-        txn.commit()?;
-        Ok(())
+        self.trash_sheets(ids, now_secs)
     }
 
     pub fn restore_trashed_sheet(
@@ -799,164 +752,119 @@ impl LibraryRepository {
         id: &SheetId,
         now_secs: i64,
     ) -> Result<GroupId, StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        let (group, order) = txn
-            .query_row(
-                "SELECT coalesce(n.id,'inbox'),coalesce(t.original_order,s.manual_order)
-             FROM sheets s LEFT JOIN trash t ON t.entity_id=s.id
-             LEFT JOIN nodes n ON n.id=coalesce(t.original_parent_id,s.group_id) AND n.deleted=0
-             WHERE s.id=?1 AND s.deleted=1",
-                [&id.0],
-                |r| Ok((GroupId(r.get(0)?), r.get::<_, i64>(1)?)),
-            )
-            .optional()?
-            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
-        ensure_group_writable(&txn, &group)?;
-        txn.execute(
-            "UPDATE sheets SET deleted=0,group_id=?1,manual_order=?2,updated_at=?3 WHERE id=?4",
-            params![group.0, order, now_secs, id.0],
+        self.commit_op(
+            Operation::Restore { id: id.0.clone() },
+            now_secs,
+            Vec::new(),
         )?;
-        let mut sheet = load_sheet_from_conn(&txn, id)?;
-        crate::assets::verify_sheet_blobs(&txn, &sheet)?;
-        if resolve_object_conflicts(&txn, &mut sheet)? {
-            save_revision(&txn, &sheet, now_secs)?;
-        } else {
-            // A merged-away member may have no index rows left.
-            crate::writer_queue::write_checkpoint(&txn, &sheet)?;
-        }
-        txn.execute("DELETE FROM trash WHERE entity_id=?1", [&id.0])?;
-        txn.commit()?;
-        Ok(group)
+        let view = self.view()?;
+        let row = view
+            .note_row(&id.0)?
+            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+        Ok(GroupId(
+            row["group_id"].as_str().unwrap_or("inbox").to_owned(),
+        ))
     }
 
-    /// Set a group-local pin under the same writer lock as the membership
-    /// check. Repeating a successful action is harmless, even at capacity.
     pub fn set_sheet_pinned(
         &self,
-        group: &GroupId,
+        _group: &GroupId,
         sheet: &SheetId,
         pinned: bool,
     ) -> Result<(), StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        if ensure_sheet_writable(&txn, sheet)? != *group {
-            return Err(writer_core::CoreError::GroupMismatch.into());
-        }
-        if !pinned {
-            txn.execute("DELETE FROM sheet_pins WHERE sheet_id=?1", [&sheet.0])?;
-        } else if !txn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM sheet_pins WHERE sheet_id=?1)",
-            [&sheet.0],
-            |r| r.get::<_, bool>(0),
-        )? {
-            let inserted = txn.execute(
-                "WITH slots(slot) AS (VALUES(1),(2),(3))
-                 INSERT INTO sheet_pins(sheet_id,group_id,slot)
-                 SELECT ?1,?2,slot FROM slots
-                 WHERE slot NOT IN (SELECT slot FROM sheet_pins WHERE group_id=?2)
-                 LIMIT 1",
-                params![sheet.0, group.0],
-            )?;
-            if inserted == 0 {
-                return Err(StoreError::SheetPinLimit);
-            }
-        }
-        txn.commit()?;
+        self.commit_op(
+            Operation::Pin {
+                id: sheet.0.clone(),
+                pinned,
+            },
+            now_unix_secs(),
+            Vec::new(),
+        )?;
         Ok(())
     }
 
-    /// Toggle `favorite` or `material` flag on a sheet.
     pub fn set_sheet_flags(
         &self,
         sheet_id: &SheetId,
         favorite: Option<bool>,
         material: Option<bool>,
     ) -> Result<(), StoreError> {
-        let conn = self.open_conn()?;
-        let txn = write_transaction(&conn)?;
-        ensure_sheet_writable(&txn, sheet_id)?;
-        txn.execute("UPDATE sheets SET favorite=coalesce(?1,favorite),material=coalesce(?2,material) WHERE id=?3",params![favorite,material,sheet_id.0])?;
-        txn.commit()?;
+        self.commit_op(
+            Operation::Flags {
+                id: sheet_id.0.clone(),
+                favorite,
+                material,
+            },
+            now_unix_secs(),
+            Vec::new(),
+        )?;
         Ok(())
     }
 
-    pub fn read_version(&self, id: &SheetId, version: &str) -> Result<SheetSnapshot, StoreError> {
-        let conn = self.open_conn()?;
-        let txn = conn.unchecked_transaction()?;
-        let mut snapshot = load_sheet_from_conn(&txn, id)?;
-        let (source, json, rev): (String, String, u64) = txn.query_row(
-            "SELECT source,objects_json,rev FROM versions WHERE sheet_id=?1 AND id=?2",
-            params![id.0, version],
-            |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-        )?;
-        snapshot.rev = writer_core::Revision(rev);
-        snapshot.rope = ropey::Rope::from_str(&source);
-        snapshot.objects = serde_json::from_str(&json)?;
-        Ok(snapshot)
+    pub fn read_version(
+        &self,
+        id: &SheetId,
+        version: &str,
+    ) -> Result<SheetSnapshot, StoreError> {
+        let snap = self.snapshot()?;
+        let doc = snap
+            .version_doc(version)
+            .ok_or_else(|| StoreError::NotFound(version.to_owned()))?;
+        if doc["id"].as_str() != Some(id.0.as_str()) {
+            return Err(StoreError::NotFound(version.to_owned()));
+        }
+        let row = snap
+            .state()
+            .notes
+            .get(&id.0)
+            .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
+        FastView::snapshot_from_doc(row, doc)
     }
 
     pub fn version_source(&self, id: &SheetId, version: &str) -> Result<String, StoreError> {
-        let conn = self.open_conn()?;
-        Ok(conn.query_row(
-            "SELECT source FROM versions WHERE sheet_id=?1 AND id=?2",
-            params![id.0, version],
-            |r| r.get(0),
-        )?)
+        Ok(self.read_version(id, version)?.text_string())
     }
 
-    /// List explicit versions saved for a sheet (B01).
     pub fn list_versions(
         &self,
         sheet_id: &SheetId,
     ) -> Result<Vec<(String, u64, String, i64)>, StoreError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT id, rev, label, created_at FROM versions WHERE sheet_id = ?1 ORDER BY created_at DESC,rowid DESC",
-        )?;
-        let rows = stmt
-            .query_map([&sheet_id.0], |r| {
-                Ok((
-                    r.get::<_, String>(0)?,
-                    r.get::<_, i64>(1)? as u64,
-                    r.get::<_, String>(2)?,
-                    r.get::<_, i64>(3)?,
+        let snap = self.snapshot()?;
+        let mut versions: Vec<(String, u64, String, i64)> = snap
+            .state()
+            .history
+            .iter()
+            .filter(|h| h["sheet_id"].as_str() == Some(sheet_id.0.as_str()))
+            .filter_map(|h| {
+                Some((
+                    h["id"].as_str()?.to_owned(),
+                    h["rev"].as_u64()?,
+                    h["label"]
+                        .as_str()
+                        .or_else(|| h["name"].as_str())
+                        .unwrap_or_default()
+                        .to_owned(),
+                    h["created_at"].as_i64().unwrap_or(0),
                 ))
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+            })
+            .collect();
+        versions.sort_by(|a, b| b.3.cmp(&a.3).then_with(|| b.1.cmp(&a.1)));
+        Ok(versions)
     }
 
-    /// List all Projects (root project nodes).
     pub fn list_projects(&self) -> Result<Vec<GroupNode>, StoreError> {
-        let conn = self.open_conn()?;
-        let mut stmt = conn.prepare(
-            "SELECT n.id, n.space_id, n.parent_id, n.name, n.manual_order, n.sort_mode,
-                    (WITH RECURSIVE tree(id) AS (
-                        SELECT n.id UNION SELECT cn.id FROM nodes cn JOIN tree ON cn.parent_id=tree.id WHERE cn.deleted=0
-                     ) SELECT COUNT(*) FROM sheets s JOIN tree ON s.group_id=tree.id WHERE s.deleted=0)
-             FROM nodes n
-             WHERE n.deleted = 0 AND n.kind = 'project'
-             ORDER BY n.manual_order ASC, n.name ASC",
-        )?;
-        let rows = stmt
-            .query_map([], |r| {
-                Ok(GroupNode {
-                    id: GroupId(r.get(0)?),
-                    space_id: r.get(1)?,
-                    parent_id: r.get::<_, Option<String>>(2)?.map(GroupId),
-                    name: r.get(3)?,
-                    manual_order: r.get(4)?,
-                    sort_mode: r.get(5)?,
-                    sheet_count: r.get::<_, i64>(6)? as usize,
-                })
-            })?
-            .collect::<Result<Vec<_>, _>>()?;
-        Ok(rows)
+        Ok(self
+            .list_groups()?
+            .into_iter()
+            .filter(|g| g.space_id == "projects" && g.parent_id.is_none())
+            .collect())
     }
 
     pub fn save_workspace_state(&self, state: &WorkspaceState) -> Result<(), StoreError> {
-        persist_workspace(&*self.open_conn()?, state, None)
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+        persist_workspace(&self.root, state, None)
     }
 
     pub fn save_workspace_with_extras(
@@ -964,7 +872,10 @@ impl LibraryRepository {
         state: &WorkspaceState,
         extras: &WorkspaceExtras,
     ) -> Result<(), StoreError> {
-        persist_workspace(&*self.open_conn()?, state, Some(extras.clone()))
+        if self.read_only {
+            return Err(StoreError::ReadOnly);
+        }
+        persist_workspace(&self.root, state, Some(extras))
     }
 
     pub fn load_workspace_state(&self) -> Result<WorkspaceState, StoreError> {
@@ -974,69 +885,121 @@ impl LibraryRepository {
     pub fn load_workspace_with_extras(
         &self,
     ) -> Result<(WorkspaceState, Option<WorkspaceExtras>), StoreError> {
-        let conn = self.open_conn()?;
-        let payload: Option<String> = conn
-            .query_row(
-                "SELECT payload_json FROM workspace_state WHERE scope = 'main'",
-                [],
-                |r| r.get(0),
-            )
-            .optional()?;
-        let Some(payload) = payload else {
-            return Ok(Default::default());
-        };
-        let Ok(state) = serde_json::from_str::<WorkspaceState>(&payload) else {
-            return Ok(Default::default());
-        };
-        #[derive(Deserialize)]
-        struct OptionalLayout {
-            navigation_v1: Option<WorkspaceExtras>,
+        let path = self.root.join("local/workspace.json");
+        if !path.is_file() {
+            return Ok((WorkspaceState::default(), None));
         }
-        let extras = serde_json::from_str::<OptionalLayout>(&payload)
-            .ok()
-            .and_then(|layout| layout.navigation_v1)
-            .map(WorkspaceExtras::normalized);
-        Ok((state, extras))
+        let raw = std::fs::read(&path)?;
+        let parsed: StoredWorkspace = match serde_json::from_slice(&raw) {
+            Ok(v) => v,
+            Err(_) => return Ok((WorkspaceState::default(), None)),
+        };
+        Ok((parsed.state, parsed.extras.map(WorkspaceExtras::normalized)))
     }
+}
+
+#[derive(Serialize, Deserialize)]
+struct StoredWorkspace {
+    state: WorkspaceState,
+    #[serde(default)]
+    extras: Option<WorkspaceExtras>,
 }
 
 pub(crate) fn persist_workspace(
-    conn: &Connection,
+    root: &Path,
     state: &WorkspaceState,
-    extras: Option<WorkspaceExtras>,
+    extras: Option<&WorkspaceExtras>,
 ) -> Result<(), StoreError> {
-    // Keep the legacy fields at the JSON root. A single row ensures a
-    // reader can never observe the new active sheet with the old anchor.
-    let mut payload = serde_json::to_value(state)?;
-    if let Some(extras) = extras {
-        payload["navigation_v1"] = serde_json::to_value(extras.normalized())?;
+    let dir = root.join("local");
+    if !dir.is_dir() {
+        crate::profile::create_private_dir(&dir)?;
     }
-    let txn = write_transaction(conn)?;
-    txn.execute(
-        "INSERT OR REPLACE INTO workspace_state (scope, payload_json) VALUES ('main', ?1)",
-        [payload.to_string()],
-    )?;
-    txn.commit()?;
+    let payload = StoredWorkspace {
+        state: state.clone(),
+        extras: extras.cloned().map(WorkspaceExtras::normalized),
+    };
+    let bytes = serde_json::to_vec(&payload)?;
+    let mut tmp = tempfile::Builder::new()
+        .prefix(".workspace-")
+        .tempfile_in(&dir)?;
+    tmp.write_all(&bytes)?;
+    tmp.as_file().sync_all()?;
+    tmp.persist(dir.join("workspace.json"))
+        .map_err(|e| e.error)?;
     Ok(())
 }
 
-/// Derive a clean Ulysses-style title and body preview (L03):
-/// - Empty sheet returns `("Untitled", "")` without mutating source.
-/// - Strips leading Markdown heading hashes, inline comments (`++...++`), and code fences.
-/// - Excludes the title line from the body preview so the title is NEVER duplicated in preview.
-pub(crate) fn derive_clean_title_and_preview(snap: &SheetSnapshot) -> (String, String) {
-    let src = snap.text_string();
-    if src.trim().is_empty() {
-        return ("Untitled".to_string(), String::new());
-    }
-    let parsed = parse_xl(snap);
-    // Strip list syntax before trimming, so source offsets still align with
-    // links and other objects. A list-like line inside fenced code is literal.
-    let body = |block: &ParsedBlock| {
-        let start = block.list.map_or(block.source_range.start, |r| r.body);
-        &src[start..block.source_range.end]
+fn relation_maps(view: &FastView) -> (HashSet<String>, HashMap<String, String>) {
+    let pins: HashSet<String> = view.relations()["sheet_pins"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|p| p["sheet_id"].as_str().map(str::to_owned))
+        .collect();
+    let chains: HashMap<String, String> = view.relations()["glue_members"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|m| {
+            Some((
+                m["sheet_id"].as_str()?.to_owned(),
+                m["chain_id"].as_str()?.to_owned(),
+            ))
+        })
+        .collect();
+    (pins, chains)
+}
+
+fn summary_from_row(
+    view: &FastView,
+    row: &Value,
+    pins: &HashSet<String>,
+    chains: &HashMap<String, String>,
+) -> Result<SheetSummary, StoreError> {
+    let id = row["id"].as_str().unwrap_or_default().to_owned();
+    let doc = view.load_note_doc(row)?;
+    let snap = FastView::snapshot_from_doc(row, &doc)?;
+    let (title, preview) = derive_clean_title_and_preview(&snap);
+    Ok(SheetSummary {
+        id: SheetId(id.clone()),
+        group_id: GroupId(row["group_id"].as_str().unwrap_or("inbox").to_owned()),
+        title,
+        preview,
+        manual_order: row["manual_order"].as_i64().unwrap_or(0),
+        material: row["material"] == 1,
+        favorite: row["favorite"] == 1,
+        pinned: pins.contains(&id),
+        glued_chain_id: chains.get(&id).cloned(),
+        head_rev: row["head_rev"].as_u64().unwrap_or(0),
+        created_at: row["created_at"].as_i64().unwrap_or(0),
+        updated_at: row["updated_at"].as_i64().unwrap_or(0),
+    })
+}
+
+fn sort_summaries(items: &mut [SheetSummary], mode: &str) {
+    items.sort_by(|a, b| {
+        b.pinned.cmp(&a.pinned).then_with(|| match mode {
+            "title_asc" => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
+            "updated_desc" => b.updated_at.cmp(&a.updated_at),
+            "created_desc" => b.created_at.cmp(&a.created_at),
+            _ => a
+                .manual_order
+                .cmp(&b.manual_order)
+                .then_with(|| a.id.0.cmp(&b.id.0)),
+        })
+    });
+}
+
+/// Derive a clean display title (heading-first) and short preview from a sheet snapshot.
+pub(crate) fn derive_clean_title_and_preview(sheet: &SheetSnapshot) -> (String, String) {
+    let src = sheet.text_string();
+    let parsed = parse_xl(sheet);
+    let body = |blk: &ParsedBlock| -> &str {
+        let range = blk.source_range.clone();
+        src.get(range).unwrap_or("")
     };
-    let mut title_block_idx: Option<usize> = None;
+
+    let mut title_block_idx = None;
     let title = if let Some(h) = parsed.headings.first() {
         let t = src[h.byte_range.clone()].trim();
         if !t.is_empty() {
@@ -1132,7 +1095,7 @@ fn strip_preview_markup(line: &str) -> String {
     s.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn excerpt(value: &str, needle: &str) -> String {
+pub(crate) fn excerpt(value: &str, needle: &str) -> String {
     let folded = value.to_lowercase();
     let offset = folded.find(needle).unwrap_or_default();
     let mut bytes = 0;
@@ -1162,7 +1125,7 @@ fn excerpt(value: &str, needle: &str) -> String {
     result
 }
 
-fn append_object_text(body: &mut String, objects: &[InlineObject]) {
+pub(crate) fn append_object_text(body: &mut String, objects: &[InlineObject]) {
     for object in objects {
         body.push('\n');
         match &object.kind {
@@ -1184,42 +1147,4 @@ fn append_object_text(body: &mut String, objects: &[InlineObject]) {
             ObjectKind::Link { fallback_label, .. } => body.push_str(fallback_label),
         }
     }
-}
-
-pub(crate) fn index_sheet(conn: &Connection, sheet: &SheetSnapshot) -> Result<(), StoreError> {
-    let (title, preview) = derive_clean_title_and_preview(sheet);
-    let mut searchable = sheet.text_string();
-    append_object_text(&mut searchable, &sheet.objects);
-    let body = searchable.to_lowercase();
-    conn.execute("INSERT OR REPLACE INTO sheet_index (sheet_id,rev,title,preview,title_folded,body_folded) VALUES (?1,?2,?3,?4,?5,?6)",
-        params![sheet.id.0,sheet.rev.0 as i64,title,preview,title.to_lowercase(),body])?;
-    Ok(())
-}
-
-/// Upgrade a pre-index vault and fill entries changed by older clients. A
-/// corrupt unrelated checkpoint cannot prevent opening other, healthy sheets.
-pub(crate) fn backfill(conn: &Connection) -> Result<(), StoreError> {
-    let mut missing = conn.prepare(
-        "SELECT s.id,s.group_id,s.head_rev,c.source,c.objects_json,c.checksum
-         FROM sheets s LEFT JOIN sheet_index i ON s.id=i.sheet_id
-         JOIN checkpoints c ON c.sheet_id=s.id AND c.rev=s.checkpoint_rev
-         WHERE i.rev IS NULL OR i.rev<>s.head_rev",
-    )?;
-    let mut rows = missing.query([])?;
-    while let Some(r) = rows.next()? {
-        let source: String = r.get(3)?;
-        let objects: String = r.get(4)?;
-        if crate::writer_queue::sha256_str(&source, &objects) != r.get::<_, String>(5)? {
-            continue;
-        }
-        let mut sheet = SheetSnapshot::new(SheetId(r.get(0)?), GroupId(r.get(1)?), &source);
-        sheet.rev = writer_core::Revision(r.get(2)?);
-        if let Ok(list) = serde_json::from_str(&objects) {
-            sheet.objects = list;
-        } else {
-            continue;
-        }
-        index_sheet(conn, &sheet)?;
-    }
-    Ok(())
 }

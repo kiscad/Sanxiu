@@ -641,7 +641,8 @@ fn recovery_and_gc_never_follow_symlinked_asset_directories() {
     replace(&store, &note(), &format!("![](asset://{hash}.png)"));
     let backups = BackupManager::new(dir.path().join("backups")).unwrap();
     let backup = backups.create_backup(&store, 45, true).unwrap();
-    let prefix = store.assets().root().join(&hash[..2]);
+    let path = store.assets().path_for(&hash);
+    let prefix = path.parent().unwrap().to_owned();
     let outside = dir.path().join("outside");
     fs::rename(&prefix, &outside).unwrap();
     std::os::unix::fs::symlink(&outside, &prefix).unwrap();
@@ -652,7 +653,10 @@ fn recovery_and_gc_never_follow_symlinked_asset_directories() {
     assert!(VaultBundle::create(&store, dir.path().join("reject"), 50).is_err());
     let _ = store.gc_orphan_assets();
     assert_eq!(fs::read(unregistered).unwrap(), b"do not touch");
-    assert_eq!(fs::read(outside.join(hash)).unwrap(), b"asset");
+    assert_eq!(
+        fs::read(outside.join(path.file_name().unwrap())).unwrap(),
+        b"asset"
+    );
 }
 
 #[cfg(unix)]

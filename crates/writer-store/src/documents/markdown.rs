@@ -206,7 +206,11 @@ fn inline(
                     InlineSpanKind::Annotation => text.push_str(&body),
                     InlineSpanKind::Link { .. } => {
                         let _ = write!(text, "[{body}]");
-                        if let Some(ObjectKind::Link { url: Some(url), .. }) = object
+                        if let Some(len) =
+                            writer_core::xl::local_citation_suffix(&source[cursor..range.end])
+                        {
+                            cursor += len;
+                        } else if let Some(ObjectKind::Link { url: Some(url), .. }) = object
                             && !source[cursor..range.end].starts_with('(')
                             && safe_url(url)
                         {

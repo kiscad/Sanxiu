@@ -62,6 +62,34 @@ pub fn object_name(namespace: &str, sha: &str) -> String {
     format!("02-{namespace}-{sha}.object")
 }
 
+/// Opening a repository in the vault picker must not initialize an empty
+/// library.sqlite beside its commits. SSH would then refuse that repository.
+/// Only examine names on first creation. A standalone export is allowed.
+pub(crate) fn contains_repository_files(root: &Path) -> io::Result<bool> {
+    for entry in fs::read_dir(root)? {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((version, rest)) = name.split_once('-') else {
+            continue;
+        };
+        let Some((namespace, payload)) = rest.split_once('-') else {
+            continue;
+        };
+        if !hex(namespace, 16) {
+            continue;
+        }
+        match version {
+            "01" | "04" if payload.ends_with(".bundle") => return Ok(true),
+            "02" if payload.strip_suffix(".object").is_some_and(|s| hex(s, 64)) => return Ok(true),
+            _ => (),
+        }
+    }
+    Ok(false)
+}
+
 // A rolling fingerprint forgets the preceding bytes after 64 shifts. Local
 // edits near the start of a library won't move all subsequent boundaries.
 fn row_block(src: &mut impl io::BufRead) -> io::Result<Vec<u8>> {
@@ -250,6 +278,31 @@ fn check(index: &Index) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Return every repository object referenced by a validated v2 manifest.
+/// Callers must also verify the manifest's outer hash and the payloads
+/// before using this set to determine which blocks have lost their last owner.
+pub fn referenced_objects(
+    raw: &[u8],
+    namespace: &str,
+    parents: &[String],
+) -> Result<BTreeSet<String>> {
+    if raw.len() as u64 > MAX_INDEX {
+        return Err(BAD.into());
+    }
+    let index: Index = serde_json::from_slice(raw).map_err(error)?;
+    check(&index)?;
+    if index.namespace != namespace || index.parents != parents {
+        return Err(BAD.into());
+    }
+    Ok(index
+        .rows
+        .into_iter()
+        .map(|r| r.sha256)
+        .chain(index.assets.into_iter().flat_map(|a| a.blocks))
+        .map(|sha| object_name(namespace, &sha))
+        .collect())
 }
 
 fn load(

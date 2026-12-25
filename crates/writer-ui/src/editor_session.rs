@@ -1819,7 +1819,8 @@ impl EditorSession {
         if let Some(ObjectKind::Link { url: Some(url), .. }) = object
             .and_then(|id| self.snapshot.object_by_id(id))
             .map(|o| &o.kind)
-            && url.starts_with("writer-local://sheet/")
+            && (url.starts_with("writer-local://sheet/")
+                || url.starts_with("writer-local://citation/"))
         {
             return Some(url.clone());
         }
@@ -1836,7 +1837,9 @@ impl EditorSession {
                         .and_then(|s| s.split_once('>'))
                         .map(|(url, _)| url)
                         .unwrap_or_else(|| value.split_whitespace().next().unwrap_or(""));
-                    if url.starts_with("writer-local://sheet/") {
+                    if url.starts_with("writer-local://sheet/")
+                        || url.starts_with("writer-local://citation/")
+                    {
                         return Some(url.to_owned());
                     }
                 }

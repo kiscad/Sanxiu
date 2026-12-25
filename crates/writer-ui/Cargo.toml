@@ -6,6 +6,7 @@ license.workspace = true
 
 [dependencies]
 async-io.workspace = true
+async-channel = "2.5"
 gpui-kit.workspace = true
 imagesize = "0.15"
 latex-rust.workspace = true
@@ -16,8 +17,11 @@ syntect.workspace = true
 two-face.workspace = true
 writer-core.workspace = true
 writer-io.workspace = true
+writer-store.workspace = true
 
 [dev-dependencies]
+tempfile.workspace = true
+zip = { version = "4.6", default-features = false }
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]

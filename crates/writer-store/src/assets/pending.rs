@@ -1,11 +1,11 @@
 //! New editor attachments are staged before inserting their URI. The owning
-//! note and its metadata then become visible in one SQLite transaction.
+//! note and its metadata then become visible in one Plan B commit.
 use super::{AssetStore, LeaseGuard, references};
 use crate::{
+    file_library::{Attachment, operations::Operation},
     schema::StoreError,
-    writer_queue::{DurableReceipt, WriterStore, insert_sheet},
+    writer_queue::{DurableReceipt, WriterStore},
 };
-use rusqlite::{Connection, params};
 use std::{path::PathBuf, sync::Arc};
 use writer_core::{SheetSnapshot, model::AssetMetadata};
 
@@ -15,6 +15,7 @@ pub struct PendingAsset {
     root: PathBuf,
     hash: String,
     len: u64,
+    bytes: Arc<Vec<u8>>,
     pub(super) metadata: AssetMetadata,
 }
 
@@ -34,6 +35,7 @@ impl PendingAsset {
     pub fn hash(&self) -> &str {
         &self.hash
     }
+
     /// Reject a batch before changing the editor if Markdown context would
     /// turn one of its links into a code sample rather than a real reference.
     pub fn all_referenced(sheet: &SheetSnapshot, assets: &[Self]) -> bool {
@@ -49,11 +51,25 @@ impl PendingAsset {
         }
         Ok(())
     }
+
+    pub(crate) fn to_attachment(&self) -> Result<Attachment, StoreError> {
+        if self.bytes.len() as u64 != self.len {
+            return Err(StoreError::IntegrityFailed(
+                "staged attachment length mismatch".into(),
+            ));
+        }
+        Ok(Attachment {
+            name: self.metadata.name.clone(),
+            mime: self.metadata.mime.clone(),
+            bytes: (*self.bytes).clone(),
+            attached: false,
+        })
+    }
 }
 
 impl WriterStore {
     /// Restoring a draft must bind all referenced bytes in the first
-    /// checkpoint transaction, including inline objects and nested notes.
+    /// Plan B commit, including inline objects and nested notes.
     pub fn create_sheet_with_assets(
         &self,
         sheet: SheetSnapshot,
@@ -80,19 +96,30 @@ impl WriterStore {
                 "draft attachment missing".into(),
             ));
         }
-        self.write(move |conn| {
-            bind_pending(conn, &sheet, &assets, created)?;
-            let mut receipt = insert_sheet(conn, &sheet, created)?;
-            if !unbound.is_empty() {
-                super::mark_unbound(conn, &sheet, &unbound)?;
-                receipt.bound_assets = super::bound_assets(conn, &sheet.id, sheet.rev.0)?;
-            }
-            Ok(receipt)
+        let attachments = assets
+            .iter()
+            .map(PendingAsset::to_attachment)
+            .collect::<Result<Vec<_>, _>>()?;
+        let id = sheet.id.clone();
+        self.commit_operation(
+            Operation::Create {
+                id: sheet.id.0.clone(),
+                group: sheet.group_id.0.clone(),
+                source: sheet.text_string(),
+                objects: sheet.objects.clone(),
+            },
+            created,
+            attachments,
+        )?;
+        let saved = self.load_sheet(&id)?;
+        Ok(DurableReceipt {
+            sheet_id: saved.id,
+            rev: saved.rev,
+            bound_assets: saved.bound_assets,
         })
     }
 
-    /// Uncommitted imports own a GC lease. Cancelling the operation leaves no
-    /// database rows and releases the unreferenced blob for ordinary cleanup.
+    /// Stage an uncommitted editor attachment in memory + asset store with a GC lease.
     pub fn stage_editor_asset(
         &self,
         bytes: &[u8],
@@ -110,61 +137,11 @@ impl WriterStore {
             root: assets.root().to_owned(),
             hash,
             len: bytes.len() as u64,
+            bytes: Arc::new(bytes.to_vec()),
             metadata: AssetMetadata {
                 mime: mime.to_owned(),
                 name: name.to_owned(),
             },
         })
     }
-}
-
-pub(crate) fn bind_pending(
-    conn: &Connection,
-    next: &SheetSnapshot,
-    assets: &[PendingAsset],
-    now: i64,
-) -> Result<(), StoreError> {
-    if assets.is_empty() {
-        return Ok(());
-    }
-    let refs = references::collect(&next.text_string(), &next.objects);
-    for asset in assets {
-        if !refs.contains_key(&asset.hash)
-            || AssetStore::for_vault(&asset.root, true)?.checked_len(&asset.hash)?
-                != Some(asset.len)
-        {
-            return Err(StoreError::IntegrityFailed(
-                "attachment damaged or missing from note".into(),
-            ));
-        }
-        conn.execute(
-            "INSERT OR IGNORE INTO assets (sha256,mime,byte_len,original_name,created_at)
-            VALUES (?1,?2,?3,?4,?5)",
-            params![
-                asset.hash,
-                asset.metadata.mime,
-                asset.len,
-                asset.metadata.name,
-                now
-            ],
-        )?;
-        let bytes: u64 = conn.query_row(
-            "SELECT byte_len FROM assets WHERE sha256=?1",
-            [&asset.hash],
-            |row| row.get(0),
-        )?;
-        if bytes != asset.len {
-            return Err(StoreError::IntegrityFailed(
-                "asset metadata length mismatch".into(),
-            ));
-        }
-        // Explicitly attaching a previously pasted URI on this sheet clears
-        // its literal status on the new revision. New sheets bind on insert.
-        conn.execute(
-            "INSERT OR IGNORE INTO asset_refs(sha256,owner_kind,owner_id,role)
-             SELECT ?1,'sheet',?2,?3 FROM sheets WHERE id=?2",
-            params![asset.hash, next.id.0, refs[&asset.hash]],
-        )?;
-    }
-    Ok(())
 }

@@ -12,6 +12,29 @@ use writer_store::{
 };
 const NS: &str = "deadbeefcafefeed";
 
+#[test]
+fn opening_a_sync_repository_cannot_turn_it_into_an_empty_vault() {
+    let root = tempfile::tempdir().unwrap();
+    for file in [
+        format!(
+            "01-{NS}-02-0-{}-{}-1-1.bundle",
+            "a".repeat(64),
+            "b".repeat(64)
+        ),
+        repository::object_name(NS, &"c".repeat(64)),
+        format!("04-{NS}-{}.bundle", "d".repeat(64)),
+    ] {
+        let record = root.path().join(&file);
+        fs::write(&record, b"record").unwrap();
+        assert!(WriterStore::open_exclusive(root.path()).is_err());
+        assert_eq!(fs::read_dir(root.path()).unwrap().count(), 1);
+        assert_eq!(fs::read(&record).unwrap(), b"record");
+        fs::remove_file(record).unwrap();
+    }
+    fs::write(root.path().join("export.bundle"), b"standalone").unwrap();
+    WriterStore::open(root.path()).unwrap();
+}
+
 fn note(store: &WriterStore, id: &str, source: &str) {
     store
         .create_sheet(

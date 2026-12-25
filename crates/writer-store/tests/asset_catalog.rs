@@ -136,5 +136,11 @@ fn newly_bound_hash_invalidates_preview_and_a_verified_backup_repairs_one_file()
     assert!(manager.verify_backup(&good.id).is_ok());
     fs::remove_file(&path).unwrap();
     assert!(manager.recover_attachment(&store, &hash).unwrap().is_some());
-    assert_eq!(fs::read(&path).unwrap(), bytes);
+    // Once the old file is missing, a restore publishes its registered name.
+    let restored = store.assets().path_for(&hash);
+    assert_eq!(
+        restored,
+        store.assets().root().join(&hash[..12]).join("sample.txt")
+    );
+    assert_eq!(fs::read(restored).unwrap(), bytes);
 }

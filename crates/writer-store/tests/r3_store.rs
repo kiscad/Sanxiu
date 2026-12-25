@@ -690,7 +690,10 @@ fn backup_copy_recovers_missing_asset_and_is_independently_editable() {
         copy.objects[0].id,
         store.load_sheet(&a).unwrap().objects[0].id
     );
-    assert_eq!(std::fs::read(&path).unwrap(), b"sample");
+    assert_eq!(
+        std::fs::read(store.assets().path_for(&blob.0)).unwrap(),
+        b"sample"
+    );
     assert!(
         conn.prepare("SELECT 1 FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1")
             .unwrap()
@@ -785,6 +788,7 @@ fn workspace_extras_are_optional_and_layout_failure_never_blocks_content() {
         ]),
         scroll: std::collections::HashMap::from([(a.clone(), -180.25)]),
         recent: vec![a.clone(), b.clone()],
+        recent_captures: vec!["e41c7c8e-bee7-47f4-a1a9-09187360d1b7".into()],
         nav_history: vec![b.clone(), a.clone()],
         nav_history_index: 1,
         split_ratio: 0.68,

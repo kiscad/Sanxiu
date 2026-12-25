@@ -170,7 +170,7 @@ fn atomic_json(path: &Path, value: &impl Serialize) -> io::Result<()> {
         .parent()
         .ok_or_else(|| io::Error::other("missing preferences directory"))?;
     create_private_dir(parent)?;
-    let tmp = parent.join(format!(".{}.tmp", uuid::Uuid::new_v4()));
+    let tmp = parent.join(format!(".preferences-{}.tmp", uuid::Uuid::new_v4()));
     let payload = serde_json::to_vec_pretty(value)?;
     let mut file = fs::OpenOptions::new()
         .write(true)
