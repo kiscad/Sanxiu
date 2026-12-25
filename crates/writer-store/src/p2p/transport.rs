@@ -635,18 +635,40 @@ fn read_blob_stream(stream: &mut TcpStream) -> Result<BTreeMap<String, Vec<u8>>,
     Ok(out)
 }
 
+fn tailscale_cli_candidates() -> Vec<&'static str> {
+    let mut list = vec!["tailscale"];
+    if cfg!(target_os = "macos") {
+        // Finder-launched .app bundles do not inherit Homebrew or Tailscale.app in PATH.
+        list.push("/Applications/Tailscale.app/Contents/MacOS/Tailscale");
+        list.push("/opt/homebrew/bin/tailscale");
+        list.push("/usr/local/bin/tailscale");
+    } else {
+        list.push("/usr/bin/tailscale");
+        list.push("/usr/local/bin/tailscale");
+    }
+    list
+}
+
 /// Discover peer machines on the user's Tailscale tailnet via `tailscale status --json`.
 /// Returns an empty list gracefully if `tailscale` is unavailable or not logged in.
 pub fn discover_tailscale_peers() -> Vec<TailscalePeer> {
-    let Ok(out) = std::process::Command::new("tailscale")
-        .args(["status", "--json"])
-        .output()
-    else {
+    let mut output = None;
+    for bin in tailscale_cli_candidates() {
+        if bin.starts_with('/') && !std::path::Path::new(bin).is_file() {
+            continue;
+        }
+        if let Ok(out) = std::process::Command::new(bin)
+            .args(["status", "--json"])
+            .output()
+            && out.status.success()
+        {
+            output = Some(out);
+            break;
+        }
+    }
+    let Some(out) = output else {
         return Vec::new();
     };
-    if !out.status.success() {
-        return Vec::new();
-    }
     let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
         return Vec::new();
     };

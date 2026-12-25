@@ -106,6 +106,12 @@ impl Writer {
             return Ok((Self::open(path)?, false));
         }
         if !path.try_exists()? {
+            if let Some(parent) = path.parent()
+                && !parent.as_os_str().is_empty()
+                && !parent.try_exists()?
+            {
+                crate::profile::create_private_dir(parent)?;
+            }
             Self::create(path)?;
             return Ok((Self::open(path)?, true));
         }

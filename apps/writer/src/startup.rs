@@ -62,6 +62,8 @@ struct Candidate {
 
 pub(super) struct Startup {
     choices: Vec<Candidate>,
+    custom_path_input: Entity<InputState>,
+    is_first_setup: bool,
     error: String,
     busy: bool,
     focus: FocusHandle,
@@ -71,7 +73,17 @@ pub(super) struct Startup {
 
 impl Startup {
     pub(super) fn new(paths: Vec<PathBuf>, w: &mut Window, cx: &mut Context<Self>) -> Self {
-        let choices = paths
+        let default_display = paths
+            .first()
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        let custom_path_input = cx.new(|cx| {
+            let mut st = InputState::new(w, cx)
+                .placeholder("Vault directory path (e.g. ~/Documents/Sanxiu)...");
+            st.set_value(default_display, w, cx);
+            st
+        });
+        let choices: Vec<Candidate> = paths
             .into_iter()
             .map(|path| {
                 let db = path.join("FORMAT");
@@ -104,8 +116,17 @@ impl Startup {
                 }
             })
             .collect();
+        // On a genuine first launch (no saved vault pointer, no WRITER_DATA_DIR override,
+        // and the default vault has not been initialized yet), let the user choose or confirm
+        // their preferred library path instead of silently creating in the default location.
+        let is_first_setup = choices.len() == 1
+            && !choices[0].path.join("FORMAT").is_file()
+            && std::env::var_os("WRITER_DATA_DIR").is_none()
+            && writer_store::preferences::load_active_vault_dir().is_none();
         let mut s = Self {
             choices,
+            custom_path_input,
+            is_first_setup,
             error: String::new(),
             busy: false,
             focus: cx.focus_handle(),
@@ -113,7 +134,7 @@ impl Startup {
             preview: None,
         };
         w.focus(&s.focus, cx);
-        if s.choices.len() == 1 && !s.choices[0].shared {
+        if s.choices.len() == 1 && !s.choices[0].shared && !s.is_first_setup {
             s.choose(0, w, cx);
         }
         s
@@ -125,6 +146,32 @@ impl Startup {
         }
     }
 
+    fn choose_custom_path(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.busy {
+            return;
+        }
+        let raw = self.custom_path_input.read(cx).value().trim().to_owned();
+        if raw.is_empty() {
+            self.error = "Please enter a vault directory path · 请输入文库目录路径".into();
+            cx.notify();
+            return;
+        }
+        let path = match raw.strip_prefix("~/") {
+            Some(rest) => std::env::var_os("HOME")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join(rest),
+            None if raw == "~" => std::env::var_os("HOME").map(PathBuf::from).unwrap_or_default(),
+            None => PathBuf::from(&raw),
+        };
+        if !path.is_absolute() {
+            self.error = "Please enter an absolute path (or start with ~/) · 请输入绝对路径（或以 ~/ 开头）".into();
+            cx.notify();
+            return;
+        }
+        self.open_vault_path(path, 0, true, w, cx);
+    }
+
     fn choose(&mut self, i: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.busy {
             return;
@@ -133,6 +180,18 @@ impl Startup {
             return;
         };
         let path = candidate.path.clone();
+        let persist_pointer = self.choices.len() > 1 || self.is_first_setup;
+        self.open_vault_path(path, i, persist_pointer, w, cx);
+    }
+
+    fn open_vault_path(
+        &mut self,
+        path: PathBuf,
+        candidate_idx: usize,
+        persist_pointer: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let selected = self.preview.take().map_or(0, |p| p.selected);
         let store = match WriterStore::open_exclusive(&path) {
             Ok(store) => Arc::new(store),
@@ -143,7 +202,7 @@ impl Startup {
             }
             Err(StoreError::VaultBusy) => {
                 self.preview = Some(Preview::open(
-                    i,
+                    candidate_idx,
                     path.join("FORMAT"),
                     selected,
                 ));
@@ -161,7 +220,7 @@ impl Startup {
         let open = || -> Result<_, String> {
             let repo = LibraryRepository::new(store.db_path());
             repo.list_groups().map_err(|e| e.to_string())?;
-            if self.choices.len() > 1 {
+            if persist_pointer {
                 save_active_vault_dir(&path).map_err(|e| e.to_string())?;
             }
             Ok((store, repo))
@@ -321,41 +380,86 @@ impl Render for Startup {
             )
             .child(if self.choices.len() > 1 {
                 "Choose your library · 选择文库"
+            } else if self.is_first_setup {
+                "Welcome to Sanxiu · 选择或新建文库"
             } else {
                 "Open library · 打开文库"
             })
             .child(
                 div()
                     .text_sm()
-                    .child("Choose a location to open. The other files will stay in place."),
+                    .text_color(theme.fg_secondary)
+                    .child(if self.is_first_setup {
+                        "Choose where to store your library (supports ~/). Missing folders will be created automatically.\n选择文库存放目录（支持 ~/），如果目录不存在将自动创建。"
+                    } else {
+                        "Choose a location to open. The other files will stay in place."
+                    }),
             );
-        for (i, entry) in self.choices.iter().enumerate() {
-            panel = panel.child(
-                div()
-                    .id(("vault", i))
-                    .role(gpui_kit::Role::Button)
-                    .aria_label(entry.path.display().to_string())
-                    .cursor_pointer()
-                    .p(px(10.))
-                    .rounded(px(7.))
-                    .bg(theme.inactive_sheet_bg)
-                    .text_sm()
-                    .child(format!(
-                        "{}   {}\n{}",
-                        i + 1,
-                        entry.path.display(),
-                        if entry.shared {
-                            "Other users may have access. Select to continue.\n目录可能对其他用户开放，选择后继续。"
-                        } else {
-                            &entry.details
-                        }
-                    ))
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(move |s, _, w, cx| s.choose(i, w, cx)),
-                    ),
-            );
+        if self.choices.len() > 1 {
+            for (i, entry) in self.choices.iter().enumerate() {
+                panel = panel.child(
+                    div()
+                        .id(("vault", i))
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(entry.path.display().to_string())
+                        .cursor_pointer()
+                        .p(px(10.))
+                        .rounded(px(7.))
+                        .bg(theme.inactive_sheet_bg)
+                        .text_sm()
+                        .child(format!(
+                            "{}   {}\n{}",
+                            i + 1,
+                            entry.path.display(),
+                            if entry.shared {
+                                "Other users may have access. Select to continue.\n目录可能对其他用户开放，选择后继续。"
+                            } else {
+                                &entry.details
+                            }
+                        ))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, w, cx| s.choose(i, w, cx)),
+                        ),
+                );
+            }
         }
+        panel = panel.child(
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(8.))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .child(Input::new(&self.custom_path_input)),
+                        )
+                        .child(
+                            div()
+                                .id("btn-open-custom-vault")
+                                .role(gpui_kit::Role::Button)
+                                .px(px(12.))
+                                .py(px(6.))
+                                .rounded(px(6.))
+                                .bg(theme.accent)
+                                .text_color(theme.accent_ink)
+                                .text_sm()
+                                .font_weight(gpui_kit::FontWeight::MEDIUM)
+                                .cursor_pointer()
+                                .on_click(cx.listener(|s, _, w, cx| {
+                                    cx.stop_propagation();
+                                    s.choose_custom_path(w, cx);
+                                }))
+                                .child("Open / Create · 打开或创建"),
+                        ),
+                ),
+        );
         div()
             .id("choose-vault")
             .track_focus(&self.focus)
@@ -376,8 +480,9 @@ impl Render for Startup {
             .justify_center()
             .on_key_down(cx.listener(
                 |s, ev: &KeyDownEvent, w, cx| match ev.keystroke.key.as_str() {
-                    "1" => s.choose(0, w, cx),
-                    "2" => s.choose(1, w, cx),
+                    "enter" if s.choices.len() <= 1 => s.choose_custom_path(w, cx),
+                    "1" if s.choices.len() > 1 => s.choose(0, w, cx),
+                    "2" if s.choices.len() > 1 => s.choose(1, w, cx),
                     "escape" => w.remove_window(),
                     _ if keys::command(ev, cx) == Some(Cmd::Close) => w.remove_window(),
                     _ => {}
