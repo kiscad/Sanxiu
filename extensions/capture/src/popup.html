@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <title>散修 · 网页剪藏</title>
+    <link rel="stylesheet" href="popup.css" />
+    <script defer src="popup.js"></script>
+  </head>
+  <body>
+    <header><span>散修</span><span id="edition"></span><button id="history">最近剪藏</button></header>
+    <main>
+      <h1 role="status" aria-live="polite" id="status">正在连接本机文库…</h1>
+      <p id="detail"></p>
+      <section hidden id="consent">
+        <button id="allow" class="primary">确认并保存</button>
+        <button id="link">仅存链接</button>
+      </section>
+      <section hidden id="retry">
+        <button id="again">重新预览当前页</button>
+        <button id="only">仅存链接</button>
+      </section>
+      <section hidden id="review" aria-label="选择要保存的内容">
+        <div id="choices"></div>
+        <button id="reselect">返回网页改选</button>
+        <button id="justLink">只保留网页链接</button>
+      </section>
+      <div id="cards"></div>
+      <section hidden id="settings">
+        <h2>网站保存范围</h2>
+        <p>停用后，该网站的链接和正文都不会再保存。恢复后需重新确认正文授权。已保存的资料不受影响。</p>
+        <form id="disableSite">
+          <input id="site" type="url" required placeholder="https://example.org" aria-label="网站地址" />
+          <button type="submit">停用此网站</button>
+        </form>
+        <div id="origins"></div>
+        <button id="reset">下次重新确认目标文库</button>
+        <p>在浏览器扩展程序的「键盘快捷键」中修改快捷键。</p>
+      </section>
+    </main>
+  </body>
+</html>

@@ -1,0 +1,328 @@
+{
+  "entry": "shortcut-pinned",
+  "pinned": true,
+  "browser": "161.0.8219.4",
+  "cpu": "12th Gen Intel(R) Core(TM) i5-12400",
+  "memMiB": 31837,
+  "browserStartupMs": 515.1,
+  "articleBytes": 51200,
+  "raw": [
+    {
+      "navigationMs": 11,
+      "interactiveMs": 99.3,
+      "firstPaintMs": 123,
+      "publishMs": 335,
+      "commitMs": 472.5,
+      "observedStatusMs": 533.1,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 11.9,
+      "interactiveMs": 50,
+      "firstPaintMs": 87.9,
+      "publishMs": 345.7,
+      "commitMs": 401.4,
+      "observedStatusMs": 486.8,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 13.3,
+      "interactiveMs": 39.9,
+      "firstPaintMs": 69.3,
+      "publishMs": 244.8,
+      "commitMs": 467.2,
+      "observedStatusMs": 650.5,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 10.7,
+      "interactiveMs": 30.6,
+      "firstPaintMs": 70.7,
+      "publishMs": 221.2,
+      "commitMs": 427.8,
+      "observedStatusMs": 621.4,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 10.9,
+      "interactiveMs": 26.7,
+      "firstPaintMs": 62.9,
+      "publishMs": 194.9,
+      "commitMs": 435.4,
+      "observedStatusMs": 592.6,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 11.4,
+      "interactiveMs": 27.5,
+      "firstPaintMs": 55.4,
+      "publishMs": 164.8,
+      "commitMs": 310.1,
+      "observedStatusMs": 329.9,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 11.2,
+      "interactiveMs": 30.5,
+      "firstPaintMs": 67.2,
+      "publishMs": 248.2,
+      "commitMs": 527.3,
+      "observedStatusMs": 757.3,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 10.9,
+      "interactiveMs": 26.2,
+      "firstPaintMs": 38.9,
+      "publishMs": 232.3,
+      "commitMs": 874.4,
+      "observedStatusMs": 997.1,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 14,
+      "interactiveMs": 31.9,
+      "firstPaintMs": 54,
+      "publishMs": 244.2,
+      "commitMs": 993.2,
+      "observedStatusMs": 1241.5,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 10.9,
+      "interactiveMs": 34.7,
+      "firstPaintMs": 78.9,
+      "publishMs": 321.6,
+      "commitMs": 1003,
+      "observedStatusMs": 1344.2,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 13.8,
+      "interactiveMs": 35.3,
+      "firstPaintMs": 57.8,
+      "publishMs": 323.5,
+      "commitMs": 723.6,
+      "observedStatusMs": 1005.6,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 12.4,
+      "interactiveMs": 40.1,
+      "firstPaintMs": 80.4,
+      "publishMs": 230.1,
+      "commitMs": 689.2,
+      "observedStatusMs": 969.1,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 11.7,
+      "interactiveMs": 37.6,
+      "firstPaintMs": 71.7,
+      "publishMs": 322.2,
+      "commitMs": 885.6,
+      "observedStatusMs": 1062.8,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 15.4,
+      "interactiveMs": 57.2,
+      "firstPaintMs": 107.4,
+      "publishMs": 284.4,
+      "commitMs": 866,
+      "observedStatusMs": 972.5,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 62.4,
+      "interactiveMs": 102.1,
+      "firstPaintMs": 206.4,
+      "publishMs": 625.2,
+      "commitMs": 1277.3,
+      "observedStatusMs": 1352.4,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 14,
+      "interactiveMs": 38.7,
+      "firstPaintMs": 78,
+      "publishMs": 277.5,
+      "commitMs": 396.5,
+      "observedStatusMs": 431.2,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 28.5,
+      "interactiveMs": 128.5,
+      "firstPaintMs": 168.5,
+      "publishMs": 459.3,
+      "commitMs": 1089.3,
+      "observedStatusMs": 1241.5,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 11.2,
+      "interactiveMs": 31.2,
+      "firstPaintMs": 59.2,
+      "publishMs": 170.3,
+      "commitMs": 562,
+      "observedStatusMs": 841.5,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 15.6,
+      "interactiveMs": 43.3,
+      "firstPaintMs": 83.6,
+      "publishMs": 264.9,
+      "commitMs": 861.8,
+      "observedStatusMs": 961.4,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 14.4,
+      "interactiveMs": 30.5,
+      "firstPaintMs": 66.4,
+      "publishMs": 202.5,
+      "commitMs": 999.3,
+      "observedStatusMs": 1244.8,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 10.4,
+      "interactiveMs": 25.8,
+      "firstPaintMs": 58.4,
+      "publishMs": 162.3,
+      "commitMs": 348.3,
+      "observedStatusMs": 553.9,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 11.6,
+      "interactiveMs": 28.8,
+      "firstPaintMs": 43.6,
+      "publishMs": 169.3,
+      "commitMs": 375.9,
+      "observedStatusMs": 536.7,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 12,
+      "interactiveMs": 31,
+      "firstPaintMs": 56,
+      "publishMs": 206.7,
+      "commitMs": 896.6,
+      "observedStatusMs": 963.2,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 10,
+      "interactiveMs": 26.3,
+      "firstPaintMs": 38,
+      "publishMs": 270.5,
+      "commitMs": 723.4,
+      "observedStatusMs": 768.2,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 10.9,
+      "interactiveMs": 34.3,
+      "firstPaintMs": 58.9,
+      "publishMs": 179.7,
+      "commitMs": 438.9,
+      "observedStatusMs": 550.4,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 9.7,
+      "interactiveMs": 25.7,
+      "firstPaintMs": 57.7,
+      "publishMs": 144.4,
+      "commitMs": 475.7,
+      "observedStatusMs": 515,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 9.9,
+      "interactiveMs": 24.9,
+      "firstPaintMs": 61.9,
+      "publishMs": 243.6,
+      "commitMs": 587.4,
+      "observedStatusMs": 688.6,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 11.5,
+      "interactiveMs": 26.7,
+      "firstPaintMs": 43.5,
+      "publishMs": 140.8,
+      "commitMs": 306.1,
+      "observedStatusMs": 505.5,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 9.6,
+      "interactiveMs": 24.1,
+      "firstPaintMs": 61.6,
+      "publishMs": 140,
+      "commitMs": 346.8,
+      "observedStatusMs": 504.9,
+      "popupCommitted": true
+    },
+    {
+      "navigationMs": 9.6,
+      "interactiveMs": 24.4,
+      "firstPaintMs": 65.6,
+      "publishMs": 139,
+      "commitMs": 301.7,
+      "observedStatusMs": 503.8,
+      "popupCommitted": true
+    }
+  ],
+  "firstConfirmMs": 159,
+  "first": {
+    "navigationMs": 12.9,
+    "interactiveMs": 33.2,
+    "firstPaintMs": 72.9,
+    "publishMs": 199.1,
+    "commitMs": 1326.7,
+    "observedStatusMs": 1483.1,
+    "popupCommitted": true
+  },
+  "undoMs": 615.8,
+  "navigationMs": {
+    "median": 11.5,
+    "p95": 28.5,
+    "max": 62.4
+  },
+  "interactiveMs": {
+    "median": 31.1,
+    "p95": 102.1,
+    "max": 128.5
+  },
+  "firstPaintMs": {
+    "median": 64.3,
+    "p95": 168.5,
+    "max": 206.4
+  },
+  "publishMs": {
+    "median": 238,
+    "p95": 459.3,
+    "max": 625.2
+  },
+  "commitMs": {
+    "median": 544.7,
+    "p95": 1089.3,
+    "max": 1277.3
+  },
+  "observedStatusMs": {
+    "median": 723,
+    "p95": 1344.2,
+    "max": 1352.4
+  },
+  "commitDisplayed": 30,
+  "writerHwmKiB": 240164,
+  "chromeSampledPeakRssKiB": 1150292,
+  "vaultGrowthBytes": 4202496,
+  "desktopStartupMs": 1004.0,
+  "retainedAfterUndo": 30
+}

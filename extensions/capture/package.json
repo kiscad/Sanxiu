@@ -1,0 +1,20 @@
+{
+  "name": "sanxiu-capture",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "package": "npm run build && python3 -IB package.py",
+    "test": "npm run build && python3 -B -m unittest discover -s tests && node --test tests/*.test.mjs",
+    "browser": "npm run build && node tests/browser.mjs"
+  },
+  "dependencies": {
+    "@mozilla/readability": "0.6.0"
+  },
+  "devDependencies": {
+    "defuddle": "0.19.13",
+    "esbuild": "0.28.2",
+    "playwright": "1.66.1"
+  }
+}

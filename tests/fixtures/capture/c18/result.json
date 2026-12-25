@@ -1,0 +1,37 @@
+{
+  "fingerprint": "b4bc00f3946ccec3aa74f4168801352ae8477a6d4c4a085cf4c6d2c825a8236f",
+  "browser": {
+    "blocked": [
+      "https://media.example.net/chart.png"
+    ],
+    "version": "161.0.8219.4"
+  },
+  "errors": {},
+  "extension": "eb66944250264218e8d4edd407821a9ab826dae2441848cfed1b881240fc2aad",
+  "binary": "48b5288f72ba8c4973bec5a0efa21e1dcd83c35fe49aaf53753864c23454b136",
+  "offline_processes": 138,
+  "groups": {
+    "X": 10,
+    "W": 10,
+    "S": 10,
+    "B": 10
+  },
+  "normal_passes": 40,
+  "synthetic_threshold": true,
+  "run_type": "regression",
+  "anomalies": 10,
+  "slots_09_10": {
+    "B09": true,
+    "B10": true,
+    "S09": true,
+    "S10": true,
+    "W09": true,
+    "W10": true,
+    "X09": true,
+    "X10": true
+  },
+  "blind_holdouts": 0,
+  "web_extraction": "B/S synthetic pages",
+  "structured_input": "X/W authored JSON",
+  "live_platforms_tested": 0
+}

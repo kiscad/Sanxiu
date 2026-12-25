@@ -1,0 +1,136 @@
+:root {
+  color-scheme: light dark;
+  --bg: #fbfaf6;
+  --ink: #273c34;
+  --muted: #67716c;
+  --line: #d8ded5;
+  --brand: #226348;
+  --card: #ffffff;
+}
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #1b221f;
+    --ink: #f7f8ee;
+    --muted: #b5c1bd;
+    --line: #414d47;
+    --brand: #36775a;
+    --card: #232e28;
+  }
+}
+body {
+  margin: auto;
+  min-width: 324px;
+  max-width: 600px;
+  padding: 18px 20px;
+  font:
+    14px/1.65 system-ui,
+    sans-serif;
+  background: var(--bg);
+  color: var(--ink);
+}
+body.popup {
+  width: 332px;
+}
+header,
+.row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+header {
+  padding-bottom: 13px;
+  border-bottom: 1px solid var(--line);
+}
+header span:first-child {
+  font: bold 20px/1.2 serif;
+  letter-spacing: 0.12em;
+}
+header button,
+.row button {
+  margin-left: auto;
+}
+#edition,
+small,
+p {
+  color: var(--muted);
+}
+h1,
+h2 {
+  font-size: 18px;
+  margin: 14px 0 4px;
+  font-weight: 600;
+}
+h2 {
+  font-size: 16px;
+}
+p {
+  margin: 3px 0 12px;
+}
+p,
+strong,
+.row,
+h1 {
+  overflow-wrap: anywhere;
+}
+article {
+  margin: 12px 0;
+  border-radius: 12px;
+  border: 1px solid var(--line);
+  padding: 12px;
+  background: var(--card);
+}
+button,
+input,
+textarea {
+  border: 1px solid var(--line);
+  font: inherit;
+  color: var(--ink);
+  background: var(--card);
+  border-radius: 7px;
+  padding: 4px 9px;
+}
+#site {
+  width: min(275px, 90%);
+}
+#origins .row {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+  border-bottom: 1px solid var(--line);
+  padding: 6px 0;
+}
+#choices {
+  max-height: 318px;
+  overflow: auto;
+}
+#choices article {
+  margin-right: 4px;
+}
+#choices p {
+  margin: 5px 0;
+}
+button {
+  cursor: pointer;
+  flex-shrink: 0;
+  margin: 4px 4px 4px 0;
+}
+button.primary {
+  color: white;
+  background: var(--brand);
+  border-color: var(--brand);
+}
+button:disabled {
+  opacity: 0.6;
+  cursor: default;
+}
+button:hover {
+  border-color: var(--brand);
+}
+textarea {
+  box-sizing: border-box;
+  width: 100%;
+  margin-top: 8px;
+}
+small,
+strong {
+  display: block;
+}

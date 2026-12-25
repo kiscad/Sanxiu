@@ -1,0 +1,36 @@
+{
+  "title": "一张路线图为什么要标时间？",
+  "author": "小舟",
+  "platform": "x",
+  "scope": "partial",
+  "note": "散修自写示例。试着找出作者后来加的限定条件。",
+  "blocks": [
+    {
+      "kind": "post",
+      "post_id": "p1",
+      "relation": "original",
+      "author": "小舟",
+      "text": "我画了一张从车站到图书馆的步行路线图。试走的人都注意到了距离，却没人发现南门晚上会关。"
+    },
+    {
+      "kind": "post",
+      "post_id": "p2",
+      "parent_id": "p1",
+      "relation": "reply",
+      "author": "远山",
+      "text": "如果只画全天都能走的路线呢？"
+    },
+    {
+      "kind": "post",
+      "post_id": "p3",
+      "parent_id": "p1",
+      "relation": "continuation",
+      "author": "小舟",
+      "text": "我试过只画一条路。后来发现，最短路线只在白天成立。把开门时间写在岔路口，读者才知道该走哪边。"
+    },
+    {
+      "kind": "gap",
+      "text": "这个例子没有附上路线图。"
+    }
+  ]
+}
