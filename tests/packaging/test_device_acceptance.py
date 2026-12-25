@@ -40,7 +40,7 @@ def report(target, entry, scale=1):
             "profile": "daily",
             "target": "aarch64-apple-darwin" if mac else "x86_64-unknown-linux-gnu",
             "compiler": "rustc test",
-            "formats": "schema 1..=2 (write 2) · repository 1..=2",
+            "formats": "schema 1..=2 (write 2) · repository 2..=2",
         },
         "entry": entry,
         "binary": "5" * 64,

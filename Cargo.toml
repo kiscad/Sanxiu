@@ -55,3 +55,7 @@ writer-core = { path = "crates/writer-core" }
 writer-io = { path = "crates/writer-io" }
 writer-store = { path = "crates/writer-store" }
 writer-ui = { path = "crates/writer-ui" }
+
+[profile.release]
+strip = "symbols"
+lto = "thin"

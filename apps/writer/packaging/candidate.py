@@ -39,7 +39,7 @@ REQUIRED = (
     "apps/writer/build.rs",
     "apps/writer/src/main.rs",
     "apps/writer/src/build_info.rs",
-    "apps/writer/src/sync/protocol/transfer.rs",
+    "apps/writer/src/sync/mod.rs",
     "crates/writer-ui/src/editor_element/SanxiuTracking.ttf",
     "vendor/dotlottie-rs/deps/thorvg/inc/thorvg.h",
     *("apps/writer/assets/" + icon for icon in ICONS),

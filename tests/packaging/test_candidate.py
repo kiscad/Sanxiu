@@ -38,7 +38,7 @@ def make_report(root, target="x86_64-unknown-linux-gnu", source="a", profile="da
     version = (
         f"Sanxiu 0.1.0 · {profile} · {target} · release\n"
         f"source {source_id}\nbuild {'b' * 20} · rustc 1.100.1\n"
-        "schema 1..=2 (write 2) · repository 1..=2"
+        "schema 1..=2 (write 2) · repository 2..=2"
     )
     report = candidate.parse_version(version)
     report.update(
@@ -119,7 +119,7 @@ class CandidateTests(unittest.TestCase):
                         for member in src:
                             if (
                                 member.name
-                                != "apps/writer/src/sync/protocol/transfer.rs"
+                                != "apps/writer/src/sync/mod.rs"
                             ):
                                 dst.addfile(member, src.extractfile(member))
                 elif change == "commit":

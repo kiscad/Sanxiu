@@ -1,0 +1,248 @@
+name: Release Sanxiu
+
+on:
+  push:
+    tags:
+      - "v[0-9]+.[0-9]+.[0-9]+"
+      - "v[0-9]+.[0-9]+.[0-9]+-*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag (e.g. v0.2.0; defaults to Cargo.toml version)"
+        required: false
+        type: string
+      draft:
+        description: "Publish as draft release"
+        required: false
+        default: true
+        type: boolean
+      notes:
+        description: "Short release notes shown inside Sanxiu updater"
+        required: false
+        default: ""
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    outputs:
+      version: ${{ steps.meta.outputs.version }}
+      tag: ${{ steps.meta.outputs.tag }}
+      sequence: ${{ steps.meta.outputs.sequence }}
+      is_draft: ${{ steps.meta.outputs.is_draft }}
+      is_prerelease: ${{ steps.meta.outputs.is_prerelease }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Validate version and tag
+        id: meta
+        shell: python3 {0}
+        env:
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_DRAFT: ${{ inputs.draft }}
+          GITHUB_REF_TYPE: ${{ github.ref_type }}
+          GITHUB_REF_NAME: ${{ github.ref_name }}
+          GITHUB_RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          import os, re, tomllib
+          with open("Cargo.toml", "rb") as f:
+              cargo = tomllib.load(f)
+          version = cargo["workspace"]["package"]["version"]
+          if os.environ["GITHUB_REF_TYPE"] == "tag":
+              tag = os.environ["GITHUB_REF_NAME"]
+              if tag != f"v{version}":
+                  raise SystemExit(
+                      f"Tag {tag} does not match Cargo.toml workspace.package.version ({version})"
+                  )
+              is_draft = "false"
+          else:
+              tag = os.environ.get("INPUT_TAG") or f"v{version}"
+              if tag != f"v{version}":
+                  raise SystemExit(
+                      f"Input tag {tag} does not match Cargo.toml version ({version})"
+                  )
+              is_draft = "true" if os.environ.get("INPUT_DRAFT", "true").lower() == "true" else "false"
+          is_prerelease = "true" if "-" in version else "false"
+          seq = int(os.environ["GITHUB_RUN_NUMBER"])
+          with open(os.environ["GITHUB_OUTPUT"], "a") as out:
+              out.write(f"version={version}\n")
+              out.write(f"tag={tag}\n")
+              out.write(f"sequence={seq}\n")
+              out.write(f"is_draft={is_draft}\n")
+              out.write(f"is_prerelease={is_prerelease}\n")
+
+  build-linux:
+    needs: validate
+    runs-on: ubuntu-24.04
+    outputs:
+      formats: ${{ steps.package.outputs.formats }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential \
+            cmake \
+            pkg-config \
+            libclang-dev \
+            libfontconfig1-dev \
+            libwayland-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libxcb1-dev \
+            libvulkan-dev \
+            desktop-file-utils
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Install nFPM (deb & Arch package builder)
+        uses: goreleaser/nfpm-action@v6
+
+      - name: Build and verify Linux candidate
+        id: package
+        env:
+          SANXIU_VERSION: ${{ needs.validate.outputs.version }}
+          SANXIU_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -B apps/writer/packaging/candidate.py build dist/candidate-linux --profile daily
+          dist/candidate-linux/writer --version
+          dist/candidate-linux/writer doctor
+
+          mkdir -p dist/out
+          python3 -B apps/writer/packaging/publish_release.py pack-linux \
+            dist/candidate-linux \
+            "dist/out/sanxiu-${SANXIU_TAG}-linux-x86_64.tar.gz"
+
+          python3 -B apps/writer/packaging/publish_release.py render-pkgbuild \
+            --version "${SANXIU_VERSION}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --linux-tar "dist/out/sanxiu-${SANXIU_TAG}-linux-x86_64.tar.gz" \
+            --output "dist/out/PKGBUILD"
+
+          # Stage files for nFPM (.deb + Arch .pkg.tar.zst)
+          mkdir -p dist/nfpm-stage
+          cp -p dist/candidate-linux/writer dist/nfpm-stage/writer
+          cp -p dist/candidate-linux/release.json dist/nfpm-stage/release.json
+          cp -p dist/candidate-linux/io.github.kiscad.Sanxiu.desktop dist/nfpm-stage/io.github.kiscad.Sanxiu.desktop
+          cp -p dist/candidate-linux/sanxiu.svg dist/nfpm-stage/sanxiu.svg
+          cp -p dist/candidate-linux/sanxiu-128.png dist/nfpm-stage/sanxiu-128.png
+          cp -p dist/candidate-linux/sanxiu-512.png dist/nfpm-stage/sanxiu-512.png
+          printf 'deb\n' > dist/nfpm-stage/install-mode.deb
+          printf 'arch\n' > dist/nfpm-stage/install-mode.arch
+
+          export SANXIU_STAGE="$PWD/dist/nfpm-stage"
+          nfpm package -f apps/writer/packaging/nfpm.yaml -p deb \
+            -t "dist/out/sanxiu_${SANXIU_VERSION}_amd64.deb"
+          nfpm package -f apps/writer/packaging/nfpm.yaml -p archlinux \
+            -t "dist/out/sanxiu-${SANXIU_VERSION}-1-x86_64.pkg.tar.zst"
+
+          cp -p apps/writer/packaging/install.sh dist/out/install.sh
+          chmod 755 dist/out/install.sh
+
+          FORMATS="$(python3 -c 'import json; print(json.load(open("dist/candidate-linux/release.json"))["formats"])')"
+          echo "formats=${FORMATS}" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-linux
+          path: dist/out/*
+
+  build-macos:
+    needs: validate
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-darwin
+
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build and package macOS ARM64 (.dmg & .tar.gz)
+        env:
+          SANXIU_TAG: ${{ needs.validate.outputs.tag }}
+        run: |
+          set -euo pipefail
+          python3 -B apps/writer/packaging/candidate.py build dist/candidate-macos --profile daily
+          mkdir -p dist/out dist/bundle
+
+          python3 -B apps/writer/packaging/mac_bundle.py dist/candidate-macos dist/bundle
+          python3 -B apps/writer/packaging/publish_release.py pack-macos \
+            dist/bundle/Sanxiu.app \
+            dist/candidate-macos/release.json \
+            "dist/out/sanxiu-${SANXIU_TAG}-macos-arm64.tar.gz"
+
+          python3 -B apps/writer/packaging/mac_dmg.py \
+            dist/candidate-macos \
+            "dist/out/sanxiu-${SANXIU_TAG}-macos-arm64.dmg"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-macos
+          path: dist/out/*
+
+  publish:
+    needs: [validate, build-linux, build-macos]
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist/artifacts
+          merge-multiple: true
+
+      - name: Generate latest.json, signature and SHA256SUMS
+        env:
+          SANXIU_VERSION: ${{ needs.validate.outputs.version }}
+          SANXIU_SEQUENCE: ${{ needs.validate.outputs.sequence }}
+          SANXIU_FORMATS: ${{ needs.build-linux.outputs.formats }}
+          SANXIU_NOTES: ${{ inputs.notes }}
+          SIGNING_KEY: ${{ secrets.SANXIU_RELEASE_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          KEY_ARGS=()
+          if [ -n "${SIGNING_KEY:-}" ]; then
+            KEY_FILE="$(mktemp)"
+            trap 'rm -f "$KEY_FILE"' EXIT
+            chmod 600 "$KEY_FILE"
+            printf '%s\n' "$SIGNING_KEY" > "$KEY_FILE"
+            KEY_ARGS=(--signing-key "$KEY_FILE")
+          else
+            echo "::warning::SANXIU_RELEASE_SIGNING_KEY secret is not configured; latest.json.sig will not be generated."
+          fi
+
+          python3 -B apps/writer/packaging/publish_release.py manifest \
+            --dist-dir dist/artifacts \
+            --version "${SANXIU_VERSION}" \
+            --sequence "${SANXIU_SEQUENCE}" \
+            --repo "${GITHUB_REPOSITORY}" \
+            --formats "${SANXIU_FORMATS}" \
+            --notes "${SANXIU_NOTES}" \
+            "${KEY_ARGS[@]}"
+
+          ls -la dist/artifacts
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ needs.validate.outputs.tag }}
+          name: "Sanxiu ${{ needs.validate.outputs.tag }}"
+          draft: ${{ needs.validate.outputs.is_draft == 'true' }}
+          prerelease: ${{ needs.validate.outputs.is_prerelease == 'true' }}
+          generate_release_notes: true
+          files: dist/artifacts/*

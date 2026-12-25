@@ -26,7 +26,7 @@ MAX_PACKAGE = 2 * 1024**3
 MAX_METADATA = 64 * 1024
 # Both the previous and next program must be able to read the local and
 # repository formats after an update. New migrations require a new policy.
-SUPPORTED = "schema 1..=2 (write 2) · repository 1..=2"
+SUPPORTED = "schema 1..=2 (write 2) · repository 2..=2"
 
 
 def policy(meta, channel, expected=None):

@@ -141,7 +141,7 @@ class ReleaseTests(ReleaseFixture):
         for old, new in [
             (platform.machine(), "other"),
             ("write 2", "write 3"),
-            ("repository 1..=2", "repository 1..=5"),
+            ("repository 2..=2", "repository 2..=5"),
             ("0.1.0", "0.1.0-dev"),
         ]:
             self.assertIn(old, original)
