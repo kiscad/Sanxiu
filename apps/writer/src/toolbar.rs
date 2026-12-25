@@ -115,27 +115,11 @@ enum Tool {
     AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 25] = [
-    New,
-    List,
-    Back,
-    Forward,
-    Quick,
-    Find,
-    Split,
+const MENU: [Tool; 9] = [
     Export,
-    Backups,
-    Sync,
-    Dashboard,
     Prefs,
-    Shortcuts,
     Palette,
     Hide,
-    Captures,
-    MarkdownFolder,
-    Recent,
-    InsertNoteLink,
-    NoteRelations,
     FileLinks,
     AssetCenter,
     Language,
@@ -691,6 +675,9 @@ impl WriterWorkspace {
             }
         }
         let mut actions = div().flex().flex_shrink_0().items_center().gap(px(3.));
+        if let Some(badge) = self.render_update_badge(cx) {
+            actions = actions.child(badge);
+        }
         if !compact {
             for t in [Find, Split] {
                 actions = actions.child(self.tool(t, false, cx));
@@ -866,6 +853,8 @@ impl WriterWorkspace {
                 modal = modal.child(self.render_recent(window, cx));
             } else if self.overlay == OverlayMode::NoteRelations {
                 modal = modal.child(self.render_note_relations(window, cx));
+            } else if self.overlay == OverlayMode::UpdateDialog {
+                modal = modal.child(self.render_update_dialog(window, cx));
             } else {
                 modal = modal.on_mouse_down(
                     MouseButton::Left,

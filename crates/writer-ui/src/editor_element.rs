@@ -96,6 +96,7 @@ fn slash_title(kind: SlashCommandKind, chinese: bool) -> &'static str {
         SlashCommandKind::OrderedList => "有序列表",
         SlashCommandKind::Annotation => "批注",
         SlashCommandKind::Link => "链接",
+        SlashCommandKind::Date => "日期",
     }
 }
 
@@ -3104,15 +3105,59 @@ impl EditorView {
                     });
                 },
             ));
+        let next_title = if above {
+            let active_id = &self.session.read(cx).snapshot.id;
+            self.stream_sheets
+                .iter()
+                .find(|s| &s.id == active_id)
+                .map(|s| s.title.as_str())
+                .unwrap_or("")
+        } else {
+            item.title.as_str()
+        };
+        let boundary_label = if next_title.trim().is_empty() {
+            self.tr("Untitled", "无标题").to_owned()
+        } else {
+            next_title.trim().to_owned()
+        };
+        let rail_color = theme.accent.opacity(if self.high_contrast { 0.55 } else { 0.35 });
+        let pill_border = theme.accent.opacity(if self.high_contrast { 0.65 } else { 0.4 });
         let divider = div()
             .w_full()
-            .my(px(8.))
+            .my(px(6.))
             .flex()
             .items_center()
-            .gap(px(10.))
-            .child(div().flex_1().h(px(1.)).bg(theme.hairline))
-            .child(div().text_xs().text_color(theme.fg_muted).child("· · ·"))
-            .child(div().flex_1().h(px(1.)).bg(theme.hairline));
+            .gap(px(8.))
+            .child(div().flex_1().h(px(2.)).rounded(px(1.)).bg(rail_color))
+            .child(
+                div()
+                    .px(px(10.))
+                    .py(px(2.))
+                    .max_w(px(260.))
+                    .rounded(px(999.))
+                    .bg(theme.bg_button)
+                    .border_1()
+                    .border_color(pill_border)
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
+                    .child(
+                        gpui_kit::svg()
+                            .path("icons/file-text.svg")
+                            .size(px(11.))
+                            .flex_shrink_0()
+                            .text_color(theme.accent),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .font_weight(gpui_kit::FontWeight::MEDIUM)
+                            .text_color(theme.fg_secondary)
+                            .truncate()
+                            .child(boundary_label),
+                    ),
+            )
+            .child(div().flex_1().h(px(2.)).rounded(px(1.)).bg(rail_color));
         let wrap = div().w_full().flex().flex_col();
         if above {
             wrap.child(section).child(divider)
@@ -4265,7 +4310,13 @@ impl Render for EditorView {
                                 .text_color(text_color)
                                 .child(slash_title(kind, self.chinese)),
                         )
-                        .child(div().text_color(muted_color).child(kind.hint())),
+                        .child(div().text_color(muted_color).child(
+                            if kind == SlashCommandKind::Date {
+                                crate::editor_session::local_iso_date()
+                            } else {
+                                kind.hint().to_owned()
+                            },
+                        )),
                 );
             }
 

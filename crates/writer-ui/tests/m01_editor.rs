@@ -285,6 +285,7 @@ fn slash_command_picker_open_dismiss_and_insert_elements(cx: &mut TestAppContext
             writer_ui::editor_session::SlashCommandKind::Footnote,
             writer_ui::editor_session::SlashCommandKind::Annotation,
             writer_ui::editor_session::SlashCommandKind::Toc,
+            writer_ui::editor_session::SlashCommandKind::Date,
         ]
     );
     let snap = SheetSnapshot::new(SheetId("slash-test".into()), GroupId("g1".into()), "Hello ");
@@ -331,6 +332,22 @@ fn slash_command_picker_open_dismiss_and_insert_elements(cx: &mut TestAppContext
             if let ObjectKind::Table { rows, .. } = &sess.snapshot.objects[0].kind {
                 assert_eq!((rows.len(), rows[0].len()), (2, 2));
             }
+
+            // 4. Close table popover, move to end, type `\n` then `/` -> select Date -> inserts YYYY-MM-DD
+            sess.close_table(true);
+            let doc_end = ByteOffset(sess.snapshot.len_bytes());
+            sess.set_selection(Selection::caret(doc_end));
+            sess.insert_newline();
+            let before = sess.snapshot.text_string();
+            sess.replace_text_in_range(None, "/", window, cx);
+            assert!(sess.slash_menu.is_some());
+            assert!(sess.apply_slash_command(writer_ui::editor_session::SlashCommandKind::Date));
+            assert!(sess.slash_menu.is_none());
+            let after = sess.snapshot.text_string();
+            let inserted = after.strip_prefix(&before).unwrap_or("");
+            assert_eq!(inserted.len(), 10);
+            assert_eq!(&inserted[4..5], "-");
+            assert_eq!(&inserted[7..8], "-");
         });
     });
 }

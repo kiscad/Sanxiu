@@ -10,6 +10,7 @@ Usage:
   writer                             Launch desktop GUI
   writer --version                   Show build and supported formats
   writer doctor                      Inspect the local environment without opening a vault
+  writer update <check|apply|rollback>  Check for, install, or roll back Sanxiu releases
   writer sync-daemon [--port PORT]   Run headless P2P sync peer (for always-on Mac mini / server)
   writer sync-now                    Run one-shot P2P sync with all enabled peers
   writer sync-status                 Show P2P device info, pairing token, peers & Tailscale scan
@@ -66,6 +67,7 @@ pub(super) fn run(args: &[OsString]) -> i32 {
             println!("{}", build_info::doctor());
             return 0;
         }
+        (Some("update"), args) => return updater::cli_command(args),
         (Some("sync-daemon"), []) => Command::SyncDaemon(None),
         (Some("sync-daemon"), [flag, port]) if flag == "--port" => {
             let Some(p) = text(port).and_then(|s| s.parse::<u16>().ok()) else {

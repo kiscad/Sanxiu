@@ -30,6 +30,8 @@ mod saving;
 mod shortcuts;
 mod sync;
 mod toolbar;
+mod updater;
+mod updater_ui;
 use toolbar::Pane;
 mod dashboard;
 mod diagnostics;
@@ -137,6 +139,7 @@ enum OverlayMode {
     NewProjectDialog,
     ExternalFolderDialog,
     PreferencesDialog,
+    UpdateDialog,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -218,6 +221,7 @@ struct WriterWorkspace {
     prior_focus: Option<FocusHandle>,
 
     sync: sync::Panel,
+    updater: updater_ui::State,
 
     store: Arc<WriterStore>,
     repo: LibraryRepository,
@@ -473,6 +477,7 @@ impl WriterWorkspace {
             project_layouts: HashMap::new(),
             prior_focus: None,
             sync: sync::Panel::new(&data_root, window, cx),
+            updater: updater_ui::State::new(),
             store,
             repo,
             data_root,
@@ -570,6 +575,7 @@ impl WriterWorkspace {
         ws.sync_continuous_stream(cx);
         ws.start_sync_timer(window, cx);
         ws.start_capture_timer(window, cx);
+        ws.start_update_check_timer(cx);
         ws.reveal_selection();
         if ws.active_sheet_id.is_some() {
             ws.focus_editor(window, cx);
@@ -577,6 +583,61 @@ impl WriterWorkspace {
             window.focus(&ws.shell_focus, cx);
         }
         ws
+    }
+
+    /// Shared disclosure chevron button for collapsible groups and topics.
+    pub(super) fn disclosure_toggle(
+        element_id: String,
+        expanded: bool,
+        aria_label: String,
+        on_active_row: bool,
+        theme: writer_ui::theme::WriterTheme,
+    ) -> gpui_kit::Stateful<gpui_kit::Div> {
+        let icon_color = if on_active_row {
+            theme.active_selection_fg.opacity(0.85)
+        } else {
+            theme.fg_muted
+        };
+        let hover_bg = if on_active_row {
+            theme.active_selection_fg.opacity(0.16)
+        } else {
+            theme.bg_button_hover
+        };
+        let hover_fg = if on_active_row {
+            theme.active_selection_fg
+        } else {
+            theme.fg_primary
+        };
+        let active_bg = if on_active_row {
+            theme.active_selection_fg.opacity(0.26)
+        } else {
+            theme.bg_button
+        };
+        div()
+            .id(gpui_kit::ElementId::Name(element_id.into()))
+            .role(gpui_kit::Role::Button)
+            .aria_expanded(expanded)
+            .aria_label(aria_label)
+            .w(px(22.0))
+            .h(px(22.0))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(5.0))
+            .cursor_pointer()
+            .text_color(icon_color)
+            .hover(move |s| s.bg(hover_bg).text_color(hover_fg))
+            .active(move |s| s.bg(active_bg))
+            .child(
+                gpui_kit::svg()
+                    .path(if expanded {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    })
+                    .size(px(14.0)),
+            )
     }
 
     fn refresh_lists(&mut self) {
@@ -1557,25 +1618,29 @@ impl Render for WriterWorkspace {
                     );
 
                 if has_children {
+                    let row_focused = is_active && self.ui.library_focus.is_focused(window);
                     row = row.child(
-                        div()
-                            .id(gpui_kit::ElementId::Name(
-                                format!("grp-exp-{}", gid_toggle.0).into(),
-                            ))
-                            .w(px(14.0))
-                            .text_xs()
-                            .text_color(muted)
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |this, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !this.collapsed_groups.remove(&gid_toggle) {
-                                        this.collapsed_groups.insert(gid_toggle.clone());
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(if is_collapsed { "▸" } else { "▾" }),
+                        Self::disclosure_toggle(
+                            format!("grp-exp-{}", gid_toggle.0),
+                            !is_collapsed,
+                            format!(
+                                "{} · {}",
+                                self.ui.text("Toggle subgroups", "展开或收起子组"),
+                                g.name
+                            ),
+                            row_focused,
+                            theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                if !this.collapsed_groups.remove(&gid_toggle) {
+                                    this.collapsed_groups.insert(gid_toggle.clone());
+                                }
+                                cx.notify();
+                            }),
+                        ),
                     );
                 }
 

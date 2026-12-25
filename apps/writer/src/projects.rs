@@ -817,32 +817,31 @@ impl WriterWorkspace {
                     }),
                 )
                 .child(
-                    div()
-                        .id(id(format!("proj-exp-{}", p.id.0)))
-                        .role(Role::Button)
-                        .aria_expanded(visible)
-                        .aria_label(format!(
+                    Self::disclosure_toggle(
+                        format!("proj-exp-{}", p.id.0),
+                        visible,
+                        format!(
                             "{} · {}",
                             self.ui.text("Expand or collapse topic", "展开或收起课题"),
                             p.name
-                        ))
-                        .w(px(14.))
-                        .text_xs()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(move |s, _, _, cx| {
-                                cx.stop_propagation();
-                                if visible {
-                                    s.expanded_projects.remove(&toggle);
-                                    s.collapsed_groups.insert(toggle.clone());
-                                } else {
-                                    s.expanded_projects.insert(toggle.clone());
-                                    s.collapsed_groups.remove(&toggle);
-                                }
-                                cx.notify();
-                            }),
-                        )
-                        .child(if visible { "▾" } else { "▸" }),
+                        ),
+                        false,
+                        theme,
+                    )
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(move |s, _, _, cx| {
+                            cx.stop_propagation();
+                            if visible {
+                                s.expanded_projects.remove(&toggle);
+                                s.collapsed_groups.insert(toggle.clone());
+                            } else {
+                                s.expanded_projects.insert(toggle.clone());
+                                s.collapsed_groups.remove(&toggle);
+                            }
+                            cx.notify();
+                        }),
+                    ),
                 )
                 .child(div().min_w_0().flex_1().truncate().child(p.name.clone()))
                 .child(div().text_xs().child(p.sheet_count.to_string()))
@@ -984,27 +983,27 @@ impl WriterWorkspace {
                 }
                 if nested {
                     row = row.child(
-                        div()
-                            .id(id(format!("proj-child-{}", g.id.0)))
-                            .role(Role::Button)
-                            .aria_expanded(!collapsed)
-                            .aria_label(format!(
+                        Self::disclosure_toggle(
+                            format!("proj-child-{}", g.id.0),
+                            !collapsed,
+                            format!(
                                 "{} · {}",
                                 self.ui.text("Toggle subgroups", "展开或收起子组"),
                                 label
-                            ))
-                            .w(px(11.))
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(move |s, _, _, cx| {
-                                    cx.stop_propagation();
-                                    if !s.collapsed_groups.remove(&toggle) {
-                                        s.collapsed_groups.insert(toggle.clone());
-                                    }
-                                    cx.notify();
-                                }),
-                            )
-                            .child(if collapsed { "▸" } else { "▾" }),
+                            ),
+                            active && self.ui.library_focus.is_focused(window),
+                            theme,
+                        )
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(move |s, _, _, cx| {
+                                cx.stop_propagation();
+                                if !s.collapsed_groups.remove(&toggle) {
+                                    s.collapsed_groups.insert(toggle.clone());
+                                }
+                                cx.notify();
+                            }),
+                        ),
                     );
                 }
                 row = row

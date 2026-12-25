@@ -18,6 +18,7 @@ two-face.workspace = true
 writer-core.workspace = true
 writer-io.workspace = true
 writer-store.workspace = true
+libc = "0.2"
 
 [dev-dependencies]
 tempfile.workspace = true

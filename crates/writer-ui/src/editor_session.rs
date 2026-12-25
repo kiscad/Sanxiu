@@ -217,12 +217,32 @@ pub enum SlashCommandKind {
     OrderedList,
     Annotation,
     Link,
+    Date,
+}
+
+/// Format the current local wall-clock date as `YYYY-MM-DD` (e.g. `2026-12-25`).
+pub fn local_iso_date() -> String {
+    #[cfg(unix)]
+    unsafe {
+        let mut t: libc::time_t = 0;
+        libc::time(&mut t);
+        let mut tm: libc::tm = std::mem::zeroed();
+        if !libc::localtime_r(&t, &mut tm).is_null() {
+            return format!(
+                "{:04}-{:02}-{:02}",
+                tm.tm_year + 1900,
+                tm.tm_mon + 1,
+                tm.tm_mday
+            );
+        }
+    }
+    "1970-01-01".to_owned()
 }
 
 impl SlashCommandKind {
     /// Commands exposed by the `/` picker. Other command variants remain
     /// available to keyboard shortcuts and programmatic editor actions.
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 8] = [
         Self::Table,
         Self::CodeBlock,
         Self::MathEquation,
@@ -230,6 +250,7 @@ impl SlashCommandKind {
         Self::Footnote,
         Self::Annotation,
         Self::Toc,
+        Self::Date,
     ];
 
     pub fn label(self) -> &'static str {
@@ -249,6 +270,7 @@ impl SlashCommandKind {
             Self::OrderedList => "Numbered List",
             Self::Annotation => "Annotation",
             Self::Link => "Link",
+            Self::Date => "Date",
         }
     }
 
@@ -269,6 +291,7 @@ impl SlashCommandKind {
             Self::OrderedList => "1. Item",
             Self::Annotation => "{text}",
             Self::Link => "[text]",
+            Self::Date => "YYYY-MM-DD",
         }
     }
 }
@@ -594,6 +617,18 @@ impl EditorSession {
                     format!("slash {}", kind.label()),
                 ))
             }
+            SlashCommandKind::Date => {
+                let date = local_iso_date();
+                let caret = ByteOffset(slash_start + date.len());
+                self.commit_transaction(EditTransaction::simple_text(
+                    &self.snapshot,
+                    TextEdit::replace(s, e, date),
+                    self.selection,
+                    Selection::caret(caret),
+                    false,
+                    "slash Date",
+                ))
+            }
             SlashCommandKind::Table => {
                 let obj_id = ObjectId::generate();
                 let tbl_end = ByteOffset(slash_start + 5);
@@ -633,7 +668,8 @@ impl EditorSession {
                     | SlashCommandKind::CodeBlock
                     | SlashCommandKind::Table
                     | SlashCommandKind::Link
-                    | SlashCommandKind::Annotation => unreachable!(),
+                    | SlashCommandKind::Annotation
+                    | SlashCommandKind::Date => unreachable!(),
                 };
                 if matches!(
                     kind,

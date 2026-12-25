@@ -262,7 +262,8 @@ impl WriterWorkspace {
                                     }
                                     fmt_row
                                 }),
-                        );
+                        )
+                        .child(self.render_update_preferences(cx));
             }
             PrefsTab::FontsTheme => {
                 let filter_q = self

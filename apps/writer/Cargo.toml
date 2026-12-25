@@ -29,6 +29,11 @@ data-encoding = "2"
 zeroize = "1"
 libc = "0.2"
 rustix = { version = "1", features = ["fs"] }
+async-channel = "2.5"
+flate2 = "1"
+tar = "0.4"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+ureq = { version = "3", default-features = false, features = ["rustls"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }
