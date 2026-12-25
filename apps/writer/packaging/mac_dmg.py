@@ -18,10 +18,27 @@ DISKUTIL = "/usr/sbin/diskutil"
 
 
 def create_image(contents, name, image):
-    # Probe the subcommand itself so an actual creation error is reported once.
+    # Probe the subcommand itself and confirm --volumeName is supported before using diskutil.
     try:
-        run(DISKUTIL, "image", "create", "from", "--help", stderr=subprocess.DEVNULL)
+        help_text = run(
+            DISKUTIL, "image", "create", "from", "--help", stderr=subprocess.STDOUT
+        )
     except subprocess.CalledProcessError:
+        help_text = ""
+    if "--volumeName" in (help_text or ""):
+        run(
+            DISKUTIL,
+            "image",
+            "create",
+            "from",
+            "--volumeName",
+            name,
+            "--format",
+            "UDZO",
+            contents,
+            image,
+        )
+    else:
         run(
             HDIUTIL,
             "create",
@@ -33,19 +50,6 @@ def create_image(contents, name, image):
             "HFS+",
             "-format",
             "UDZO",
-            image,
-        )
-    else:
-        run(
-            DISKUTIL,
-            "image",
-            "create",
-            "from",
-            "--volumeName",
-            name,
-            "--format",
-            "UDZO",
-            contents,
             image,
         )
 

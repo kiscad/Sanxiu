@@ -147,9 +147,10 @@ jobs:
           printf 'arch\n' > dist/nfpm-stage/install-mode.arch
 
           export SANXIU_STAGE="$PWD/dist/nfpm-stage"
-          nfpm package -f apps/writer/packaging/nfpm.yaml -p deb \
+          python3 -c 'import os, pathlib; p = pathlib.Path("apps/writer/packaging/nfpm.yaml").read_text(); p = p.replace("${SANXIU_VERSION}", os.environ["SANXIU_VERSION"]).replace("${SANXIU_STAGE}", os.environ["SANXIU_STAGE"]); pathlib.Path("dist/nfpm.yaml").write_text(p)'
+          nfpm package -f dist/nfpm.yaml -p deb \
             -t "dist/out/sanxiu_${SANXIU_VERSION}_amd64.deb"
-          nfpm package -f apps/writer/packaging/nfpm.yaml -p archlinux \
+          nfpm package -f dist/nfpm.yaml -p archlinux \
             -t "dist/out/sanxiu-${SANXIU_VERSION}-1-x86_64.pkg.tar.zst"
 
           cp -p apps/writer/packaging/install.sh dist/out/install.sh

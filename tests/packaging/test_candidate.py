@@ -165,7 +165,12 @@ class CandidateTests(unittest.TestCase):
             )
 
         git("init", "-q")
-        for name in (*candidate.REQUIRED, "xtask/Cargo.toml", "tests/smoke"):
+        for name in (
+            *candidate.REQUIRED,
+            "tools/read_file_library.py",
+            "xtask/Cargo.toml",
+            "tests/smoke",
+        ):
             path = repo / name
             path.parent.mkdir(parents=True, exist_ok=True)
             path.write_text(name)

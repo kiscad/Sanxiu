@@ -586,7 +586,7 @@ impl WriterWorkspace {
     }
 
     /// Shared disclosure chevron button for collapsible groups and topics.
-    pub(super) fn disclosure_toggle(
+    pub(crate) fn disclosure_toggle(
         element_id: String,
         expanded: bool,
         aria_label: String,

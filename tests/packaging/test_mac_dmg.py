@@ -43,7 +43,7 @@ class DiskImageTests(unittest.TestCase):
                 (command, *args),
                 (mac_dmg.DISKUTIL, "image", "create", "from", "--help"),
             )
-            return
+            return "Usage: diskutil image create from [--volumeName <name>] [--format <format>]"
         if args[0] == "verify":
             self.assertEqual(command, mac_dmg.HDIUTIL)
             self.assertEqual(args[1].read_bytes(), b"image")
@@ -101,10 +101,11 @@ class DiskImageTests(unittest.TestCase):
 
     def test_creation_error_does_not_retry_or_publish_partial_image(self):
         def fail_create(command, *args, **kwargs):
-            self.tool(command, *args, **kwargs)
+            out = self.tool(command, *args, **kwargs)
             if args[-1] != "--help":
                 self.assertEqual(command, mac_dmg.DISKUTIL)
                 raise subprocess.CalledProcessError(1, command)
+            return out
 
         self.run_tool.side_effect = fail_create
         with self.assertRaises(subprocess.CalledProcessError):
@@ -113,9 +114,10 @@ class DiskImageTests(unittest.TestCase):
 
     def test_concurrent_output_survives_publication(self):
         def concurrent_output(command, *args, **kwargs):
-            self.tool(command, *args, **kwargs)
+            out = self.tool(command, *args, **kwargs)
             if args[0] == "verify":
                 self.output.write_bytes(b"other build")
+            return out
 
         self.run_tool.side_effect = concurrent_output
         with self.assertRaises(FileExistsError):

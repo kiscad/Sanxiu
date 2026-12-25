@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCES = ("Cargo.toml", "Cargo.lock", "apps", "crates", "vendor", "xtask", "tests")
+SOURCES = ("Cargo.toml", "Cargo.lock", "apps", "crates", "tools", "vendor", "xtask", "tests")
 # Same root order and depth-first component order as apps/writer/build.rs.
 BUILD_INPUTS = (
     "Cargo.toml",
