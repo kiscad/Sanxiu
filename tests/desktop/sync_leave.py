@@ -1,9 +1,8 @@
 #!/usr/bin/env python3
-"""Exercise real close, offline decisions and a lost acknowledgement on both transports."""
+"""Exercise real close, offline decisions and a lost acknowledgement over SSH."""
 
 from time import sleep
 
-from drive import DriveCase, RCLONE
 from ssh_sync import SshCase
 from x11 import main, require
 
@@ -19,23 +18,10 @@ if test -e "$r/drop" && test "$(find "$r/remote" -name '*.bundle' | wc -l)" -ge 
     exit 255
 fi
 """
-DRIVE = RCLONE.replace("flag, config, op, src, *args", """
-if (root.parent / 'offline').exists():
-    (root.parent / 'contact').touch()
-    print('network is unreachable', file=sys.stderr)
-    sys.exit(5)
-flag, config, op, src, *args""") + """
-if op == 'copyto' and args[0].endswith('.bundle') and (root.parent / 'drop').exists():
-    (root.parent / 'offline').touch()
-    (root.parent / 'contact').touch()
-    print('network is unreachable', file=sys.stderr)
-    sys.exit(5)
-"""
 
 
-class LeaveCase(DriveCase):
-    def prepare(self, ssh):
-        self.ssh = ssh
+class LeaveCase(SshCase):
+    def prepare(self):
         self.peers = {}
         self.remote = self.root / "remote"
         self.env["SANXIU_TEST_ROOT"] = str(self.root)
@@ -44,40 +30,28 @@ class LeaveCase(DriveCase):
         self.drop = self.root / "drop"
         bindir = self.root / "bin"
         bindir.mkdir()
-        for name, content in [("ssh", SSH), ("rclone", DRIVE)]:
-            tool = bindir / name
-            tool.write_text(content)
-            tool.chmod(0o700)
-        if not ssh:
-            self.remote.mkdir()
+        tool = bindir / "ssh"
+        tool.write_text(SSH)
+        tool.chmod(0o700)
         self.select("a")
         self.seed("first")
         with self.open():
-            if ssh:
-                SshCase.connect(self, create=True)
-                self.click(940, 366)
-                self.click(411, 388)
-                self.wait("created", lambda: len(self.bundles()) == 1 and any(self.state.glob("*.json")))
-                self.key("Escape")
-            else:
-                self.connect("a")
-                self.click(944, 295)
-                self.upload("created", 325)
+            SshCase.connect(self, create=True)
+            self.click(940, 366)
+            self.click(411, 388)
+            self.wait("created", lambda: len(self.bundles()) == 1 and any(self.state.glob("*.json")))
+            self.key("Escape")
             self.key("ctrl+End", "x")  # No wait for a disk write or background timer.
         self.wait("sent-before-exit", lambda: len(self.bundles()) == 2)
         initial = self.bundles()
         self.select("b")
         self.seed("empty")
         with self.open():
-            if ssh:
-                SshCase.connect(self)
-                self.click(940, 408)
-                self.click(432, 415)
-                self.expect("joined", ["firstx"])
-                sleep(0.55)
-            else:
-                self.connect("b")
-                self.accept("joined", "empty", "firstx")
+            SshCase.connect(self)
+            self.click(940, 408)
+            self.click(432, 415)
+            self.expect("joined", ["firstx"])
+            sleep(0.55)
             self.key("Escape", "ctrl+End", "y")
         self.wait("quick-handoff", lambda: len(self.bundles()) == 3)
         self.select("a")
@@ -85,10 +59,10 @@ class LeaveCase(DriveCase):
         return published
 
     def bundles(self):
-        return set(self.remote.glob("*.bundle")) if self.ssh else super().bundles()
+        return set(self.remote.glob("*.bundle"))
 
-    def exercise(self, ssh):
-        self.prepare(ssh)
+    def ssh_leave(self):
+        self.prepare()
         self.offline.touch()
 
         def retry():
@@ -134,12 +108,6 @@ class LeaveCase(DriveCase):
             sleep(0.6)
         require(len(self.bundles()) == 5, "reopening caused a duplicate publication")
 
-    def drive_leave(self):
-        self.exercise(False)
-
-    def ssh_leave(self):
-        self.exercise(True)
-
 
 if __name__ == "__main__":
-    raise SystemExit(main(LeaveCase, ("ssh_leave", "drive_leave")))
+    raise SystemExit(main(LeaveCase, ("ssh_leave",)))

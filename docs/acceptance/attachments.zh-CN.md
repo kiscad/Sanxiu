@@ -29,3 +29,9 @@
 - “校验”在后台比对文件大小和 SHA-256。损坏或丢失时可从最近一份包含该哈希且整份校验通过的备份补回，跳过损坏备份，保留损坏原件，不替换正文、其他附件或完好文件。
 - 启动时沿用已有的废纸篓过期策略，文件清理改为显式操作。“预览清理”列出文件、总字节和元数据。Esc 取消。确认时在写锁内重新核对候选、文件身份、租约、全部历史及有效引用。如果候选变化，整批拒绝。备份目录不参与文库清理。
 - `cargo test --offline --locked -j 3 -p writer-store --test asset_catalog --test asset_integrity --test editor_attachments` 覆盖引用变更、清理过期预览、草稿租约、历史和废纸篓、跳过损坏备份、单文件修复。GPUI 测试还检查 F10 打开、点击校验及补回、预览与取消、确认清理及正文定位。
+
+## 附件原名和动图播放
+
+- 拖入同一份 dotLottie v2 两次，确认文库 `assets/` 只有一份原件，文件名保留中文、空格和扩展名。再拖入同名不同内容的文件，确认两个目录互不覆盖。
+- 检查自动播放、逐帧、展开、暂停、窗口隐藏与重新显示。重开笔记后核对附件目录，确认没有新增 GIF、PNG 或标记。详见[播放与旧缓存清理](../DOTLOTTIE_INTEGRATION.zh-CN.md)。
+- `cargo test --offline --locked -j 3 -p writer-ui -p writer-io -p writer dotlottie` 检查内存渲染、播放和清理。用 `cargo test --offline --locked -j 3 -p writer-store --test named_assets --test dotlottie_cleanup --test backup_policy` 检查新旧路径、校验与清理范围、备份日期、恢复和轮换。

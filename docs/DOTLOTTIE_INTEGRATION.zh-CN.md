@@ -1,70 +1,32 @@
-# dotLottie v2 在散修中的接入审查
+# 在散修中使用 dotLottie v2
 
-## 结论
+把 `.lottie` 拖入编辑器并选择“复制入库”。文库保存一份原始压缩包，笔记在独立图片行中通过 `asset://<完整 SHA-256>.lottie` 引用它。再次导入相同内容时复用已有附件。播放、暂停、逐帧查看、展开或重开笔记都不会在文库里写入 GIF、封面、逐帧 PNG 或渲染标记。
 
-散修已有内容寻址资源库，适合把 `.lottie` 当成不可变二进制附件保存。现有 `writer-store::AssetStore` 使用 SHA-256、临时文件、`fsync`、原子重命名和 `asset_refs` 引用关系，能够复用到 dotLottie 资产。
+## 播放和资源使用
 
-当前实现先复用独占一行的 Markdown 图片入口。拖入 `.lottie` 文件会插入图片式源文本，编辑器校验 dotLottie v2 的 ZIP、manifest、画布、帧率和帧数。正式渲染链路固定采用仓库内锁定版本的 `dotlottie-rs + ThorVG`，使用 ThorVG CPU 引擎把矢量动画绘制到受控尺寸的像素目标，再生成 GIF 和逐帧 PNG 显示缓存。`*.poster.png` 只作为原生帧准备期间的即时占位图，`dotlottie-lab` 产生的旧 GIF 不会被当作最终渲染结果。`.lottie` 文件始终是归档源，GIF 和 PNG 只是可重建的显示缓存。
+- 将光标移出图片行即可查看动画。展开后按空格切换播放与暂停，左右方向键逐帧移动，Home 和 End 跳到首帧和末帧，Esc 回到编辑器。
+- 编辑器只解析当前笔记已绑定的附件。首次定位原名文件时，后台按完整 SHA-256 验证内容。后续通过文件身份、长度及时间戳检查已验证的路径是否仍可用。
+- `writer-io` 校验 v2 ZIP 结构、路径、展开大小和动画参数。每个压缩包最多 512 项，单项最多 8 MiB，展开总量最多 32 MiB。画布单边最多 4096 像素，动画最多 900 帧、每秒 120 帧。
+- `writer-ui` 在专用线程上用 dotlottie-rs 和 ThorVG 读取初始动画，按显示尺寸和屏幕比例绘制当前帧。按源帧率推进，来不及绘制时跳过过时帧。手动步进使用源帧序号。
+- 各编辑栏共用最多 6 个活动渲染目标。像素缓冲区的估算预算为 48 MiB，运行时、文档及图形驱动的其他开销另计。滚出可视区域、隐藏窗口或切换笔记时释放渲染资源。长时间播放会持续使用 CPU。
+- 旧版曾把一次播放所需的预览拆成 GIF、封面、最多 24 张采样帧和一个标记。旧编码器仅供显式导出或在临时目录中核对旧缓存，编辑器播放不依赖这些文件。
 
-当前实现已经覆盖导入识别、v2 元数据校验、ThorVG 动态预览、后台缓存、逐帧控制和静态占位。拖入的文件会变成内容寻址的 `asset://<sha256>.lottie` 引用。图片区域按阅读列宽度展开并保持动画画布比例，避免因图片本身的固有尺寸而缩成窄列。帧缓存生成期间会显示明确的“正在准备帧”状态，完成后可以播放、暂停、上一帧、下一帧和最大化阅读面板。
+## 整理已有文库
 
-## 建议的源语法
+在 **F10 → 附件管理中心 → 清理旧动图预览** 查看候选文件和大小。确认时重新验证整组文件。缺少来源、标记不完整、文件被改过、含符号链接或硬链接、无法逐字节复现的候选都保留。临时复现会短暂使用系统临时目录。
 
-```markdown
-![从 ZB-H1 到 PP overlap](asset://<64 位小写十六进制>.lottie)
+也可以退出散修后从终端操作。把示例目录换成自己的文库。第一条命令仅预览，后两条命令分别清理已验证的旧缓存、整理已登记的老式附件。整理可以中断后重跑。
+
+```bash
+vault="$HOME/Documents/Sanxiu"
+writer clean-dotlottie "$vault"
+writer clean-dotlottie "$vault" --apply
+writer organize-assets "$vault" --apply
+writer verify-vault "$vault"
 ```
 
-`asset://` 只允许指向本地资源库中的哈希对象。不要把用户提供的绝对路径、远程 URL 或任意相对路径直接交给动画渲染器。导入时登记以下元数据。
+新导入和恢复的附件使用 `assets/<哈希前 12 位>/<原文件名>`。出现前缀冲突时自动加长目录名。程序移除路径成分、替换不安全字符，超长文件名尽量保留扩展名。内容相同而名称不同的附件沿用首次保存的名字。笔记、历史、备份及同步仍使用完整摘要标识内容，整理不会修改笔记正文或重写历史。
 
-- `mime = application/zip+dotlottie`
-- `original_name` 保留用户文件名
-- `byte_len` 保存字节数
-- 当前只登记 `role = dotlottie`。poster、GIF 和逐帧 PNG 都是按内容哈希命名的可重建缓存，不单独占用资产引用
-- 解析 `manifest.json`，要求 `version` 为 `"2"`，至少包含一个 animation
-- 保存画布宽高、帧率、总帧数和动画 ID，供布局与资源限制使用
+新版可以读取新旧两种附件布局。整理后请用新版打开该本地文库。备份内部及同步对象池保留完整摘要文件名，不能按活动文库的命名规则手动整理。
 
-## 组件边界
-
-### writer-store
-
-继续使用 `WriterStore::import_asset_for_sheet` 将拖入文件写入内容寻址仓库，再用 `AssetStore::register_asset_ref` 记录 sheet 引用。保存修订时会按 `asset://` 源引用重建 sheet 级引用，`purge_trashed_sheets` 可在保留期结束后永久删除 trash 及其引用，之后调用 `gc_orphans` 回收孤儿。新增一个纯校验函数读取 `.lottie` ZIP 的 `manifest.json`，不执行其中脚本，也不解压到用户可控路径。对压缩包设置总展开大小、文件数、单文件大小和路径规范检查。校验失败时不要登记引用。
-
-### writer-core
-
-已有 `ObjectKind::Image` 可承载封面图，但动画应有独立语义，避免把 `.lottie` 当普通位图处理。建议新增：
-
-```rust
-DotLottie { asset: Option<AssetHash>, poster: Option<AssetHash>, caption: String }
-```
-
-对象仍绑定到原文的半开字节范围。`display_badge`、复制、删除、撤销和导出都要保留对象身份与资源引用。
-
-### writer-ui
-
-当前入口位于 `editor_element.rs` 的 standalone Markdown image 分支。`preview.rs` 识别 `.lottie`，`writer-io::dotlottie` 负责安全读取元数据，`editor_element.rs` 显示 GIF、采样帧或 poster 和动画信息。点击预览仍会回到源文本编辑。最大化目前扩展编辑器内的阅读面板，不创建独立系统窗口。
-
-## 渲染器选择
-
-`dotlottie-rs` 是 LottieFiles 官方 Rust runtime，提供 dotLottie v2 容器读取、动画控制、帧定位和 ThorVG 渲染器。散修把其源码锁定在 `vendor/dotlottie-rs`，构建脚本只启用本地 ThorVG CPU 后端，不在编译时下载 wgpu 或浏览器依赖。`writer-io::dotlottie::ensure_dotlottie_preview` 在后台创建 `Player`，设置软件渲染目标，逐帧调用 `set_frame` 与 `render`，并将像素编码为显示缓存。
-
-性能边界由三层保证。ZIP 校验和元数据解析通过 GPUI background executor 完成，ThorVG 生成任务限制并发数，编辑器主线程只读取已经完成的缓存并替换图片资源。缓存带有源文件 SHA-256 和 ThorVG 版本标记，资产不变时不会重复渲染。后续可以把同一 `Player` 直接接入 GPUI 的 GPU 纹理目标，保持同一 dotlottie-rs + ThorVG 语义和缓存协议。
-
-## 安全与资源限制
-
-- 只接受 dotLottie v2，拒绝未知扩展名和外部 URL。
-- 默认禁止图片、音频、脚本、表达式和外部字体，除非经过明确的资源白名单。
-- 导入前限制压缩包字节数、展开总大小、文件数、动画尺寸和总帧数。
-- 动画渲染放在后台任务，限制并发数，并对并发等待设置超时。编辑器主线程不执行 ZIP 解析或 ThorVG 绘制。
-- 缓存键使用资产 SHA-256 和 ThorVG 缓存版本。当前显示缓存固定使用初始动画、受控尺寸和最多 24 个采样帧。
-- 资产引用随 sheet 事务提交，先保证 blob 持久化，再写 SQLite 引用。
-- 备份、恢复、GC 继续依赖 `asset_refs`，删除笔记前先解除引用。
-
-## 验收清单
-
-1. 导入同一 `.lottie` 两次只产生一个内容地址对象。
-2. 关闭网络后仍能展示 poster，并能从库恢复动画元数据。
-3. 缺失资源、损坏 ZIP、错误 manifest 和超限动画显示明确降级状态。
-4. 删除、撤销、重做、备份、恢复不会产生悬挂引用。
-5. 编辑器输入和滚动不因动画渲染阻塞。
-6. 相同资产和渲染参数得到相同 poster SHA-256。
-
+[附件验收](acceptance/attachments.zh-CN.md) · [备份和恢复](VAULT_SYNC.zh-CN.md)

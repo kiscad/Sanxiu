@@ -156,8 +156,8 @@ def binary_digest(writer):
 
 def run(root, writer, *args, stdin=None):
     # Keep display/session variables for the GUI. Never copy a user's real
-    # Sanxiu settings or a global rclone override into a trial profile.
-    env = {k: v for k, v in os.environ.items() if not k.startswith(("SANXIU_", "WRITER_", "RCLONE_"))}
+    # Sanxiu settings into a trial profile.
+    env = {k: v for k, v in os.environ.items() if not k.startswith(("SANXIU_", "WRITER_"))}
     for var, sub in (
         ("HOME", "home"),
         ("TMPDIR", "tmp"),

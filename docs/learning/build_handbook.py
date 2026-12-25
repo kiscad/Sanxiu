@@ -21,7 +21,13 @@ FIGURES = HERE / "figures"
 ICON = ROOT / "apps/writer/assets/sanxiu.svg"
 CHAPTERS = {
     HERE.parent / "LEARNING_ROADMAP.zh-CN.md": ("intro", "主计划", "从读懂到会用"),
-    HERE / "CAPTURE.zh-CN.md": ("capture", "当前开发规格", "日常剪藏与格式"),
+    HERE / "CAPTURE_RELEASE.zh-CN.md": ("capture-release-notes", "试用入口", "剪藏试用与进展"),
+    HERE / "CAPTURE_RECOVERY.zh-CN.md": ("capture-restore-guide", "资料恢复", "资料备份与迁移"),
+    HERE / "capture_trial" / "README.md": ("capture-trial", "五日记录", "五日试用与汇总"),
+    HERE / "CAPTURE_PLAN.zh-CN.md": ("capture-plan", "首版开发计划", "剪藏任务 C01–C20"),
+    HERE / "CAPTURE_ENGINEERING.zh-CN.md": ("capture-engineering", "工程设计", "剪藏工程设计"),
+    HERE / "CAPTURE_ACCEPTANCE.zh-CN.md": ("capture-acceptance", "验收手册", "剪藏验收与试用"),
+    HERE / "CAPTURE.zh-CN.md": ("capture", "原始设计", "日常剪藏与格式"),
     HERE / "RESEARCH.zh-CN.md": ("products", "附录 A　/　研究", "A　产品与采集"),
     HERE / "LEARNING.zh-CN.md": ("learn", "附录 B　/　研究", "B　学习与验证"),
     HERE / "AI.zh-CN.md": ("ai", "附录 C　/　规格", "C　导师与检索"),

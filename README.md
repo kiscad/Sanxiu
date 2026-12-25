@@ -12,7 +12,7 @@
 
 按 `Ctrl+N` 新建笔记，`Ctrl+O` 搜索文库，`Ctrl+4` 打开笔记侧栏，`Ctrl+.` 进入沉浸模式。笔记自动保存。`Ctrl+6` 打开导出预览，支持 Markdown、纯文本、HTML、RTF 和 EPUB 3。在 macOS 上，这几个快捷键使用 `⌘` 代替 `Ctrl`。按 `F10` 可在「更多操作」里找到文库备份、导出和偏好设置。
 
-按 **Ctrl+Shift+S**（macOS 上为 **⇧⌘S**）打开[文库同步](docs/VAULT_SYNC.zh-CN.md)。用 Google Drive，或让一台能通过 SSH 访问的 Mac mini、Linux 主机保存仓库。首次手动绑定后，默认在保存并停笔约 5 秒后尝试发布，启动和闲置 5 分钟再回来时会检查新稿。换机前请核对「远端已确认」。不同笔记上的独立编辑可以合并，同篇有分歧时能预览并保留两份。换机时请复制完整仓库，或[导出可单独恢复的快照](docs/VAULT_SYNC.zh-CN.md#离线恢复和迁移)。
+按 **Ctrl+Shift+S**（macOS 上为 **⇧⌘S**）打开[文库同步](docs/VAULT_SYNC.zh-CN.md)。让一台能通过 SSH 访问的 Mac mini、Linux 主机保存仓库（或在本机使用 `file://` 路径）。首次手动绑定后，默认在保存并停笔约 5 秒后尝试发布，启动和闲置 5 分钟再回来时会检查新稿。换机前请核对「远端已确认」。不同笔记上的独立编辑可以合并，同篇有分歧时能预览并保留两份。换机时请复制完整仓库，或[导出可单独恢复的快照](docs/VAULT_SYNC.zh-CN.md#离线恢复和迁移)。
 
 ![散修浅色工作区，产品设计课题下的笔记与右侧大纲、标签](docs/learning/figures/workspace-light.png)
 
@@ -24,11 +24,17 @@
 
 按[多设备笔记开发清单](docs/DEVELOPMENT_TASKS.zh-CN.md)推进。先解决写入安全、备份空间和自动交接，再验证 Omarchy 与 macOS，完善附件、历史恢复和笔记迁移。[三机试用评估](docs/research/THREE_DEVICE_READINESS.zh-CN.md)记录了已复现的问题和测试结果。
 
+### 网页剪藏与离线精读 · Linux 受限试用
+
+打开「资料收件箱」或按 F10。可保存自有原文和图片、断网阅读、划线、选句引用到笔记，再从笔记回查原版。可选装 [Chromium 扩展](extensions/capture/README.md)保存获准的普通网页。已识别的 X、微博和 Substack 页面仅存链接。打开后可点「补录正文与配图」分帖录入获准保存的内容，并保留原版和旧引文。资料留在本机，主动写进笔记的摘录随笔记同步。
+
+[启动独立示例库](docs/learning/capture_trial/try.sh) · [试用入口与实测范围](docs/learning/CAPTURE_RELEASE.zh-CN.md) · [备份与迁移](docs/learning/CAPTURE_RECOVERY.zh-CN.md) · [C01–C20 开发计划](docs/learning/CAPTURE_PLAN.zh-CN.md) · [验收手册](docs/learning/CAPTURE_ACCEPTANCE.zh-CN.md)
+
 ## 后续的学习中心方向
 
 以下是计划中的学习流程，当前版本尚未接入 AI、社交平台采集或电子书阅读器。
 
-待笔记体验完善后，再为 AI、网页剪藏和 PDF 阅读排期。保留[多阶段路线图](docs/LEARNING_ROADMAP.zh-CN.md)与[剪藏和统一阅读的设计](docs/learning/CAPTURE.zh-CN.md)。在浏览器中可体验[资料收件箱](docs/learning/capture.html)和[后续读答样稿](docs/learning/prototype.html)。
+AI 和 PDF 阅读待笔记体验完善后再评估。保留[多阶段路线图](docs/LEARNING_ROADMAP.zh-CN.md)与[剪藏和统一阅读的设计](docs/learning/CAPTURE.zh-CN.md)。在浏览器中可体验[资料收件箱](docs/learning/capture.html)和[后续读答样稿](docs/learning/prototype.html)。
 
 1. **带着问题收集。** 把 X / Twitter、Substack、微博等来源的资料整理为统一的阅读版式，保留作者、原文链接和引用位置。
 2. **边读边想。** 在 PDF 和 EPUB 上标注、记笔记。读前用 AI 梳理本章需要的背景，读后合上书，试着回答几个问题。

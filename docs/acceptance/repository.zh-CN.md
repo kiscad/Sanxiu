@@ -61,7 +61,7 @@ python3 -B tests/sync/ssh_loopback.py target/debug/writer
 python3 -B tests/sync/ssh_loopback.py target/debug/writer --zsh
 ```
 
-**仍待实机验收。** 在 Tailscale 中分别从实际写作电脑连接独立 Linux 主机和 Mac mini，核对真实主机指纹和登录权限。Mac mini 分别在正常登录、锁屏、睡眠、唤醒、重启后尚未登录及再次登录的状态运行预检，记录可达性、超时和恢复时间。兼任写作端时从本机别名复验。用独立文库测试发布、接收、离线修改、唤醒后重试与离线恢复。回环和 BSD 工具仿真不代表这些项目通过。
+**实机覆盖范围。** Ubuntu 和 MacBook 已通过 Tailscale 连接 Omarchy 上的普通仓库，完成[三机接力、重建和离线恢复](relay-2026-12-24.zh-CN.md)。Mac mini 作为仓库机的场景仍待测试。分别在正常登录、锁屏、睡眠、唤醒、重启后尚未登录及再次登录的状态运行预检，记录可达性、超时和恢复时间。兼任写作端时从本机别名复验。用独立文库测试发布、接收、离线修改、唤醒后重试与离线恢复。
 
 ## T39 整库恢复界面
 

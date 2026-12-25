@@ -7,7 +7,7 @@ import sqlite3
 def attach(case):
     data = bytes(range(256)) * 1024
     sha = hashlib.sha256(data).hexdigest()
-    relative = "assets/" + sha[:2] + "/" + sha
+    relative = "assets/" + sha[:12] + "/fixture.bin"
     blob = case.vault / relative
     blob.parent.mkdir(exist_ok=True, parents=True)
     blob.write_bytes(data)

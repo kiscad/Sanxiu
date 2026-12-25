@@ -344,7 +344,7 @@ class FieldToolTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "preview lines"):
             trial.capture(self.root, self.writer, "joined")
         prefs.write_text('{"preview_lines":1}')
-        blob = self.vault / "assets" / trial.PAYLOAD[:2] / trial.PAYLOAD
+        blob = self.vault / "assets" / trial.PAYLOAD[:12] / "payload.txt"
         blob.write_bytes(b"x" * blob.stat().st_size)
         with self.assertRaises(subprocess.CalledProcessError):
             trial.capture(self.root, self.writer, "joined")
