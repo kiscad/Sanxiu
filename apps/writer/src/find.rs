@@ -377,18 +377,18 @@ impl WriterWorkspace {
             {
                 let query = self.quick_open_input.read(cx).value().to_string();
                 let items = self.quick_results(&query, window, cx);
-                let n = items.len();
+                let n = if self.search.loading {
+                    0
+                } else {
+                    items.len() + self.navigation.captures.rows.len()
+                };
                 if key == "enter" {
-                    if self.search.loading {
-                        self.search.open_pending = Some(keys::primary(mods, cx));
-                    } else if let Some((row, _)) = items.get(self.quick_open_selected) {
-                        self.activate_quick_result(
-                            row.sheet_id.clone(),
-                            keys::primary(mods, cx),
-                            window,
-                            cx,
-                        );
-                    }
+                    self.choose_quick(
+                        self.quick_open_selected,
+                        keys::primary(mods, cx),
+                        window,
+                        cx,
+                    );
                 } else if n > 0 {
                     self.quick_open_selected = match key {
                         "up" => (self.quick_open_selected + n - 1) % n,
@@ -458,19 +458,37 @@ impl WriterWorkspace {
                 ),
             );
         }
-        let count = if items.len() >= 100 {
-            "100+".to_string()
-        } else {
-            items.len().to_string()
-        };
-        let list = if self.search.loading || self.search.quick_error.is_some() || items.is_empty() {
+        let captures = self.navigation.captures.rows.clone();
+        let request = self.navigation.request;
+        let total = items.len() + captures.len();
+        let mut count = format!(
+            "{} {}{}",
+            self.ui.text("Notes", "笔记"),
+            items.len(),
+            if items.len() == 100 { "+" } else { "" }
+        );
+        if self.navigation.captures.failed {
+            count.push_str(self.ui.text(" · Sources unavailable", " · 资料暂不可用"));
+        } else if self.navigation.captures.loading {
+            count.push_str(self.ui.text(" · Searching sources…", " · 正在搜索资料…"));
+        } else if !captures.is_empty() {
+            count.push_str(&format!(
+                " · {} {}{}",
+                self.ui.text("Sources", "资料"),
+                captures.len(),
+                if captures.len() == 40 { "+" } else { "" }
+            ));
+        }
+        let list = if self.search.loading || self.search.quick_error.is_some() || total == 0 {
             let status = self.search.quick_error.clone().unwrap_or_else(|| {
-                if self.search.loading {
+                if self.search.loading || self.navigation.captures.loading {
                     self.ui.text("Searching…", "正在搜索…").to_owned()
-                } else {
+                } else if self.note_links.picker.is_some() || scope == SearchScope::Keywords {
                     self.ui
                         .text("No matching notes", "没有匹配的笔记")
                         .to_owned()
+                } else {
+                    self.ui.text("No matches", "没有匹配项").to_owned()
                 }
             });
             div()
@@ -480,23 +498,52 @@ impl WriterWorkspace {
                 .into_any_element()
         } else {
             let selected_row = self.quick_open_selected;
-            let row_height = if items
-                .iter()
-                .any(|(row, text)| !text.is_empty() && text != &row.title)
+            let row_height = if !captures.is_empty()
+                || items
+                    .iter()
+                    .any(|(row, text)| !text.is_empty() && text != &row.title)
             {
                 54.
             } else {
                 38.
             };
-            let h = (items.len() as f32 * row_height)
+            let h = (total as f32 * row_height)
                 .min((f32::from(window.viewport_size().height) - 200.).clamp(64., 386.));
             let owner = cx.entity();
-            uniform_list("qo-results-scroll", items.len(), move |range, _, cx| {
+            uniform_list("qo-results-scroll", total, move |range, _, cx| {
                 owner.update(cx, |workspace, cx| {
                     range
                         .map(|i| {
-                            let (row, snippet) = &items[i];
-                            let id = row.sheet_id.clone();
+                            let (title, group, snippet) = if let Some((row, snippet)) = items.get(i)
+                            {
+                                let group = if captures.is_empty() {
+                                    row.group_name.clone()
+                                } else {
+                                    format!(
+                                        "{} · {}",
+                                        workspace.ui.text("Note", "笔记"),
+                                        row.group_name
+                                    )
+                                };
+                                (
+                                    workspace.ui.note_title(&row.title).to_owned(),
+                                    group,
+                                    snippet,
+                                )
+                            } else {
+                                let row = &captures[i - items.len()];
+                                let mut group = format!(
+                                    "{} · {}",
+                                    workspace.ui.text("Source", "资料"),
+                                    row.platform
+                                );
+                                if !row.author.is_empty() {
+                                    group.push_str(" · ");
+                                    group.push_str(&row.author);
+                                }
+                                (row.title.clone(), group, &row.preview)
+                            };
+                            let show_snippet = !snippet.is_empty() && snippet != &title;
                             let selected = i == selected_row;
                             let secondary = if selected {
                                 theme.active_selection_fg
@@ -520,12 +567,14 @@ impl WriterWorkspace {
                                     MouseButton::Left,
                                     cx.listener(move |s, e: &gpui_kit::MouseDownEvent, w, cx| {
                                         cx.stop_propagation();
-                                        s.activate_quick_result(
-                                            id.clone(),
-                                            keys::primary(e.modifiers, cx),
-                                            w,
-                                            cx,
-                                        );
+                                        if s.navigation.request == request {
+                                            s.choose_quick(
+                                                i,
+                                                keys::primary(e.modifiers, cx),
+                                                w,
+                                                cx,
+                                            );
+                                        }
                                     }),
                                 )
                                 .child(
@@ -535,19 +584,22 @@ impl WriterWorkspace {
                                         .items_center()
                                         .gap(px(12.))
                                         .child(
-                                            div().flex_1().min_w_0().truncate().text_sm().child(
-                                                workspace.ui.note_title(&row.title).to_owned(),
-                                            ),
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .truncate()
+                                                .text_sm()
+                                                .child(title),
                                         )
                                         .child(
                                             div()
                                                 .max_w(px(modal * 0.42))
                                                 .truncate()
                                                 .text_color(secondary)
-                                                .child(row.group_name.clone()),
+                                                .child(group),
                                         ),
                                 )
-                                .when(!snippet.is_empty() && snippet != &row.title, |d| {
+                                .when(show_snippet, |d| {
                                     d.child(
                                         div()
                                             .truncate()
@@ -869,6 +921,98 @@ mod tests {
         });
         v.run_until_parked();
         (workspace, v, dir)
+    }
+
+    fn save_road_capture(dir: &Fixture) {
+        let db = writer_store::capture::CaptureStore::open(&dir.0).unwrap();
+        db.save(writer_store::capture::CaptureInput {
+            url: "https://example.org/journey".into(),
+            title: "远行记录".into(),
+            text: "走过这条 road，再按脚印返回。".into(),
+            scope: "full".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    }
+
+    #[gpui_kit::test]
+    fn quick_open_keeps_notes_first_and_opens_a_source_by_keyboard(cx: &mut TestAppContext) {
+        let (workspace, v, dir) = setup(cx);
+        save_road_capture(&dir);
+        v.simulate_keystrokes("ctrl-o");
+        v.simulate_input("road");
+        v.run_until_parked();
+        for (scope, total) in [
+            (SearchScope::Title, 0),
+            (SearchScope::Keywords, 0),
+            (SearchScope::All, 1),
+        ] {
+            v.update(|_, c| {
+                workspace.update(c, |s, c| {
+                    s.search.quick_scope = Some(scope);
+                    c.notify();
+                })
+            });
+            v.run_until_parked();
+            v.update(|_, c| {
+                let state = &workspace.read(c).navigation.captures;
+                assert!(!state.loading && !state.failed);
+                assert_eq!(state.rows.len(), total);
+            });
+        }
+        v.update(|w, c| {
+            workspace.update(c, |s, c| {
+                assert_eq!(s.quick_results("road", w, c).len(), 12);
+                assert!(s.navigation.captures.rows[0].hit.is_some());
+                assert_eq!(s.quick_open_selected, 0);
+            })
+        });
+        v.simulate_keystrokes("up enter");
+        v.run_until_parked();
+        v.update(|_, c| {
+            let s = workspace.read(c);
+            assert_eq!(s.overlay, OverlayMode::Capture);
+            assert!(s.navigation.captures.rows.is_empty());
+        });
+    }
+
+    #[gpui_kit::test]
+    fn superseded_enter_cannot_follow_a_stale_source_or_a_note_link(cx: &mut TestAppContext) {
+        let (workspace, v, dir) = setup(cx);
+        save_road_capture(&dir);
+        v.simulate_keystrokes("ctrl-o");
+        v.update(|w, c| {
+            workspace.update(c, |s, c| {
+                for query in ["脚印", "无此结果"] {
+                    s.quick_open_input
+                        .update(c, |i, c| i.set_value(query, w, c));
+                    s.quick_results(query, w, c);
+                    s.choose_quick(0, false, w, c);
+                }
+            })
+        });
+        v.run_until_parked();
+        v.update(|_, c| {
+            let s = workspace.read(c);
+            assert_eq!(s.overlay, OverlayMode::QuickOpen);
+            assert!(s.navigation.captures.rows.is_empty());
+            assert!(s.search.open_pending.is_none());
+        });
+        v.simulate_keystrokes("escape");
+        v.update(|w, c| workspace.update(c, |s, c| s.start_note_link(w, c)));
+        v.simulate_input("脚印");
+        v.simulate_keystrokes("enter");
+        v.run_until_parked();
+        v.update(|_, c| {
+            let s = workspace.read(c);
+            assert!(s.note_links.picker.is_some());
+            assert!(s.navigation.captures.rows.is_empty());
+        });
+        v.simulate_keystrokes("escape ctrl-o ctrl-a");
+        v.simulate_input("脚印");
+        v.simulate_keystrokes("enter");
+        v.run_until_parked();
+        v.update(|_, c| assert_eq!(workspace.read(c).overlay, OverlayMode::Capture));
     }
 
     #[gpui_kit::test]

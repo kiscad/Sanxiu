@@ -84,7 +84,13 @@ fn roundtrip_and_duplicate_strategies() {
         let hash = digest(b"payload");
         assert_eq!(snapshot.assets.len(), 1);
         assert_eq!(
-            fs::read(vault.join("assets").join(&hash[..2]).join(&hash)).unwrap(),
+            fs::read(
+                vault
+                    .join("assets")
+                    .join(&hash[..12])
+                    .join(&snapshot.assets[&hash])
+            )
+            .unwrap(),
             b"payload"
         );
         assert_eq!(

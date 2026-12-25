@@ -10,10 +10,11 @@ mod agent;
 mod attachments;
 mod brand;
 mod build_info;
+mod capture;
 mod cli;
 mod commands;
 mod delivery;
-mod drive;
+mod dotlottie_cleanup;
 mod fonts;
 mod history;
 mod library_view;
@@ -29,7 +30,6 @@ mod saving;
 mod shortcuts;
 mod sync;
 mod toolbar;
-mod vps;
 use toolbar::Pane;
 mod dashboard;
 mod diagnostics;
@@ -71,7 +71,6 @@ use writer_io::{
 };
 use writer_store::library::SearchScope;
 use writer_store::{
-    backup::BackupManager,
     library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
     preferences::{ThemeMode, WriterPreferences, resolve_active_vault_dir, save_active_vault_dir},
     writer_queue::WriterStore,
@@ -131,6 +130,7 @@ enum OverlayMode {
     FindReplace,
     ExportDialog,
     LibraryBackups,
+    Capture,
     NoteRelations,
     Recent,
     MarkdownFolder,
@@ -209,20 +209,18 @@ struct WriterWorkspace {
     list: library_view::SheetList,
     ui: toolbar::Chrome,
     keyword_undo: Option<(SheetId, String, bool)>,
-    backup_panel: history::BackupPanel,
     attachments: attachments::Attachments,
+    capture: capture::Panel,
     note_links: note_links::State,
     recent_panel: recent::Panel,
     markdown_panel: markdown::Panel,
     project_layouts: HashMap<GroupId, writer_store::m04_ops::ProjectLayout>,
     prior_focus: Option<FocusHandle>,
 
-    backup_busy: bool,
     sync: sync::Panel,
 
     store: Arc<WriterStore>,
     repo: LibraryRepository,
-    backups: BackupManager,
     data_root: PathBuf,
     groups: Vec<GroupNode>,
     projects: Vec<GroupNode>,
@@ -304,19 +302,17 @@ impl WriterWorkspace {
     fn new(
         store: Arc<WriterStore>,
         repo: LibraryRepository,
-        backups: BackupManager,
         data_root: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let seed = store.is_new_library();
-        Self::from_store(store, repo, backups, data_root, seed, window, cx)
+        Self::from_store(store, repo, data_root, seed, window, cx)
     }
 
     fn from_store(
         store: Arc<WriterStore>,
         repo: LibraryRepository,
-        backups: BackupManager,
         data_root: PathBuf,
         seed: bool,
         window: &mut Window,
@@ -455,6 +451,7 @@ impl WriterWorkspace {
 
         let mut ws = Self {
             attachments: Default::default(),
+            capture: Default::default(),
             note_links: Default::default(),
             recent_panel: Default::default(),
             markdown_panel: Default::default(),
@@ -473,14 +470,11 @@ impl WriterWorkspace {
             search: Default::default(),
             dashboard: dashboard::Dashboard::new(window, cx),
             keyword_undo: None,
-            backup_panel: Default::default(),
             project_layouts: HashMap::new(),
             prior_focus: None,
-            backup_busy: false,
             sync: sync::Panel::new(&data_root, window, cx),
             store,
             repo,
-            backups,
             data_root,
             groups,
             projects,
@@ -575,6 +569,7 @@ impl WriterWorkspace {
         ws.localize_window(window, cx);
         ws.sync_continuous_stream(cx);
         ws.start_sync_timer(window, cx);
+        ws.start_capture_timer(window, cx);
         ws.reveal_selection();
         if ws.active_sheet_id.is_some() {
             ws.focus_editor(window, cx);
@@ -1104,29 +1099,15 @@ impl WriterWorkspace {
         let alt = event.keystroke.modifiers.alt;
         let shift = event.keystroke.modifiers.shift;
 
-        if self.sync.waiting_to_leave()
-            && self.leave_key(if ctrl || shift || alt { "" } else { key }, window, cx)
-        {
-            return;
-        }
-        if self.sync.blocking() || (self.sync.busy() && self.on_sync_tab()) {
-            if key == "escape" {
-                self.cancel_sync(cx);
-            }
-            return;
-        }
         if !self.waiting_for_save {
-            if self.overlay == OverlayMode::LibraryBackups
-                && !ctrl
-                && !shift
-                && !alt
-                && self.backup_key(key, window, cx)
-            {
-                return;
-            }
             if self.overlay == OverlayMode::ExportDialog && self.delivery_key(key, window, cx) {
                 return;
             }
+        }
+        // The citation acknowledgement belongs to an already-applied edit.
+        // Escape must not cancel the saved-note callback before it confirms.
+        if self.overlay == OverlayMode::Capture {
+            return;
         }
         if self.waiting_for_save {
             if key == "escape" {
@@ -1611,6 +1592,8 @@ impl Render for WriterWorkspace {
                 lib_col = lib_col.child(row);
             }
 
+            lib_col = lib_col.child(self.capture_entry(cx));
+
             // EXTERNAL FOLDERS section (I07)
             lib_col = lib_col.child(
                 div()
@@ -1745,6 +1728,9 @@ impl Render for WriterWorkspace {
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
+                .when_some(self.capture_project_id(), |el, project| {
+                    el.child(self.capture_project_button(project, cx))
+                })
                 .when(!self.show_sheet_filter, |el| {
                     el.child(
                         div()
@@ -2131,8 +2117,15 @@ impl Render for WriterWorkspace {
                 }
             }))
             .capture_key_down(cx.listener(|s, e, window, cx| {
-                s.sync.schedule.activity();
+                s.sync.activity();
                 if s.waiting_for_save || s.sync.blocking() || s.sync.waiting_to_leave() {
+                    return;
+                }
+                if s.overlay == OverlayMode::Capture {
+                    if s.capture_key(e, window, cx) {
+                        cx.stop_propagation();
+                        window.prevent_default();
+                    }
                     return;
                 }
                 if s.attachment_key(e, window, cx)
@@ -2144,11 +2137,11 @@ impl Render for WriterWorkspace {
                     window.prevent_default();
                 }
             }))
-            .capture_any_mouse_down(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
-            .on_scroll(cx.listener(|s, _, _, _| s.sync.schedule.activity()))
+            .capture_any_mouse_down(cx.listener(|s, _, _, _| s.sync.activity()))
+            .on_scroll(cx.listener(|s, _, _, _| s.sync.activity()))
             .on_key_down(cx.listener(Self::handle_shell_key_down))
             .on_mouse_move(cx.listener(|s, event, w, cx| {
-                s.sync.schedule.activity();
+                s.sync.activity();
                 s.handle_shell_mouse_move(event, w, cx);
             }))
             .on_mouse_up(MouseButton::Left, cx.listener(Self::handle_shell_mouse_up))
@@ -2158,6 +2151,14 @@ impl Render for WriterWorkspace {
             .text_color(fg)
             .bg(bg_editor);
 
+        if self.overlay == OverlayMode::Capture {
+            let root = self
+                .render_save_status(root, cx)
+                .child(self.render_capture(window, cx));
+            let root = self.render_frontmost(root, window, cx);
+            let root = self.render_attachments(root, window, cx);
+            return self.sync_shield(root, cx);
+        }
         if self.show_toolbar {
             root = root.child(self.render_toolbar(viewport_w, window, cx));
         }

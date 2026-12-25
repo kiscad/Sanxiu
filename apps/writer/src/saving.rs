@@ -266,7 +266,7 @@ impl WriterWorkspace {
             self.block_save(e);
         }
         if !changed.is_empty() {
-            self.sync.schedule.saved();
+            self.sync.saved();
             self.invalidate_quick_open();
             for saved in changed {
                 for session in std::iter::once(&self.editor_session).chain(&self.secondary_session)
@@ -422,7 +422,7 @@ impl WriterWorkspace {
         let Some(root) = self.saves.recovery.clone() else {
             return;
         };
-        if self.saves.recovering || self.backup_busy || self.sync.busy() || self.has_child(cx) {
+        if self.saves.recovering || self.sync.busy() || self.has_child(cx) {
             self.status_banner = self
                 .ui
                 .text(
@@ -454,14 +454,12 @@ impl WriterWorkspace {
                             if s.save_error.is_some()
                                 && !s.has_child(cx)
                                 && !s.sync.busy()
-                                && !s.backup_busy
                                 && s.saves.matches(&ready.sheets) =>
                         {
                             // Do not persist the recovery vault as the normal default.
                             let mut next = Self::new(
                                 ready.store,
                                 ready.repo,
-                                ready.backups,
                                 ready.target.clone(),
                                 w,
                                 cx,
@@ -593,6 +591,12 @@ impl WriterWorkspace {
         if self.waiting_for_save {
             return;
         }
+        if self.capture.writing {
+            self.status_banner = "资料正在保存，请稍后再关闭".into();
+            self.capture.status = self.status_banner.clone();
+            cx.notify();
+            return;
+        }
         if self.importing_attachments() {
             self.status_banner = self
                 .ui
@@ -607,13 +611,8 @@ impl WriterWorkspace {
         if self.sync.waiting_to_leave() {
             return;
         }
-        if self.has_child(cx) || self.backup_busy {
-            self.status_banner = if self.backup_busy {
-                self.ui.text(
-                    "Wait for the backup operation before closing",
-                    "请等待备份操作完成后再关闭",
-                )
-            } else if self.has_interrupted_draft(cx) {
+        if self.has_child(cx) {
+            self.status_banner = if self.has_interrupted_draft(cx) {
                 self.ui.text(
                     "Resolve the unsaved draft before closing",
                     "请先处理未保存的草稿，再关闭窗口",
@@ -628,11 +627,6 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        if self.sync.queue_background_close(action, window.focused(cx)) {
-            window.focus(&self.shell_focus, cx);
-            cx.notify();
-            return;
-        }
         if self.sync.busy() {
             self.status_banner = self
                 .ui
@@ -644,6 +638,7 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
+        self.capture_progress();
         self.drain_edits(cx);
         self.save_state(cx);
         // Wait for the queued layout as well, even when the last action was
@@ -651,5 +646,35 @@ impl WriterWorkspace {
         self.after_barrier(true, window, cx, move |s, w, cx| {
             s.finish_close(action, w, cx)
         });
+    }
+
+    pub(super) fn finish_close(
+        &mut self,
+        action: CloseAction,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.store.is_read_only() && self.sync.has_enabled_peers() {
+            let store = Arc::clone(&self.store);
+            let peers: Vec<String> = self
+                .sync
+                .config
+                .peers
+                .iter()
+                .filter(|p| p.enabled)
+                .map(|p| p.address.clone())
+                .collect();
+            let _ = std::thread::Builder::new()
+                .name("sanxiu-p2p-close-notify".into())
+                .spawn(move || {
+                    for addr in peers {
+                        let _ = writer_store::p2p::notify_peer(&store, &addr);
+                    }
+                });
+        }
+        match action {
+            CloseAction::Window => window.remove_window(),
+            CloseAction::Quit => cx.quit(),
+        }
     }
 }

@@ -108,13 +108,14 @@ enum Tool {
     Diagnostics,
     MarkdownFolder,
     Recent,
+    Captures,
     InsertNoteLink,
     NoteRelations,
     FileLinks,
     AssetCenter,
 }
 use Tool::*;
-const MENU: [Tool; 24] = [
+const MENU: [Tool; 25] = [
     New,
     List,
     Back,
@@ -130,6 +131,7 @@ const MENU: [Tool; 24] = [
     Shortcuts,
     Palette,
     Hide,
+    Captures,
     MarkdownFolder,
     Recent,
     InsertNoteLink,
@@ -319,6 +321,7 @@ impl WriterWorkspace {
             w.focus(&self.shell_focus, cx);
         }
         match t {
+            Captures => self.after_save(w, cx, Self::open_captures),
             More => {}
             Min => w.minimize_window(),
             Max => w.zoom_window(),
@@ -439,6 +442,14 @@ impl WriterWorkspace {
                 "全库 Markdown 迁移",
                 false,
                 true,
+            ),
+            Captures => (
+                "captures",
+                "book-open",
+                "Reading inbox",
+                "资料收件箱",
+                false,
+                !self.store.is_read_only(),
             ),
             Recent => (
                 "recent",
@@ -745,7 +756,7 @@ impl WriterWorkspace {
                 div()
                     .id("delivery-status")
                     .role(Role::Button)
-                    .aria_label(status)
+                    .aria_label(status.clone())
                     .when(width < 530., |el| el.max_w(px(90.)).truncate())
                     .text_xs()
                     .text_color(theme.fg_muted)
@@ -855,8 +866,6 @@ impl WriterWorkspace {
                 modal = modal.child(self.render_recent(window, cx));
             } else if self.overlay == OverlayMode::NoteRelations {
                 modal = modal.child(self.render_note_relations(window, cx));
-            } else if self.overlay == OverlayMode::LibraryBackups {
-                modal = modal.child(self.render_backup_dialog(window, cx));
             } else {
                 modal = modal.on_mouse_down(
                     MouseButton::Left,

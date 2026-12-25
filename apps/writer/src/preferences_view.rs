@@ -136,9 +136,6 @@ impl WriterWorkspace {
                 .focus(|s| s.bg(theme.accent).text_color(theme.accent_ink))
                 .on_click(cx.listener(move |this, _, w, cx| {
                     cx.stop_propagation();
-                    if this.sync.busy() {
-                        return;
-                    }
                     this.open_font_picker = None;
                     w.focus(&this.shell_focus, cx);
                     this.shortcuts.cancel();
@@ -146,6 +143,8 @@ impl WriterWorkspace {
                     this.prefs_tab = tab;
                     if tab == PrefsTab::Shortcuts {
                         this.open_shortcut_settings(w, cx);
+                    } else if tab == PrefsTab::Sync {
+                        this.refresh_tailscale_discovery(cx);
                     }
                     cx.notify();
                 }))
@@ -183,7 +182,7 @@ impl WriterWorkspace {
                                 .child(
                                     div()
                                         .text_color(muted)
-                                        .child(self.ui.text("Your vault contains notes, backups, assets and profile preferences.","文库目录内包含笔记、备份、资源和当前环境的设置文件。")),
+                                        .child(self.ui.text("Your vault contains notes, assets, web captures and profile preferences.","文库目录内包含笔记、附件、剪藏和当前环境的设置文件。")),
                                 )
                                 .child(
                                     div()

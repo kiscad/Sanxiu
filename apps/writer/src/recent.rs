@@ -54,6 +54,7 @@ impl WriterWorkspace {
 
     fn clear_recent(&mut self, cx: &mut Context<Self>) {
         self.navigation.recent.clear();
+        self.navigation.recent_captures.clear();
         self.recent_panel = Panel::default();
         self.navigation.anchors.clear();
         self.navigation.scroll.clear();

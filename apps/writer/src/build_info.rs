@@ -127,9 +127,8 @@ pub(super) fn doctor() -> String {
     for dir in dirs {
         font_files(&dir, 4, &mut fonts, &mut budget);
     }
-    let rclone = crate::drive::rclone_binary();
     format!(
-        "{}\ngraphics (environment only) · {graphics}\nfonts (file survey) · {}{} · CJK filename hint {} · fc-list {}\nssh {} · SSH agent socket {} · optional rclone {}\nNo vault opened. No connection or key test performed.",
+        "{}\ngraphics (environment only) · {graphics}\nfonts (file survey) · {}{} · CJK filename hint {} · fc-list {}\nssh {} · SSH agent socket {}\nNo vault opened. No connection or key test performed.",
         version(),
         fonts.0,
         if budget == 0 { "+" } else { "" },
@@ -140,7 +139,6 @@ pub(super) fn doctor() -> String {
         } else {
             on_path("ssh")
         }),
-        present(socket),
-        present(executable(&rclone))
+        present(socket)
     )
 }

@@ -30,6 +30,11 @@ impl WriterWorkspace {
                     {
                         return;
                     }
+                    if let Some(id) = uri.strip_prefix("writer-local://citation/") {
+                        s.active_editor_pane = pane;
+                        s.follow_capture(id, w, cx);
+                        return;
+                    }
                     let Some(link) = NoteLink::parse(&uri) else {
                         return;
                     };

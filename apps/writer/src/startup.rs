@@ -1,7 +1,7 @@
 //! Open no writer until the user resolves competing vaults. An explicit CLI
 //! target is handled separately. Inspect old libraries via read-only connections.
 use super::*;
-use writer_store::{backup::OpenBackup, schema::StoreError};
+use writer_store::schema::StoreError;
 
 #[derive(Default)]
 struct Opening(bool);
@@ -74,7 +74,7 @@ impl Startup {
         let choices = paths
             .into_iter()
             .map(|path| {
-                let db = path.join("library.sqlite");
+                let db = path.join("FORMAT");
                 let shared = writer_store::profile::needs_confirmation(&path);
                 // Even a read-only SQLite connection can create WAL sidecars.
                 // Leave every snapshot untouched until OpenBackup verifies it.
@@ -137,41 +137,15 @@ impl Startup {
         let store = match WriterStore::open_exclusive(&path) {
             Ok(store) => Arc::new(store),
             Err(StoreError::BackupSnapshot) => {
-                self.busy = true;
-                self.error = "Verifying backup… · 正在校验备份…".into();
-                let job = cx.background_spawn(async move {
-                    let backup = OpenBackup::open(&path)?;
-                    let db = backup.path().join("library.sqlite");
-                    Ok::<_, StoreError>(Preview::open(i, db, selected, Some(Arc::new(backup))))
-                });
-                cx.spawn(async move |this, cx| {
-                    let result = job.await;
-                    let _ = this.update(cx, |s, cx| {
-                        s.busy = false;
-                        match result {
-                            Ok(p) => {
-                                s.error.clear();
-                                s.preview = Some(p);
-                            }
-                            Err(e) => {
-                                s.error = format!("Backup verification failed · 备份校验失败 · {e}")
-                            }
-                        }
-                        cx.notify();
-                    });
-                })
-                .detach();
-                w.set_window_title("Sanxiu · Read only · 备份只读预览");
-                w.focus(&self.focus, cx);
+                self.error = "This folder is a backup snapshot, not a writable library".into();
                 cx.notify();
                 return;
             }
             Err(StoreError::VaultBusy) => {
                 self.preview = Some(Preview::open(
                     i,
-                    path.join("library.sqlite"),
+                    path.join("FORMAT"),
                     selected,
-                    None,
                 ));
                 w.set_window_title("Sanxiu · Read only · 已打开文库的只读预览");
                 w.focus(&self.focus, cx);
@@ -187,57 +161,23 @@ impl Startup {
         let open = || -> Result<_, String> {
             let repo = LibraryRepository::new(store.db_path());
             repo.list_groups().map_err(|e| e.to_string())?;
-            let backups = BackupManager::for_vault(path.join("backups"), store.is_read_only())
-                .map_err(|e| e.to_string())?;
             if self.choices.len() > 1 {
                 save_active_vault_dir(&path).map_err(|e| e.to_string())?;
             }
-            Ok((store, repo, backups))
+            Ok((store, repo))
         };
         match open() {
-            Ok((store, repo, backups)) => {
+            Ok((store, repo)) => {
                 w.set_window_title(brand::window_name(true));
                 self.workspace =
-                    Some(cx.new(|cx| WriterWorkspace::new(store, repo, backups, path, w, cx)));
+                    Some(cx.new(|cx| WriterWorkspace::new(store, repo, path, w, cx)));
             }
             Err(e) => self.error = format!("Could not open library · {e}"),
         }
         cx.notify();
     }
 
-    fn restore_backup(&mut self, cx: &mut Context<Self>) {
-        let Some(backup) = self.preview.as_ref().and_then(|p| p.backup.clone()) else {
-            return;
-        };
-        if self.busy {
-            return;
-        }
-        let source = backup.path();
-        let parent = source.ancestors().nth(3).unwrap_or(&source);
-        let picked = cx.prompt_for_new_path(parent, Some("Sanxiu-Recovered"));
-        self.busy = true;
-        self.error = "Restoring… · 正在恢复…".into();
-        let job = cx.background_spawn(async move {
-            match picked.await {
-                Ok(Ok(Some(path))) => match backup.restore_to_new(&path) {
-                    Ok(()) => format!("Restored · 已恢复到 {}", path.display()),
-                    Err(e) => format!("Restore failed · 恢复失败 · {e}"),
-                },
-                Ok(Ok(None)) => String::new(),
-                _ => "Cannot select a destination · 无法选择目标位置".into(),
-            }
-        });
-        cx.spawn(async move |this, cx| {
-            let message = job.await;
-            let _ = this.update(cx, |s, cx| {
-                s.busy = false;
-                s.error = message;
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
+    fn restore_backup(&mut self, _cx: &mut Context<Self>) {}
 }
 impl Render for Startup {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
@@ -266,7 +206,7 @@ impl Render for Startup {
                 .gap(px(12.))
                 .bg(theme.bg_library)
                 .text_color(theme.fg_primary)
-                .child(if preview.backup.is_some() {
+                .child(if false {
                     "Read-only backup · 备份只读，请恢复到新目录后再编辑。"
                 } else {
                     "Read only · 此文库已在其他窗口打开。这里只显示已保存的内容。"
@@ -297,7 +237,7 @@ impl Render for Startup {
                                     cx.listener(|s, _, _, cx| s.navigate(1, cx)),
                                 ),
                         )
-                        .when(preview.backup.is_some() && !self.busy, |row| {
+                        .when(false && !self.busy, |row| {
                             row.child(
                                 div()
                                     .id("restore-backup")
@@ -309,7 +249,7 @@ impl Render for Startup {
                                     ),
                             )
                         })
-                        .when(preview.backup.is_none(), |row| {
+                        .when(true, |row| {
                             row.child(
                                 div()
                                     .id("retry")
@@ -350,7 +290,7 @@ impl Render for Startup {
                         "left" => s.navigate(-1, cx),
                         "right" => s.navigate(1, cx),
                         "r" => s.restore_backup(cx),
-                        "enter" if s.preview.as_ref().is_some_and(|p| p.backup.is_none()) => {
+                        "enter" if s.preview.is_some() => {
                             s.choose(i, w, cx)
                         }
                         "escape" => w.remove_window(),
@@ -461,7 +401,6 @@ impl Render for Startup {
 // launch can retry opening a writer, which acquires a new lease first.
 struct Preview {
     candidate: usize,
-    backup: Option<Arc<OpenBackup>>,
     db: PathBuf,
     notes: Vec<SheetId>,
     selected: usize,
@@ -470,15 +409,9 @@ struct Preview {
 }
 
 impl Preview {
-    fn open(
-        candidate: usize,
-        db: PathBuf,
-        selected: usize,
-        backup: Option<Arc<OpenBackup>>,
-    ) -> Self {
+    fn open(candidate: usize, db: PathBuf, selected: usize) -> Self {
         let mut preview = Self {
             candidate,
-            backup,
             db,
             notes: Vec::new(),
             selected: 0,
@@ -498,12 +431,8 @@ impl Preview {
     fn select(&mut self, index: usize) {
         self.selected = index.min(self.notes.len().saturating_sub(1));
         if let Some(id) = self.notes.get(self.selected) {
-            let result = if let Some(backup) = &self.backup {
-                writer_store::documents::preview_backup(backup, id)
-            } else {
-                writer_store::documents::read_document(&self.db, id)
-                    .map(|doc| (doc.title, doc.markdown))
-            };
+            let result = writer_store::documents::read_document(&self.db, id)
+                .map(|doc| (doc.title, doc.markdown));
             (self.title, self.body) = result
                 .unwrap_or_else(|e| (String::new(), format!("Cannot read note · 无法预览 · {e}")));
         } else if self.body.is_empty() {
@@ -586,7 +515,7 @@ mod tests {
                 .preview
                 .as_ref()
                 .unwrap_or_else(|| panic!("{}", view.error));
-            assert!(preview.backup.is_some());
+            assert!(false);
             assert!(preview.body.contains("只读备份"), "{}", preview.body);
         });
         backups.create_backup(&store, 2, false).unwrap();

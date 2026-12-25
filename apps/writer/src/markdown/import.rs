@@ -115,7 +115,7 @@ pub(super) fn preview_import(vault: &Path, source: &Path, copies: bool) -> Outco
         })
         .cloned()
         .collect();
-    let db = vault.join("library.sqlite");
+    let db = vault.join("FORMAT");
     let existing = if !copies && db.try_exists().map_err(message)? {
         LibraryRepository::read_only(db)
             .markdown_origins()

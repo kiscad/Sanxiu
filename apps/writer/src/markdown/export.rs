@@ -25,7 +25,9 @@ fn export_resource(
     let resource = PathBuf::from(format!("assets/{hash}.{ext}"));
     if !blobs.contains_key(&resource) {
         let mut blob = Blob {
-            path: PathBuf::from(format!("assets/{}/{hash}", &hash[..2])),
+            path: writer_store::assets::resolve_blob_path(&vault.join("assets"), hash)
+                .and_then(|p| p.strip_prefix(vault).ok().map(Path::to_owned))
+                .ok_or_else(|| format!("Missing asset · 缺失附件 {hash}"))?,
             hash: hash.to_owned(),
             mime: "",
             len: 0,
@@ -52,7 +54,7 @@ pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
     if parent.starts_with(&vault) || target.symlink_metadata().is_ok() {
         return Err("Choose a new directory outside the vault · 请选择文库外未占用的新目录".into());
     }
-    let snapshot = LibraryRepository::read_only(vault.join("library.sqlite"))
+    let snapshot = LibraryRepository::read_only(vault.join("FORMAT"))
         .markdown_snapshot()
         .map_err(message)?;
     let mut report = Report::new("export");
@@ -135,7 +137,13 @@ pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
         };
         for range in markdown_destinations(&text).into_iter().rev() {
             let raw = &text[range.clone()];
-            if let Some(dest) = NoteLink::parse(raw) {
+            if raw.starts_with("writer-local://citation/") {
+                text.replace_range(range, "#");
+                warn(
+                    &mut row,
+                    "Local citation exported as text · 资料引用已保留可读出处",
+                );
+            } else if let Some(dest) = NoteLink::parse(raw) {
                 if let Some((to, _)) = paths
                     .get(&dest.id)
                     .filter(|(_, created)| dest.created.is_none_or(|at| at == *created))

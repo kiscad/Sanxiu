@@ -1513,6 +1513,58 @@ mod tests {
     use gpui_kit::TestAppContext;
     use std::fs;
 
+    #[test]
+    fn whole_library_markdown_keeps_attribution_without_local_citation_ids() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault = tmp.path().join("private");
+        let out = tmp.path().join("out");
+        let store = WriterStore::open_exclusive(&vault).unwrap();
+        let id = "bcd34ed6-ce7d-4f02-a77b-5e22186c096b";
+        let link = format!("[回到原句](writer-local://citation/{id})");
+        let text = format!(
+            "# 读数 {link}\n\n> 指针稳定后再读数。\n\n—— 实验记录 · 林青 · https://capture.invalid/read  {link}"
+        );
+        let sheet = SheetId("note".into());
+        store
+            .create_sheet(
+                SheetSnapshot::new(sheet.clone(), GroupId("inbox".into()), &text),
+                1,
+            )
+            .unwrap();
+        assert_eq!(
+            crate::markdown::command(
+                "export-markdown",
+                &[
+                    vault.clone().into_os_string(),
+                    out.clone().into_os_string(),
+                    "--apply".into(),
+                ],
+            ),
+            0
+        );
+        let report = fs::read_to_string(out.join(".sanxiu-report.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_str(&report).unwrap();
+        assert_eq!(json["notes"], 1);
+        assert_eq!(json["assets"], 0);
+        let filename = json["items"][0]["source_id"].as_str().unwrap();
+        let body = fs::read_to_string(out.join(filename)).unwrap();
+        for visible in [
+            "指针稳定后再读数。",
+            "实验记录",
+            "林青",
+            "https://capture.invalid/read",
+        ] {
+            assert!(body.contains(visible), "{body}");
+        }
+        for exported in [&body[..], filename, &report] {
+            assert!(
+                !exported.contains("writer-local") && !exported.contains(id),
+                "{exported}"
+            );
+        }
+        assert_eq!(store.load_sheet(&sheet).unwrap().text_string(), text);
+    }
+
     #[gpui_kit::test]
     fn filtered_glue_never_reintroduces_hidden_members_or_cleared_selection(
         cx: &mut TestAppContext,

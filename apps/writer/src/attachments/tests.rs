@@ -404,6 +404,7 @@ fn attachment_center_checks_repairs_previews_cancels_and_locates(cx: &mut TestAp
                 .preview
                 .as_ref()
                 .unwrap()
+                .plan
                 .files
                 .len(),
             1
@@ -436,4 +437,50 @@ fn attachment_center_checks_repairs_previews_cancels_and_locates(cx: &mut TestAp
         let e = s.editor_session.read(app);
         assert!(e.snapshot.text_string()[e.selection.head.0..].starts_with("asset://"));
     });
+}
+
+#[gpui_kit::test]
+fn old_animation_previews_require_confirmation_and_leave_originals_intact(cx: &mut TestAppContext) {
+    let (workspace, view, _root) = crate::tests::interaction::setup(cx);
+    let bytes = crate::dotlottie_cleanup::test_archive();
+    let (source, loose) = view.update(|w, app| {
+        workspace.update(app, |s, cx| {
+            let assets = s.store.assets();
+            let hash = assets.write_blob(&bytes).unwrap().0;
+            let source = assets.path_for(&hash);
+            let loose = assets.write_blob(b"unrelated attachment").unwrap().0;
+            let loose = assets.path_for(&loose);
+            writer_io::dotlottie::ensure_dotlottie_preview(&source).unwrap();
+            s.open_asset_center(w, cx);
+            (source, loose)
+        })
+    });
+    view.run_until_parked();
+    let click = |v: &mut gpui_kit::VisualTestContext, name: &'static str| {
+        let bounds = v.debug_bounds(name).expect(name);
+        v.simulate_click(bounds.center(), Default::default());
+        v.run_until_parked();
+    };
+    click(view, "assets-dotlottie-preview");
+    assert!(view.debug_bounds("assets-clean").is_none());
+    let files = view.update(|_, app| {
+        let panel = workspace.read(app).attachments.catalog.as_ref().unwrap();
+        panel.preview.as_ref().unwrap().plan.files.clone()
+    });
+    assert_eq!(files.len(), 27);
+    view.simulate_keystrokes("escape");
+    view.run_until_parked();
+    assert!(files.iter().all(|f| f.path.is_file()));
+    click(view, "assets-dotlottie-preview");
+    click(view, "assets-dotlottie-clean");
+    view.update(|_, app| {
+        let panel = workspace.read(app).attachments.catalog.as_ref().unwrap();
+        assert!(panel.preview.is_none());
+        assert!(panel.message.contains("27"), "{}", panel.message);
+    });
+    assert!(files.iter().all(|f| !f.path.exists()));
+    assert_eq!(std::fs::read(source).unwrap(), bytes);
+    assert!(loose.is_file());
+    click(view, "assets-dotlottie-preview");
+    assert!(view.debug_bounds("assets-dotlottie-clean").is_none());
 }

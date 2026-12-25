@@ -56,12 +56,8 @@ impl WriterWorkspace {
         cx.notify();
     }
     pub(super) fn leave_overlay(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.on_sync_tab() && self.sync.busy() {
-            self.cancel_sync(cx);
-            return;
-        }
-        if self.overlay == OverlayMode::PreferencesDialog {
-            self.sync.clear_preference_selection();
+        if self.overlay == OverlayMode::Capture {
+            self.end_capture(cx);
         }
         if self.overlay == OverlayMode::QuickOpen {
             self.note_links.picker = None;
@@ -78,7 +74,7 @@ impl WriterWorkspace {
             self.markdown_panel = Default::default();
         }
         if self.overlay == OverlayMode::LibraryBackups {
-            self.backup_panel = Default::default();
+            self.overlay = OverlayMode::None;
             self.status_banner.clear();
         }
         self.open_font_picker = None;

@@ -1,0 +1,11 @@
+[Unit]
+Description=Retain the latest Sanxiu snapshots on this repository host
+ConditionPathIsDirectory=%h/Vault/sanxiu
+ConditionPathExists=!%h/Vault/sanxiu/library.sqlite
+
+[Service]
+Type=oneshot
+ExecStart=%h/.local/bin/writer trim-repository %h/Vault/sanxiu main --keep 8 --apply
+UMask=0077
+Nice=10
+TimeoutStartSec=30min

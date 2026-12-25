@@ -6,6 +6,8 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+unicode-segmentation.workspace = true
 gpui-kit.workspace = true
 image = { version = "0.25", default-features = false, features = ["png"] }
 resvg = { version = "0.49", default-features = false }
@@ -26,6 +28,7 @@ hkdf = "0.12.4"
 data-encoding = "2"
 zeroize = "1"
 libc = "0.2"
+rustix = { version = "1", features = ["fs"] }
 
 [dev-dependencies]
 gpui-kit = { version = "=0.13.0", features = ["test-support"] }

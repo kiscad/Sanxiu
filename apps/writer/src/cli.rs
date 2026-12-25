@@ -10,16 +10,14 @@ Usage:
   writer                             Launch desktop GUI
   writer --version                   Show build and supported formats
   writer doctor                      Inspect the local environment without opening a vault
-  writer generate-repository-key NEW Write a private offline age recovery key and import it
-  writer import-repository-key KEY   Add a recovery key to this local profile
-  writer init-encrypted-ssh KEY NAME HOST:/DIR  Initialize a dedicated empty SSH repository
-  writer encrypt-repository KEY ARCH NEW   Encrypt a verified plain archive into a new live repository
-  writer archive-encrypted-repository KEY COPY NEW  Seal an encrypted snapshot of all channels
-  writer verify-encrypted-repository KEY DIR       Check an encrypted live copy
-  writer verify-encrypted-archive KEY ARCH         Verify the encrypted archive and its inventory
-  writer decrypt-repository KEY ARCH NEW   Recover all versions as a private plaintext archive
-  writer rotate-repository-key OLD NEWKEY ARCH NEW  Re-encrypt history into a new live repository
-  writer check-ssh HOST:/DIR         Test SSH and temporary writes in an existing directory
+  writer sync-daemon [--port PORT]   Run headless P2P sync peer (for always-on Mac mini / server)
+  writer sync-now                    Run one-shot P2P sync with all enabled peers
+  writer sync-status                 Show P2P device info, pairing token, peers & Tailscale scan
+  writer verify-vault DIR            Check a local vault without editing
+  writer restore-drafts COPY DIR     Reopen a recovery copy in a new, unbound vault
+  writer clean-dotlottie VAULT [--apply]  Preview or remove verified legacy animation previews
+  writer organize-assets VAULT --apply    Move verified attachments into short folders with original names
+  writer capture --help              Save, read and transfer local web captures
   writer new-sheet [--group ID]      Insert UTF-8 stdin as a new note
   writer list-sheets [--group ID]    List notes (default group: inbox)
   writer export <SHEET_ID>           Export a note as Markdown
@@ -27,18 +25,6 @@ Usage:
   writer open <writer-local://...>   Validate and print a deep-link target
   writer import-markdown VAULT DIR [--copies] [--apply]  Preview or import a Markdown folder
   writer export-markdown VAULT NEW [--apply]  Preview or export to a new Markdown folder
-  writer restore-drafts COPY DIR     Reopen a recovery copy in a new, unbound vault
-  writer restore-bundle FILE DIR     Verify and restore to an empty directory
-  writer export-bundle FILE OUTPUT   Export a self-contained recovery bundle
-  writer verify-vault DIR            Check a local vault without editing
-  writer recover-assets DIR BACKUP   Repair attachments from a verified backup
-  writer list-repository DIR NAME    List snapshots in an offline copy
-  writer verify-repository DIR NAME  Verify snapshots in an offline copy
-  writer repository-usage DIR        Measure repository files and SSH listing size
-  writer archive-repository DIR NEW  Verify and seal all channels in a new directory
-  writer verify-archive ARCHIVE      Check a sealed archive, including all branches
-  writer migrate-repository ARCH NEW Create a new repository from a sealed archive
-  writer compare-repository ARCH DIR Verify a migrated copy against its archive
 
 SANXIU_PROFILE=dev|daily selects the environment. WRITER_DATA_DIR overrides its vault.",
         brand::BILINGUAL_NAME
@@ -60,6 +46,9 @@ enum Command<'a> {
     List(GroupId),
     Export(&'a str),
     Read(&'a str, bool),
+    SyncDaemon(Option<u16>),
+    SyncNow,
+    SyncStatus,
 }
 
 pub(super) fn run(args: &[OsString]) -> i32 {
@@ -73,90 +62,54 @@ pub(super) fn run(args: &[OsString]) -> i32 {
             println!("{}", build_info::version());
             return 0;
         }
-        (Some("check-ssh"), [endpoint]) => {
-            let Some(endpoint) = text(endpoint) else {
-                return usage("usage: writer check-ssh HOST:/DIR");
-            };
-            match vps::Vps::new(endpoint, Default::default()).and_then(|vps| vps.check_repository())
-            {
-                Ok(report) => {
-                    println!("{report}");
-                    return 0;
-                }
-                Err(error) => {
-                    eprintln!("{error}");
-                    return 1;
-                }
-            }
-        }
-        (Some(cmd @ ("import-markdown" | "export-markdown")), args) => {
-            return markdown::command(cmd, args);
-        }
         (Some("doctor"), []) => {
             println!("{}", build_info::doctor());
             return 0;
         }
-        (
-            Some(
-                cmd @ ("restore-drafts"
-                | "restore-bundle"
-                | "export-bundle"
-                | "verify-vault"
-                | "recover-assets"
-                | "list-repository"
-                | "verify-repository"
-                | "repository-usage"
-                | "archive-repository"
-                | "verify-archive"
-                | "migrate-repository"
-                | "compare-repository"
-                | "generate-repository-key"
-                | "import-repository-key"
-                | "init-encrypted-ssh"
-                | "encrypt-repository"
-                | "archive-encrypted-repository"
-                | "verify-encrypted-repository"
-                | "verify-encrypted-archive"
-                | "decrypt-repository"
-                | "rotate-repository-key"),
-            ),
-            paths,
-        ) => {
-            let count = match cmd {
-                "verify-vault"
-                | "repository-usage"
-                | "verify-archive"
-                | "generate-repository-key"
-                | "import-repository-key" => 1,
-                "init-encrypted-ssh"
-                | "encrypt-repository"
-                | "archive-encrypted-repository"
-                | "decrypt-repository" => 3,
-                "rotate-repository-key" => 4,
-                _ => 2,
+        (Some("sync-daemon"), []) => Command::SyncDaemon(None),
+        (Some("sync-daemon"), [flag, port]) if flag == "--port" => {
+            let Some(p) = text(port).and_then(|s| s.parse::<u16>().ok()) else {
+                return usage("usage: writer sync-daemon [--port PORT]");
             };
-            if paths.len() != count
-                || paths
-                    .iter()
-                    .any(|arg| arg.is_empty() || arg.as_encoded_bytes().starts_with(b"-"))
-            {
-                return usage("Invalid recovery arguments. See writer --help");
-            }
-            let result = if cmd == "restore-drafts" {
-                recovery::restore(
-                    std::path::Path::new(&paths[0]),
-                    std::path::Path::new(&paths[1]),
-                )
-                .map(|warning| println!("Restored drafts · 已恢复到独立文库{warning}"))
-                .map_err(|e| e.to_string())
-            } else {
-                sync::recovery_command(cmd, paths)
+            Command::SyncDaemon(Some(p))
+        }
+        (Some("sync-now"), []) => Command::SyncNow,
+        (Some("sync-status"), []) => Command::SyncStatus,
+        (Some(cmd @ ("import-markdown" | "export-markdown")), args) => {
+            return markdown::command(cmd, args);
+        }
+        (Some("clean-dotlottie"), args) => return dotlottie_cleanup::command(args),
+        (Some("organize-assets"), args) => return dotlottie_cleanup::organize(args),
+        (Some("capture"), args) => return capture::command::command(args),
+        (Some("verify-vault"), [dir]) => {
+            let Some(dir) = text(dir) else {
+                return usage("usage: writer verify-vault DIR");
             };
-            if let Err(e) = result {
-                eprintln!("Recovery failed · {e}");
-                return 1;
+            match WriterStore::verify_integrity_at(std::path::Path::new(dir)) {
+                Ok(assets) => {
+                    println!("Verified · {assets} assets");
+                    return 0;
+                }
+                Err(e) => {
+                    eprintln!("Verification failed · {e}");
+                    return 1;
+                }
             }
-            return 0;
+        }
+        (Some("restore-drafts"), [copy, dir]) => {
+            let (Some(copy), Some(dir)) = (text(copy), text(dir)) else {
+                return usage("usage: writer restore-drafts COPY DIR");
+            };
+            match recovery::restore(std::path::Path::new(copy), std::path::Path::new(dir)) {
+                Ok(warning) => {
+                    println!("Restored drafts · 已恢复到独立文库{warning}");
+                    return 0;
+                }
+                Err(e) => {
+                    eprintln!("Recovery failed · {e}");
+                    return 1;
+                }
+            }
         }
         (Some("open"), [uri]) => {
             if let Some(note) = text(uri).and_then(writer_store::note_links::NoteLink::parse)
@@ -213,8 +166,11 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         );
     }
     let root = data_dir();
-    let db = root.join("library.sqlite");
+    let db = root.join("FORMAT");
     match command {
+        Command::SyncDaemon(port) => return sync::run_daemon_cli(&root, port),
+        Command::SyncNow => return sync::run_sync_now_cli(&root),
+        Command::SyncStatus => return sync::run_sync_status_cli(&root),
         Command::New(group) => {
             if writer_store::profile::needs_confirmation(&root)
                 && std::env::var_os("SANXIU_ALLOW_SHARED_VAULT").as_deref()

@@ -70,7 +70,7 @@ pub(super) fn save_with_pending(
         .root()
         .parent()
         .filter(|_| assets.root().ends_with("assets"))
-        .map(|root| LibraryRepository::read_only(root.join("library.sqlite")));
+        .map(|root| LibraryRepository::read_only(root.join("FORMAT")));
     let drafts = with_identities(drafts, repo.as_ref());
     let mut metadata = BTreeMap::new();
     let mut unbound = BTreeMap::new();
@@ -199,7 +199,6 @@ pub(super) fn restore(root: &Path, target: &Path) -> Result<&'static str> {
 pub(super) struct Ready {
     pub store: Arc<WriterStore>,
     pub repo: LibraryRepository,
-    pub backups: BackupManager,
     pub sheets: Vec<SheetSnapshot>,
     pub target: PathBuf,
     pub link_warning: &'static str,
@@ -209,7 +208,6 @@ pub(super) fn prepare(root: &Path, target: PathBuf) -> Result<Ready> {
     let link_warning = restore(root, &target)?;
     let store = Arc::new(WriterStore::open_exclusive(&target)?);
     let repo = LibraryRepository::new(store.db_path());
-    let backups = BackupManager::new(target.join("backups"))?;
     let sheets = repo
         .list_all_sheet_summaries()?
         .into_iter()
@@ -218,7 +216,6 @@ pub(super) fn prepare(root: &Path, target: PathBuf) -> Result<Ready> {
     Ok(Ready {
         store,
         repo,
-        backups,
         sheets,
         target,
         link_warning,

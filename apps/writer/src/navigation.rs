@@ -1,6 +1,24 @@
 //! Navigation anchors and a bounded window over the ordered document list.
 use super::*;
 use std::collections::VecDeque;
+use writer_store::capture::{CaptureStore, Filter as CaptureFilter, Summary as CaptureSummary};
+
+#[derive(Default)]
+pub(super) struct CaptureSearch {
+    pub(super) rows: Arc<[CaptureSummary]>,
+    pub(super) loading: bool,
+    pub(super) failed: bool,
+    cancel: Option<Arc<AtomicBool>>,
+    task: Option<gpui_kit::Task<()>>,
+}
+impl Drop for CaptureSearch {
+    fn drop(&mut self) {
+        if let Some(cancel) = self.cancel.take() {
+            cancel.store(true, Ordering::Release);
+        }
+    }
+}
+
 type Results = Arc<[find::ResultRow]>;
 type Page = (String, SearchScope, Results);
 
@@ -9,10 +27,12 @@ pub(super) struct Navigation {
     pub(super) anchors: HashMap<SheetId, Selection>,
     pub(super) scroll: HashMap<SheetId, f32>,
     pub(super) recent: Vec<SheetId>,
+    pub(super) recent_captures: Vec<String>,
     quick: Option<Page>,
     recent_pages: VecDeque<Page>,
     query_task: Option<gpui_kit::Task<()>>,
-    request: u64,
+    pub(super) captures: CaptureSearch,
+    pub(super) request: u64,
     stream_request: u64,
 }
 impl WriterWorkspace {
@@ -21,6 +41,107 @@ impl WriterWorkspace {
         self.navigation.recent_pages.clear();
         self.navigation.request += 1;
         self.navigation.query_task = None;
+        self.navigation.captures = CaptureSearch::default();
+        self.search.open_pending = None;
+    }
+
+    // Notes can be opened immediately once their own query finishes. Keeping
+    // capture rows after them also keeps the active note's index stable.
+    pub(super) fn choose_quick(
+        &mut self,
+        index: usize,
+        reveal: bool,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some((query, scope, notes)) = &self.navigation.quick else {
+            return;
+        };
+        if self.overlay != OverlayMode::QuickOpen
+            || &*self.quick_open_input.read(cx).value() != query.as_str()
+            || self.search.quick_scope.unwrap_or(SearchScope::All) != *scope
+        {
+            return;
+        }
+        let captures = &self.navigation.captures;
+        if self.search.loading || (notes.is_empty() && captures.loading) {
+            self.search.open_pending = Some(reveal);
+        } else if let Some((row, _)) = notes.get(index) {
+            self.activate_quick_result(row.sheet_id.clone(), reveal, w, cx);
+        } else if self.note_links.picker.is_none()
+            && !self.has_child(cx)
+            && let Some(row) = captures.rows.get(index - notes.len())
+        {
+            self.open_capture_hit(row.clone(), w, cx);
+        }
+    }
+
+    fn start_capture_search(
+        &mut self,
+        query: &str,
+        scope: SearchScope,
+        w: &Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.navigation.captures = CaptureSearch::default();
+        if self.note_links.picker.is_some()
+            || scope == SearchScope::Keywords
+            || self.store.is_read_only()
+        {
+            return;
+        }
+        let seq = self.navigation.request;
+        let generation = self.generation;
+        let root = self.data_root.clone();
+        let filter = CaptureFilter {
+            query: query.trim().to_owned(),
+            view: if scope == SearchScope::Title {
+                "titles"
+            } else {
+                "all"
+            }
+            .into(),
+            limit: 40,
+            ..Default::default()
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let captures = &mut self.navigation.captures;
+        captures.loading = true;
+        captures.cancel = Some(cancel.clone());
+        captures.task = Some(cx.spawn_in(w, async move |this, cx| {
+            let result = cx
+                .background_spawn(async move {
+                    if cancel.load(Ordering::Acquire) {
+                        return Ok(Vec::new());
+                    }
+                    match CaptureStore::open_existing(&root)? {
+                        Some(db) => db.list_cancellable(&filter, cancel),
+                        None => Ok(Vec::new()),
+                    }
+                })
+                .await;
+            let _ = cx.update(|w, cx| {
+                this.update(cx, |s, cx| {
+                    if s.generation != generation
+                        || s.navigation.request != seq
+                        || s.overlay != OverlayMode::QuickOpen
+                        || s.note_links.picker.is_some()
+                    {
+                        return;
+                    }
+                    let captures = &mut s.navigation.captures;
+                    captures.loading = false;
+                    match result {
+                        Ok(rows) => captures.rows = rows.into(),
+                        Err(_) => captures.failed = true,
+                    }
+                    if let Some(reveal) = s.search.open_pending.take() {
+                        s.choose_quick(s.quick_open_selected, reveal, w, cx);
+                    }
+                    cx.notify();
+                })
+            });
+        }));
     }
     /// Query keys include both the scope and the query, never the active row.
     /// A delayed result may only activate the query that received Enter.
@@ -41,6 +162,7 @@ impl WriterWorkspace {
         let seq = self.navigation.request;
         let generation = self.generation;
         self.navigation.query_task = None;
+        self.start_capture_search(query, scope, window, cx);
         // Retain only completed pages from this dialog. Keep both an entry
         // limit and a byte budget for unusually long titles or folder names.
         let pages = &mut self.navigation.recent_pages;
@@ -108,20 +230,15 @@ impl WriterWorkspace {
                         return;
                     }
                     s.search.loading = false;
-                    let Some((query, _, items)) = &mut s.navigation.quick else {
+                    let Some((_, _, items)) = &mut s.navigation.quick else {
                         return;
                     };
                     match result {
                         Ok(rows) => *items = rows.into(),
                         Err(e) => s.search.quick_error = Some(e.to_string()),
                     }
-                    if let Some(reveal) = s.search.open_pending.take()
-                        && s.overlay == OverlayMode::QuickOpen
-                        && &*s.quick_open_input.read(cx).value() == query.as_str()
-                        && let Some((row, _)) = items.get(s.quick_open_selected)
-                    {
-                        let id = row.sheet_id.clone();
-                        s.activate_quick_result(id, reveal, w, cx);
+                    if let Some(reveal) = s.search.open_pending.take() {
+                        s.choose_quick(s.quick_open_selected, reveal, w, cx);
                     }
                     cx.notify();
                 })
@@ -551,6 +668,7 @@ impl WriterWorkspace {
         cx: &mut Context<Self>,
     ) {
         self.navigation.recent = e.recent;
+        self.navigation.recent_captures = e.recent_captures;
         self.navigation.anchors = e.anchors;
         self.navigation.scroll = e.scroll;
         if e.nav_history.get(e.nav_history_index) == self.active_sheet_id.as_ref() {
@@ -606,6 +724,7 @@ impl WriterWorkspace {
         }
         writer_store::library::WorkspaceExtras {
             recent: self.navigation.recent.clone(),
+            recent_captures: self.navigation.recent_captures.clone(),
             anchors,
             scroll,
             nav_history: self.nav_history.clone(),

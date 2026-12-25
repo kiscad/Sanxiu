@@ -409,7 +409,7 @@ fn doctor_never_runs_helpers_or_prints_private_values() {
     let sock = dir.join("socket");
     let _listener = UnixListener::bind(&sock).unwrap();
     let flag = root.join("executed");
-    for helper in ["rclone", "ssh", "fc-list"] {
+    for helper in ["ssh", "fc-list"] {
         let file = dir.join(helper);
         fs::write(&file, "#!/bin/sh\necho ran >executed\n").unwrap();
         fs::set_permissions(file, fs::Permissions::from_mode(0o700)).unwrap();
@@ -434,7 +434,6 @@ fn doctor_never_runs_helpers_or_prints_private_values() {
         .env("WRITER_DATA_DIR", dir.join("vault"))
         .env("SSH_AUTH_SOCK", &sock)
         .env("DISPLAY", "private-token")
-        .env("RCLONE_CONFIG", "private-token")
         .env("WAYLAND_DISPLAY", "private-token")
         .arg("doctor")
         .output()
@@ -443,7 +442,6 @@ fn doctor_never_runs_helpers_or_prints_private_values() {
     assert!(report.starts_with(&version));
     for part in [
         "SSH agent socket detected",
-        "optional rclone detected",
         "fonts",
         "graphics",
     ] {

@@ -61,6 +61,7 @@ impl WriterWorkspace {
                 cx.notify();
                 return;
             }
+            self.sync.saved();
             self.prefs_notice = self
                 .ui
                 .text("Saved in this vault", "已保存在当前文库")
@@ -129,9 +130,13 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if !self.saved(cx) || self.has_child(cx) || self.backup_busy || self.sync.busy() {
+        if !self.saved(cx)
+            || self.has_child(cx)
+            || self.capture.writing
+            || self.sync.busy()
+        {
             self.prefs_notice =
-                "Finish edits, backups and synchronization before switching vaults".into();
+                "Finish edits and synchronization before switching vaults".into();
             cx.notify();
             return;
         }
@@ -176,7 +181,7 @@ impl WriterWorkspace {
             return;
         }
         self.save_state(cx);
-        self.finish_switch(path, window, cx);
+        self.open_destination(path, window, cx);
     }
 
     pub(crate) fn open_destination(
@@ -193,8 +198,6 @@ impl WriterWorkspace {
             let store = Arc::new(WriterStore::open_exclusive(&path).map_err(|e| e.to_string())?);
             let path = path.canonicalize().map_err(|e| e.to_string())?;
             let repo = LibraryRepository::new(store.db_path());
-            let backups = BackupManager::for_vault(path.join("backups"), store.is_read_only())
-                .map_err(|e| e.to_string())?;
             let saved = repo.load_workspace_state().map_err(|e| e.to_string())?;
             repo.list_groups().map_err(|e| e.to_string())?;
             if let Some(id) = saved.active_sheet_id
@@ -202,9 +205,9 @@ impl WriterWorkspace {
             {
                 store.load_sheet(&id).map_err(|e| e.to_string())?;
             }
-            Ok((store, repo, backups, path))
+            Ok((store, repo, path))
         };
-        let (store, repo, backups, path) = match prepare() {
+        let (store, repo, path) = match prepare() {
             Ok(open) => open,
             Err(e) => {
                 self.prefs_notice = format!("Failed to open vault · {e}");
@@ -225,7 +228,7 @@ impl WriterWorkspace {
         self.delivery.cancel();
         self.sidebar_sync_task = None;
         let in_preferences = self.overlay == OverlayMode::PreferencesDialog;
-        let mut next = Self::new(store, repo, backups, path, window, cx);
+        let mut next = Self::new(store, repo, path, window, cx);
         next.generation = generation;
         next.sync_continuous_stream(cx);
         if in_preferences {

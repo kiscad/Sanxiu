@@ -39,7 +39,7 @@ fn note(store: &WriterStore, id: &str) -> SheetId {
     sheet
 }
 
-fn attachment(store: &WriterStore, bytes: &[u8]) -> std::path::PathBuf {
+fn attachment(store: &WriterStore, bytes: &[u8]) -> (std::path::PathBuf, String) {
     let source = store.db_path().with_file_name("import.bin");
     fs::write(&source, bytes).unwrap();
     let hash = store
@@ -52,7 +52,7 @@ fn attachment(store: &WriterStore, bytes: &[u8]) -> std::path::PathBuf {
         )
         .unwrap();
     fs::remove_file(source).unwrap();
-    store.assets().path_for(&hash.0)
+    (store.assets().path_for(&hash.0), hash.0)
 }
 
 #[test]
@@ -63,7 +63,7 @@ fn verify_recover_verify_preserves_newer_local_notes_and_is_idempotent() {
     let backups = root.join("离线 备份");
     let store = WriterStore::open(&vault).unwrap();
     note(&store, "first");
-    let blob = attachment(&store, b"original");
+    let (blob, _) = attachment(&store, b"original");
     let manager = BackupManager::new(&backups).unwrap();
     let saved = manager.create_backup(&store, 10, true).unwrap();
     let backup = backups.join(&saved.id);
@@ -100,17 +100,21 @@ fn incomplete_and_corrupt_backups_fail_without_discarding_local_bytes() {
     let manager = BackupManager::new(&backups).unwrap();
     let store = WriterStore::open(&vault).unwrap();
     note(&store, "first");
-    let first = attachment(&store, b"first asset");
+    let (first, _) = attachment(&store, b"first asset");
     let partial = backups.join(manager.create_backup(&store, 10, true).unwrap().id);
-    let second = attachment(&store, b"second asset");
+    let (second, second_hash) = attachment(&store, b"second asset");
     let complete = backups.join(manager.create_backup(&store, 11, true).unwrap().id);
     let corrupt = backups.join(manager.create_backup(&store, 12, true).unwrap().id);
     drop(store);
 
     fs::remove_file(&first).unwrap();
     fs::write(&second, b"damaged local bytes").unwrap();
+    // Protected snapshots retain full hash names regardless of the local display name.
     fs::write(
-        corrupt.join(second.strip_prefix(&vault).unwrap()),
+        corrupt
+            .join("assets")
+            .join(&second_hash[..2])
+            .join(&second_hash),
         b"corrupt backup",
     )
     .unwrap();
@@ -132,7 +136,7 @@ fn incomplete_and_corrupt_backups_fail_without_discarding_local_bytes() {
     let preserved = fs::read_dir(second.parent().unwrap())
         .unwrap()
         .any(|entry| {
-            let path = entry.unwrap().path().join(second.file_name().unwrap());
+            let path = entry.unwrap().path().join(&second_hash);
             fs::read(path).is_ok_and(|bytes| bytes == b"damaged local bytes")
         });
     assert!(preserved, "damaged original must be retained locally");
@@ -163,8 +167,7 @@ fn verify_reports_a_missing_binding_without_auto_repairing_it() {
     let vault = root.join("vault");
     let store = WriterStore::open(&vault).unwrap();
     note(&store, "first");
-    let blob = attachment(&store, b"intact bytes");
-    let hash = blob.file_name().unwrap().to_str().unwrap();
+    let (blob, hash) = attachment(&store, b"intact bytes");
     store
         .create_sheet(
             SheetSnapshot::new(
@@ -191,7 +194,7 @@ fn verify_reports_a_missing_binding_without_auto_repairing_it() {
     };
     let before = generation();
     let error = cli(root, "verify-vault", &[&vault], 1);
-    assert!(error.contains(hash), "{error}");
+    assert!(error.contains(&hash), "{error}");
     assert_eq!(generation(), before, "diagnostic modified the database");
     assert_eq!(fs::read(&blob).unwrap(), b"intact bytes");
     cli(root, "recover-assets", &[&vault, &backup], 0);

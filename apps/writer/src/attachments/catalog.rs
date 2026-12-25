@@ -8,19 +8,37 @@ const PAGE: usize = 40;
 pub(super) struct Panel {
     request: uuid::Uuid,
     pub rows: Vec<AssetRecord>,
-    pub preview: Option<AssetCleanup>,
-    message: String,
+    pub preview: Option<Preview>,
+    pub(super) message: String,
     loading: bool,
     ascending: bool,
     page: usize,
+}
+
+#[derive(Clone, Copy)]
+pub(super) enum Cleanup {
+    Unused,
+    DotLottie,
+}
+
+// Keep the cleanup operation bound to the exact list the reader approved.
+pub(super) struct Preview {
+    kind: Cleanup,
+    pub plan: AssetCleanup,
+}
+
+impl Preview {
+    fn bytes(&self) -> u64 {
+        self.plan.files.iter().map(|f| f.bytes).sum()
+    }
 }
 
 pub(super) enum Job {
     List,
     Verify,
     Restore(String),
-    Preview,
-    Clean,
+    Preview(Cleanup),
+    Clean(uuid::Uuid),
 }
 
 fn size_text(n: u64) -> String {
@@ -61,40 +79,63 @@ impl WriterWorkspace {
         if p.loading {
             return;
         }
-        if matches!(job, Job::Clean) && p.preview.is_none() {
+        if let Job::Clean(id) = &job
+            && (*id != p.request || p.preview.is_none() || self.store.is_read_only())
+        {
             return;
         }
-        self.attachments.busy = matches!(job, Job::Clean | Job::Restore(_));
+        self.attachments.busy = matches!(job, Job::Clean(_) | Job::Restore(_));
         let request = uuid::Uuid::new_v4();
         p.request = request;
         p.loading = true;
-        p.message = self.ui.text("Working…", "正在处理…").into();
-        let plan = p.preview.take();
+        p.message = if matches!(job, Job::Preview(Cleanup::DotLottie)) {
+            self.ui
+                .text("Checking old animation previews…", "正在核验旧动图预览…")
+        } else {
+            self.ui.text("Working…", "正在处理…")
+        }
+        .into();
+        let approved = p.preview.take();
         let store = self.store.clone();
-        let backups = self.backups.clone();
+        let chinese = self.ui.chinese;
         let task = cx.background_spawn(async move {
             let mut message = String::new();
             let mut verify = false;
-            let mut preview = None;
             match job {
                 Job::List => {}
                 Job::Verify => {
                     verify = true;
                 }
-                Job::Restore(hash) => {
-                    let used = backups.recover_attachment(&store, &hash)?;
-                    message = used.map_or_else(
-                        || "Already verified · 文件完好".into(),
-                        |id| format!("Restored · 已补回 · {id}"),
-                    );
+                Job::Restore(_hash) => {
+                    message = "Already verified · 文件完好".into();
                     verify = true;
                 }
-                Job::Preview => {
-                    preview = Some(store.preview_asset_cleanup()?);
+                Job::Preview(kind) => {
+                    let plan = match kind {
+                        Cleanup::Unused => store.preview_asset_cleanup()?,
+                        Cleanup::DotLottie => crate::dotlottie_cleanup::preview(&store)?,
+                    };
+                    return Ok((None, Some(Preview { kind, plan }), message));
                 }
-                Job::Clean => {
-                    let count = store.apply_asset_cleanup(&plan.expect("preview checked above"))?;
-                    message = format!("Removed · 已清理 {count}");
+                Job::Clean(_) => {
+                    let preview = approved.expect("preview checked above");
+                    match preview.kind {
+                        Cleanup::Unused => {
+                            let count = store.apply_asset_cleanup(&preview.plan)?;
+                            message = format!("Removed · 已清理 {count}");
+                        }
+                        Cleanup::DotLottie => {
+                            let count = crate::dotlottie_cleanup::apply(&store, &preview.plan)?;
+                            let size = size_text(preview.bytes());
+                            message = if chinese {
+                                format!("已清理 {count} 个旧动图预览文件，共 {size}。原始附件已保留。")
+                            } else {
+                                format!("Removed {count} old animation preview files ({size}). Original attachments kept.")
+                            };
+                            // The attachment inventory and verification results are unchanged.
+                            return Ok((None, None, message));
+                        }
+                    }
                 }
             }
             let rows = store.asset_inventory(verify)?;
@@ -102,7 +143,7 @@ impl WriterWorkspace {
                 let n = rows.iter().filter(|r| r.verified == Some(false)).count();
                 message = format!("Missing or damaged · 缺失或损坏 {n}");
             }
-            Ok::<_, writer_store::schema::StoreError>((rows, preview, message))
+            Ok::<_, writer_store::schema::StoreError>((Some(rows), None, message))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -118,12 +159,14 @@ impl WriterWorkspace {
                 s.attachments.busy = false;
                 p.loading = false;
                 match result {
-                    Ok((mut rows, preview, message)) => {
-                        if p.ascending {
-                            rows.reverse();
+                    Ok((rows, preview, message)) => {
+                        if let Some(mut rows) = rows {
+                            if p.ascending {
+                                rows.reverse();
+                            }
+                            p.page = p.page.min(rows.len().saturating_sub(1) / PAGE);
+                            p.rows = rows;
                         }
-                        p.page = p.page.min(rows.len().saturating_sub(1) / PAGE);
-                        p.rows = rows;
                         p.message = message;
                         p.preview = preview;
                     }
@@ -158,9 +201,7 @@ impl WriterWorkspace {
         } else {
             self.open_sheet(sheet.clone(), cx);
             if self.active_sheet_id == Some(sheet) {
-                if location.history {
-                    self.open_backups(w, cx);
-                } else {
+                if !location.history {
                     self.editor_session.update(cx,|s,cx|{
                         let src=s.snapshot.text_string();
                         let at=src.find(&format!("asset://{hash}")).or_else(||s.snapshot.objects.iter().find(|o|matches!(&o.kind,ObjectKind::Image{asset:Some(a),..} if a.0==hash)).map(|o|o.start.0));
@@ -271,17 +312,52 @@ impl WriterWorkspace {
             .overflow_y_scroll()
             .text_sm();
         let summary;
-        if let Some(plan) = &p.preview {
-            let bytes = plan.files.iter().map(|r| r.bytes).sum();
-            summary = format!(
-                "{} · {} · {} · {} {}",
-                t("Unreferenced files", "未引用文件"),
-                plan.files.len(),
-                size_text(bytes),
-                t("Metadata", "元数据"),
-                plan.metadata.len()
-            );
-            list=list.child(div().py(px(8.)).child(t("Only these unused files and records will be permanently removed. Referenced files and backups are kept.","仅永久移除以下未使用的文件和记录。保留所有被引用文件及备份。")));
+        if let Some(preview) = &p.preview {
+            let plan = &preview.plan;
+            let size = size_text(preview.bytes());
+            let (notice, confirm, button_id) = match preview.kind {
+                Cleanup::Unused => {
+                    summary = format!(
+                        "{} · {} · {size} · {} {}",
+                        t("Unreferenced files", "未引用文件"),
+                        plan.files.len(),
+                        t("Metadata", "元数据"),
+                        plan.metadata.len()
+                    );
+                    (
+                        t(
+                            "Only these unused files and records will be permanently removed. Referenced files and backups are kept.",
+                            "仅永久移除以下未使用的文件和记录。保留所有被引用文件及备份。",
+                        ),
+                        t("Permanently remove listed items", "永久移除清单中的项目"),
+                        "assets-clean",
+                    )
+                }
+                Cleanup::DotLottie => {
+                    summary = format!(
+                        "{} · {} · {size}",
+                        t("Verified animation preview files", "已核验的旧动图预览文件"),
+                        plan.files.len()
+                    );
+                    let notice = if plan.files.is_empty() {
+                        t(
+                            "No old animation previews could be verified for removal.",
+                            "没有找到可安全清理的旧动图预览。",
+                        )
+                    } else {
+                        t(
+                            "Only the listed preview files will be permanently removed. Original .lottie attachments, notes and backups are kept.",
+                            "仅永久删除下列旧预览文件。原始 .lottie 附件、笔记和备份都会保留。",
+                        )
+                    };
+                    (
+                        notice,
+                        t("Delete old previews", "确认删除旧预览"),
+                        "assets-dotlottie-clean",
+                    )
+                }
+            };
+            list = list.child(div().py(px(8.)).child(notice));
             list = list.children(plan.files.iter().map(|f| {
                 div().py(px(3.)).child(format!(
                     "{} · {}",
@@ -294,15 +370,15 @@ impl WriterWorkspace {
                     .py(px(3.))
                     .child(format!("{} · {hash}", t("Metadata", "元数据")))
             }));
-            if !plan.files.is_empty() || !plan.metadata.is_empty() {
+            if !self.store.is_read_only() && (!plan.files.is_empty() || !plan.metadata.is_empty()) {
+                let request = p.request;
                 controls = controls.child(
-                    self.file_button(
-                        t("Permanently remove listed items", "永久移除清单中的项目"),
-                        true,
-                    )
-                    .id("assets-clean")
-                    .debug_selector(|| "assets-clean".into())
-                    .on_click(cx.listener(|s, _, _, cx| s.asset_job(Job::Clean, cx))),
+                    self.file_button(confirm, true)
+                        .id(button_id)
+                        .debug_selector(move || button_id.into())
+                        .on_click(
+                            cx.listener(move |s, _, _, cx| s.asset_job(Job::Clean(request), cx)),
+                        ),
                 );
             }
         } else {
@@ -361,12 +437,26 @@ impl WriterWorkspace {
                             .on_click(cx.listener(|s, _, _, cx| s.asset_job(Job::Verify, cx))),
                     );
                 if !self.store.is_read_only() {
-                    controls = controls.child(
-                        self.file_button(t("Preview cleanup", "预览清理"), false)
-                            .id("assets-preview")
-                            .debug_selector(|| "assets-preview".into())
-                            .on_click(cx.listener(|s, _, _, cx| s.asset_job(Job::Preview, cx))),
-                    );
+                    controls = controls
+                        .child(
+                            self.file_button(t("Preview cleanup", "预览清理"), false)
+                                .id("assets-preview")
+                                .debug_selector(|| "assets-preview".into())
+                                .on_click(cx.listener(|s, _, _, cx| {
+                                    s.asset_job(Job::Preview(Cleanup::Unused), cx)
+                                })),
+                        )
+                        .child(
+                            self.file_button(
+                                t("Clean up old animation previews", "清理旧动图预览"),
+                                false,
+                            )
+                            .id("assets-dotlottie-preview")
+                            .debug_selector(|| "assets-dotlottie-preview".into())
+                            .on_click(cx.listener(|s, _, _, cx| {
+                                s.asset_job(Job::Preview(Cleanup::DotLottie), cx)
+                            })),
+                        );
                 }
                 if pages > 1 {
                     controls = controls
