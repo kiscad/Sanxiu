@@ -1,0 +1,17 @@
+[package]
+name = "sanxiu-updater"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+ed25519-dalek = { version = "2", default-features = false, features = ["std"] }
+flate2 = "1"
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+tar = "0.4"
+tempfile.workspace = true
+ureq = { version = "3", default-features = false, features = ["rustls"] }
+sanxiu-store.workspace = true

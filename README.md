@@ -1,4 +1,4 @@
-<img src="apps/writer/assets/sanxiu.svg" width="88" alt="散修的小绿瓶图标">
+<img src="apps/sanxiu/assets/sanxiu.svg" width="88" alt="散修的小绿瓶图标">
 
 # 散修 Sanxiu
 
@@ -6,75 +6,142 @@
 
 「散修」的名字源自《凡人修仙传》，取独立求学、博采众长的意思。图标取意于韩立的小绿瓶，瓶身上一对展开的书页化作叶片，托起一滴凝露。
 
-## 今天可以做什么
+---
 
-散修是一款本地学习笔记应用，可在 Linux 上使用，也可在 Apple Silicon Mac 上[构建和试用 DMG](docs/acceptance/macos.zh-CN.md)。新建课题后，把原文放进「资料」，在「笔记」里用自己的话讲一遍，隔天到「练习」里换个例子试试。三个组都可以自由编辑，支持分屏对照、标注、标签和全文检索。
+## 核心学习工作流
 
-按 `Ctrl+N` 新建笔记，`Ctrl+O` 搜索文库，`Ctrl+4` 打开笔记侧栏，`Ctrl+.` 进入沉浸模式。笔记自动保存。`Ctrl+6` 打开导出预览，支持 Markdown、纯文本、HTML、RTF 和 EPUB 3。在 macOS 上，这几个快捷键使用 `⌘` 代替 `Ctrl`。按 `F10` 可在「更多操作」里找到文库备份、导出和偏好设置。
+散修是一款本地优先的跨平台学习与写作桌面应用（支持 Linux 与 Apple Silicon macOS）。新建课题后，把原文放进 **「资料」**，在 **「笔记」** 里用自己的话讲一遍，隔天到 **「练习」** 里换个例子做出来。三个分组均可自由编辑，围绕日常深度学习提供完整闭环：
 
-按 **Ctrl+Shift+S**（macOS 上为 **⇧⌘S**）打开[文库同步](docs/VAULT_SYNC.zh-CN.md)。让一台能通过 SSH 访问的 Mac mini、Linux 主机保存仓库（或在本机使用 `file://` 路径）。首次手动绑定后，默认在保存并停笔约 5 秒后尝试发布，启动和闲置 5 分钟再回来时会检查新稿。换机前请核对「远端已确认」。不同笔记上的独立编辑可以合并，同篇有分歧时能预览并保留两份。换机时请复制完整仓库，或[导出可单独恢复的快照](docs/VAULT_SYNC.zh-CN.md#离线恢复和迁移)。
+- **工作区与编辑**：分屏对照、双栏大纲、标注与引文、标签管理、全文检索、自动保存与历史恢复。
+- **富媒体与技术排版**：原生 LaTeX 数学公式、Mermaid 图表、代码块高亮与交互式表格。
+- **多格式导出**：按 `Ctrl+6`（macOS 为 `⌘6`）打开导出预览，支持 **Markdown、纯文本、HTML、RTF 与 EPUB 3**。
+- **网页剪藏与离线精读**：内置资料收件箱，配合可选的 [Chromium 扩展](extensions/capture/README.md)离线保存原文与图片、划线摘录并回查出处。
+- **外部工具只读接口**：可通过 `sanxiu read-note <ID>` 或 `sanxiu read-note <ID> --json` 安全读取已保存笔记。
+
+常用快捷键（macOS 使用 `⌘` 代替 `Ctrl`）：`Ctrl+N` 新建笔记 · `Ctrl+O` 搜索文库 · `Ctrl+4` 笔记侧栏 · `Ctrl+.` 沉浸模式 · `Ctrl+6` 导出预览 · `Ctrl+Shift+S`（`⇧⌘S`）多机同步 · `F10` 更多操作（备份、导出与偏好设置）。
 
 ![散修浅色工作区，产品设计课题下的笔记与右侧大纲、标签](docs/learning/figures/workspace-light.png)
 
-[深色界面](docs/learning/figures/workspace-dark.png) · [沉浸模式](docs/learning/figures/workspace-dark-immersive.png) · [编辑和恢复](docs/EDITOR.zh-CN.md) · [功能盘点和数据升级](docs/LEARNING_ADJUSTMENTS.zh-CN.md)
+[深色界面](docs/learning/figures/workspace-dark.png) · [沉浸模式](docs/learning/figures/workspace-dark-immersive.png) · [编辑与恢复](docs/EDITOR.zh-CN.md) · [数学公式](docs/EQUATIONS.zh-CN.md) · [大纲导航](docs/OUTLINE.zh-CN.md)
 
-首次打开旧文库时，散修会先在文库内创建并验证迁移备份，再为每篇有效笔记生成 Markdown 阅读副本。编辑器继续使用完整原稿。外部工具可通过 `writer read-note <ID>` 或 `writer read-note <ID> --json` 只读获取一篇已保存笔记，详见[接口与权限边界](docs/LEARNING_ADJUSTMENTS.zh-CN.md#agent)。
+---
 
-## 当前开发计划
+## 纯 Rust 动图与分步矢量图
 
-按[多设备笔记开发清单](docs/DEVELOPMENT_TASKS.zh-CN.md)推进。先解决写入安全、备份空间和自动交接，再验证 Omarchy 与 macOS，完善附件、历史恢复和笔记迁移。[三机试用评估](docs/research/THREE_DEVICE_READINESS.zh-CN.md)记录了已复现的问题和测试结果。
+为了更好承载技术原理演示与 AI Agent 生成的可视化图解，散修完全基于纯 Rust 渲染管线内建了两类动态图解能力（零外部运行时依赖）：
 
-### 网页剪藏与离线精读 · Linux 受限试用
+- **Animated WebP / APNG / GIF 帧级播放器**：在笔记内原生解码并播放动图，支持**暂停 / 播放、逐帧步进、倍速切换与全屏查看**。
+- **Step-SVG 分步矢量图**：解析带 `data-step` / `data-label` 属性的 SVG 文件，按步骤交互式高亮或逐层展开状态流转与架构演进，尤其适合由 AI Agent 直接生成技术原理分步图解。
 
-打开「资料收件箱」或按 F10。可保存自有原文和图片、断网阅读、划线、选句引用到笔记，再从笔记回查原版。可选装 [Chromium 扩展](extensions/capture/README.md)保存获准的普通网页。已识别的 X、微博和 Substack 页面仅存链接。打开后可点「补录正文与配图」分帖录入获准保存的内容，并保留原版和旧引文。资料留在本机，主动写进笔记的摘录随笔记同步。
+---
 
-[启动独立示例库](docs/learning/capture_trial/try.sh) · [试用入口与实测范围](docs/learning/CAPTURE_RELEASE.zh-CN.md) · [备份与迁移](docs/learning/CAPTURE_RECOVERY.zh-CN.md) · [C01–C20 开发计划](docs/learning/CAPTURE_PLAN.zh-CN.md) · [验收手册](docs/learning/CAPTURE_ACCEPTANCE.zh-CN.md)
+## Tailscale 局域网 P2P 同步
 
-## 后续的学习中心方向
+散修采用去中心化的 **Tailscale / 局域网 P2P 同步**，设备之间直接发现、配对并同步文库，无需额外部署中继或依赖第三方云盘。
 
-以下是计划中的学习流程，当前版本尚未接入 AI、社交平台采集或电子书阅读器。
-
-AI 和 PDF 阅读待笔记体验完善后再评估。保留[多阶段路线图](docs/LEARNING_ROADMAP.zh-CN.md)与[剪藏和统一阅读的设计](docs/learning/CAPTURE.zh-CN.md)。在浏览器中可体验[资料收件箱](docs/learning/capture.html)和[后续读答样稿](docs/learning/prototype.html)。
-
-1. **带着问题收集。** 把 X / Twitter、Substack、微博等来源的资料整理为统一的阅读版式，保留作者、原文链接和引用位置。
-2. **边读边想。** 在 PDF 和 EPUB 上标注、记笔记。读前用 AI 梳理本章需要的背景，读后合上书，试着回答几个问题。
-3. **让 AI 追问。** 根据回答从个人文库检索原文，请苏格拉底式导师围绕一个没说清的概念继续追问。遇到分歧时，回到原文核对。
-4. **换个场景练习。** 例如，读完一篇讨论视觉层级的文章，尝试重新设计一个陌生应用的工具栏，解释每个取舍。下次复习从上次卡住的地方开始。
-
-## 在 Linux 上运行
-
-在仓库根目录构建。源码构建默认使用独立的开发环境，即使启用 `--release` 也是如此。工具栏会显示 **DEV**。开发环境和系统依赖见[开发指南](docs/DEVELOPMENT_GUIDE.zh-CN.md#gui)。
+- 在应用内按 **`Ctrl+Shift+S`**（macOS 上为 **`⇧⌘S`**）打开同步面板，查看本机设备信息、配对口令与发现的 Tailscale / 局域网对端设备。
+- 不同笔记上的独立编辑自动合并；同一篇笔记产生分歧时可预览并保留双份，避免覆盖丢失。
+- 也提供完整的命令行工具，方便在常驻机器（如 Mac mini 或局域网主机）上作为无头节点运行：
 
 ```bash
-cargo build --locked --release -p writer
-target/release/writer
+sanxiu sync-daemon [--port PORT]   # 启动无头 P2P 同步守护进程（适用于常驻主机）
+sanxiu sync-now                    # 立即与所有已启用对端执行一次同步
+sanxiu sync-status                 # 查看本机设备 ID、配对口令、已配对节点与 Tailscale 扫描结果
 ```
 
-如需先试用，可用下列命令在临时文库中启动。
+---
+
+## 多平台安装与内置自更新
+
+所有正式版本均通过 [GitHub Releases](https://github.com/kiscad/Sanxiu/releases) 自动构建并附带 **Ed25519 签名校验**，客户端内置自更新机制。详细发布与签名说明见 [发布流水线与自动更新指南](docs/RELEASE_AND_UPDATES.zh-CN.md)。
+
+### Linux（Ubuntu 24.04+ / Omarchy & Arch Linux）
+
+**方式一：用户态托管安装（推荐，支持应用内一键更新与回退）**
 
 ```bash
+curl -fsSL https://github.com/kiscad/Sanxiu/releases/latest/download/install.sh | bash
+```
+
+**方式二：发行版系统包**
+
+- **Ubuntu 24.04+（`.deb`）**：
+  ```bash
+  sudo apt install ./sanxiu_<version>_amd64.deb
+  ```
+- **Omarchy / Arch Linux（`.pkg.tar.zst`）**：
+  ```bash
+  sudo pacman -U ./sanxiu-<version>-1-x86_64.pkg.tar.zst
+  ```
+
+### macOS（Apple Silicon）
+
+1. 从 GitHub Releases 下载 `sanxiu-v<version>-macos-arm64.dmg`，将 `Sanxiu.app` 拖入 `/Applications` 或 `~/Applications`。
+2. 首次启动前解除一次浏览器下载隔离标记：
+   ```bash
+   xattr -dr com.apple.quarantine /Applications/Sanxiu.app
+   ```
+
+### 内置自更新（Ed25519 验签）
+
+发现新版本时，可直接在应用界面点击「更新并重启」，或在终端运行：
+
+```bash
+sanxiu update check      # 检查新版本并验证 Ed25519 发布签名
+sanxiu update apply      # 下载、验签并原地更新
+sanxiu update rollback   # 回退至上一版本
+```
+
+---
+
+## 源码构建与运行
+
+在仓库根目录执行构建（开发环境与系统依赖详见 [开发指南](docs/DEVELOPMENT_GUIDE.zh-CN.md)）：
+
+```bash
+cargo build --locked --release -p sanxiu
+target/release/sanxiu
+```
+
+### 环境隔离与数据目录
+
+源码默认构建使用独立的 **开发配置（`dev`）**（即使开启 `--release`），工具栏会标识 **DEV**，与日常文库、同步状态、偏好及缓存完全隔离；日用构建使用 `--features daily`：
+
+```bash
+# 构建日用版
+cargo build --locked --release -p sanxiu --features daily
+
+# 通过环境变量单次切换运行配置
+SANXIU_PROFILE=dev target/release/sanxiu
+SANXIU_PROFILE=daily target/release/sanxiu
+
+# 使用临时独立文库试用（SANXIU_DATA_DIR 向下兼容旧环境变量 WRITER_DATA_DIR）
 demo=$(mktemp -d)
-WRITER_DATA_DIR="$demo/vault" XDG_CONFIG_HOME="$demo/config" target/release/writer
+SANXIU_DATA_DIR="$demo/vault" XDG_CONFIG_HOME="$demo/config" target/release/sanxiu
 ```
 
-日用版使用 `--features daily` 构建，沿用已选择的目录和原有的 `ulysses-rust`、`writer` 数据目录。开发版使用 `sanxiu-dev`，有独立的文库指针、同步绑定、Drive 凭据、偏好和缓存。可用 `SANXIU_PROFILE=dev` 或 `SANXIU_PROFILE=daily` 为单次启动选择环境。两个环境都接受 `WRITER_DATA_DIR` 显式指定文库，指向同一路径时会操作同一份笔记、附件与备份。已有目录允许其他用户访问时，先确认权限。详见[环境隔离与验证](docs/acceptance/profiles.zh-CN.md)。
+更多配置隔离、Linux 桌面安装与 macOS 打包细节见 [环境隔离与验证](docs/acceptance/profiles.zh-CN.md)、[Linux 安装与回退](docs/acceptance/linux-install.zh-CN.md) 与 [macOS 构建说明](docs/acceptance/macos.zh-CN.md)。
 
-### 安装桌面入口
+---
 
-在 Omarchy 等 Linux 发行版上优先使用[用户级安装、升级与回退](docs/acceptance/linux-install.zh-CN.md)。它从干净源码构建候选，核对桌面与终端版本，并保留上一版。下列手动安装与托管安装任选一种。
+## Workspace 架构速览
 
-以下命令将程序和图标安装到当前用户的目录。桌面会话的 `PATH` 需要包含 `$HOME/.local/bin`。桌面入口直接启动应用，命令行用法见 `writer --help`。
+仓库采用清晰的 7-Crate Rust Workspace 划分：
 
-```bash
-cargo build --locked --release -p writer --features daily
-install -Dm755 target/release/writer "$HOME/.local/bin/writer"
-data="${XDG_DATA_HOME:-$HOME/.local/share}"
-id=io.github.kiscad.Sanxiu
-install -Dm644 "apps/writer/packaging/$id.desktop" "$data/applications/$id.desktop"
-install -Dm644 apps/writer/assets/sanxiu.svg "$data/icons/hicolor/scalable/apps/$id.svg"
-for size in 128 512; do
-  install -Dm644 "apps/writer/assets/sanxiu-$size.png" "$data/icons/hicolor/${size}x${size}/apps/$id.png"
-done
-```
+| Crate | 路径 | 职责 |
+| :--- | :--- | :--- |
+| **`sanxiu`** | [`apps/sanxiu`](apps/sanxiu) | 桌面应用入口、CLI 命令分发、窗口壳层、剪藏集成与打包脚本 |
+| **`sanxiu-core`** | [`crates/sanxiu-core`](crates/sanxiu-core) | 领域模型、文库事务、全文检索、筛选规则与学习统计 |
+| **`sanxiu-store`** | [`crates/sanxiu-store`](crates/sanxiu-store) | 本地文件文库与 SQLite 索引、附件编目、备份恢复与环境隔离 |
+| **`sanxiu-export`** | [`crates/sanxiu-export`](crates/sanxiu-export) | Markdown / 纯文本 / HTML / RTF / EPUB 3 导出与格式互换 |
+| **`sanxiu-sync`** | [`crates/sanxiu-sync`](crates/sanxiu-sync) | Tailscale / 局域网 P2P 发现、配对鉴权、增量同步与冲突合并 |
+| **`sanxiu-updater`** | [`crates/sanxiu-updater`](crates/sanxiu-updater) | GitHub Releases 清单拉取、Ed25519 验签、原子更新与回退 |
+| **`sanxiu-ui`** | [`crates/sanxiu-ui`](crates/sanxiu-ui) | 基于 GPUI 的编辑器、公式/Mermaid 渲染、动图帧播放器与 Step-SVG 视图 |
 
-[矢量图标](apps/writer/assets/sanxiu.svg) · [回归测试](tests/parity/README.md) · [更名前的 R3 交付记录](docs/R3_IMPLEMENTATION.zh-CN.md)
+---
+
+## 更多文档
+
+- [开发指南](docs/DEVELOPMENT_GUIDE.zh-CN.md) · [开发清单](docs/DEVELOPMENT_TASKS.zh-CN.md) · [学习中心路线图](docs/LEARNING_ROADMAP.zh-CN.md)
+- [网页剪藏设计](docs/learning/CAPTURE.zh-CN.md) · [剪藏试用说明](docs/learning/CAPTURE_RELEASE.zh-CN.md) · [剪藏备份与迁移](docs/learning/CAPTURE_RECOVERY.zh-CN.md) · [启动独立示例库](docs/learning/capture_trial/try.sh)
+- [功能盘点与数据升级](docs/LEARNING_ADJUSTMENTS.zh-CN.md) · [矢量图标](apps/sanxiu/assets/sanxiu.svg)

@@ -12,7 +12,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packaging"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/sanxiu/packaging"))
 import candidate
 
 
@@ -26,7 +26,7 @@ def make_report(root, target="x86_64-unknown-linux-gnu", source="a", profile="da
     files["Cargo.toml"] = source.encode()
     for name in (*candidate.ICONS, *candidate.LAUNCHERS):
         relative = "assets" if name in candidate.ICONS else "packaging"
-        files[f"apps/writer/{relative}/{name}"] = (root / name).read_bytes()
+        files[f"apps/sanxiu/{relative}/{name}"] = (root / name).read_bytes()
     commit = "0" * 40
     with tarfile.open(root / "source.tar", "w", pax_headers={"comment": commit}) as tar:
         for name, content in files.items():
@@ -45,7 +45,7 @@ def make_report(root, target="x86_64-unknown-linux-gnu", source="a", profile="da
         commit=commit,
         source_files=len(inventory),
         version_text=version,
-        writer_sha256=candidate.digest(root / "writer"),
+        sanxiu_sha256=candidate.digest(root / "sanxiu"),
         archive_sha256=candidate.digest(root / "source.tar"),
     )
     (root / "release.json").write_text(json.dumps(report))
@@ -78,10 +78,10 @@ class CandidateTests(unittest.TestCase):
     def test_damage_missing_assets_and_incomplete_version_are_rejected(self):
         a = self.root / "a"
         report = make_report(a)
-        (a / "writer").write_text("modified")
+        (a / "sanxiu").write_text("modified")
         with self.assertRaisesRegex(ValueError, "checksum"):
             candidate.verify(a)
-        (a / "writer").write_text("writer")
+        (a / "sanxiu").write_text("sanxiu")
         report["version_text"] = ""
         (a / "release.json").write_text(json.dumps(report))
         checksums(a)
@@ -119,7 +119,7 @@ class CandidateTests(unittest.TestCase):
                         for member in src:
                             if (
                                 member.name
-                                != "apps/writer/src/sync/mod.rs"
+                                != "apps/sanxiu/src/sync/mod.rs"
                             ):
                                 dst.addfile(member, src.extractfile(member))
                 elif change == "commit":
@@ -178,7 +178,7 @@ class CandidateTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "Commit"):
                 candidate.clean_commit()
             for i, name in enumerate(
-                ["apps/writer/src/main.rs", "apps/writer/assets/sanxiu.svg"]
+                ["apps/sanxiu/src/main.rs", "apps/sanxiu/assets/sanxiu.svg"]
             ):
                 path = repo / name
                 path.unlink()

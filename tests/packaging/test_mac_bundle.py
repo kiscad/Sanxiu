@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packaging"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/sanxiu/packaging"))
 import mac_bundle
 from test_candidate import make_report
 
@@ -60,8 +60,8 @@ class BundleTests(unittest.TestCase):
     def test_daily_and_dev_bundles_and_matching_cli_links_can_coexist(self):
         self.enter(patch.object(mac_bundle, "run", side_effect=self.tools))
         for profile, name, suffix, command in [
-            ("daily", "Sanxiu", "", "writer"),
-            ("dev", "Sanxiu Dev", ".Dev", "writer-dev"),
+            ("daily", "Sanxiu", "", "sanxiu"),
+            ("dev", "Sanxiu Dev", ".Dev", "sanxiu-dev"),
         ]:
             if profile == "dev":
                 self.src = self.root / "dev"
@@ -74,15 +74,15 @@ class BundleTests(unittest.TestCase):
             self.assertEqual(
                 info["CFBundleIdentifier"], "io.github.kiscad.Sanxiu" + suffix
             )
-            self.assertEqual(info["CFBundleExecutable"], "writer")
+            self.assertEqual(info["CFBundleExecutable"], "sanxiu")
             self.assertEqual(info["CFBundleName"], name)
             self.assertEqual(info["SanxiuSource"], self.meta["source"])
             self.assertEqual((app / mac_bundle.ICON).read_bytes(), b"icon")
             cli = self.root / ".local/bin" / command
             self.assertEqual(cli.readlink(), app / mac_bundle.EXEC)
-            self.assertEqual(result["signed_writer_sha256"], mac_bundle.digest(cli))
-            self.assertNotEqual(result["writer_sha256"], result["signed_writer_sha256"])
-            self.assertEqual((self.src / "writer").read_text(), "writer")
+            self.assertEqual(result["signed_sanxiu_sha256"], mac_bundle.digest(cli))
+            self.assertNotEqual(result["sanxiu_sha256"], result["signed_sanxiu_sha256"])
+            self.assertEqual((self.src / "sanxiu").read_text(), "sanxiu")
             with self.assertRaisesRegex(ValueError, "already exists"):
                 mac_bundle.package(self.src, self.apps)
             self.assertEqual(cli.read_bytes(), b"signed local binary")
@@ -98,12 +98,12 @@ class BundleTests(unittest.TestCase):
                 mac_bundle.package(self.src, self.apps, True)
         self.assertEqual(list(self.apps.iterdir()), [])
         self.assertFalse((self.root / ".local").exists())
-        (self.src / "writer").write_bytes(b"changed")
+        (self.src / "sanxiu").write_bytes(b"changed")
         with self.assertRaisesRegex(ValueError, "checksum"):
             mac_bundle.package(self.src, self.apps)
 
     def test_unrelated_cli_paths_and_dangling_links_are_preserved(self):
-        link = self.root / ".local/bin/writer"
+        link = self.root / ".local/bin/sanxiu"
         link.parent.mkdir(parents=True)
         link.symlink_to(self.root / "missing")
         with self.assertRaisesRegex(ValueError, "Existing CLI"):

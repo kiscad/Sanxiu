@@ -1,0 +1,196 @@
+//! C03/C16. Every "remote", vault, image and offline transfer is synthetic.
+use base64::{Engine, engine::general_purpose::STANDARD};
+use sha2::{Digest, Sha256};
+use std::{fs, io::Cursor, os::unix::fs::symlink, path::Path};
+use tempfile::TempDir;
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
+use sanxiu_store::{
+    backup::CapturePackage,
+    capture::{Block, CaptureInput, CaptureStore, Receipt, Selection},
+    file_library::fast::FastView,
+    vault_lock::vault_local_id,
+    writer_queue::{FaultInjector, WriterStore},
+};
+
+fn vault(root: &Path, text: &str) -> WriterStore {
+    let store = WriterStore::open_exclusive(root).unwrap();
+    store
+        .create_sheet(
+            NoteSnapshot::new(NoteId("test".into()), FolderId("inbox".into()), text),
+            1,
+        )
+        .unwrap();
+    store
+}
+fn png() -> Vec<u8> {
+    let mut bytes = Cursor::new(Vec::new());
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(&mut bytes, image::ImageFormat::Png)
+        .unwrap();
+    bytes.into_inner()
+}
+fn sample(root: &Path, request: &str) -> Receipt {
+    let c = CaptureStore::open(root).unwrap();
+    let image = Block {
+        kind: "image".into(),
+        image: STANDARD.encode(png()),
+        text: "图注".into(),
+        ..Default::default()
+    };
+    let receipt = c
+        .save(CaptureInput {
+            request_id: request.into(),
+            author: "合成作者".into(),
+            title: "断网仍能查证".into(),
+            url: "https://example.com/article".into(),
+            note: "private note".into(),
+            scope: "full".into(),
+            blocks: vec![
+                Block {
+                    kind: "paragraph".into(),
+                    text: format!("仅本地的原文 {request}"),
+                    ..Default::default()
+                },
+                image.clone(),
+                image,
+            ],
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(receipt.saved_images, 2);
+    receipt
+}
+fn check_capture(root: &Path, r: &Receipt) {
+    let captures = CaptureStore::open_existing(root).unwrap().unwrap();
+    assert_eq!(captures.receipt(&r.request_id).unwrap().as_ref(), Some(r));
+    let hash = format!("{:x}", Sha256::digest(png()));
+    assert_eq!(
+        fs::read(captures.image_path(&hash).unwrap()).unwrap(),
+        png()
+    );
+}
+fn setup() -> (TempDir, WriterStore) {
+    let tmp = TempDir::new().unwrap();
+    let local = tmp.path().join("local");
+    let store = vault(&local, "first note");
+    (tmp, store)
+}
+
+#[test]
+fn opening_an_empty_panel_does_not_prevent_first_import() {
+    let (tmp, store) = setup();
+    let sample = sample(&tmp.path().join("local"), "initial");
+    let pkg = tmp.path().join("first.package");
+    CapturePackage::export(&store, &pkg).unwrap();
+    let dest = tmp.path().join("dest");
+    let other = vault(&dest, "unmodified");
+    let stale = CaptureStore::open(&dest).unwrap();
+    let unexpected = dest.join("capture-v1/personal-file");
+    fs::write(&unexpected, b"preserve").unwrap();
+    assert!(CapturePackage::import(&other, &pkg).is_err());
+    assert_eq!(fs::read(&unexpected).unwrap(), b"preserve");
+    fs::remove_file(&unexpected).unwrap();
+    assert!(CapturePackage::import(&other, &pkg).unwrap());
+    assert!(stale.receipt(&sample.request_id).is_err());
+    check_capture(&dest, &sample);
+    assert!(!CapturePackage::import(&other, &pkg).unwrap());
+}
+
+#[test]
+fn portable_capture_transfer_is_explicit_repeatable_and_never_overwrites_other_data() {
+    let (tmp, store) = setup();
+    let root = tmp.path().join("local");
+    let r = sample(&root, "import");
+    let pkg = tmp.path().join("reading.bundle");
+    let topic = FolderId("device-private-topic".into());
+    store
+        .create_study_project(topic.clone(), "test", 4)
+        .unwrap();
+    let capture = CaptureStore::open(&root).unwrap();
+    capture.set_project(&r.source_id, &topic.0, true).unwrap();
+    let ranges = [Selection {
+        block: 0,
+        start: 0,
+        end: "仅本地".len(),
+    }];
+    let mark = capture.mark(&r.revision_id, &ranges, "本机划线").unwrap();
+    let citation = capture.cite(&r.revision_id, &ranges).unwrap();
+    capture.confirm_citation(&citation.id).unwrap();
+    capture
+        .set_progress(&r.source_id, "reading", 0, "仅本地".len())
+        .unwrap();
+    let revision = sample(&root, "second-version");
+    assert_ne!(r.revision_id, revision.revision_id);
+    assert_eq!(r.source_id, revision.source_id);
+    let meta = CapturePackage::export(&store, &pkg).unwrap();
+    assert_eq!(
+        (meta.sources, meta.revisions, meta.anchors, meta.blobs),
+        (1, 2, 2, 1)
+    );
+    assert_eq!(CapturePackage::preview(&pkg).unwrap(), meta);
+    let raw = fs::read(&pkg).unwrap();
+    assert_eq!(raw.len() as u64, meta.bytes);
+    assert_eq!(format!("{:x}", Sha256::digest(&raw)), meta.sha256);
+    for private in [
+        vault_local_id(&root).unwrap(),
+        "device-private-topic".into(),
+        "first note".into(),
+    ] {
+        assert!(!String::from_utf8_lossy(&raw).contains(&private));
+    }
+    assert!(CapturePackage::export(&store, &pkg).is_err());
+    assert!(CapturePackage::export(&store, &root.join("nested")).is_err());
+    let dest = tmp.path().join("other");
+    let other = vault(&dest, "unrelated");
+    other.create_study_project(topic, "other", 5).unwrap();
+    let before = FastView::open(&dest).unwrap().logical_sha256().to_owned();
+    assert!(CapturePackage::import(&other, &pkg).unwrap());
+    check_capture(&dest, &r);
+    let imported = CaptureStore::open(&dest).unwrap();
+    let (article, recovered) = imported.resolve(&citation.id).unwrap();
+    assert_eq!(citation, recovered);
+    assert_eq!(article.summary.revision_id, r.revision_id);
+    assert_eq!(article.summary.offset, "仅本地".len());
+    assert_eq!(imported.marks(&r.source_id).unwrap(), [mark]);
+    assert!(article.projects.is_empty());
+    let s = sample(&dest, "later");
+    assert!(!CapturePackage::import(&other, &pkg).unwrap());
+    check_capture(&dest, &s);
+    assert!(CapturePackage::import(&store, &pkg).is_err());
+    assert_eq!(FastView::open(&dest).unwrap().logical_sha256(), before);
+}
+
+#[test]
+fn invalid_package_is_never_published_even_if_external_hash_is_recomputed() {
+    let (tmp, store) = setup();
+    let root = tmp.path().join("local");
+    sample(&root, "tamper");
+    let pkg = tmp.path().join("good");
+    CapturePackage::export(&store, &pkg).unwrap();
+    let bytes = fs::read(&pkg).unwrap();
+    let dest = tmp.path().join("dest");
+    let other = vault(&dest, "unchanged");
+    let bad = tmp.path().join("bad");
+    let mut bad_blob = bytes.clone();
+    let end = bytes.len() - 32;
+    bad_blob[end - 1] ^= 1;
+    let trailer = Sha256::digest(&bad_blob[..end]);
+    bad_blob[end..].copy_from_slice(&trailer);
+    let mut extra = bytes.clone();
+    extra.push(1);
+    for data in [&bytes[..end], &bad_blob, &extra] {
+        fs::write(&bad, data).unwrap();
+        assert!(CapturePackage::preview(&bad).is_err());
+        assert!(CapturePackage::import(&other, &bad).is_err());
+        assert!(!dest.join("capture-v1").exists());
+    }
+    let alias = tmp.path().join("symlink");
+    symlink(&pkg, &alias).unwrap();
+    assert!(CapturePackage::preview(&alias).is_err());
+    other.set_faults(FaultInjector {
+        force_read_only: true,
+        ..Default::default()
+    });
+    assert!(CapturePackage::import(&other, &pkg).is_err());
+    assert!(!dest.join("capture-v1").exists());
+}

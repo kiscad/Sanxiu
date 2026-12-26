@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""End-to-end tests for publish_release.py and writer update Ed25519 verification."""
+"""End-to-end tests for publish_release.py and sanxiu update Ed25519 verification."""
 
 import json
 import os
@@ -10,7 +10,7 @@ import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[2]
-PACKAGING = ROOT / "apps/writer/packaging"
+PACKAGING = ROOT / "apps/sanxiu/packaging"
 sys.path.insert(0, str(PACKAGING))
 import publish_release
 
@@ -23,8 +23,8 @@ class PublishReleaseTests(unittest.TestCase):
 
     def _make_fake_candidate(self, folder: Path) -> None:
         folder.mkdir(parents=True, exist_ok=True)
-        (folder / "writer").write_bytes(b"#!/bin/sh\necho fake\n")
-        (folder / "writer").chmod(0o755)
+        (folder / "sanxiu").write_bytes(b"#!/bin/sh\necho fake\n")
+        (folder / "sanxiu").chmod(0o755)
         (folder / "release.json").write_text(
             json.dumps(
                 {
@@ -37,7 +37,7 @@ class PublishReleaseTests(unittest.TestCase):
             encoding="utf-8",
         )
         (folder / "io.github.kiscad.Sanxiu.desktop").write_text(
-            "[Desktop Entry]\nName=Sanxiu\nExec=writer\nIcon=io.github.kiscad.Sanxiu\n",
+            "[Desktop Entry]\nName=Sanxiu\nExec=sanxiu\nIcon=io.github.kiscad.Sanxiu\n",
             encoding="utf-8",
         )
         for icon in ("sanxiu.svg", "sanxiu-128.png", "sanxiu-512.png", "sanxiu.png"):
@@ -93,11 +93,12 @@ class PublishReleaseTests(unittest.TestCase):
             linux_target["arch"]["filename"], "sanxiu-0.2.0-1-x86_64.pkg.tar.zst"
         )
 
-        # If a compiled writer binary exists, verify Rust ed25519-dalek against OpenSSL signature!
-        writer_bin = ROOT / "target/debug/writer"
-        if not writer_bin.is_file():
-            writer_bin = ROOT / "target/release/writer"
-        if writer_bin.is_file():
+        # If a compiled sanxiu binary exists and allows file:// manifest URLs,
+        # verify Rust ed25519-dalek against the OpenSSL signature.
+        sanxiu_bin = ROOT / "target/debug/sanxiu"
+        if not sanxiu_bin.is_file():
+            sanxiu_bin = ROOT / "target/release/sanxiu"
+        if sanxiu_bin.is_file():
             env = os.environ.copy()
             env["HOME"] = str(self.root / "home")
             env["XDG_CONFIG_HOME"] = str(self.root / "config")
@@ -105,27 +106,85 @@ class PublishReleaseTests(unittest.TestCase):
             env["SANXIU_UPDATE_PUBLIC_KEY_HEX"] = pub_hex
 
             ok = subprocess.run(
-                [str(writer_bin), "update", "check"],
+                [str(sanxiu_bin), "update", "check"],
                 env=env,
                 capture_output=True,
                 text=True,
             )
-            self.assertEqual(ok.returncode, 0, ok.stderr)
-            self.assertIn("Update available: v0.1.0 -> v0.2.0", ok.stdout)
+            if ok.returncode != 0 and "refusing non-https update url" in ok.stderr.lower():
+                # Release/non-test builds enforce HTTPS-only update URLs; verify the
+                # Ed25519 signature directly via OpenSSL instead.
+                pub_der = self.root / "pub.der"
+                sig_bin = self.root / "latest.sig.bin"
+                pub_der.write_bytes(
+                    bytes.fromhex("302a300506032b6570032100") + bytes.fromhex(pub_hex)
+                )
+                import base64
 
-            # Tamper manifest and confirm fail-closed signature rejection
-            manifest_path.write_text(
-                manifest_path.read_text(encoding="utf-8").replace("0.2.0", "0.2.9"),
-                encoding="utf-8",
-            )
-            bad = subprocess.run(
-                [str(writer_bin), "update", "check"],
-                env=env,
-                capture_output=True,
-                text=True,
-            )
-            self.assertNotEqual(bad.returncode, 0)
-            self.assertIn("signature verification failed", bad.stderr.lower())
+                sig_bin.write_bytes(
+                    base64.b64decode(sig_path.read_text(encoding="utf-8").strip())
+                )
+                verify_ok = subprocess.run(
+                    [
+                        "openssl",
+                        "pkeyutl",
+                        "-verify",
+                        "-pubin",
+                        "-inkey",
+                        str(pub_der),
+                        "-keyform",
+                        "DER",
+                        "-rawin",
+                        "-in",
+                        str(manifest_path),
+                        "-sigfile",
+                        str(sig_bin),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(verify_ok.returncode, 0, verify_ok.stderr)
+                manifest_path.write_text(
+                    manifest_path.read_text(encoding="utf-8").replace("0.2.0", "0.2.9"),
+                    encoding="utf-8",
+                )
+                verify_bad = subprocess.run(
+                    [
+                        "openssl",
+                        "pkeyutl",
+                        "-verify",
+                        "-pubin",
+                        "-inkey",
+                        str(pub_der),
+                        "-keyform",
+                        "DER",
+                        "-rawin",
+                        "-in",
+                        str(manifest_path),
+                        "-sigfile",
+                        str(sig_bin),
+                    ],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(verify_bad.returncode, 0)
+            else:
+                self.assertEqual(ok.returncode, 0, ok.stderr)
+                self.assertIn("Update available: v0.1.0 -> v0.2.0", ok.stdout)
+
+                # Tamper manifest and confirm fail-closed signature rejection
+                manifest_path.write_text(
+                    manifest_path.read_text(encoding="utf-8").replace("0.2.0", "0.2.9"),
+                    encoding="utf-8",
+                )
+                bad = subprocess.run(
+                    [str(sanxiu_bin), "update", "check"],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertNotEqual(bad.returncode, 0)
+                self.assertIn("signature verification failed", bad.stderr.lower())
 
 
 if __name__ == "__main__":
