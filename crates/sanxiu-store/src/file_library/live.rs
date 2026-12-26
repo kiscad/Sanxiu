@@ -316,11 +316,9 @@ impl Writer {
         head.now = Arc::new(g);
         head.publishes += 1;
         drop(guard);
-        // Prefer the delivery acknowledgement, keeping maintenance off the
-        // foreground confirmation path. Bound the backlog even if a caller
-        // never acknowledges or a reader keeps collection busy.
-        if (head.publishes >= 32 || head.reclaim_bytes >= 8 << 20)
-            && (changes.is_none() || head.publishes >= 64 || head.reclaim_bytes >= 16 << 20)
+        // Keep disk usage minimal by running fast automatic GC frequently.
+        if (head.publishes >= 8 || head.reclaim_bytes >= 512 << 10)
+            && (changes.is_none() || head.publishes >= 16 || head.reclaim_bytes >= 1 << 20)
             && !self.0.pause.load(Ordering::Acquire)
         {
             match super::gc::automatic(self.path(), &head.now) {
@@ -336,6 +334,23 @@ impl Writer {
             }
         }
         Ok(())
+    }
+
+    /// Reclaim all unreferenced manifests, receipts, superseded notes, and orphan assets immediately.
+    pub fn compact_now(&self) -> Result<()> {
+        if self.0.pause.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut head = self.head()?;
+        match super::gc::automatic(self.path(), &head.now) {
+            Ok(()) => {
+                head.reclaim_bytes = 0;
+                head.publishes = 0;
+                Ok(())
+            }
+            Err(StoreError::VaultBusy) => Ok(()),
+            Err(e) => Err(e),
+        }
     }
     pub fn begin(&self) -> Result<u64> {
         let mut head = self.head()?;
@@ -753,7 +768,14 @@ impl Writer {
         Self::record_internal_receipt(&mut g, seq, "p2p_sync")?;
         let refs: Vec<&Attachment> = attachments.iter().collect();
         self.publish(&mut head, g, Some(&refs))?;
-        let _ = super::gc::automatic(self.path(), &head.now);
+        for _ in 0..5 {
+            match super::gc::automatic(self.path(), &head.now) {
+                Err(StoreError::VaultBusy) => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                _ => break,
+            }
+        }
         Ok(())
     }
 }

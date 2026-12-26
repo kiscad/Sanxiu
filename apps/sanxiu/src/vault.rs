@@ -130,6 +130,7 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.sync.cancel_network();
         if !self.saved(cx)
             || self.has_child(cx)
             || self.capture.writing

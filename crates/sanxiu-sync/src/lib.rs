@@ -19,13 +19,13 @@ pub use hlc::Hlc;
 pub use merge::{diff_missing_blobs, merge_and_apply};
 pub use model::{
     ApplyResult, DEFAULT_PORT, LocalSyncState, PeerConfig, RelayState, SyncManifest, TailscalePeer,
-    generate_sync_token,
+    VersionVector,
 };
 pub use state::{
-    build_manifest, load_local_state, save_local_state, save_user_config, sheet_title,
-    update_local_relay,
+    build_manifest, load_local_state, purge_legacy_demo_conflicts, save_local_state,
+    save_user_config, sheet_title, update_local_relay,
 };
 pub use transport::{
-    P2pServer, ServerEvent, discover_tailscale_peers, normalize_peer_addr, notify_peer,
-    sync_with_peer,
+    P2pServer, ServerEvent, SyncError, SyncErrorKind, discover_tailscale_peers,
+    normalize_peer_addr, notify_peer, sync_with_peer, sync_with_peer_cancellable,
 };

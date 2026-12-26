@@ -190,6 +190,7 @@ pub(crate) fn init_db(db_path: &Path, view: &FastView) -> Result<Connection> {
         create_private_dir(parent)?;
     }
     let conn = Connection::open(db_path)?;
+    conn.pragma_update(None, "auto_vacuum", "INCREMENTAL")?;
     conn.pragma_update(None, "journal_mode", "WAL")?;
     conn.pragma_update(None, "synchronous", "NORMAL")?;
     conn.pragma_update(None, "temp_store", "MEMORY")?;
@@ -757,6 +758,36 @@ pub(crate) fn upsert_extracted(
         )?;
     }
     Ok(())
+}
+
+/// Reclaim free pages and truncate the WAL of `cache/index.sqlite`.
+/// Best-effort: silently skips if the index does not exist or is busy.
+pub fn compact_index(library_root: &Path) {
+    let db = index_path(library_root);
+    if !db.is_file() {
+        return;
+    }
+    let Ok(conn) = Connection::open(&db) else {
+        return;
+    };
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(200));
+    let _ = conn.execute_batch("PRAGMA incremental_vacuum;");
+    let page_count: i64 = conn
+        .query_row("PRAGMA page_count;", [], |r| r.get(0))
+        .unwrap_or(0);
+    let page_size: i64 = conn
+        .query_row("PRAGMA page_size;", [], |r| r.get(0))
+        .unwrap_or(4096);
+    let freelist: i64 = conn
+        .query_row("PRAGMA freelist_count;", [], |r| r.get(0))
+        .unwrap_or(0);
+    let free_bytes = freelist.saturating_mul(page_size);
+    let total_bytes = page_count.saturating_mul(page_size);
+    if free_bytes >= 512 * 1024 || (total_bytes >= 1024 * 1024 && freelist * 4 >= page_count) {
+        let _ = conn.execute_batch("PRAGMA auto_vacuum = INCREMENTAL; VACUUM;");
+    }
+    let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    enforce_private_db_files(&db);
 }
 
 /// Remove the disposable local index and its WAL/SHM files.

@@ -335,6 +335,46 @@ fn protect_previous_metadata(path: &Path, current: &Generation, plan: &mut Previ
     Ok(())
 }
 
+fn walk_fast(path: &Path, dir: &str, plan: &mut Preview) -> Result<()> {
+    for entry in fs::read_dir(path.join(dir))? {
+        let entry = entry?;
+        let name = entry
+            .file_name()
+            .into_string()
+            .map_err(|_| invalid("unknown filename"))?;
+        let rel = format!("{dir}/{name}");
+        let ty = entry.file_type()?;
+        if ty.is_dir()
+            && ((matches!(dir, "notes" | "assets" | "history" | "capture-v1/blobs")
+                && bucket(&name))
+                || rel == "capture-v1/blobs")
+        {
+            walk_fast(path, &rel, plan)?;
+        } else if !ty.is_file() || entry.metadata()?.nlink() != 1 {
+            return Err(invalid("unexpected entry during collection"));
+        } else if !plan.protected.contains_key(&rel)
+            && !matches!(
+                rel.as_str(),
+                "local/state.json"
+                    | "local/sync-binding.json"
+                    | "local/workspace.json"
+                    | "local/p2p_sync.json"
+            )
+        {
+            // Fast path: verify only filename syntax (no disk read / SHA-256)
+            // before unlinking unreferenced garbage.
+            candidate_hash(&rel)?;
+            let size = entry.metadata()?.len();
+            if dir.starts_with("assets/") {
+                plan.attachments.insert(rel, size);
+            } else {
+                plan.candidates.insert(rel, size);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn scan_automatic(path: &Path, g: &Generation) -> Result<Preview> {
     g.matches(path)?;
     let mut plan = Preview {
@@ -356,7 +396,7 @@ fn scan_automatic(path: &Path, g: &Generation) -> Result<Preview> {
         "local",
     ] {
         if path.join(dir).try_exists()? {
-            walk(path, dir, &mut plan)?;
+            walk_fast(path, dir, &mut plan)?;
         }
     }
     for entry in fs::read_dir(path)? {
@@ -365,14 +405,28 @@ fn scan_automatic(path: &Path, g: &Generation) -> Result<Preview> {
             return Err(invalid("unresolved temporary file"));
         }
     }
-    plan.token = digest(serde_json::to_vec(&(&plan, &g.pointer))?);
     Ok(plan)
+}
+
+fn retire_fast(path: &Path, plan: &Preview, assets: bool) -> Result<()> {
+    for name in plan
+        .candidates
+        .keys()
+        .chain(plan.attachments.keys().filter(|_| assets))
+    {
+        match fs::remove_file(path.join(name)) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn automatic(path: &Path, g: &Generation) -> Result<()> {
     let _guard = disk::guard(path, true)?;
     let plan = scan_automatic(path, g)?;
-    retire(path, &plan, false, 256)
+    retire_fast(path, &plan, true)
 }
 impl Writer {
     pub fn preview(&self) -> Result<Preview> {

@@ -323,9 +323,11 @@ impl WriterWorkspace {
         if !store.is_read_only() {
             let cutoff = now_secs().saturating_sub(30 * 86_400);
             let _ = store.expire_trash(cutoff);
+            let _ = sanxiu_sync::purge_legacy_demo_conflicts(&store);
+            let _ = store.compact_now();
         }
         let (saved, extras) = repo.load_workspace_with_extras().unwrap_or_default();
-        let mut groups = repo.list_groups().unwrap_or_default();
+        let groups = repo.list_groups().unwrap_or_default();
         let projects = repo.list_projects().unwrap_or_default();
         let active_group_id = if groups.iter().any(|g| g.id == saved.active_group_id) {
             saved.active_group_id
@@ -333,24 +335,10 @@ impl WriterWorkspace {
             FolderId("inbox".into())
         };
 
-        let mut sheets = repo
+        let sheets = repo
             .list_sheets_in_group(&active_group_id)
             .unwrap_or_default();
-        // B01: Only seed demo sheet on a brand-new empty library (total sheets including trash == 0).
-        // If the user deleted/trashed the last sheet, NEVER re-seed or panic on restart.
-        if seed
-            && !store.is_read_only()
-            && sheets.is_empty()
-            && repo
-                .total_sheet_count_including_trash()
-                .is_ok_and(|n| n == 0)
-        {
-            seed_initial_sheet(&store, &active_group_id);
-            groups = repo.list_groups().unwrap_or_default();
-            sheets = repo
-                .list_sheets_in_group(&active_group_id)
-                .unwrap_or_default();
-        }
+        let _ = seed;
 
         let mut active_sheet_id: Option<NoteId> = saved
             .active_sheet_id
@@ -3051,23 +3039,6 @@ fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-fn seed_initial_sheet(store: &WriterStore, group_id: &FolderId) -> NoteSnapshot {
-    let demo_id = NoteId("demo-m03".into());
-    let text = "# 合上书，我还记得什么？\n## 先试着讲一遍\n主动回忆(fn)时，我才发现，有些概念读着很熟，自己却讲不清楚。\n\n## 给自己出一道题\n> 如果要教朋友一个刚学会的概念，我会举什么例子？\n\n- 合上资料，用自己的话解释一次。\n- 对照原文，补上刚才漏掉的条件。\n- 明天换个例子，再试一次。";
-    let fn_start = text.find("(fn)").expect("demo marker");
-    let mut snap = NoteSnapshot::new(demo_id, group_id.clone(), text);
-    snap.objects.push(InlineObject {
-        id: ObjectId("fn-demo-1".into()),
-        start: ByteOffset(fn_start),
-        end: ByteOffset(fn_start + 4),
-        kind: ObjectKind::Footnote {
-            body: SubDocument::new("合上书，先从记忆中找答案，再翻回去核对。"),
-        },
-    });
-    let _ = store.create_sheet(snap.clone(), now_secs());
-    snap
 }
 
 fn main() {

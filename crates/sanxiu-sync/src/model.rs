@@ -12,9 +12,34 @@ use serde_json::Value;
 use std::collections::BTreeMap;
 
 pub const DEFAULT_PORT: u16 = 47321;
-pub const MAX_ANCESTRY: usize = 32;
 /// Prune tombstones older than 30 days once every configured peer has synced past them.
 pub const TOMBSTONE_RETENTION_MS: u64 = 30 * 24 * 3600 * 1000;
+
+/// Per-note causal version vector: `device_id -> monotonic edit counter`.
+pub type VersionVector = BTreeMap<String, u64>;
+
+/// Returns `true` when `a` dominates `b` (every entry in `b` is `<=` the entry in `a`).
+pub fn vv_dominates(a: &VersionVector, b: &VersionVector) -> bool {
+    b.iter()
+        .all(|(dev, &vb)| a.get(dev).copied().unwrap_or(0) >= vb)
+}
+
+/// Returns `true` when `a` is strictly causally ahead of `b`.
+pub fn vv_strictly_ahead(a: &VersionVector, b: &VersionVector) -> bool {
+    vv_dominates(a, b) && !vv_dominates(b, a)
+}
+
+/// Element-wise maximum of two version vectors.
+pub fn vv_merge(a: &VersionVector, b: &VersionVector) -> VersionVector {
+    let mut out = a.clone();
+    for (dev, &vb) in b {
+        let entry = out.entry(dev.clone()).or_insert(0);
+        if vb > *entry {
+            *entry = vb;
+        }
+    }
+    out
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PeerConfig {
@@ -41,8 +66,6 @@ pub struct LocalSyncState {
     pub device_id: String,
     pub device_name: String,
     pub listen_port: u16,
-    /// Pre-shared pairing token so only your own machines can sync this vault.
-    pub sync_token: String,
     pub auto_sync: bool,
     pub peers: Vec<PeerConfig>,
     pub clock: Hlc,
@@ -95,7 +118,6 @@ impl Default for LocalSyncState {
             device_id: dev_id,
             device_name: host,
             listen_port: DEFAULT_PORT,
-            sync_token: generate_sync_token(),
             auto_sync: true,
             peers: Vec::new(),
             clock: Hlc::zero(),
@@ -122,28 +144,18 @@ pub struct NoteCausal {
     pub content_sha256: String,
     pub content_hlc: Hlc,
     pub meta_hlc: Hlc,
-    /// Bounded recent history of 16-hex content_sha256 prefixes (oldest -> newest).
-    pub ancestry: Vec<String>,
+    /// Per-device causal version vector for exact fast-forward vs concurrent detection.
+    #[serde(default)]
+    pub vv: VersionVector,
     /// Last observed metadata fingerprint to detect metadata-only edits.
     #[serde(default)]
     pub meta_digest: String,
 }
 
 impl NoteCausal {
-    pub fn push_ancestry(&mut self, content_sha256: &str) {
-        let short = short_hash(content_sha256);
-        if self.ancestry.last().map(String::as_str) != Some(short.as_str()) {
-            self.ancestry.push(short);
-            if self.ancestry.len() > MAX_ANCESTRY {
-                let drop = self.ancestry.len() - MAX_ANCESTRY;
-                self.ancestry.drain(..drop);
-            }
-        }
-    }
-
-    pub fn contains_ancestor(&self, content_sha256: &str) -> bool {
-        let short = short_hash(content_sha256);
-        self.ancestry.iter().any(|h| h == &short)
+    pub fn bump_vv(&mut self, device_id: &str) {
+        let entry = self.vv.entry(device_id.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 }
 
@@ -209,7 +221,8 @@ pub struct NoteSyncEntry {
     pub byte_len: u64,
     pub content_hlc: Hlc,
     pub meta_hlc: Hlc,
-    pub ancestry: Vec<String>,
+    #[serde(default)]
+    pub vv: VersionVector,
     pub asset_hashes: Vec<String>,
 }
 
@@ -354,8 +367,4 @@ pub fn default_device_name() -> String {
         }
     }
     "Sanxiu-Device".into()
-}
-
-pub fn generate_sync_token() -> String {
-    uuid::Uuid::new_v4().simple().to_string()
 }

@@ -102,7 +102,7 @@ impl WriterWorkspace {
                                         s.trigger_p2p_sync(true, cx);
                                     });
                                 }))
-                                .child(if s.busy {
+                                .child(if s.syncing() {
                                     self.ui.text("Syncing…", "同步中…")
                                 } else {
                                     self.ui.text("Sync Now", "立即同步")
@@ -126,7 +126,7 @@ impl WriterWorkspace {
             );
         }
 
-        // 2. Device Identity & Pairing Token Card
+        // 2. Device Identity Card
         root = root.child(
             div()
                 .p(px(10.0))
@@ -143,8 +143,8 @@ impl WriterWorkspace {
                         .font_weight(FontWeight::SEMIBOLD)
                         .text_color(fg)
                         .child(self.ui.text(
-                            "This Device & Pairing Token (set the same token on all your devices)",
-                            "本机身份与配对口令（在你的几台个人电脑上填入相同口令即可直连）",
+                            "This Device (direct sync over your private Tailscale LAN)",
+                            "本机身份（通过个人 Tailscale 局域网直接同步，无需口令）",
                         )),
                 )
                 .child(
@@ -161,30 +161,6 @@ impl WriterWorkspace {
                             div()
                                 .w(px(90.0))
                                 .child(Input::new(&s.port_input)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(div().flex_1().child(Input::new(&s.token_input)))
-                        .child(
-                            div()
-                                .id("p2p-regen-token")
-                                .role(Role::Button)
-                                .px(px(8.0))
-                                .py(px(4.0))
-                                .rounded(px(5.0))
-                                .bg(btn_bg)
-                                .text_xs()
-                                .text_color(fg)
-                                .cursor_pointer()
-                                .on_click(cx.listener(|this, _, w, cx| {
-                                    cx.stop_propagation();
-                                    this.regenerate_p2p_token(w, cx);
-                                }))
-                                .child(self.ui.text("New Token", "换口令")),
                         )
                         .child(
                             div()
@@ -240,6 +216,22 @@ impl WriterWorkspace {
                 } else {
                     "Never synced".into()
                 };
+                let norm = sanxiu_sync::normalize_peer_addr(&peer.address);
+                let health_tag = match s.peer_health.get(&norm) {
+                    Some(PeerHealth::Online) => {
+                        if zh { " · ● 在线" } else { " · ● Online" }
+                    }
+                    Some(PeerHealth::Offline { .. }) => {
+                        if zh { " · ○ 离线/休眠" } else { " · ○ Offline" }
+                    }
+                    Some(PeerHealth::LibraryMismatch { .. }) => {
+                        if zh { " · ⚠ 文库不一致" } else { " · ⚠ Different vault" }
+                    }
+                    Some(PeerHealth::Error { .. }) => {
+                        if zh { " · ⚠ 异常" } else { " · ⚠ Error" }
+                    }
+                    None => "",
+                };
                 peers_box = peers_box.child(
                     div()
                         .flex()
@@ -267,7 +259,10 @@ impl WriterWorkspace {
                                     div()
                                         .text_xs()
                                         .text_color(muted)
-                                        .child(format!("{} · {}", peer.address, last_label)),
+                                        .child(format!(
+                                            "{} · {}{}",
+                                            peer.address, last_label, health_tag
+                                        )),
                                 ),
                         )
                         .child(
