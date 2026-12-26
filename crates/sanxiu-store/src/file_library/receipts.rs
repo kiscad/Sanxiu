@@ -9,7 +9,7 @@ use std::{
     sync::Arc,
 };
 
-pub const RETAIN_DELIVERED: usize = 4096;
+pub const RETAIN_DELIVERED: usize = 64;
 const PAGE: usize = 64;
 const MAX_JSON: usize = 64 << 20;
 const KIND: &str = "sanxiu-receipts";

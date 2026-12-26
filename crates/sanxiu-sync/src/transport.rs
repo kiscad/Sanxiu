@@ -2,23 +2,24 @@
 //!
 //! Single-connection bidirectional sync protocol:
 //! - Magic banner `SXPP01` + length-prefixed frames `[kind: u8][len: u32 BE][payload]`
-//! - Pre-shared `sync_token` auth (no encryption overhead on private Tailscale WireGuard LAN)
+//! - Zero-config private Tailscale WireGuard LAN trust (no pairing token required)
 //! - Sub-5ms `summary_digest` short-circuit when both peers are already identical
 //! - Zlib-compressed `SyncManifest` exchange + minimal missing-blob streaming with SHA-256 verification
-//! - Lightweight `NOTIFY` ping so peers pull changes within ~1-2 seconds
-//! - Optional `tailscale status --json` auto-discovery for one-click pairing
+//! - Lock-free network I/O with cancellation support so offline/sleeping peers never block UI or quit
+//! - Lightweight `NOTIFY` ping + optional `tailscale status --json` auto-discovery
 use super::hlc::physical_now_ms;
 use super::merge::{diff_missing_blobs, merge_and_apply_with_options};
 use super::model::{ApplyResult, BlobRef, DEFAULT_PORT, SyncManifest, TailscalePeer};
 use super::state::{
-    P2P_FORMAT_VERSION, SEED_DEMO_NOTE_ID, build_manifest, compute_summary_digest,
-    load_local_state, read_blob, save_local_state, sha256_hex, vault_is_pristine_for_adoption,
+    P2P_FORMAT_VERSION, build_manifest, load_local_state, read_blob, save_local_state, sha256_hex,
+    vault_is_pristine_for_adoption,
 };
+use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use sanxiu_store::schema::StoreError;
 use sanxiu_store::writer_queue::WriterStore;
-use flate2::{Compression, read::ZlibDecoder, write::ZlibEncoder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::fmt;
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
@@ -33,8 +34,103 @@ const PRE_AUTH_MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
 const MAX_DECOMPRESSED_MANIFEST: u64 = 64 * 1024 * 1024;
 const MAX_CONCURRENT_CONNS: usize = 16;
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
-const IO_TIMEOUT: Duration = Duration::from_secs(30);
+const CONNECT_TIMEOUT: Duration = Duration::from_millis(1500);
+const IO_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Classification of sync failures so UI and scheduler can handle offline/sleeping
+/// peers silently without alarming the user or blocking shutdown.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SyncErrorKind {
+    /// Peer is sleeping, offline, app closed, or unreachable on network.
+    Offline,
+    /// Peer is briefly busy applying a local commit.
+    PeerBusy,
+    /// Both peers have non-empty vaults with different `library_id`s.
+    LibraryMismatch,
+    /// Protocol version mismatch between peers.
+    ProtocolMismatch,
+    /// Sync was cancelled locally (e.g. app closing or vault switching).
+    Cancelled,
+    /// Local storage, integrity, or unexpected protocol failure.
+    LocalError,
+}
+
+#[derive(Clone, Debug)]
+pub struct SyncError {
+    pub kind: SyncErrorKind,
+    pub detail: String,
+}
+
+impl SyncError {
+    pub fn new(kind: SyncErrorKind, detail: impl Into<String>) -> Self {
+        Self {
+            kind,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn cancelled() -> Self {
+        Self::new(SyncErrorKind::Cancelled, "sync cancelled")
+    }
+
+    pub fn is_benign(&self) -> bool {
+        matches!(
+            self.kind,
+            SyncErrorKind::Offline | SyncErrorKind::PeerBusy | SyncErrorKind::Cancelled
+        )
+    }
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.detail)
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+fn classify_io_err(e: &io::Error) -> SyncErrorKind {
+    match e.kind() {
+        io::ErrorKind::TimedOut
+        | io::ErrorKind::WouldBlock
+        | io::ErrorKind::ConnectionRefused
+        | io::ErrorKind::ConnectionReset
+        | io::ErrorKind::ConnectionAborted
+        | io::ErrorKind::NotConnected
+        | io::ErrorKind::BrokenPipe
+        | io::ErrorKind::UnexpectedEof
+        | io::ErrorKind::HostUnreachable
+        | io::ErrorKind::NetworkUnreachable
+        | io::ErrorKind::AddrNotAvailable
+        | io::ErrorKind::NotFound => SyncErrorKind::Offline,
+        _ => SyncErrorKind::Offline,
+    }
+}
+
+impl From<io::Error> for SyncError {
+    fn from(e: io::Error) -> Self {
+        Self::new(classify_io_err(&e), e.to_string())
+    }
+}
+
+impl From<serde_json::Error> for SyncError {
+    fn from(e: serde_json::Error) -> Self {
+        Self::new(SyncErrorKind::LocalError, e.to_string())
+    }
+}
+
+impl From<StoreError> for SyncError {
+    fn from(e: StoreError) -> Self {
+        match &e {
+            StoreError::Io(ioe) => Self::new(classify_io_err(ioe), e.to_string()),
+            _ => Self::new(SyncErrorKind::LocalError, e.to_string()),
+        }
+    }
+}
+
+fn is_cancelled(cancel: Option<&AtomicBool>) -> bool {
+    cancel.is_some_and(|c| c.load(Ordering::Acquire))
+}
 
 const FRAME_HELLO: u8 = 1;
 const FRAME_HELLO_ACK: u8 = 2;
@@ -49,7 +145,6 @@ const FRAME_ERR: u8 = 9;
 #[derive(Debug, Serialize, Deserialize)]
 struct HelloMsg {
     format: u32,
-    sync_token: String,
     library_id: String,
     device_id: String,
     device_name: String,
@@ -72,30 +167,6 @@ struct HelloAckMsg {
     empty_vault: bool,
 }
 
-fn ct_eq(a: &str, b: &str) -> bool {
-    let ab = a.as_bytes();
-    let bb = b.as_bytes();
-    if ab.len() != bb.len() {
-        return false;
-    }
-    let mut diff = 0u8;
-    for (&x, &y) in ab.iter().zip(bb.iter()) {
-        diff |= x ^ y;
-    }
-    std::hint::black_box(diff) == 0
-}
-
-fn strip_pristine_seed_for_wire(manifest: &SyncManifest) -> SyncManifest {
-    let mut wire = manifest.clone();
-    if wire.notes.remove(SEED_DEMO_NOTE_ID).is_some() {
-        wire.relay = None;
-        if let Ok(digest) = compute_summary_digest(&wire) {
-            wire.summary_digest = digest;
-        }
-    }
-    wire
-}
-
 struct ConnGuard(Arc<AtomicUsize>);
 
 impl Drop for ConnGuard {
@@ -106,7 +177,6 @@ impl Drop for ConnGuard {
 
 #[derive(Debug, Serialize, Deserialize)]
 struct NotifyMsg {
-    sync_token: String,
     device_id: String,
     device_name: String,
     summary_digest: String,
@@ -248,20 +318,26 @@ pub fn normalize_peer_addr(raw: &str) -> String {
     }
 }
 
-fn connect_timeout(addr: &str) -> Result<TcpStream, StoreError> {
+fn connect_timeout(addr: &str, cancel: Option<&AtomicBool>) -> Result<TcpStream, SyncError> {
+    if is_cancelled(cancel) {
+        return Err(SyncError::cancelled());
+    }
     let norm = normalize_peer_addr(addr);
     let addrs: Vec<SocketAddr> = norm
         .to_socket_addrs()
-        .map_err(|e| StoreError::Io(io::Error::new(e.kind(), format!("resolve {norm}: {e}"))))?
+        .map_err(|e| SyncError::new(SyncErrorKind::Offline, format!("resolve {norm}: {e}")))?
         .collect();
     if addrs.is_empty() {
-        return Err(StoreError::Io(io::Error::new(
-            io::ErrorKind::NotFound,
+        return Err(SyncError::new(
+            SyncErrorKind::Offline,
             format!("no address resolved for {norm}"),
-        )));
+        ));
     }
     let mut last_err = None;
     for sa in addrs {
+        if is_cancelled(cancel) {
+            return Err(SyncError::cancelled());
+        }
         match TcpStream::connect_timeout(&sa, CONNECT_TIMEOUT) {
             Ok(stream) => {
                 let _ = stream.set_read_timeout(Some(IO_TIMEOUT));
@@ -272,36 +348,54 @@ fn connect_timeout(addr: &str) -> Result<TcpStream, StoreError> {
             Err(e) => last_err = Some(e),
         }
     }
-    Err(StoreError::Io(last_err.unwrap_or_else(|| {
-        io::Error::new(io::ErrorKind::TimedOut, format!("connect {norm} failed"))
-    })))
+    Err(SyncError::new(
+        SyncErrorKind::Offline,
+        last_err
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| format!("connect {norm} failed")),
+    ))
 }
 
 /// Perform a full bidirectional P2P sync with a remote peer at `addr`.
-/// Both peers exchange manifests, stream only missing blobs, and atomically merge.
 pub fn sync_with_peer(
     store: &WriterStore,
     addr: &str,
     sync_lock: &Mutex<()>,
-) -> Result<ApplyResult, StoreError> {
-    let _guard = sync_lock
-        .lock()
-        .unwrap_or_else(|e| e.into_inner());
+) -> Result<ApplyResult, SyncError> {
+    sync_with_peer_cancellable(store, addr, sync_lock, None)
+}
+
+/// Perform a full bidirectional P2P sync with a remote peer at `addr`, supporting
+/// cooperative cancellation and holding `sync_lock` ONLY for brief local snapshots/commits.
+pub fn sync_with_peer_cancellable(
+    store: &WriterStore,
+    addr: &str,
+    sync_lock: &Mutex<()>,
+    cancel: Option<&AtomicBool>,
+) -> Result<ApplyResult, SyncError> {
+    if is_cancelled(cancel) {
+        return Err(SyncError::cancelled());
+    }
     let vault = store.vault_root();
-    let (mut local_state, local_manifest) = build_manifest(store)?;
-    if local_state.sync_token.trim().is_empty() {
-        return Err(StoreError::IntegrityFailed(
-            "sync_token is empty; set a pairing token first".into(),
-        ));
+
+    // Phase 1: brief lock to snapshot local state & build manifest.
+    let (local_manifest, local_empty) = {
+        let _guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let (_st, manifest) = build_manifest(store)?;
+        let empty = vault_is_pristine_for_adoption(store, &manifest);
+        (manifest, empty)
+    };
+
+    if is_cancelled(cancel) {
+        return Err(SyncError::cancelled());
     }
 
-    let mut stream = connect_timeout(addr)?;
+    // Phase 2: lock-free network I/O (connect, handshake, manifest & blob exchange).
+    let mut stream = connect_timeout(addr, cancel)?;
     stream.write_all(MAGIC)?;
 
-    let local_empty = vault_is_pristine_for_adoption(store, &local_manifest);
     let hello = HelloMsg {
         format: P2P_FORMAT_VERSION,
-        sync_token: local_state.sync_token.clone(),
         library_id: local_manifest.library_id.clone(),
         device_id: local_manifest.device_id.clone(),
         device_name: local_manifest.device_name.clone(),
@@ -310,44 +404,70 @@ pub fn sync_with_peer(
     };
     write_json_frame(&mut stream, FRAME_HELLO, &hello)?;
 
+    if is_cancelled(cancel) {
+        return Err(SyncError::cancelled());
+    }
+
     let (kind, payload) = read_frame_bounded(&mut stream, PRE_AUTH_MAX_FRAME_BYTES)?;
     if kind == FRAME_ERR {
         let msg = String::from_utf8_lossy(&payload).into_owned();
-        return Err(StoreError::IntegrityFailed(format!("peer rejected: {msg}")));
+        return Err(SyncError::new(
+            SyncErrorKind::LocalError,
+            format!("peer rejected: {msg}"),
+        ));
     }
     if kind != FRAME_HELLO_ACK {
-        return Err(StoreError::IntegrityFailed(format!(
-            "unexpected frame {kind} waiting for HELLO_ACK"
-        )));
+        return Err(SyncError::new(
+            SyncErrorKind::LocalError,
+            format!("unexpected frame {kind} waiting for HELLO_ACK"),
+        ));
     }
     let ack: HelloAckMsg = serde_json::from_slice(&payload)?;
     if !ack.ok {
-        return Err(StoreError::IntegrityFailed(format!(
-            "peer handshake failed: {}",
-            ack.error
-        )));
+        let lower = ack.error.to_lowercase();
+        let err_kind = if lower.contains("busy") {
+            SyncErrorKind::PeerBusy
+        } else if lower.contains("library_id") {
+            SyncErrorKind::LibraryMismatch
+        } else if lower.contains("协议版本") || lower.contains("format") {
+            SyncErrorKind::ProtocolMismatch
+        } else {
+            SyncErrorKind::LocalError
+        };
+        return Err(SyncError::new(
+            err_kind,
+            format!("peer handshake failed: {}", ack.error),
+        ));
     }
+
+    let mut adopted_library_id: Option<String> = None;
     let mut adopting_remote = false;
     if !local_manifest.library_id.is_empty()
         && !ack.library_id.is_empty()
         && local_manifest.library_id != ack.library_id
     {
         if local_empty && !ack.empty_vault {
-            local_state.synced_library_id = Some(ack.library_id.clone());
+            adopted_library_id = Some(ack.library_id.clone());
             adopting_remote = true;
         } else if local_empty && ack.empty_vault {
             if local_manifest.library_id > ack.library_id {
-                local_state.synced_library_id = Some(ack.library_id.clone());
+                adopted_library_id = Some(ack.library_id.clone());
                 adopting_remote = true;
             }
         } else if !ack.empty_vault {
-            return Err(StoreError::IntegrityFailed(
-                "library_id mismatch: refusing to merge unrelated vaults".into(),
+            return Err(SyncError::new(
+                SyncErrorKind::LibraryMismatch,
+                "library_id mismatch: refusing to merge unrelated vaults",
             ));
         }
     }
 
     if ack.up_to_date {
+        let _guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut local_state = load_local_state(vault)?;
+        if let Some(lid) = adopted_library_id {
+            local_state.synced_library_id = Some(lid);
+        }
         update_peer_sync_stats(&mut local_state, addr, &ack.device_id);
         save_local_state(vault, &local_state)?;
         return Ok(ApplyResult {
@@ -358,25 +478,29 @@ pub fn sync_with_peer(
         });
     }
 
-    // Exchange compressed manifests. When adopting a remote library from a pristine
-    // first-launch vault, omit the untouched local welcome note (`demo-m03`) on the
-    // wire so the peer never sees a spurious conflict or resurrection.
-    let wire_manifest = if adopting_remote {
-        strip_pristine_seed_for_wire(&local_manifest)
-    } else {
-        local_manifest.clone()
-    };
-    write_compressed_manifest(&mut stream, &wire_manifest)?;
+    if is_cancelled(cancel) {
+        return Err(SyncError::cancelled());
+    }
+
+    // Exchange compressed manifests.
+    write_compressed_manifest(&mut stream, &local_manifest)?;
     let remote_manifest = read_compressed_manifest(&mut stream)?;
 
+    if is_cancelled(cancel) {
+        return Err(SyncError::cancelled());
+    }
+
     // Exchange needed blob lists.
-    let client_needs = diff_missing_blobs(vault, &wire_manifest, &remote_manifest);
+    let client_needs = diff_missing_blobs(vault, &local_manifest, &remote_manifest);
     write_json_frame(&mut stream, FRAME_NEED_BLOBS, &client_needs)?;
     let server_needs: Vec<BlobRef> = read_json_frame(&mut stream, FRAME_NEED_BLOBS)?;
 
     // Stream blobs requested by server.
     let mut blobs_sent = 0usize;
     for bref in &server_needs {
+        if is_cancelled(cancel) {
+            return Err(SyncError::cancelled());
+        }
         if let Ok(bytes) = read_blob(vault, bref) {
             write_blob_frame(&mut stream, &bref.sha256, &bytes)?;
             blobs_sent += 1;
@@ -387,37 +511,39 @@ pub fn sync_with_peer(
     // Receive blobs requested from server.
     let received_blobs = read_blob_stream(&mut stream)?;
 
-    // Merge and apply atomically.
+    if is_cancelled(cancel) {
+        return Err(SyncError::cancelled());
+    }
+
+    // Phase 3: brief lock to re-snapshot latest local state and apply merge atomically.
+    let _guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+    let (mut fresh_state, fresh_manifest) = build_manifest(store)?;
+    if let Some(lid) = adopted_library_id {
+        fresh_state.synced_library_id = Some(lid);
+    }
     let mut res = merge_and_apply_with_options(
         store,
-        &mut local_state,
-        &local_manifest,
+        &mut fresh_state,
+        &fresh_manifest,
         &remote_manifest,
         &received_blobs,
         adopting_remote,
     )?;
     res.blobs_sent = blobs_sent;
-    update_peer_sync_stats(&mut local_state, addr, &remote_manifest.device_id);
-    save_local_state(vault, &local_state)?;
+    update_peer_sync_stats(&mut fresh_state, addr, &remote_manifest.device_id);
+    save_local_state(vault, &fresh_state)?;
     Ok(res)
 }
 
 /// Send a lightweight `NOTIFY` ping to a peer so it knows our vault has fresh edits.
-pub fn notify_peer(
-    store: &WriterStore,
-    addr: &str,
-) -> Result<(), StoreError> {
+pub fn notify_peer(store: &WriterStore, addr: &str) -> Result<(), SyncError> {
     let vault = store.vault_root();
     let local_state = load_local_state(vault)?;
-    if local_state.sync_token.trim().is_empty() {
-        return Ok(());
-    }
-    let mut stream = connect_timeout(addr)?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+    let mut stream = connect_timeout(addr, None)?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     stream.write_all(MAGIC)?;
     let msg = NotifyMsg {
-        sync_token: local_state.sync_token,
         device_id: local_state.device_id,
         device_name: local_state.device_name,
         summary_digest: String::new(),
@@ -425,9 +551,10 @@ pub fn notify_peer(
     write_json_frame(&mut stream, FRAME_NOTIFY, &msg)?;
     let (kind, _) = read_frame(&mut stream)?;
     if kind != FRAME_NOTIFY_ACK {
-        return Err(StoreError::IntegrityFailed(format!(
-            "unexpected notify ack frame {kind}"
-        )));
+        return Err(SyncError::new(
+            SyncErrorKind::LocalError,
+            format!("unexpected notify ack frame {kind}"),
+        ));
     }
     Ok(())
 }
@@ -455,13 +582,6 @@ fn handle_incoming(
     match kind {
         FRAME_NOTIFY => {
             let msg: NotifyMsg = serde_json::from_slice(&payload)?;
-            let local_state = load_local_state(store.vault_root())?;
-            if local_state.sync_token.trim().is_empty()
-                || !ct_eq(&msg.sync_token, &local_state.sync_token)
-            {
-                let _ = write_frame(&mut stream, FRAME_ERR, b"invalid sync token");
-                return Err(StoreError::IntegrityFailed("invalid sync token on NOTIFY".into()));
-            }
             write_frame(&mut stream, FRAME_NOTIFY_ACK, &[])?;
             on_event(ServerEvent::Notify {
                 device_id: msg.device_id,
@@ -473,55 +593,6 @@ fn handle_incoming(
         }
         FRAME_HELLO => {
             let hello: HelloMsg = serde_json::from_slice(&payload)?;
-            let deadline = std::time::Instant::now() + Duration::from_millis(500);
-            let _guard = loop {
-                match sync_lock.try_lock() {
-                    Ok(guard) => break guard,
-                    Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
-                    Err(std::sync::TryLockError::WouldBlock) => {
-                        if std::time::Instant::now() >= deadline {
-                            let _ = write_json_frame(
-                                &mut stream,
-                                FRAME_HELLO_ACK,
-                                &HelloAckMsg {
-                                    ok: false,
-                                    error: "peer busy syncing, retry shortly".into(),
-                                    library_id: String::new(),
-                                    device_id: String::new(),
-                                    device_name: String::new(),
-                                    summary_digest: String::new(),
-                                    up_to_date: false,
-                                    empty_vault: false,
-                                },
-                            );
-                            return Ok(());
-                        }
-                        thread::sleep(Duration::from_millis(25));
-                    }
-                }
-            };
-            let vault = store.vault_root();
-            let (mut srv_state, srv_manifest) = build_manifest(store)?;
-
-            if srv_state.sync_token.trim().is_empty()
-                || !ct_eq(&hello.sync_token, &srv_state.sync_token)
-            {
-                let _ = write_json_frame(
-                    &mut stream,
-                    FRAME_HELLO_ACK,
-                    &HelloAckMsg {
-                        ok: false,
-                        error: "配对口令不匹配 (sync_token mismatch)".into(),
-                        library_id: String::new(),
-                        device_id: String::new(),
-                        device_name: String::new(),
-                        summary_digest: String::new(),
-                        up_to_date: false,
-                        empty_vault: false,
-                    },
-                );
-                return Err(StoreError::IntegrityFailed("sync_token mismatch".into()));
-            }
             if hello.format != P2P_FORMAT_VERSION {
                 let _ = write_json_frame(
                     &mut stream,
@@ -540,18 +611,53 @@ fn handle_incoming(
                 return Err(StoreError::IntegrityFailed("unsupported p2p format".into()));
             }
 
-            let srv_empty = vault_is_pristine_for_adoption(store, &srv_manifest);
+            let vault = store.vault_root();
+            // Phase 1: brief lock to snapshot server manifest.
+            let (srv_manifest, srv_empty) = {
+                let deadline = std::time::Instant::now() + Duration::from_millis(500);
+                let _guard = loop {
+                    match sync_lock.try_lock() {
+                        Ok(guard) => break guard,
+                        Err(std::sync::TryLockError::Poisoned(e)) => break e.into_inner(),
+                        Err(std::sync::TryLockError::WouldBlock) => {
+                            if std::time::Instant::now() >= deadline {
+                                let _ = write_json_frame(
+                                    &mut stream,
+                                    FRAME_HELLO_ACK,
+                                    &HelloAckMsg {
+                                        ok: false,
+                                        error: "peer busy syncing, retry shortly".into(),
+                                        library_id: String::new(),
+                                        device_id: String::new(),
+                                        device_name: String::new(),
+                                        summary_digest: String::new(),
+                                        up_to_date: false,
+                                        empty_vault: false,
+                                    },
+                                );
+                                return Ok(());
+                            }
+                            thread::sleep(Duration::from_millis(25));
+                        }
+                    }
+                };
+                let (_st, manifest) = build_manifest(store)?;
+                let empty = vault_is_pristine_for_adoption(store, &manifest);
+                (manifest, empty)
+            };
+
+            let mut adopted_library_id: Option<String> = None;
             let mut adopting_remote = false;
             if !srv_manifest.library_id.is_empty()
                 && !hello.library_id.is_empty()
                 && srv_manifest.library_id != hello.library_id
             {
                 if srv_empty && !hello.empty_vault {
-                    srv_state.synced_library_id = Some(hello.library_id.clone());
+                    adopted_library_id = Some(hello.library_id.clone());
                     adopting_remote = true;
                 } else if srv_empty && hello.empty_vault {
                     if srv_manifest.library_id > hello.library_id {
-                        srv_state.synced_library_id = Some(hello.library_id.clone());
+                        adopted_library_id = Some(hello.library_id.clone());
                         adopting_remote = true;
                     }
                 } else if !hello.empty_vault {
@@ -595,25 +701,25 @@ fn handle_incoming(
             )?;
 
             if up_to_date {
-                srv_state
-                    .peer_watermarks
-                    .insert(hello.device_id.clone(), physical_now_ms());
-                let _ = save_local_state(vault, &srv_state);
+                let _guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+                if let Ok(mut srv_state) = load_local_state(vault) {
+                    let now = physical_now_ms();
+                    srv_state
+                        .peer_watermarks
+                        .insert(hello.device_id.clone(), now);
+                    update_peer_sync_stats_by_id(&mut srv_state, &hello.device_id, peer_ip);
+                    let _ = save_local_state(vault, &srv_state);
+                }
                 return Ok(());
             }
 
-            // Exchange compressed manifests.
+            // Phase 2: lock-free manifest & blob exchange.
             let client_manifest = read_compressed_manifest(&mut stream)?;
-            let wire_srv_manifest = if adopting_remote {
-                strip_pristine_seed_for_wire(&srv_manifest)
-            } else {
-                srv_manifest.clone()
-            };
-            write_compressed_manifest(&mut stream, &wire_srv_manifest)?;
+            write_compressed_manifest(&mut stream, &srv_manifest)?;
 
             // Exchange needed blob lists.
             let client_needs: Vec<BlobRef> = read_json_frame(&mut stream, FRAME_NEED_BLOBS)?;
-            let srv_needs = diff_missing_blobs(vault, &wire_srv_manifest, &client_manifest);
+            let srv_needs = diff_missing_blobs(vault, &srv_manifest, &client_manifest);
             write_json_frame(&mut stream, FRAME_NEED_BLOBS, &srv_needs)?;
 
             // Receive blobs sent by client.
@@ -629,16 +735,26 @@ fn handle_incoming(
             }
             write_frame(&mut stream, FRAME_BLOBS_DONE, &[])?;
 
-            // Merge and apply atomically on server side.
-            let mut res = merge_and_apply_with_options(
-                store,
-                &mut srv_state,
-                &srv_manifest,
-                &client_manifest,
-                &received_blobs,
-                adopting_remote,
-            )?;
-            res.blobs_sent = blobs_sent;
+            // Phase 3: brief lock to re-snapshot latest server state and apply atomically.
+            let res = {
+                let _guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+                let (mut fresh_state, fresh_manifest) = build_manifest(store)?;
+                if let Some(lid) = adopted_library_id {
+                    fresh_state.synced_library_id = Some(lid);
+                }
+                let mut res = merge_and_apply_with_options(
+                    store,
+                    &mut fresh_state,
+                    &fresh_manifest,
+                    &client_manifest,
+                    &received_blobs,
+                    adopting_remote,
+                )?;
+                res.blobs_sent = blobs_sent;
+                update_peer_sync_stats_by_id(&mut fresh_state, &client_manifest.device_id, peer_ip);
+                save_local_state(vault, &fresh_state)?;
+                res
+            };
             on_event(ServerEvent::Synced(res));
             Ok(())
         }
@@ -656,6 +772,27 @@ fn update_peer_sync_stats(state: &mut super::model::LocalSyncState, addr: &str, 
     let norm = normalize_peer_addr(addr);
     for peer in &mut state.peers {
         if normalize_peer_addr(&peer.address) == norm {
+            peer.last_sync_ms = now;
+            peer.last_peer_device_id = Some(peer_dev_id.to_owned());
+        }
+    }
+}
+
+fn update_peer_sync_stats_by_id(
+    state: &mut super::model::LocalSyncState,
+    peer_dev_id: &str,
+    peer_ip: &str,
+) {
+    let now = physical_now_ms();
+    for peer in &mut state.peers {
+        let matches_id = peer.last_peer_device_id.as_deref() == Some(peer_dev_id);
+        let matches_ip = !peer_ip.is_empty()
+            && peer
+                .address
+                .split(':')
+                .next()
+                .is_some_and(|host| host == peer_ip);
+        if matches_id || matches_ip {
             peer.last_sync_ms = now;
             peer.last_peer_device_id = Some(peer_dev_id.to_owned());
         }

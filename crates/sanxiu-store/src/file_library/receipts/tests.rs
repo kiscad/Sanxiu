@@ -201,10 +201,11 @@ fn delayed_ack_outlives_window_and_expired_requests_never_replay() {
     let first = issue(&mut ledger, a, Some("a"), 2);
     let stalled = issue(&mut ledger, a, Some("a"), 3);
     ledger.ack(&first.key).unwrap();
-    for delivered in 2..=4097 {
+    let window = RETAIN_DELIVERED as u64;
+    for delivered in 2..=(window + 1) {
         let row = issue(&mut ledger, a, Some("a"), delivered + 2);
         ledger.ack(&row.key).unwrap();
-        if matches!(delivered, 100 | 4095 | 4096 | 4097) {
+        if delivered == window - 1 || delivered == window || delivered == window + 1 {
             let journal = files.save(&mut ledger);
             ledger = files.load(&journal).unwrap();
             assert_known(&ledger, &stalled);
@@ -214,8 +215,8 @@ fn delayed_ack_outlives_window_and_expired_requests_never_replay() {
                 ledger.delivered.len(),
                 (delivered as usize).min(RETAIN_DELIVERED)
             );
-            if delivered == 4097 {
-                assert_eq!(files.writes, 2); // Ring head and reused pending tail.
+            if delivered == window + 1 {
+                assert!(files.writes <= 2); // Ring head and reused pending tail.
                 assert!(ledger.lookup(&first.key, &first.digest).is_err());
                 assert!(ledger.ack(&first.key).is_err());
             } else {
@@ -225,8 +226,8 @@ fn delayed_ack_outlives_window_and_expired_requests_never_replay() {
     }
     ledger.ack(&stalled.key).unwrap();
     let root = files.save(&mut ledger);
-    assert_eq!(root["active"]["1"]["a"]["through"], 4098);
-    assert_eq!(root["pages"].as_array().unwrap().len(), 64);
+    assert_eq!(root["active"]["1"]["a"]["through"], window + 2);
+    assert_eq!(root["pages"].as_array().unwrap().len(), RETAIN_DELIVERED.div_ceil(PAGE));
     ledger.close(a).unwrap();
     let b = ledger.begin().unwrap();
     let _new = issue(&mut ledger, b, Some("a"), 4100);

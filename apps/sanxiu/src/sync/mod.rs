@@ -2,28 +2,51 @@
 //!
 //! Responsibilities:
 //! - Runs an embedded `P2pServer` on `0.0.0.0:<port>` while the vault is open.
-//! - Automatically syncs on launch, after >= 30s away on window return, ~2s after local saves/prefs,
-//!   on incoming peer `NOTIFY`, and via a lightweight 20s heartbeat (`summary_digest` < 5ms).
-//! - Applies remote updates in place without rebuilding the workspace.
-//! - Automatically hands off to a peer's active note/caret ONLY on launch or after >= 30s away
-//!   when local has no unsaved edits — NEVER forcibly switches pages while actively editing.
+//! - Low-frequency automatic sync (minimum 2-minute interval, 5-minute heartbeat) tailored
+//!   for single-user multi-device workflows.
+//! - Silently handles sleeping/offline peers with per-peer exponential backoff — never
+//!   raises false "Sync issue" alarms and never blocks closing the window or quitting.
 mod view;
 
 use super::*;
+use crate::saving::CloseAction;
 use gpui_kit::{Div, Stateful};
-use std::collections::VecDeque;
-use std::path::Path;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
 use sanxiu_sync::{
     ApplyResult, DEFAULT_PORT, LocalSyncState, P2pServer, PeerConfig, RelayState, ServerEvent,
-    TailscalePeer, discover_tailscale_peers, generate_sync_token, load_local_state,
-    normalize_peer_addr, save_local_state, save_user_config, sync_with_peer, update_local_relay,
+    SyncError, SyncErrorKind, TailscalePeer, discover_tailscale_peers, load_local_state,
+    normalize_peer_addr, save_local_state, save_user_config, sync_with_peer,
+    sync_with_peer_cancellable, update_local_relay,
 };
+use std::collections::{HashMap, VecDeque};
+use std::path::Path;
+use std::sync::{
+    Arc, Mutex,
+    atomic::{AtomicBool, Ordering},
+};
+use std::time::{Duration, Instant};
 
-const AWAY_HANDOFF_SECS: u64 = 30;
-const SAVE_DEBOUNCE_SECS: u64 = 2;
-const HEARTBEAT_SECS: u64 = 20;
+const MIN_AUTO_SYNC_INTERVAL_SECS: u64 = 120;
+const AWAY_HANDOFF_SECS: u64 = 120;
+const SAVE_DEBOUNCE_SECS: u64 = 15;
+const HEARTBEAT_SECS: u64 = 300;
+const OFFLINE_BACKOFF_BASE_SECS: u64 = 300;
+const OFFLINE_BACKOFF_MAX_SECS: u64 = 1800;
+
+#[derive(Clone, Debug)]
+pub(crate) enum PeerHealth {
+    Online,
+    Offline {
+        consecutive_failures: u32,
+        next_retry_at: Instant,
+    },
+    LibraryMismatch {
+        _detail: String,
+    },
+    Error {
+        _detail: String,
+        next_retry_at: Instant,
+    },
+}
 
 pub(crate) struct Panel {
     pub(crate) config: LocalSyncState,
@@ -31,9 +54,16 @@ pub(crate) struct Panel {
     pub(crate) sync_lock: Arc<Mutex<()>>,
     server: Option<P2pServer>,
     events: Arc<Mutex<VecDeque<ServerEvent>>>,
-    pub(crate) busy: bool,
+    /// Network sync is in flight (cancellable, never blocks UI or app exit).
+    pub(crate) network_active: bool,
+    /// Brief local atomic vault mutation is in progress.
+    pub(crate) applying_local: bool,
+    cancel: Arc<AtomicBool>,
+    pub(crate) pending_close: Option<CloseAction>,
     pub(crate) message: String,
     pub(crate) warning: bool,
+    pub(crate) local_error: bool,
+    pub(crate) peer_health: HashMap<String, PeerHealth>,
     pub(crate) last_sync_at: Option<Instant>,
     pub(crate) last_edit: Instant,
     pending_push: bool,
@@ -47,7 +77,6 @@ pub(crate) struct Panel {
     pub(crate) discovering: bool,
     pub(crate) device_name_input: Entity<InputState>,
     pub(crate) port_input: Entity<InputState>,
-    pub(crate) token_input: Entity<InputState>,
     pub(crate) peer_addr_input: Entity<InputState>,
     pub(crate) peer_name_input: Entity<InputState>,
     timer: Option<gpui_kit::Task<()>>,
@@ -71,11 +100,6 @@ impl Panel {
             s.set_value(config.listen_port.to_string(), window, cx);
             s
         });
-        let token_input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("配对口令 (多台设备填相同值)");
-            s.set_value(config.sync_token.clone(), window, cx);
-            s
-        });
         let peer_addr_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("Tailscale 主机名或 IP (如 mac-mini:47321)")
         });
@@ -89,12 +113,17 @@ impl Panel {
                     .take()
                     .map(|t| t.elapsed())
                     .unwrap_or_default();
+                let min_interval_ok = ws.sync.last_sync_at.is_none_or(|t| {
+                    t.elapsed() >= Duration::from_secs(MIN_AUTO_SYNC_INTERVAL_SECS)
+                });
                 if away >= Duration::from_secs(AWAY_HANDOFF_SECS)
+                    && min_interval_ok
                     && ws.sync.config.auto_sync
                     && ws.sync.has_enabled_peers()
                     && ws.background_sync_ready(cx)
                     && ws.sync.last_edit.elapsed() >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
                 {
+                    ws.sync.reset_offline_backoff();
                     ws.sync.allow_handoff = true;
                     ws.trigger_p2p_sync(false, cx);
                 }
@@ -109,9 +138,14 @@ impl Panel {
             sync_lock: Arc::new(Mutex::new(())),
             server: None,
             events: Arc::new(Mutex::new(VecDeque::new())),
-            busy: false,
+            network_active: false,
+            applying_local: false,
+            cancel: Arc::new(AtomicBool::new(false)),
+            pending_close: None,
             message: String::new(),
             warning: false,
+            local_error: false,
+            peer_health: HashMap::new(),
             last_sync_at: None,
             last_edit: Instant::now(),
             pending_push: false,
@@ -123,7 +157,6 @@ impl Panel {
             discovering: false,
             device_name_input,
             port_input,
-            token_input,
             peer_addr_input,
             peer_name_input,
             timer: None,
@@ -131,8 +164,33 @@ impl Panel {
         }
     }
 
+    /// True ONLY when a brief local vault commit is in progress (never true for network waits).
     pub(crate) fn busy(&self) -> bool {
-        self.busy
+        self.applying_local
+    }
+
+    /// True when either network sync or local apply is active (for UI status indicators).
+    pub(crate) fn syncing(&self) -> bool {
+        self.network_active || self.applying_local
+    }
+
+    /// Cooperatively cancel any in-flight network sync immediately.
+    pub(crate) fn cancel_network(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+        self.network_active = false;
+    }
+
+    pub(crate) fn reset_offline_backoff(&mut self) {
+        let now = Instant::now();
+        for health in self.peer_health.values_mut() {
+            match health {
+                PeerHealth::Offline { next_retry_at, .. }
+                | PeerHealth::Error { next_retry_at, .. } => {
+                    *next_retry_at = now;
+                }
+                _ => {}
+            }
+        }
     }
 
     pub(crate) fn blocking(&self) -> bool {
@@ -140,7 +198,7 @@ impl Panel {
     }
 
     pub(crate) fn waiting_to_leave(&self) -> bool {
-        false
+        self.pending_close.is_some()
     }
 
     pub(crate) fn has_enabled_peers(&self) -> bool {
@@ -178,14 +236,14 @@ impl WriterWorkspace {
     }
 
     pub(super) fn delivery_label(&self) -> String {
-        if self.sync.busy {
+        if self.sync.syncing() {
             return self.ui.text("Syncing…", "正在同步…").into();
         }
         let enabled = self.sync.config.peers.iter().filter(|p| p.enabled).count();
         if enabled == 0 {
             return self.ui.text("Local", "本地").into();
         }
-        if self.sync.warning {
+        if self.sync.local_error {
             return self.ui.text("Sync issue", "同步异常").into();
         }
         if self.ui.chinese {
@@ -195,7 +253,7 @@ impl WriterWorkspace {
         }
     }
 
-    /// Start the embedded P2P TCP server and background auto-sync loop.
+    /// Start the embedded P2P TCP server and low-frequency background auto-sync loop.
     pub(super) fn start_sync_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.sync.timer = None;
         self.restart_p2p_server();
@@ -205,7 +263,7 @@ impl WriterWorkspace {
         self.sync.timer = Some(cx.spawn_in(window, async move |this, cx| {
             // Brief settle delay, then run startup sync (with handoff enabled until user interacts).
             cx.background_executor()
-                .timer(Duration::from_millis(350))
+                .timer(Duration::from_millis(500))
                 .await;
             let _ = this.update(cx, |s, cx| {
                 if s.sync.config.auto_sync
@@ -218,32 +276,49 @@ impl WriterWorkspace {
 
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
-                let ok = this.update(cx, |s, cx| {
-                    s.apply_pending_p2p_reload(cx);
-                    s.drain_p2p_server_events(cx);
+                let ok = cx.update(|w, cx| {
+                    this.update(cx, |s, cx| {
+                        if let Some(action) = s.sync.pending_close
+                            && !s.sync.busy()
+                        {
+                            s.sync.pending_close = None;
+                            s.close_when_safe(action, w, cx);
+                            return;
+                        }
+                        s.apply_pending_p2p_reload(cx);
+                        s.drain_p2p_server_events(cx);
 
-                    if s.sync.busy
-                        || !s.sync.has_enabled_peers()
-                        || (!s.sync.config.auto_sync && !s.sync.pending_pull)
-                    {
-                        return;
-                    }
-                    let idle_for_sync = s.sync.last_edit.elapsed()
-                        >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
-                        && s.background_sync_ready(cx);
-                    let pull_due = s.sync.pending_pull && idle_for_sync;
-                    let push_due = s.sync.config.auto_sync && s.sync.pending_push && idle_for_sync;
-                    let heartbeat_due = s.sync.config.auto_sync
-                        && idle_for_sync
-                        && s.sync
-                            .last_sync_at
-                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
-                    if pull_due || push_due || heartbeat_due {
-                        s.sync.pending_push = false;
-                        s.trigger_p2p_sync(false, cx);
-                    }
+                        if s.sync.syncing()
+                            || s.sync.pending_close.is_some()
+                            || !s.sync.has_enabled_peers()
+                            || (!s.sync.config.auto_sync && !s.sync.pending_pull)
+                        {
+                            return;
+                        }
+                        let min_interval_ok = s.sync.last_sync_at.is_none_or(|t| {
+                            t.elapsed() >= Duration::from_secs(MIN_AUTO_SYNC_INTERVAL_SECS)
+                        });
+                        if !min_interval_ok {
+                            return;
+                        }
+                        let idle_for_sync = s.sync.last_edit.elapsed()
+                            >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
+                            && s.background_sync_ready(cx);
+                        let pull_due = s.sync.pending_pull && idle_for_sync;
+                        let push_due =
+                            s.sync.config.auto_sync && s.sync.pending_push && idle_for_sync;
+                        let heartbeat_due = s.sync.config.auto_sync
+                            && idle_for_sync
+                            && s.sync
+                                .last_sync_at
+                                .is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
+                        if pull_due || push_due || heartbeat_due {
+                            s.sync.pending_push = false;
+                            s.trigger_p2p_sync(false, cx);
+                        }
+                    })
                 });
-                if ok.is_err() {
+                if ok.is_err() || ok.as_ref().is_ok_and(|inner| inner.is_err()) {
                     break;
                 }
             }
@@ -271,9 +346,11 @@ impl WriterWorkspace {
         ) {
             Ok(srv) => {
                 self.sync.server = Some(srv);
+                self.sync.local_error = false;
             }
             Err(err) => {
                 tracing::warn!(%bind_addr, %err, "p2p listener failed to bind");
+                self.sync.local_error = true;
                 self.sync.warning = true;
                 self.sync.message = if self.ui.chinese {
                     format!("端口 {port} 监听失败：{err}")
@@ -299,10 +376,14 @@ impl WriterWorkspace {
             match ev {
                 ServerEvent::Synced(res) => {
                     self.sync.last_sync_at = Some(Instant::now());
-                    self.sync.warning = false;
+                    self.sync.reset_offline_backoff();
+                    if let Ok(cfg) = load_local_state(&self.data_root) {
+                        self.sync.config = cfg;
+                    }
                     self.apply_p2p_result(res, cx);
                 }
                 ServerEvent::Notify { .. } => {
+                    self.sync.reset_offline_backoff();
                     trigger_pull = true;
                 }
                 ServerEvent::Error(e) => {
@@ -310,24 +391,30 @@ impl WriterWorkspace {
                 }
             }
         }
-        if trigger_pull && !self.sync.busy && self.sync.has_enabled_peers() {
-            if self.background_sync_ready(cx)
+        if trigger_pull && !self.sync.syncing() && self.sync.has_enabled_peers() {
+            let min_interval_ok = self.sync.last_sync_at.is_none_or(|t| {
+                t.elapsed() >= Duration::from_secs(MIN_AUTO_SYNC_INTERVAL_SECS)
+            });
+            if min_interval_ok
+                && self.background_sync_ready(cx)
                 && self.sync.last_edit.elapsed() >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
             {
                 self.trigger_p2p_sync(false, cx);
             } else {
-                // Defer peer pull until the active typing burst settles. Keep
-                // this independent of local auto-push, which may be disabled.
                 self.sync.pending_pull = true;
             }
         }
     }
 
     pub(super) fn trigger_p2p_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
-        if self.sync.busy || self.store.is_read_only() {
+        if self.sync.syncing() || self.store.is_read_only() || self.sync.pending_close.is_some() {
             return;
         }
-        let peers: Vec<PeerConfig> = self
+        if manual {
+            self.sync.reset_offline_backoff();
+        }
+        let now = Instant::now();
+        let all_enabled: Vec<PeerConfig> = self
             .sync
             .config
             .peers
@@ -335,7 +422,7 @@ impl WriterWorkspace {
             .filter(|p| p.enabled)
             .cloned()
             .collect();
-        if peers.is_empty() {
+        if all_enabled.is_empty() {
             if manual {
                 self.sync.warning = true;
                 self.sync.message = self
@@ -350,6 +437,28 @@ impl WriterWorkspace {
             return;
         }
 
+        let peers: Vec<PeerConfig> = if manual {
+            all_enabled
+        } else {
+            all_enabled
+                .into_iter()
+                .filter(|p| {
+                    let key = normalize_peer_addr(&p.address);
+                    match self.sync.peer_health.get(&key) {
+                        None | Some(PeerHealth::Online) => true,
+                        Some(PeerHealth::LibraryMismatch { .. }) => false,
+                        Some(PeerHealth::Offline { next_retry_at, .. })
+                        | Some(PeerHealth::Error { next_retry_at, .. }) => now >= *next_retry_at,
+                    }
+                })
+                .collect()
+        };
+        if peers.is_empty() {
+            // All enabled peers are in quiet backoff or paused; nothing to do right now.
+            self.sync.last_sync_at = Some(now);
+            return;
+        }
+
         self.sync.pending_pull = false;
 
         // Capture latest workspace relay in memory; persist it on the background thread
@@ -358,7 +467,9 @@ impl WriterWorkspace {
             .current_workspace_state(cx)
             .map(|ws| (ws, self.layout_snapshot(cx)));
 
-        self.sync.busy = true;
+        let cancel = Arc::new(AtomicBool::new(false));
+        self.sync.cancel = Arc::clone(&cancel);
+        self.sync.network_active = true;
         if manual {
             self.sync.warning = false;
             self.sync.message = self.ui.text("Syncing with peers…", "正在与局域网设备同步…").into();
@@ -371,23 +482,50 @@ impl WriterWorkspace {
         let config_version = self.sync.config_version;
         let chinese = self.ui.chinese;
 
+        let cancel_bg = Arc::clone(&cancel);
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
+                    if cancel_bg.load(Ordering::Acquire) {
+                        return (Vec::new(), None);
+                    }
                     if let Some((ws, extras)) = relay_snapshot {
                         let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                         let _ = update_local_relay(&store, &ws, Some(&extras));
                     }
-                    let mut results = Vec::new();
-                    let mut errors = Vec::new();
-                    for peer in &peers {
-                        match sync_with_peer(&store, &peer.address, &lock) {
-                            Ok(res) => results.push((peer.name.clone(), res)),
-                            Err(err) => errors.push((peer.name.clone(), err.to_string())),
-                        }
-                    }
-                    let refreshed = load_local_state(store.vault_root()).ok();
-                    (results, errors, refreshed)
+                    // Run peer syncs concurrently so one sleeping/offline peer never delays online peers.
+                    let outcomes: Vec<(String, String, Result<ApplyResult, SyncError>)> =
+                        std::thread::scope(|scope| {
+                            let handles: Vec<_> = peers
+                                .iter()
+                                .map(|peer| {
+                                    let store = Arc::clone(&store);
+                                    let lock = Arc::clone(&lock);
+                                    let cancel = Arc::clone(&cancel_bg);
+                                    let addr = peer.address.clone();
+                                    let name = peer.name.clone();
+                                    scope.spawn(move || {
+                                        let res = sync_with_peer_cancellable(
+                                            &store,
+                                            &addr,
+                                            &lock,
+                                            Some(&cancel),
+                                        );
+                                        (normalize_peer_addr(&addr), name, res)
+                                    })
+                                })
+                                .collect();
+                            handles
+                                .into_iter()
+                                .filter_map(|h| h.join().ok())
+                                .collect()
+                        });
+                    let refreshed = if cancel_bg.load(Ordering::Acquire) {
+                        None
+                    } else {
+                        load_local_state(store.vault_root()).ok()
+                    };
+                    (outcomes, refreshed)
                 })
                 .await;
 
@@ -395,9 +533,15 @@ impl WriterWorkspace {
                 if s.generation != generation {
                     return;
                 }
-                let (results, errors, refreshed) = outcome;
-                s.sync.busy = false;
-                s.sync.last_sync_at = Some(Instant::now());
+                let was_cancelled = cancel.load(Ordering::Acquire);
+                s.sync.network_active = false;
+                if was_cancelled {
+                    cx.notify();
+                    return;
+                }
+                let (outcomes, refreshed) = outcome;
+                let now = Instant::now();
+                s.sync.last_sync_at = Some(now);
                 if let Some(cfg) = refreshed
                     && s.sync.config_version == config_version
                 {
@@ -405,14 +549,80 @@ impl WriterWorkspace {
                 }
 
                 let mut total_changes = 0usize;
-                for (_, res) in results {
-                    if res.any_local_change() {
-                        total_changes += 1;
+                let mut succeeded = 0usize;
+                let mut offline_names: Vec<String> = Vec::new();
+                let mut serious_error: Option<(String, String)> = None;
+
+                for (norm_addr, peer_name, res) in outcomes {
+                    match res {
+                        Ok(apply) => {
+                            succeeded += 1;
+                            s.sync.peer_health.insert(norm_addr, PeerHealth::Online);
+                            if apply.any_local_change() {
+                                total_changes += 1;
+                            }
+                            s.sync.applying_local = true;
+                            s.apply_p2p_result(apply, cx);
+                            s.sync.applying_local = false;
+                        }
+                        Err(err) => match err.kind {
+                            SyncErrorKind::Cancelled => {}
+                            SyncErrorKind::Offline | SyncErrorKind::PeerBusy => {
+                                let prev_fails = match s.sync.peer_health.get(&norm_addr) {
+                                    Some(PeerHealth::Offline {
+                                        consecutive_failures, ..
+                                    }) => *consecutive_failures,
+                                    _ => 0,
+                                };
+                                let fails = prev_fails.saturating_add(1);
+                                let shift = (fails - 1).min(3);
+                                let delay = (OFFLINE_BACKOFF_BASE_SECS << shift)
+                                    .min(OFFLINE_BACKOFF_MAX_SECS);
+                                s.sync.peer_health.insert(
+                                    norm_addr,
+                                    PeerHealth::Offline {
+                                        consecutive_failures: fails,
+                                        next_retry_at: now + Duration::from_secs(delay),
+                                    },
+                                );
+                                offline_names.push(peer_name);
+                            }
+                            SyncErrorKind::LibraryMismatch => {
+                                s.sync.peer_health.insert(
+                                    norm_addr,
+                                    PeerHealth::LibraryMismatch {
+                                        _detail: err.detail.clone(),
+                                    },
+                                );
+                                if serious_error.is_none() {
+                                    serious_error = Some((peer_name, err.detail));
+                                }
+                            }
+                            SyncErrorKind::ProtocolMismatch | SyncErrorKind::LocalError => {
+                                s.sync.peer_health.insert(
+                                    norm_addr,
+                                    PeerHealth::Error {
+                                        _detail: err.detail.clone(),
+                                        next_retry_at: now + Duration::from_secs(HEARTBEAT_SECS),
+                                    },
+                                );
+                                if serious_error.is_none() {
+                                    serious_error = Some((peer_name, err.detail));
+                                }
+                            }
+                        },
                     }
-                    s.apply_p2p_result(res, cx);
                 }
 
-                if errors.is_empty() {
+                // Never mark toolbar as "Sync issue" just because a peer is sleeping/offline!
+                if let Some((name, detail)) = serious_error {
+                    s.sync.warning = true;
+                    s.sync.message = if chinese {
+                        format!("{name} 同步受阻：{detail}")
+                    } else {
+                        format!("{name} sync blocked: {detail}")
+                    };
+                } else if succeeded > 0 {
                     s.sync.warning = false;
                     s.sync.message = if total_changes > 0 {
                         if chinese {
@@ -429,14 +639,18 @@ impl WriterWorkspace {
                     } else {
                         String::new()
                     };
-                } else {
-                    let first = &errors[0];
-                    s.sync.warning = manual || total_changes == 0;
+                } else if manual && !offline_names.is_empty() {
+                    s.sync.warning = false;
                     s.sync.message = if chinese {
-                        format!("{} 暂不可达：{}", first.0, first.1)
+                        format!("{} 当前离线或休眠，上线后将自动同步", offline_names[0])
                     } else {
-                        format!("{} unreachable: {}", first.0, first.1)
+                        format!("{} is offline or asleep; will sync when back online", offline_names[0])
                     };
+                } else {
+                    s.sync.warning = false;
+                    if !manual {
+                        s.sync.message.clear();
+                    }
                 }
                 // After startup sync finishes once, don't keep auto-handoff armed indefinitely.
                 s.sync.allow_handoff = false;
@@ -521,7 +735,7 @@ impl WriterWorkspace {
             self.sync.pending_reload = None;
             return;
         }
-        if self.sync.busy
+        if self.sync.applying_local
             || !self.background_sync_ready(cx)
             || self.editor_session.read(cx).has_pending_input()
         {
@@ -653,7 +867,6 @@ impl WriterWorkspace {
             .trim()
             .to_owned();
         let port_raw = self.sync.port_input.read(cx).value().trim().to_owned();
-        let token = self.sync.token_input.read(cx).value().trim().to_owned();
 
         let port = port_raw.parse::<u16>().unwrap_or(DEFAULT_PORT);
         if !name.is_empty() {
@@ -661,9 +874,6 @@ impl WriterWorkspace {
         }
         let port_changed = self.sync.config.listen_port != port;
         self.sync.config.listen_port = port;
-        if !token.is_empty() {
-            self.sync.config.sync_token = token;
-        }
         if let Err(err) = self.persist_p2p_user_config(cx) {
             self.sync.warning = true;
             self.sync.message = format!("保存同步配置失败：{err}");
@@ -677,24 +887,6 @@ impl WriterWorkspace {
                 i.set_value(port.to_string(), window, cx);
             });
         }
-        cx.notify();
-    }
-
-    pub(super) fn regenerate_p2p_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let tok = generate_sync_token();
-        self.sync.config.sync_token = tok.clone();
-        self.sync
-            .token_input
-            .update(cx, |i, cx| i.set_value(tok, window, cx));
-        let _ = self.persist_p2p_user_config(cx);
-        self.sync.warning = false;
-        self.sync.message = self
-            .ui
-            .text(
-                "Generated new token — copy it to your other devices",
-                "已生成新配对口令，请复制到其他设备",
-            )
-            .into();
         cx.notify();
     }
 
@@ -827,11 +1019,10 @@ pub(crate) fn run_daemon_cli(vault: &Path, port_override: Option<u16>) -> i32 {
     };
 
     println!(
-        "Sanxiu P2P sync-daemon listening on {bind}\n  vault: {}\n  device: {} ({})\n  token: {}\n  peers: {}",
+        "Sanxiu P2P sync-daemon listening on {bind}\n  vault: {}\n  device: {} ({})\n  peers: {}",
         store.vault_root().display(),
         cfg.device_name,
         cfg.device_id,
-        redact_sync_token(&cfg.sync_token),
         cfg.peers.len()
     );
 
@@ -865,19 +1056,6 @@ pub(crate) fn run_daemon_cli(vault: &Path, port_override: Option<u16>) -> i32 {
             }
         }
         std::thread::sleep(Duration::from_secs(1));
-    }
-}
-
-fn redact_sync_token(token: &str) -> String {
-    let trimmed = token.trim();
-    if trimmed.is_empty() {
-        return "<unset>".to_owned();
-    }
-    if trimmed.chars().count() <= 4 {
-        "****".to_owned()
-    } else {
-        let prefix: String = trimmed.chars().take(4).collect();
-        format!("{prefix}****")
     }
 }
 
@@ -932,7 +1110,6 @@ pub(crate) fn run_sync_status_cli(vault: &Path) -> i32 {
     println!("Vault:       {}", vault.display());
     println!("Device:      {} ({})", cfg.device_name, cfg.device_id);
     println!("Listen port: {}", cfg.listen_port);
-    println!("Sync token:  {}", redact_sync_token(&cfg.sync_token));
     println!("Auto sync:   {}", cfg.auto_sync);
     println!("Peers ({}):", cfg.peers.len());
     for p in &cfg.peers {

@@ -5,8 +5,8 @@ use super::capture_sync::merge_capture_state;
 use super::hlc::physical_now_ms;
 use super::model::*;
 use super::state::{
-    SEED_DEMO_NOTE_ID, canonical_bytes, group_digest, has_blob, note_meta_digest, relation_digest,
-    save_local_state, sha256_hex, sync_parent,
+    canonical_bytes, group_digest, has_blob, note_meta_digest, relation_digest, save_local_state,
+    sha256_hex, sync_parent,
 };
 use sanxiu_store::file_library::{
     Attachment,
@@ -38,7 +38,7 @@ pub fn diff_missing_blobs(
         }
         let need_note = match local.notes.get(id) {
             None => true,
-            Some(ln) => ln.content_sha256 != rn.content_sha256 && !ln.ancestry.contains(&short_hash(&rn.content_sha256)),
+            Some(ln) => ln.content_sha256 != rn.content_sha256 && !vv_dominates(&ln.vv, &rn.vv),
         };
         if need_note && !rn.blob_sha256.is_empty() {
             let bref = BlobRef {
@@ -158,9 +158,32 @@ pub(crate) fn merge_and_apply_with_options(
     // Track whether Plan B main store needs an atomic commit.
     let mut need_plan_b_commit = false;
 
-    // Pre-check groups changes.
+    // Pre-check groups changes (respecting group purge tombstones).
     let mut merged_groups: BTreeMap<String, GroupSyncEntry> = local_manifest.groups.clone();
+    let purged_local_groups: Vec<String> = merged_groups
+        .iter()
+        .filter_map(|(gid, lg)| {
+            if gid == "inbox" || remote.groups.contains_key(gid) {
+                return None;
+            }
+            let th = local_state.tombstones.get(&format!("group:{gid}"))?;
+            (th > &lg.updated_hlc).then(|| gid.clone())
+        })
+        .collect();
+    for gid in purged_local_groups {
+        merged_groups.remove(&gid);
+        local_state.groups.remove(&gid);
+        local_state.group_digests.remove(&gid);
+        result.groups_changed = true;
+        need_plan_b_commit = true;
+    }
     for (gid, rg) in &remote.groups {
+        if gid != "inbox"
+            && let Some(th) = local_state.tombstones.get(&format!("group:{gid}"))
+            && th >= &rg.updated_hlc
+        {
+            continue;
+        }
         let take = match merged_groups.get(gid) {
             None => true,
             Some(lg) if rg.updated_hlc > lg.updated_hlc && rg != lg => true,
@@ -177,6 +200,7 @@ pub(crate) fn merge_and_apply_with_options(
                 "archived": i64::from(rg.archived),
                 "deleted": i64::from(rg.deleted),
             });
+            local_state.tombstones.remove(&format!("group:{gid}"));
             merged_groups.insert(gid.clone(), rg.clone());
             local_state.groups.insert(gid.clone(), rg.updated_hlc.clone());
             local_state
@@ -193,7 +217,7 @@ pub(crate) fn merge_and_apply_with_options(
             entry: NoteSyncEntry,
             doc: Value,
             meta_from_local: bool,
-            merge_local_sha: Option<String>,
+            merged_vv: VersionVector,
         },
         UpdateMetaOnly(NoteSyncEntry),
         ConflictCopy {
@@ -202,6 +226,7 @@ pub(crate) fn merge_and_apply_with_options(
             remote_entry: Box<NoteSyncEntry>,
             remote_doc: Value,
             copy_id: String,
+            merged_vv: VersionVector,
         },
         PurgeLocal,
     }
@@ -219,36 +244,6 @@ pub(crate) fn merge_and_apply_with_options(
         let r = remote.notes.get(&id);
         let tomb = local_state.tombstones.get(&format!("note:{id}")).cloned();
 
-        // When a pristine vault adopts a remote library, any untouched local `demo-m03`
-        // welcome note must either take remote's version cleanly or be dropped without
-        // creating conflict copies or tombstones.
-        if adopting_remote && id == SEED_DEMO_NOTE_ID && l.is_some() {
-            match r {
-                Some(rn) => {
-                    if let Some(raw) = blobs.get(&rn.blob_sha256) {
-                        let doc: Value = serde_json::from_slice(raw)?;
-                        note_actions.insert(
-                            id.clone(),
-                            NoteAction::TakeRemote {
-                                entry: rn.clone(),
-                                doc,
-                                meta_from_local: false,
-                                merge_local_sha: None,
-                            },
-                        );
-                        result.notes_changed.push(id);
-                        need_plan_b_commit = true;
-                    }
-                }
-                None => {
-                    note_actions.insert(id.clone(), NoteAction::PurgeLocal);
-                    result.notes_changed.push(id);
-                    need_plan_b_commit = true;
-                }
-            }
-            continue;
-        }
-
         match (l, r) {
             (None, Some(rn)) => {
                 // Edit-wins-over-delete: if remote content is newer than tombstone, keep it!
@@ -265,10 +260,10 @@ pub(crate) fn merge_and_apply_with_options(
                 note_actions.insert(
                     id.clone(),
                     NoteAction::TakeRemote {
+                        merged_vv: rn.vv.clone(),
                         entry: rn.clone(),
                         doc,
                         meta_from_local: false,
-                        merge_local_sha: None,
                     },
                 );
                 result.notes_changed.push(id);
@@ -286,8 +281,12 @@ pub(crate) fn merge_and_apply_with_options(
                 }
             }
             (Some(ln), Some(rn)) => {
+                let merged_vv = vv_merge(&ln.vv, &rn.vv);
                 if ln.content_sha256 == rn.content_sha256 {
-                    // Same content; check if remote metadata is newer.
+                    // Same content; keep merged version vector and check if remote metadata is newer.
+                    if let Some(causal) = local_state.notes.get_mut(&id) {
+                        causal.vv = merged_vv;
+                    }
                     if rn.meta_hlc > ln.meta_hlc
                         && (rn.group_id != ln.group_id
                             || rn.manual_order != ln.manual_order
@@ -302,13 +301,11 @@ pub(crate) fn merge_and_apply_with_options(
                     continue;
                 }
 
-                // Content differs: check ancestry for fast-forward vs true conflict!
-                let remote_is_newer_descendant =
-                    rn.ancestry.contains(&short_hash(&ln.content_sha256));
-                let local_is_newer_descendant =
-                    ln.ancestry.contains(&short_hash(&rn.content_sha256));
+                // Content differs: use exact per-note VersionVector for fast-forward vs true concurrent conflict!
+                let remote_is_newer_descendant = vv_strictly_ahead(&rn.vv, &ln.vv);
+                let local_is_newer_descendant = vv_strictly_ahead(&ln.vv, &rn.vv);
 
-                if local_is_newer_descendant && !remote_is_newer_descendant {
+                if local_is_newer_descendant {
                     // Local is strictly ahead; still check orthogonal metadata LWW.
                     if rn.meta_hlc > ln.meta_hlc
                         && (rn.group_id != ln.group_id
@@ -319,7 +316,7 @@ pub(crate) fn merge_and_apply_with_options(
                         result.notes_changed.push(id);
                         need_plan_b_commit = true;
                     }
-                } else if remote_is_newer_descendant && !local_is_newer_descendant {
+                } else if remote_is_newer_descendant {
                     // Fast-forward to remote content!
                     let Some(raw) = blobs.get(&rn.blob_sha256) else {
                         continue;
@@ -331,17 +328,14 @@ pub(crate) fn merge_and_apply_with_options(
                             entry: rn.clone(),
                             doc,
                             meta_from_local: ln.meta_hlc > rn.meta_hlc,
-                            merge_local_sha: Some(ln.content_sha256.clone()),
+                            merged_vv,
                         },
                     );
                     result.notes_changed.push(id);
                     need_plan_b_commit = true;
                 } else {
-                    // Disjoint hashes/ancestries: fetch remote doc and first check whether
-                    // both sides actually have identical semantic body (e.g., same welcome
-                    // note created at different timestamps, or same conflict copy with
-                    // different provenance device labels). Never fork a conflict copy when
-                    // the content itself is identical!
+                    // Concurrent version vectors: fetch remote doc and first check whether
+                    // both sides actually have identical semantic body.
                     let Some(raw) = blobs.get(&rn.blob_sha256) else {
                         continue;
                     };
@@ -363,16 +357,14 @@ pub(crate) fn merge_and_apply_with_options(
                                     entry: rn.clone(),
                                     doc,
                                     meta_from_local: ln.meta_hlc > rn.meta_hlc,
-                                    merge_local_sha: Some(ln.content_sha256.clone()),
+                                    merged_vv,
                                 },
                             );
                             result.notes_changed.push(id);
                             need_plan_b_commit = true;
                         } else {
                             if let Some(causal) = local_state.notes.get_mut(&id) {
-                                causal.push_ancestry(&rn.content_sha256);
-                                let lsha = causal.content_sha256.clone();
-                                causal.push_ancestry(&lsha);
+                                causal.vv = merged_vv;
                             }
                             if rn.meta_hlc > ln.meta_hlc
                                 && (rn.group_id != ln.group_id
@@ -396,8 +388,9 @@ pub(crate) fn merge_and_apply_with_options(
                     } else {
                         &rn.content_sha256
                     };
-                    // Deterministic conflict copy ID so both machines create the exact same ID!
-                    let copy_id = format!("{id}-conflict-{}", short_hash(loser_sha));
+                    // Strip any existing `-conflict-...` suffix so conflict copy IDs NEVER chain!
+                    let base_id = id.split("-conflict-").next().unwrap_or(&id);
+                    let copy_id = format!("{base_id}-conflict-{}", short_hash(loser_sha));
                     if !local_manifest.notes.contains_key(&copy_id) {
                         result.conflicts_created.push((id.clone(), copy_id.clone()));
                     }
@@ -409,6 +402,7 @@ pub(crate) fn merge_and_apply_with_options(
                             remote_entry: Box::new(rn.clone()),
                             remote_doc: doc,
                             copy_id,
+                            merged_vv,
                         },
                     );
                     result.notes_changed.push(id);
@@ -486,9 +480,14 @@ pub(crate) fn merge_and_apply_with_options(
         let remote_assets = remote.assets.clone();
         let remote_asset_refs = remote.asset_refs.clone();
         let remote_trash = remote.trash.clone();
-        let mut created_conflict_copies: Vec<(String, super::hlc::Hlc, super::hlc::Hlc, String)> =
-            Vec::new();
-        let mut synced_note_ids: Vec<String> = Vec::new();
+        let mut created_conflict_copies: Vec<(
+            String,
+            super::hlc::Hlc,
+            super::hlc::Hlc,
+            VersionVector,
+            String,
+        )> = Vec::new();
+        let mut synced_note_ids: Vec<(String, u64)> = Vec::new();
 
         store.writer().apply_p2p_state(|state, versions| {
             // 1a. Update directory nodes, guaranteeing unique positive `order_key` values even
@@ -651,7 +650,7 @@ pub(crate) fn merge_and_apply_with_options(
                         entry: rn,
                         mut doc,
                         meta_from_local,
-                        merge_local_sha,
+                        merged_vv,
                     } => {
                         let existing_row = state.notes.get(&id).cloned();
                         let safe_group = if meta_from_local {
@@ -743,19 +742,15 @@ pub(crate) fn merge_and_apply_with_options(
                         } else {
                             rn.meta_hlc.clone()
                         };
-                        let mut causal = NoteCausal {
+                        let causal = NoteCausal {
                             content_sha256: rn.content_sha256.clone(),
                             content_hlc: rn.content_hlc.clone(),
                             meta_hlc,
-                            ancestry: rn.ancestry.clone(),
+                            vv: merged_vv,
                             meta_digest: m_digest,
                         };
-                        if let Some(prev_sha) = merge_local_sha {
-                            causal.push_ancestry(&prev_sha);
-                        }
-                        causal.push_ancestry(&rn.content_sha256);
                         local_state.notes.insert(id.clone(), causal);
-                        synced_note_ids.push(id.clone());
+                        synced_note_ids.push((id.clone(), cur_rev));
                     }
                     NoteAction::ConflictCopy {
                         winner_is_remote,
@@ -763,6 +758,7 @@ pub(crate) fn merge_and_apply_with_options(
                         remote_entry: rn,
                         mut remote_doc,
                         copy_id,
+                        merged_vv,
                     } => {
                         let loser_entry = if winner_is_remote { &ln } else { &rn };
                         let copy_group = if merged_groups.contains_key(&loser_entry.group_id) {
@@ -816,7 +812,7 @@ pub(crate) fn merge_and_apply_with_options(
                                 .get(&id)
                                 .map(note_meta_digest)
                                 .unwrap_or_default();
-                            let mut causal = NoteCausal {
+                            let causal = NoteCausal {
                                 content_sha256: rn.content_sha256.clone(),
                                 content_hlc: rn.content_hlc.clone(),
                                 meta_hlc: if take_remote_meta {
@@ -824,18 +820,14 @@ pub(crate) fn merge_and_apply_with_options(
                                 } else {
                                     ln.meta_hlc.clone()
                                 },
-                                ancestry: rn.ancestry.clone(),
+                                vv: merged_vv,
                                 meta_digest: m_digest,
                             };
-                            causal.push_ancestry(&ln.content_sha256);
-                            causal.push_ancestry(&rn.content_sha256);
                             local_state.notes.insert(id.clone(), causal);
-                            synced_note_ids.push(id.clone());
+                            synced_note_ids.push((id.clone(), cur_rev));
                         } else if let Some(causal) = local_state.notes.get_mut(&id) {
-                            // Local wins: include remote sha in ancestry so future syncs don't re-conflict!
-                            causal.push_ancestry(&rn.content_sha256);
-                            let lsha = causal.content_sha256.clone();
-                            causal.push_ancestry(&lsha);
+                            // Local wins: adopt merged VV so future syncs don't re-conflict!
+                            causal.vv = merged_vv;
                         }
 
                         // Create 100% symmetric deterministic conflict copy using `loser_entry`
@@ -907,6 +899,7 @@ pub(crate) fn merge_and_apply_with_options(
                                 copy_id,
                                 loser_entry.content_hlc.clone(),
                                 loser_entry.meta_hlc.clone(),
+                                loser_entry.vv.clone(),
                                 copy_meta_digest,
                             ));
                         }
@@ -1021,32 +1014,38 @@ pub(crate) fn merge_and_apply_with_options(
         // Ensure newly created conflict copies get deterministic causal records matching
         // their committed disk checksums, so neither peer invents fresh conflicting HLCs
         // on the next `build_manifest`.
-        for (copy_id, content_hlc, meta_hlc, meta_digest) in created_conflict_copies {
+        for (copy_id, content_hlc, meta_hlc, vv, meta_digest) in created_conflict_copies {
             if let Some(doc) = post_snap.state().docs.get(&copy_id)
                 && let Some(actual_sha) = doc["content_sha256"].as_str()
             {
-                let mut causal = NoteCausal {
+                let causal = NoteCausal {
                     content_sha256: actual_sha.to_owned(),
                     content_hlc,
                     meta_hlc,
-                    ancestry: Vec::new(),
+                    vv,
                     meta_digest,
                 };
-                causal.push_ancestry(actual_sha);
                 local_state.notes.insert(copy_id, causal);
             }
         }
-        // Keep synced primary notes' stored `content_sha256` aligned with disk so
-        // `build_manifest` never mistakes a merged doc for a brand-new local edit.
-        for nid in synced_note_ids {
-            if let (Some(causal), Some(doc)) = (
-                local_state.notes.get_mut(&nid),
-                post_snap.state().docs.get(&nid),
-            ) && let Some(actual_sha) = doc["content_sha256"].as_str()
+        // Keep synced primary notes' stored `content_sha256` aligned with disk ONLY if
+        // no concurrent local edit has already advanced `head_rev` since `apply_p2p_state`.
+        for (nid, expected_rev) in synced_note_ids {
+            let rev_matches = post_snap
+                .state()
+                .notes
+                .get(&nid)
+                .and_then(|r| r["head_rev"].as_u64())
+                == Some(expected_rev);
+            if rev_matches
+                && let (Some(causal), Some(doc)) = (
+                    local_state.notes.get_mut(&nid),
+                    post_snap.state().docs.get(&nid),
+                )
+                && let Some(actual_sha) = doc["content_sha256"].as_str()
                 && causal.content_sha256 != actual_sha
             {
                 causal.content_sha256 = actual_sha.to_owned();
-                causal.push_ancestry(actual_sha);
             }
         }
         local_state.last_seen_seq = post_snap.seq();

@@ -265,6 +265,17 @@ impl WriterStore {
         rx.recv().map_err(|_| writer_closed())?
     }
 
+    /// Reclaim all unreferenced files and compact the local SQLite index.
+    pub fn compact_now(&self) -> Result<(), StoreError> {
+        if self.is_read_only() {
+            return Ok(());
+        }
+        let _ = self.flush();
+        self.writer.compact_now()?;
+        crate::file_library::index::compact_index(&self.root);
+        Ok(())
+    }
+
     pub(crate) fn commit_operation(
         &self,
         op: Operation,

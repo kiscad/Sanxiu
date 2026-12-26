@@ -638,12 +638,17 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
+        // Cancel any in-flight network sync immediately so offline/sleeping peers
+        // never block closing the window or quitting the app.
+        self.sync.cancel_network();
         if self.sync.busy() {
+            // Only a brief local atomic commit is in progress; queue close to finish automatically.
+            self.sync.pending_close = Some(action);
             self.status_banner = self
                 .ui
                 .text(
-                    "Sync in progress · retry close when finished",
-                    "正在同步，完成后请再关闭窗口",
+                    "Finishing local write before closing…",
+                    "正在完成本地写入，即将关闭…",
                 )
                 .into();
             cx.notify();
@@ -665,6 +670,9 @@ impl WriterWorkspace {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.store.is_read_only() {
+            let _ = self.store.compact_now();
+        }
         if !self.store.is_read_only() && self.sync.has_enabled_peers() {
             let store = Arc::clone(&self.store);
             let peers: Vec<String> = self

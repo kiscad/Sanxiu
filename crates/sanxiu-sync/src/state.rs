@@ -15,20 +15,9 @@ use std::path::{Path, PathBuf};
 use sanxiu_core::NoteId;
 
 pub const SYNC_STATE_REL: &str = "local/p2p_sync.json";
-pub const P2P_FORMAT_VERSION: u32 = 1;
-pub const SEED_DEMO_NOTE_ID: &str = "demo-m03";
-pub const SEED_DEMO_NOTE_SOURCE: &str = "# 合上书，我还记得什么？\n## 先试着讲一遍\n主动回忆(fn)时，我才发现，有些概念读着很熟，自己却讲不清楚。\n\n## 给自己出一道题\n> 如果要教朋友一个刚学会的概念，我会举什么例子？\n\n- 合上资料，用自己的话解释一次。\n- 对照原文，补上刚才漏掉的条件。\n- 明天换个例子，再试一次。";
-
-pub(crate) fn is_pristine_seed_doc(id: &str, row: &Value, doc: &Value) -> bool {
-    id == SEED_DEMO_NOTE_ID
-        && row["group_id"].as_str() == Some("inbox")
-        && row["head_rev"].as_u64() == Some(0)
-        && row["deleted"] == 0
-        && row["favorite"] == 0
-        && row["material"] == 0
-        && doc["source"].as_str() == Some(SEED_DEMO_NOTE_SOURCE)
-        && doc["bound"].as_array().is_some_and(Vec::is_empty)
-}
+pub const P2P_FORMAT_VERSION: u32 = 2;
+const LEGACY_DEMO_NOTE_ID: &str = "demo-m03";
+const LEGACY_DEMO_NOTE_SOURCE: &str = "# 合上书，我还记得什么？\n## 先试着讲一遍\n主动回忆(fn)时，我才发现，有些概念读着很熟，自己却讲不清楚。\n\n## 给自己出一道题\n> 如果要教朋友一个刚学会的概念，我会举什么例子？\n\n- 合上资料，用自己的话解释一次。\n- 对照原文，补上刚才漏掉的条件。\n- 明天换个例子，再试一次。";
 
 fn state_has_only_default_inbox(st: &sanxiu_store::file_library::State) -> bool {
     let nodes = st.directory["nodes"]
@@ -56,46 +45,146 @@ fn state_has_empty_relations(st: &sanxiu_store::file_library::State) -> bool {
     .all(|t| st.relations[*t].as_array().is_none_or(Vec::is_empty))
 }
 
-pub(crate) fn state_is_pristine_seed_only(st: &sanxiu_store::file_library::State) -> bool {
-    if !st.history.is_empty()
-        || !st.media["assets"].as_array().is_none_or(Vec::is_empty)
-        || !state_has_only_default_inbox(st)
-        || !state_has_empty_relations(st)
-    {
-        return false;
-    }
-    if st.notes.is_empty() {
-        return true;
-    }
-    if st.notes.len() == 1
-        && let (Some(row), Some(doc)) = (st.notes.get(SEED_DEMO_NOTE_ID), st.docs.get(SEED_DEMO_NOTE_ID))
-    {
-        return is_pristine_seed_doc(SEED_DEMO_NOTE_ID, row, doc);
-    }
-    false
+pub(crate) fn state_is_empty(st: &sanxiu_store::file_library::State) -> bool {
+    st.notes.is_empty()
+        && st.history.is_empty()
+        && st.media["assets"].as_array().is_none_or(Vec::is_empty)
+        && state_has_only_default_inbox(st)
+        && state_has_empty_relations(st)
 }
 
-/// Returns `true` when the vault has no user data yet (completely empty, or only
-/// contains the unmodified first-launch welcome note `demo-m03` in the default Inbox).
+/// Returns `true` when the vault has no user data yet (completely empty).
 pub fn vault_is_pristine_for_adoption(store: &WriterStore, manifest: &SyncManifest) -> bool {
-    if !manifest.history.is_empty() || !manifest.captures.is_empty() {
+    if !manifest.notes.is_empty()
+        || !manifest.history.is_empty()
+        || !manifest.captures.is_empty()
+        || !manifest.assets.is_empty()
+    {
         return false;
     }
-    if manifest.notes.is_empty() {
-        return true;
+    store
+        .writer()
+        .snapshot()
+        .ok()
+        .is_some_and(|snap| state_is_empty(snap.state()))
+}
+
+/// Safely purge any legacy chained `demo-m03-conflict-*` copies whose body
+/// (after stripping the leading conflict provenance banner) matches the old
+/// untouched welcome note text. Never touches any user-edited note.
+pub fn purge_legacy_demo_conflicts(store: &WriterStore) -> Result<usize, StoreError> {
+    if store.is_read_only() {
+        return Ok(0);
     }
-    if manifest.notes.len() == 1
-        && manifest.notes.contains_key(SEED_DEMO_NOTE_ID)
-        && manifest.assets.is_empty()
-        && let Ok(snap) = store.writer().snapshot()
+    store.flush()?;
+    let snap = store.writer().snapshot()?;
+    let st = snap.state();
+    let prefix = format!("{LEGACY_DEMO_NOTE_ID}-conflict-");
+    let mut zombie_ids: Vec<String> = Vec::new();
+    for id in st.notes.keys() {
+        if !id.starts_with(&prefix) {
+            continue;
+        }
+        let Some(doc) = st.docs.get(id) else {
+            continue;
+        };
+        let Some(mut src) = doc["source"].as_str() else {
+            continue;
+        };
+        while src.starts_with("<!-- 冲突副本") {
+            let Some((_, rest)) = src.split_once("-->\n") else {
+                break;
+            };
+            src = rest;
+        }
+        if src == LEGACY_DEMO_NOTE_SOURCE {
+            zombie_ids.push(id.clone());
+        }
+    }
+    drop(snap);
+
+    if zombie_ids.is_empty() {
+        return Ok(0);
+    }
+
+    let count = zombie_ids.len();
+    let zombie_set: BTreeSet<String> = zombie_ids.iter().cloned().collect();
+    store.writer().apply_p2p_state(|state, versions| {
+        for id in &zombie_ids {
+            state.notes.remove(id);
+            state.docs.remove(id);
+        }
+        if let Some(t) = state.directory["trash"].as_array_mut() {
+            t.retain(|r| {
+                r["entity_id"]
+                    .as_str()
+                    .is_none_or(|eid| !zombie_set.contains(eid))
+            });
+        }
+        let mut removed_versions: BTreeSet<String> = BTreeSet::new();
+        state.history.retain(|h| {
+            if h["sheet_id"]
+                .as_str()
+                .is_some_and(|sid| zombie_set.contains(sid))
+            {
+                if let Some(vid) = h["id"].as_str() {
+                    removed_versions.insert(vid.to_owned());
+                }
+                false
+            } else {
+                true
+            }
+        });
+        for vid in &removed_versions {
+            versions.remove(vid);
+        }
+        if let Some(refs) = state.media["asset_refs"].as_array_mut() {
+            refs.retain(|r| {
+                let is_sheet_ref = r["owner_kind"] == "sheet"
+                    && r["owner_id"]
+                        .as_str()
+                        .is_some_and(|oid| zombie_set.contains(oid));
+                let is_hist_ref = r["owner_kind"] == "history"
+                    && r["owner_id"]
+                        .as_str()
+                        .is_some_and(|oid| removed_versions.contains(oid));
+                !is_sheet_ref && !is_hist_ref
+            });
+        }
+        for rel_table in ["sheet_keywords", "sheet_goals", "sheet_pins", "glue_members"] {
+            if let Some(arr) = state.relations[rel_table].as_array_mut() {
+                arr.retain(|r| {
+                    r["sheet_id"]
+                        .as_str()
+                        .is_none_or(|sid| !zombie_set.contains(sid))
+                });
+            }
+        }
+        Ok(Vec::new())
+    })?;
+
+    // Clean up local sync state & record tombstones so peers purge them too.
+    let vault = store.vault_root();
+    let mut local = load_local_state(vault)?;
+    let dev_id = local.device_id.clone();
+    for id in &zombie_ids {
+        let t = local.clock.tick(&dev_id);
+        local.tombstones.insert(format!("note:{id}"), t);
+        local.notes.remove(id);
+    }
+    save_local_state(vault, &local)?;
+
+    if let Ok(view) = sanxiu_store::file_library::fast::FastView::open(vault)
+        && let Ok(mut updater) = sanxiu_store::file_library::index::IndexUpdater::open_or_create(&view)
     {
-        return state_is_pristine_seed_only(snap.state());
+        let _ = updater.catch_up(&view);
     }
-    false
+    let _ = store.compact_now();
+    Ok(count)
 }
 
 /// Atomically update ONLY user-editable sync settings (`device_name`, `listen_port`,
-/// `sync_token`, `auto_sync`, `peers`) on disk without clobbering causal state
+/// `auto_sync`, `peers`) on disk without clobbering causal state
 /// (`notes`, `groups`, `tombstones`, `clock`, `synced_library_id`, `peer_watermarks`).
 pub fn save_user_config(
     vault_root: &Path,
@@ -104,7 +193,6 @@ pub fn save_user_config(
     let mut disk = load_local_state(vault_root)?;
     disk.device_name = config.device_name.clone();
     disk.listen_port = config.listen_port;
-    disk.sync_token = config.sync_token.clone();
     disk.auto_sync = config.auto_sync;
     let existing_by_addr: BTreeMap<String, PeerConfig> = disk
         .peers
@@ -156,7 +244,7 @@ pub fn save_local_state(vault_root: &Path, state: &LocalSyncState) -> Result<(),
     if !dir.is_dir() {
         sanxiu_store::profile::create_private_dir(&dir)?;
     }
-    let bytes = serde_json::to_vec_pretty(state)?;
+    let bytes = serde_json::to_vec(state)?;
     let mut tmp = tempfile::Builder::new()
         .prefix(".p2p-")
         .tempfile_in(&dir)?;
@@ -265,13 +353,17 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
         let m_digest = note_meta_digest(row);
 
         let entry = if let Some(existing) = local.notes.get_mut(id) {
+            if existing.vv.is_empty() {
+                existing.bump_vv(&dev_id);
+                state_dirty = true;
+            }
             if existing.content_sha256 != content_sha {
                 let t = local.clock.tick(&dev_id);
                 existing.content_sha256 = content_sha.clone();
                 existing.content_hlc = t.clone();
                 existing.meta_hlc = t;
                 existing.meta_digest = m_digest;
-                existing.push_ancestry(&content_sha);
+                existing.bump_vv(&dev_id);
                 state_dirty = true;
             } else if existing.meta_digest != m_digest {
                 let t = local.clock.tick(&dev_id);
@@ -281,26 +373,18 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
             }
             existing.clone()
         } else {
-            let t = if is_pristine_seed_doc(id, row, doc) {
-                // Untouched first-launch welcome note starts at Hlc::zero() so any real
-                // edit or deletion on another device wins cleanly without conflicting.
-                Hlc::zero()
-            } else {
-                local.clock.tick(&dev_id)
-            };
+            let t = local.clock.tick(&dev_id);
             let mut causal = NoteCausal {
                 content_sha256: content_sha.clone(),
                 content_hlc: t.clone(),
                 meta_hlc: t,
-                ancestry: Vec::new(),
+                vv: VersionVector::new(),
                 meta_digest: m_digest,
             };
-            causal.push_ancestry(&content_sha);
+            causal.bump_vv(&dev_id);
             local.notes.insert(id.clone(), causal.clone());
             // Clear any older tombstone if this note was freshly recreated locally.
-            if !is_pristine_seed_doc(id, row, doc) {
-                local.tombstones.remove(&format!("note:{id}"));
-            }
+            local.tombstones.remove(&format!("note:{id}"));
             state_dirty = true;
             causal
         };
@@ -329,7 +413,7 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
                 byte_len,
                 content_hlc: entry.content_hlc,
                 meta_hlc: entry.meta_hlc,
-                ancestry: entry.ancestry,
+                vv: entry.vv,
                 asset_hashes: a_hashes,
             },
         );
@@ -338,6 +422,25 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
     // 2. Observe groups (tick HLC only when a group's synced fields actually change).
     let mut groups_map = BTreeMap::new();
     let seq_changed = seq != local.last_seen_seq;
+    let current_group_ids: BTreeSet<String> = st.directory["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|n| n["id"].as_str().map(str::to_owned))
+        .collect();
+    let removed_groups: Vec<String> = local
+        .groups
+        .keys()
+        .filter(|gid| *gid != "inbox" && !current_group_ids.contains(*gid))
+        .cloned()
+        .collect();
+    for gid in removed_groups {
+        let t = local.clock.tick(&dev_id);
+        local.tombstones.insert(format!("group:{gid}"), t);
+        local.groups.remove(&gid);
+        local.group_digests.remove(&gid);
+        state_dirty = true;
+    }
     for node in st.directory["nodes"].as_array().into_iter().flatten() {
         let Some(gid) = node["id"].as_str() else { continue };
         let gd = group_digest(node);
@@ -475,7 +578,7 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
 
     // 6. Observe `local/workspace.json` relay state.
     let ws_path = vault.join("local/workspace.json");
-    if ws_path.is_file() && !state_is_pristine_seed_only(st) {
+    if ws_path.is_file() && !state_is_empty(st) {
         let raw = fs::read(&ws_path)?;
         let sha = sha256_hex(&raw);
         if sha != local.last_workspace_sha {
@@ -709,7 +812,7 @@ pub fn update_local_relay(
     extras: Option<&sanxiu_store::library::WorkspaceExtras>,
 ) -> Result<(), StoreError> {
     if let Ok(snap) = store.writer().snapshot()
-        && state_is_pristine_seed_only(snap.state())
+        && state_is_empty(snap.state())
     {
         return Ok(());
     }
@@ -759,13 +862,13 @@ pub fn sheet_title(store: &WriterStore, id: &NoteId) -> String {
         .unwrap_or_else(|| id.0.clone())
 }
 
-/// Ensure a freshly initialized empty (or pristine seed-only) vault adopts the peer's `library_id` on first join.
+/// Ensure a freshly initialized empty vault adopts the peer's `library_id` on first join.
 pub fn is_empty_fresh_vault(store: &WriterStore) -> bool {
     store
         .writer()
         .snapshot()
         .ok()
-        .is_some_and(|s| state_is_pristine_seed_only(s.state()))
+        .is_some_and(|s| state_is_empty(s.state()))
 }
 
 /// Sync local directory fd for durability after atomic writes.
