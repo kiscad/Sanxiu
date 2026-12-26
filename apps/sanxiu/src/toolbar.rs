@@ -81,6 +81,7 @@ impl Chrome {
         if self.chinese { zh } else { en }
     }
 }
+#[allow(dead_code)]
 #[derive(Clone, Copy, PartialEq)]
 enum Tool {
     Palette,

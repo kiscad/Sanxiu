@@ -39,6 +39,7 @@ pub const RELEASE_PUBLIC_KEY_HEX: &str = "8b3f35af6b4a6c3bf2f728e3e55b91b935e904
 
 pub const AUTO_CHECK_COOLDOWN_SECS: u64 = 24 * 60 * 60;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
+#[allow(dead_code)]
 const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;

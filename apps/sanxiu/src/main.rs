@@ -58,7 +58,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use sanxiu_core::CommandId as Cmd;
 use sanxiu_core::{
     ByteOffset, EditTransaction, FolderId, InlineObject, MatchField, ObjectId, ObjectKind,
-    SearchOptions, Selection, NoteId, NoteSnapshot, SortMode, SubDocument, find_in_note,
+    SearchOptions, Selection, NoteId, NoteSnapshot, SortMode, find_in_note,
     project_multi_selection,
 };
 use sanxiu_export::{
@@ -109,11 +109,15 @@ enum EditorPaneSide {
     Secondary,
 }
 
+#[cfg(test)]
+use sanxiu_core::SubDocument;
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ContextMenuTarget {
     Group(FolderId),
     Sheet { id: NoteId, trashed: bool },
     Editor(EditorPaneSide),
+    Trash,
 }
 
 #[derive(Debug, Clone)]
@@ -976,6 +980,46 @@ impl WriterWorkspace {
             self.refresh_lists();
             cx.notify();
         }
+    }
+
+    fn empty_trash(&mut self, cx: &mut Context<Self>) {
+        if self.store.is_read_only() {
+            self.status_banner = self
+                .ui
+                .text("Vault is read-only", "文库为只读模式")
+                .into();
+            cx.notify();
+            return;
+        }
+        match self.store.expire_trash(i64::MAX) {
+            Ok(0) => {
+                self.status_banner = self
+                    .ui
+                    .text("Trash is already empty", "废纸篓已为空")
+                    .into();
+            }
+            Ok(purged) => {
+                let _ = self.store.compact_now();
+                if self.library_view == LibraryFilterView::Trash {
+                    self.selected_sheets.clear();
+                    self.active_sheet_id = None;
+                }
+                self.refresh_lists();
+                self.status_banner = if self.ui.chinese {
+                    format!("已清空废纸篓（永久删除 {purged} 篇笔记）")
+                } else {
+                    format!("Emptied Trash ({purged} notes permanently deleted)")
+                };
+            }
+            Err(err) => {
+                self.status_banner = if self.ui.chinese {
+                    format!("清空废纸篓失败：{err}")
+                } else {
+                    format!("Failed to empty Trash: {err}")
+                };
+            }
+        }
+        cx.notify();
     }
 
     fn target_editor_session(&self, side: EditorPaneSide) -> Entity<EditorSession> {
@@ -1855,6 +1899,17 @@ impl Render for WriterWorkspace {
                                     });
                                 }),
                             )
+                            .on_mouse_down(
+                                MouseButton::Right,
+                                cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = Some(ContextMenuState {
+                                        position: ev.position,
+                                        target: ContextMenuTarget::Trash,
+                                    });
+                                    cx.notify();
+                                }),
+                            )
                             .flex()
                             .items_center()
                             .gap(px(9.0))
@@ -2564,6 +2619,28 @@ impl Render for WriterWorkspace {
                                     .child(self.ui.text("Delete Group", "删除组")),
                             );
                     }
+                }
+                ContextMenuTarget::Trash => {
+                    menu_box = menu_box.child(
+                        div()
+                            .id("ctx-trash-empty")
+                            .role(gpui_kit::Role::MenuItem)
+                            .flex_shrink_0()
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .text_color(theme.danger)
+                            .cursor_pointer()
+                            .hover(move |s| s.bg(menu_hover))
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    cx.stop_propagation();
+                                    this.context_menu = None;
+                                    this.after_save(w, cx, |s, _, cx| s.empty_trash(cx));
+                                }),
+                            )
+                            .child(self.ui.text("Empty Trash", "清空废纸篓")),
+                    );
                 }
                 ContextMenuTarget::Sheet { id, trashed } => {
                     if trashed {
