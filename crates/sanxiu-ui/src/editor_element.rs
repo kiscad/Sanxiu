@@ -28,7 +28,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use sanxiu_core::{
     BlockKind, ByteOffset, CodeLineRole, InlineSpanKind, ParsedDocument, Revision, Selection,
-    SheetId, TextStatistics, xl::parse_for_display,
+    NoteId, TextStatistics, xl::parse_for_display,
 };
 
 mod asset_paths;
@@ -433,7 +433,7 @@ impl Element for EditorElement {
 /// in Continuous Group Stream mode (just like Ulysses's seamless multi-sheet editor scrolling).
 #[derive(Debug, Clone)]
 pub struct ContinuousSheetItem {
-    pub id: SheetId,
+    pub id: NoteId,
     pub title: String,
     pub source: String,
 }
@@ -443,7 +443,7 @@ pub struct ContinuousSheetItem {
 /// `caret_at_end`: `true` places caret at the end of the target sheet (when moving upward);
 /// `false` places caret at the start (when moving downward or clicking).
 pub type NoteLinkCallback = Rc<dyn Fn(String, &mut Window, &mut App)>;
-pub type SheetActivateCallback = Rc<dyn Fn(SheetId, bool, &mut Window, &mut App) + 'static>;
+pub type SheetActivateCallback = Rc<dyn Fn(NoteId, bool, &mut Window, &mut App) + 'static>;
 
 #[derive(Clone, Copy)]
 enum Reveal {
@@ -466,7 +466,7 @@ struct SheetLayout<'a> {
     formulas: &'a [equations::Formula],
     projection: &'a DocumentProjection,
     selection: Option<Range<usize>>,
-    neighbor: Option<(&'a SheetId, &'a Neighbor, bool)>,
+    neighbor: Option<(&'a NoteId, &'a Neighbor, bool)>,
 }
 
 fn heading_size(level: u8, body: f32) -> Pixels {
@@ -481,7 +481,7 @@ fn heading_size(level: u8, body: f32) -> Pixels {
 }
 
 struct CachedRenderAnalysis {
-    sheet_id: SheetId,
+    sheet_id: NoteId,
     rev: Revision,
     parsed: ParsedDocument,
     formulas: Vec<equations::Formula>,
@@ -518,12 +518,12 @@ pub struct EditorView {
     pub asset_root: Option<std::path::PathBuf>,
     /// Ordered list of sheets in the current group/view for continuous stream rendering.
     pub stream_sheets: Vec<ContinuousSheetItem>,
-    neighbors: HashMap<SheetId, Neighbor>,
+    neighbors: HashMap<NoteId, Neighbor>,
     scroll: gpui_kit::ScrollHandle,
     picker_scroll: gpui_kit::ScrollHandle,
     table_grid: table::GridScroll,
     focus_subscription: Option<gpui_kit::Subscription>,
-    last_position: Option<(SheetId, Revision, Selection)>,
+    last_position: Option<(NoteId, Revision, Selection)>,
     last_viewport: Option<gpui_kit::Size<Pixels>>,
     click_anchor: Rc<RefCell<Option<Pixels>>>,
     stream_changed: bool,
@@ -537,7 +537,7 @@ pub struct EditorView {
     folded_keys: HashSet<u64>,
     /// Folds introduced by clicking an ancestor rail, keyed by child and parent line IDs.
     rail_folds: HashMap<u64, u64>,
-    folded_sheet_id: Option<SheetId>,
+    folded_sheet_id: Option<NoteId>,
     dragging_selection: bool,
     outline_drag: Option<outline::OutlineDrag>,
     /// Block index (`0..=blocks.len()`) where an externally dragged image will be inserted.
@@ -626,9 +626,9 @@ impl EditorView {
         let snapshots = sheets
             .iter()
             .map(|s| {
-                sanxiu_core::SheetSnapshot::new(
+                sanxiu_core::NoteSnapshot::new(
                     s.id.clone(),
-                    sanxiu_core::GroupId(String::new()),
+                    sanxiu_core::FolderId(String::new()),
                     &s.source,
                 )
             })
@@ -639,7 +639,7 @@ impl EditorView {
 
     /// Keep object ranges and block parsing identical on both sides of an
     /// activation. The workspace bounds the read-ahead window.
-    pub fn set_stream_snapshots(&mut self, sheets: Vec<sanxiu_core::SheetSnapshot>) {
+    pub fn set_stream_snapshots(&mut self, sheets: Vec<sanxiu_core::NoteSnapshot>) {
         let mut previous = std::mem::take(&mut self.neighbors);
         let mut old = std::mem::take(&mut self.stream_sheets).into_iter();
         let mut changed = false;
@@ -682,7 +682,7 @@ impl EditorView {
     /// Register the callback invoked when the user transitions to a neighboring sheet.
     pub fn set_on_activate_sheet(
         &mut self,
-        cb: impl Fn(SheetId, bool, &mut Window, &mut App) + 'static,
+        cb: impl Fn(NoteId, bool, &mut Window, &mut App) + 'static,
     ) {
         self.on_activate_sheet = Some(Rc::new(cb));
     }
@@ -690,8 +690,8 @@ impl EditorView {
     /// Return `(prev_sheet_id, next_sheet_id)` adjacent to the currently active sheet in `stream_sheets`.
     pub fn adjacent_stream_sheets(
         &self,
-        active_id: &SheetId,
-    ) -> (Option<SheetId>, Option<SheetId>) {
+        active_id: &NoteId,
+    ) -> (Option<NoteId>, Option<NoteId>) {
         let Some(pos) = self.stream_sheets.iter().position(|s| &s.id == active_id) else {
             return (None, None);
         };
@@ -785,7 +785,7 @@ impl EditorView {
 
     fn request_navigation(
         &self,
-        target: SheetId,
+        target: NoteId,
         at_end: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -3648,7 +3648,7 @@ impl Render for EditorView {
             .is_none_or(|c| c.sheet_id != snap_id || c.rev != snap_rev);
         if needs_reparse {
             let parsed = parse_for_display(&session_ref.snapshot);
-            let stats = sanxiu_core::compute_sheet_statistics(
+            let stats = sanxiu_core::compute_note_statistics(
                 &session_ref.snapshot,
                 sanxiu_core::StandardPageConfig::default(),
             );
@@ -4410,14 +4410,14 @@ impl Render for EditorView {
 mod accessibility {
     use super::*;
     use gpui_kit::{AppContext, TestAppContext};
-    use sanxiu_core::{GroupId, SheetSnapshot};
+    use sanxiu_core::{FolderId, NoteSnapshot};
 
     #[gpui_kit::test]
     fn assistive_tree_tracks_language_and_object_focus(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
         let session = cx.new(|c| {
             EditorSession::new(
-                SheetSnapshot::new(SheetId("note".into()), GroupId("g".into()), "sample text"),
+                NoteSnapshot::new(NoteId("note".into()), FolderId("g".into()), "sample text"),
                 c,
             )
         });
@@ -4460,12 +4460,12 @@ mod accessibility {
 mod image_tests {
     use super::*;
     use gpui_kit::{AppContext, TestAppContext};
-    use sanxiu_core::{GroupId, SheetSnapshot};
+    use sanxiu_core::{FolderId, NoteSnapshot};
 
     #[gpui_kit::test]
     fn titled_image_previews_only_the_managed_file(cx: &mut TestAppContext) {
         cx.update(gpui_kit::init);
-        let dir = std::env::temp_dir().join(SheetId::generate().0);
+        let dir = std::env::temp_dir().join(NoteId::generate().0);
         let hash = "a".repeat(64);
         let blob = dir.join("aa").join(&hash);
         std::fs::create_dir_all(blob.parent().unwrap()).unwrap();
@@ -4480,7 +4480,7 @@ mod image_tests {
             "正文\n![图](<asset://{hash}.png> \"说明\")\n![外部](<{}> '本机')",
             external.display()
         );
-        let snapshot = SheetSnapshot::new(SheetId::generate(), GroupId("g".into()), &text);
+        let snapshot = NoteSnapshot::new(NoteId::generate(), FolderId("g".into()), &text);
         let session = cx.new(|c| EditorSession::new(snapshot, c));
         let (editor, v) = cx.add_window_view(|_, c| {
             let mut view = EditorView::new_observing(session.clone(), 480., c);

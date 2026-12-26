@@ -1,6 +1,6 @@
 //! S04 Persistent Filters: versioned predicate trees evaluated purely in Rust (never raw SQL).
 
-use crate::model::{GroupId, SheetSnapshot};
+use crate::model::{FolderId, NoteSnapshot};
 use crate::xl::parse_xl;
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +43,7 @@ pub struct FilterDefinition {
     pub id: String,
     pub schema_version: u32,
     pub name: String,
-    pub parent_group_id: Option<GroupId>,
+    pub parent_group_id: Option<FolderId>,
     pub combinator: FilterCombinator,
     pub conditions: Vec<FilterCondition>,
 }
@@ -52,7 +52,7 @@ impl FilterDefinition {
     pub fn new(
         id: impl Into<String>,
         name: impl Into<String>,
-        parent_group_id: Option<GroupId>,
+        parent_group_id: Option<FolderId>,
         combinator: FilterCombinator,
         conditions: Vec<FilterCondition>,
     ) -> Self {
@@ -70,7 +70,7 @@ impl FilterDefinition {
     /// matches this filter's predicate tree.
     pub fn matches(
         &self,
-        sheet: &SheetSnapshot,
+        sheet: &NoteSnapshot,
         sheet_keywords: &[String],
         created_at_secs: i64,
         now_secs: i64,
@@ -164,7 +164,7 @@ impl FilterDefinition {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::SheetId;
+    use crate::model::NoteId;
 
     #[test]
     fn filter_evaluates_keywords_text_and_recent_days_by_creation_time() {
@@ -172,13 +172,13 @@ mod tests {
         let eight_days_ago = now - 8 * 86_400;
         let today = now - 3600;
 
-        let n1 = SheetSnapshot::new(SheetId("N1".into()), GroupId("travel".into()), "雨中写信");
-        let n2 = SheetSnapshot::new(SheetId("N2".into()), GroupId("east".into()), "海风");
+        let n1 = NoteSnapshot::new(NoteId("N1".into()), FolderId("travel".into()), "雨中写信");
+        let n2 = NoteSnapshot::new(NoteId("N2".into()), FolderId("east".into()), "海风");
 
         let kw_city = FilterDefinition::new(
             "f1",
             "城市",
-            Some(GroupId("travel".into())),
+            Some(FolderId("travel".into())),
             FilterCombinator::All,
             vec![FilterCondition::KeywordMatches {
                 keywords: vec!["城市".into()],

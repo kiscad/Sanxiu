@@ -1,22 +1,22 @@
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
+    ByteOffset, EditTransaction, FolderId, Selection, NoteId, NoteSnapshot, TextEdit,
 };
 use sanxiu_store::{library::LibraryRepository, writer_queue::WriterStore};
 
-fn vault() -> (tempfile::TempDir, WriterStore, SheetId) {
+fn vault() -> (tempfile::TempDir, WriterStore, NoteId) {
     let root = tempfile::tempdir().unwrap();
     let store = WriterStore::open(root.path()).unwrap();
-    let id = SheetId("main".into());
+    let id = NoteId("main".into());
     store
         .create_sheet(
-            SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "Example"),
+            NoteSnapshot::new(id.clone(), FolderId("inbox".into()), "Example"),
             1,
         )
         .unwrap();
     (root, store, id)
 }
 
-fn attach(store: &WriterStore, id: &SheetId, bytes: &[u8], name: &str) -> String {
+fn attach(store: &WriterStore, id: &NoteId, bytes: &[u8], name: &str) -> String {
     let asset = store.stage_editor_asset(bytes, "text/plain", name).unwrap();
     let hash = asset.hash().to_string();
     let snap = store.load_sheet(id).unwrap();

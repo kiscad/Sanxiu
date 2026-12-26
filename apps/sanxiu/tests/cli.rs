@@ -8,7 +8,7 @@ use std::{
     process::{Command, Output, Stdio},
 };
 use tempfile::TempDir;
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_store::{library::LibraryRepository, writer_queue::WriterStore};
 
 const USER_DIRS: [(&str, &str); 6] = [
@@ -119,9 +119,9 @@ fn failure(out: Output, code: i32, diagnostics: &[&str]) {
 fn seed(path: &Path, prefix: &str, n: usize) {
     let store = WriterStore::open(path).unwrap();
     for i in 1..=n {
-        let snapshot = SheetSnapshot::new(
-            SheetId(format!("id-{i}")),
-            GroupId("inbox".into()),
+        let snapshot = NoteSnapshot::new(
+            NoteId(format!("id-{i}")),
+            FolderId("inbox".into()),
             &format!("{prefix} {i}"),
         );
         store.create_sheet(snapshot, 1).unwrap();
@@ -129,12 +129,13 @@ fn seed(path: &Path, prefix: &str, n: usize) {
 }
 
 #[test]
-fn help_identifies_sanxiu_and_preserves_writer_commands() {
+fn help_identifies_sanxiu_and_commands() {
     let profile = Profile::new();
     let help = String::from_utf8(success(profile.run(None, &["--help"], b""))).unwrap();
     assert!(help.starts_with("散修 Sanxiu"));
-    assert!(help.contains("writer export <SHEET_ID>"));
-    assert!(help.contains("writer-local://"));
+    assert!(help.contains("sanxiu export <NOTE_ID>"));
+    assert!(help.contains("sanxiu://"));
+    assert!(help.contains("SANXIU_DATA_DIR"));
 }
 
 #[test]
@@ -142,7 +143,7 @@ fn new_sheet_prepends_only_in_its_destination_group() {
     let profile = Profile::new();
     seed(&profile.current, "旧稿", 2);
     LibraryRepository::new(profile.current.join("FORMAT"))
-        .create_group(GroupId("outline".into()), "Outline", None)
+        .create_group(FolderId("outline".into()), "Outline", None)
         .unwrap();
     let older = profile.create(b"older");
     let newer = profile.create(b"newer");
@@ -275,7 +276,7 @@ fn export_corrupt_glued_dependency_never_writes_partial_success() {
     let tail = profile.create("尾声".as_bytes());
     WriterStore::open(&profile.current)
         .unwrap()
-        .glue_sheets(&[SheetId(head.clone()), SheetId(tail.clone())])
+        .glue_sheets(&[NoteId(head.clone()), NoteId(tail.clone())])
         .unwrap();
     assert_eq!(success(profile.export(&head)), "序章\n\n尾声\n".as_bytes());
     profile.corrupt(&tail);

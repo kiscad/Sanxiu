@@ -3,7 +3,7 @@ use crate::coords::{
     next_grapheme_boundary, relocate_offset,
 };
 use crate::model::{
-    InlineObject, ObjectId, ObjectKind, Revision, Selection, SheetId, SheetSnapshot, SubDocument,
+    InlineObject, ObjectId, ObjectKind, Revision, Selection, NoteId, NoteSnapshot, SubDocument,
 };
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -46,7 +46,7 @@ pub enum CoreError {
     #[error("object {0:?} not found")]
     ObjectNotFound(ObjectId),
     #[error("cannot merge sheets with different groups")]
-    GroupMismatch,
+    FolderMismatch,
 }
 
 /// A single half-open UTF-8 byte replacement `[start, end) -> replacement`.
@@ -112,7 +112,7 @@ pub struct EditTransaction {
 
 impl EditTransaction {
     pub fn simple_text(
-        snapshot: &SheetSnapshot,
+        snapshot: &NoteSnapshot,
         edit: TextEdit,
         selection_before: Selection,
         selection_after: Selection,
@@ -150,11 +150,11 @@ fn is_edit_boundary(source: &str, i: usize, objects: &[InlineObject]) -> bool {
         || (source.is_char_boundary(i) && objects.iter().any(|o| o.start.0 == i || o.end.0 == i))
 }
 
-/// Apply an `EditTransaction` to a `SheetSnapshot`, returning the next snapshot and inverse entry.
+/// Apply an `EditTransaction` to a `NoteSnapshot`, returning the next snapshot and inverse entry.
 pub fn apply_transaction(
-    snapshot: &SheetSnapshot,
+    snapshot: &NoteSnapshot,
     tx: &EditTransaction,
-) -> Result<(SheetSnapshot, HistoryEntry), CoreError> {
+) -> Result<(NoteSnapshot, HistoryEntry), CoreError> {
     if snapshot.rev != tx.base_rev {
         return Err(CoreError::RevisionMismatch {
             expected: tx.base_rev,
@@ -397,7 +397,7 @@ pub fn apply_transaction(
         inverse_edits = safe;
     }
 
-    let next_snapshot = SheetSnapshot {
+    let next_snapshot = NoteSnapshot {
         id: snapshot.id.clone(),
         created_at: snapshot.created_at,
         bound_assets: snapshot.bound_assets.clone(),
@@ -473,8 +473,8 @@ impl HistoryStack {
 
     pub fn undo(
         &mut self,
-        current: &SheetSnapshot,
-    ) -> Result<Option<(SheetSnapshot, Selection, EditTransaction)>, CoreError> {
+        current: &NoteSnapshot,
+    ) -> Result<Option<(NoteSnapshot, Selection, EditTransaction)>, CoreError> {
         let Some(entry) = self.undo_stack.last() else {
             return Ok(None);
         };
@@ -497,8 +497,8 @@ impl HistoryStack {
 
     pub fn redo(
         &mut self,
-        current: &SheetSnapshot,
-    ) -> Result<Option<(SheetSnapshot, Selection, EditTransaction)>, CoreError> {
+        current: &NoteSnapshot,
+    ) -> Result<Option<(NoteSnapshot, Selection, EditTransaction)>, CoreError> {
         let Some(entry) = self.redo_stack.last() else {
             return Ok(None);
         };
@@ -523,15 +523,15 @@ impl HistoryStack {
 /// Result of splitting a single sheet at `split_offset`.
 #[derive(Debug, Clone)]
 pub struct SplitResult {
-    pub left: SheetSnapshot,
-    pub right: SheetSnapshot,
+    pub left: NoteSnapshot,
+    pub right: NoteSnapshot,
     pub auto_glued: bool,
 }
 
 /// Split `sheet` at `split_offset`, preserving left sheet ID and creating a new right sheet ID.
 /// Objects are partitioned by anchor; splitting inside an inline object is rejected.
-pub fn split_sheet(
-    sheet: &SheetSnapshot,
+pub fn split_note(
+    sheet: &NoteSnapshot,
     split_offset: ByteOffset,
     manual_order_group: bool,
 ) -> Result<SplitResult, CoreError> {
@@ -572,7 +572,7 @@ pub fn split_sheet(
         }
     }
 
-    let left = SheetSnapshot {
+    let left = NoteSnapshot {
         id: sheet.id.clone(),
         created_at: sheet.created_at,
         bound_assets: sheet.bound_assets.clone(),
@@ -585,8 +585,8 @@ pub fn split_sheet(
         objects: left_objects,
     };
 
-    let right = SheetSnapshot {
-        id: SheetId::generate(),
+    let right = NoteSnapshot {
+        id: NoteId::generate(),
         created_at: None,
         bound_assets: sheet.bound_assets.clone(),
         group_id: sheet.group_id.clone(),
@@ -608,19 +608,19 @@ pub fn split_sheet(
 /// Merged sheet result with preserved IDs for undo/restore.
 #[derive(Debug, Clone)]
 pub struct MergePlan {
-    pub merged: SheetSnapshot,
-    pub removed_right_id: SheetId,
+    pub merged: NoteSnapshot,
+    pub removed_right_id: NoteId,
     pub separator: String,
 }
 
 /// Merge `left` and `right` sheets in the same group into `left`, preserving all inline objects.
-pub fn merge_sheets(
-    left: &SheetSnapshot,
-    right: &SheetSnapshot,
+pub fn merge_notes(
+    left: &NoteSnapshot,
+    right: &NoteSnapshot,
     separator: &str,
 ) -> Result<MergePlan, CoreError> {
     if left.group_id != right.group_id {
-        return Err(CoreError::GroupMismatch);
+        return Err(CoreError::FolderMismatch);
     }
     let left_text = left.text_string();
     let right_text = right.text_string();
@@ -642,7 +642,7 @@ pub fn merge_sheets(
     let mut bound_assets = (*left.bound_assets).clone();
     bound_assets.extend(right.bound_assets.iter().cloned());
 
-    let merged = SheetSnapshot {
+    let merged = NoteSnapshot {
         id: left.id.clone(),
         created_at: left.created_at,
         bound_assets: std::sync::Arc::new(bound_assets),
@@ -666,11 +666,11 @@ pub fn merge_sheets(
 mod tests {
     use super::*;
     use crate::coords::{byte_to_utf16, relocate_offset, utf16_to_byte};
-    use crate::model::GroupId;
+    use crate::model::FolderId;
 
     #[test]
     fn grapheme_and_utf16_roundtrip_on_f3_samples() {
-        let s = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), "中A🙂尾");
+        let s = NoteSnapshot::new(NoteId("s1".into()), FolderId("g1".into()), "中A🙂尾");
         for &b in &[0usize, 3, 4, 8, 11] {
             let u16_off = byte_to_utf16(&s.rope, ByteOffset(b));
             let back = utf16_to_byte(&s.rope, u16_off);
@@ -678,7 +678,7 @@ mod tests {
         }
 
         // ZWJ family emoji cannot be split
-        let zwj = SheetSnapshot::new(SheetId("s2".into()), GroupId("g1".into()), "中👩‍👧(fn)尾");
+        let zwj = NoteSnapshot::new(NoteId("s2".into()), FolderId("g1".into()), "中👩‍👧(fn)尾");
         let bad_tx = EditTransaction::simple_text(
             &zwj,
             TextEdit::replace(ByteOffset(3), ByteOffset(7), "X"),
@@ -695,7 +695,7 @@ mod tests {
 
     #[test]
     fn multiple_inserts_can_join_one_cluster_and_failed_history_is_retryable() {
-        let snap = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), "👩👧👧");
+        let snap = NoteSnapshot::new(NoteId("s1".into()), FolderId("g1".into()), "👩👧👧");
         let mut tx = EditTransaction::simple_text(
             &snap,
             TextEdit::insert(ByteOffset(4), "\u{200d}"),
@@ -708,7 +708,7 @@ mod tests {
         let (joined, entry) = apply_transaction(&snap, &tx).unwrap();
         assert_eq!(joined.text_string(), "👩‍👧‍👧");
         assert_eq!(entry.inverse_edits.len(), 1);
-        let empty = SheetSnapshot::new(snap.id.clone(), snap.group_id.clone(), "");
+        let empty = NoteSnapshot::new(snap.id.clone(), snap.group_id.clone(), "");
         let mut history = HistoryStack::new();
         history.push(entry);
         assert!(history.undo(&empty).is_err());
@@ -723,7 +723,7 @@ mod tests {
 
     #[test]
     fn anchor_relocation_and_monotonic_undo_revision() {
-        let mut snap = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), "雨(fn)停");
+        let mut snap = NoteSnapshot::new(NoteId("s1".into()), FolderId("g1".into()), "雨(fn)停");
         let fn_id = ObjectId("f1".into());
         snap.objects.push(InlineObject {
             id: fn_id.clone(),
@@ -778,7 +778,7 @@ mod tests {
 
     #[test]
     fn reject_splitting_inline_object_and_support_sheet_split_merge() {
-        let mut snap = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), "雨(fn)停");
+        let mut snap = NoteSnapshot::new(NoteId("s1".into()), FolderId("g1".into()), "雨(fn)停");
         let fn_id = ObjectId("f1".into());
         snap.objects.push(InlineObject {
             id: fn_id.clone(),
@@ -791,12 +791,12 @@ mod tests {
 
         // Cannot split inside (fn) [3,7)
         assert!(matches!(
-            split_sheet(&snap, ByteOffset(5), true),
+            split_note(&snap, ByteOffset(5), true),
             Err(CoreError::SplitsInlineObject { .. })
         ));
 
         // Split right before (fn) at byte 3
-        let split = split_sheet(&snap, ByteOffset(3), true).unwrap();
+        let split = split_note(&snap, ByteOffset(3), true).unwrap();
         assert!(split.auto_glued);
         assert_eq!(split.left.id, snap.id);
         assert_ne!(split.right.id, snap.id);
@@ -808,7 +808,7 @@ mod tests {
         assert_eq!(split.right.objects[0].end, ByteOffset(4));
 
         // Merge back with empty separator
-        let merged = merge_sheets(&split.left, &split.right, "").unwrap();
+        let merged = merge_notes(&split.left, &split.right, "").unwrap();
         assert_eq!(merged.merged.text_string(), "雨(fn)停");
         assert_eq!(merged.merged.objects[0].id, fn_id);
         assert_eq!(merged.merged.objects[0].start, ByteOffset(3));
@@ -819,13 +819,13 @@ mod tests {
 #[cfg(test)]
 mod origin_tests {
     use super::*;
-    use crate::GroupId;
+    use crate::FolderId;
 
     #[test]
     fn equal_revision_different_text_or_inline_content_rejects_edits_undo_and_redo() {
-        let mut base = SheetSnapshot::new(
-            SheetId("id".into()),
-            GroupId("inbox".into()),
+        let mut base = NoteSnapshot::new(
+            NoteId("id".into()),
+            FolderId("inbox".into()),
             "from Aba(fn)",
         );
         base.objects.push(InlineObject {
@@ -876,7 +876,7 @@ mod origin_tests {
 
     #[test]
     fn multi_op_insert_and_update_same_object_undoes_cleanly() {
-        let base = SheetSnapshot::new(SheetId("id".into()), GroupId("g".into()), "hello (fn)");
+        let base = NoteSnapshot::new(NoteId("id".into()), FolderId("g".into()), "hello (fn)");
         let obj_id = ObjectId("fn1".into());
         let tx = EditTransaction {
             id: TransactionId::generate(),
@@ -912,7 +912,7 @@ mod origin_tests {
 
     #[test]
     fn zero_length_object_does_not_invert_on_insert_at_offset() {
-        let mut base = SheetSnapshot::new(SheetId("id".into()), GroupId("g".into()), "ab");
+        let mut base = NoteSnapshot::new(NoteId("id".into()), FolderId("g".into()), "ab");
         base.objects.push(InlineObject {
             id: ObjectId("z".into()),
             start: ByteOffset(1),
@@ -937,15 +937,15 @@ mod origin_tests {
 
     #[test]
     fn split_and_merge_preserve_bound_assets() {
-        let mut base = SheetSnapshot::new(SheetId("s1".into()), GroupId("g".into()), "left\nright");
+        let mut base = NoteSnapshot::new(NoteId("s1".into()), FolderId("g".into()), "left\nright");
         std::sync::Arc::make_mut(&mut base.bound_assets).insert("a".repeat(64));
-        let split = split_sheet(&base, ByteOffset(5), false).unwrap();
+        let split = split_note(&base, ByteOffset(5), false).unwrap();
         assert!(split.left.bound_assets.contains(&"a".repeat(64)));
         assert!(split.right.bound_assets.contains(&"a".repeat(64)));
 
         let mut right = split.right;
         std::sync::Arc::make_mut(&mut right.bound_assets).insert("b".repeat(64));
-        let merged = merge_sheets(&split.left, &right, "\n").unwrap();
+        let merged = merge_notes(&split.left, &right, "\n").unwrap();
         assert!(merged.merged.bound_assets.contains(&"a".repeat(64)));
         assert!(merged.merged.bound_assets.contains(&"b".repeat(64)));
     }

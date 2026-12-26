@@ -24,9 +24,9 @@ type Page = (String, SearchScope, Results);
 
 #[derive(Default)]
 pub(super) struct Navigation {
-    pub(super) anchors: HashMap<SheetId, Selection>,
-    pub(super) scroll: HashMap<SheetId, f32>,
-    pub(super) recent: Vec<SheetId>,
+    pub(super) anchors: HashMap<NoteId, Selection>,
+    pub(super) scroll: HashMap<NoteId, f32>,
+    pub(super) recent: Vec<NoteId>,
     pub(super) recent_captures: Vec<String>,
     quick: Option<Page>,
     recent_pages: VecDeque<Page>,
@@ -416,7 +416,7 @@ impl WriterWorkspace {
             return;
         }
         let repo = self.repo.clone();
-        let fill = move |s: &mut Self, mut items: Vec<SheetSnapshot>, cx: &mut Context<Self>| {
+        let fill = move |s: &mut Self, mut items: Vec<NoteSnapshot>, cx: &mut Context<Self>| {
             if generation != s.generation || seq != s.navigation.stream_request {
                 return;
             }
@@ -465,7 +465,7 @@ impl WriterWorkspace {
 
     pub(super) fn activate_stream_sheet(
         &mut self,
-        id: SheetId,
+        id: NoteId,
         end: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -549,7 +549,7 @@ impl WriterWorkspace {
         }
     }
 
-    pub(super) fn open_sheet(&mut self, id: SheetId, cx: &mut Context<Self>) {
+    pub(super) fn open_sheet(&mut self, id: NoteId, cx: &mut Context<Self>) {
         if self.editor_session.read(cx).has_pending_input()
             && self.active_sheet_id.as_ref() != Some(&id)
         {

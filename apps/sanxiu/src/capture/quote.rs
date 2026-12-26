@@ -230,13 +230,13 @@ impl WriterWorkspace {
         w.focus(&input.read(cx).focus_handle(cx), cx);
         cx.notify()
     }
-    fn cite_into(&mut self, id: Option<SheetId>, w: &mut Window, cx: &mut Context<Self>) {
+    fn cite_into(&mut self, id: Option<NoteId>, w: &mut Window, cx: &mut Context<Self>) {
         self.after_save(w, cx, move |s, w, cx| {
             let before = s.active_sheet_id.clone();
             if let Some(id) = &id {
                 s.open_sheet(id.clone(), cx)
             } else {
-                s.create_sheet_in_group(Some(GroupId("inbox".into())), w, cx)
+                s.create_sheet_in_group(Some(FolderId("inbox".into())), w, cx)
             }
             if s.active_sheet_id.is_none()
                 || match id {

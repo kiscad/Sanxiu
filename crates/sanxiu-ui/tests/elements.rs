@@ -1,13 +1,13 @@
 //! Keep structural markup editable even when the editor paints a rule or label.
 use gpui_kit::{AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, NoteId, NoteSnapshot,
 };
 use sanxiu_ui::{editor_element::EditorView, editor_session::EditorSession};
 
 fn setup(
     cx: &mut TestAppContext,
-    snap: SheetSnapshot,
+    snap: NoteSnapshot,
 ) -> (
     Entity<EditorSession>,
     Entity<EditorView>,
@@ -31,8 +31,8 @@ fn text(v: &mut VisualTestContext, s: &Entity<EditorSession>) -> String {
     v.update(|_, c| s.read(c).snapshot.text_string())
 }
 
-fn sheet(text: &str) -> SheetSnapshot {
-    SheetSnapshot::new(SheetId("elements".into()), GroupId("g".into()), text)
+fn sheet(text: &str) -> NoteSnapshot {
+    NoteSnapshot::new(NoteId("elements".into()), FolderId("g".into()), text)
 }
 
 #[gpui_kit::test]

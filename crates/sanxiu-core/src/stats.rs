@@ -1,7 +1,7 @@
 //! D07-D09 Pure Statistics, Writing Goals, and Session History calculation module.
 //! Shared by live counter, Dashboard Progress, Goals, and Export scope preview.
 
-use crate::model::SheetSnapshot;
+use crate::model::NoteSnapshot;
 use crate::xl::{BlockKind, InlineSpanKind, parse_xl};
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::UnicodeSegmentation;
@@ -42,9 +42,9 @@ impl Default for StandardPageConfig {
     }
 }
 
-/// Extract countable prose from a `SheetSnapshot` (excludes comments, deletions, and raw markers;
+/// Extract countable prose from a `NoteSnapshot` (excludes comments, deletions, and raw markers;
 /// retains annotated body text as required by X33 / D07).
-pub fn extract_countable_text(snapshot: &SheetSnapshot) -> String {
+pub fn extract_countable_text(snapshot: &NoteSnapshot) -> String {
     let src = snapshot.text_string();
     let parsed = parse_xl(snapshot);
     let mut lines_out = Vec::new();
@@ -126,9 +126,9 @@ pub fn compute_text_statistics(text: &str, page_cfg: StandardPageConfig) -> Text
     }
 }
 
-/// Compute D07 statistics for a full `SheetSnapshot` (excluding comments/deletions).
-pub fn compute_sheet_statistics(
-    snapshot: &SheetSnapshot,
+/// Compute D07 statistics for a full `NoteSnapshot` (excluding comments/deletions).
+pub fn compute_note_statistics(
+    snapshot: &NoteSnapshot,
     page_cfg: StandardPageConfig,
 ) -> TextStatistics {
     let countable = extract_countable_text(snapshot);
@@ -197,17 +197,17 @@ pub enum GoalDirection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{GroupId, SheetId};
+    use crate::model::{FolderId, NoteId};
 
     #[test]
     fn outline_markers_task_states_and_quotes_do_not_advance_writing_goals() {
         let src = "- [x] 写作\n\t13. [-] **draft**++note++\n    * [ ] 策划\n> 一段\n> 二段\n>\n- ";
-        let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
+        let sheet = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), src);
         let prose = "写作\ndraft\n策划\n一段\n二段\n\n";
         assert_eq!(extract_countable_text(&sheet), prose);
         let page = StandardPageConfig::default();
         assert_eq!(
-            compute_sheet_statistics(&sheet, page),
+            compute_note_statistics(&sheet, page),
             compute_text_statistics(prose, page)
         );
         assert_eq!(sheet.text_string(), src);
@@ -216,14 +216,14 @@ mod tests {
     #[test]
     fn outline_syntax_in_code_and_non_list_paragraphs_counts_as_written() {
         let src = "```text\n- [x] literal\n> literal\n```\n  paragraph\n2.0\n>no quote";
-        let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
+        let sheet = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), src);
         assert_eq!(extract_countable_text(&sheet), src);
     }
 
     #[test]
     fn list_indentation_is_separate_from_indentation_inside_code() {
         let src = "- [x] ```rust\n  fn main() {\n    test();\n  }\n  ```";
-        let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
+        let sheet = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), src);
         assert_eq!(
             extract_countable_text(&sheet),
             "```rust\nfn main() {\n  test();\n}\n```"
@@ -232,12 +232,12 @@ mod tests {
 
     #[test]
     fn cjk_and_latin_word_count_excludes_comments() {
-        let prose = SheetSnapshot::new(
-            SheetId("s2".into()),
-            GroupId("g1".into()),
+        let prose = NoteSnapshot::new(
+            NoteId("s2".into()),
+            FolderId("g1".into()),
             "你好 world++内部评论++",
         );
-        let st = compute_sheet_statistics(&prose, StandardPageConfig::default());
+        let st = compute_note_statistics(&prose, StandardPageConfig::default());
         assert_eq!(st.words, 3); // 你, 好, world
     }
 }

@@ -1,8 +1,8 @@
 //! R3 storage regressions. Every case uses a fresh, isolated temporary vault.
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
-    SheetId, SheetSnapshot, SubDocument, TextEdit,
+    ByteOffset, EditTransaction, FolderId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
+    NoteId, NoteSnapshot, SubDocument, TextEdit,
 };
 use sanxiu_store::{
     library::LibraryRepository,
@@ -15,16 +15,16 @@ fn setup() -> (TempDir, WriterStore, LibraryRepository) {
     let repo = LibraryRepository::new(store.db_path());
     (dir, store, repo)
 }
-fn add(store: &WriterStore, group: &str, name: &str, body: &str, ts: i64) -> SheetId {
+fn add(store: &WriterStore, group: &str, name: &str, body: &str, ts: i64) -> NoteId {
     if group != "inbox" {
         let _ = LibraryRepository::new(store.db_path()).create_group(
-            GroupId(group.into()),
+            FolderId(group.into()),
             group,
             None,
         );
     }
-    let id = SheetId(name.into());
-    let mut s = SheetSnapshot::new(id.clone(), GroupId(group.into()), body);
+    let id = NoteId(name.into());
+    let mut s = NoteSnapshot::new(id.clone(), FolderId(group.into()), body);
     if let Some(i) = body.find("(fn)") {
         s.objects.push(InlineObject {
             id: ObjectId::generate(),
@@ -38,7 +38,7 @@ fn add(store: &WriterStore, group: &str, name: &str, body: &str, ts: i64) -> She
     store.create_sheet(s, ts).unwrap();
     id
 }
-fn insert(sheet: &SheetSnapshot, text: &str) -> EditTransaction {
+fn insert(sheet: &NoteSnapshot, text: &str) -> EditTransaction {
     EditTransaction::simple_text(
         sheet,
         TextEdit::insert(ByteOffset(0), text),
@@ -82,7 +82,7 @@ fn disk_full_blocks_following_writes_until_idempotent_retry() {
     assert!(dependent.wait().is_err());
     assert!(gap.wait().is_err());
     assert!(store.flush().is_err());
-    assert!(store.merge_sheets(&id, &other, " ", 5).is_err());
+    assert!(store.merge_notes(&id, &other, " ", 5).is_err());
     assert_eq!(store.load_sheet(&id).unwrap().text_string(), "ab");
     let success = store
         .commit_transaction_async(
@@ -113,7 +113,7 @@ fn put_back_after_merge_must_be_editable() {
     let (_dir, store, repo) = setup();
     let a = add(&store, "chapter", "a", "A", 1);
     let b = add(&store, "chapter", "b", "B(fn)", 2);
-    let merged = store.merge_sheets(&a, &b, "\n\n", 3).unwrap();
+    let merged = store.merge_notes(&a, &b, "\n\n", 3).unwrap();
     let gid = repo.restore_trashed_sheet(&b, 4).unwrap();
     let edit = store.commit_transaction(b.clone(), insert(&store.load_sheet(&b).unwrap(), "X"), 5);
     eprintln!("put back to {gid:?}, edit: {edit:?}");
@@ -130,7 +130,7 @@ fn version_restore_after_split_must_not_conflict_with_moved_object() {
     let (_dir, store, _) = setup();
     let a = add(&store, "inbox", "a", "A(fn)", 1);
     let v = store.create_version(&a, "before", 2).unwrap();
-    let (_, right, _) = store.split_sheet(&a, 1, true, 3).unwrap();
+    let (_, right, _) = store.split_note(&a, 1, true, 3).unwrap();
     // Preserve the existing version without generating a second one on split.
     assert_eq!(
         LibraryRepository::new(store.db_path())
@@ -149,7 +149,7 @@ fn version_restore_after_split_must_not_conflict_with_moved_object() {
 #[test]
 fn copy_to_templates_must_be_editable() {
     let (_dir, store, repo) = setup();
-    let p = repo.create_project(GroupId("p".into()), "P").unwrap();
+    let p = repo.create_project(FolderId("p".into()), "P").unwrap();
     let a = add(&store, &p.main_group_id.0, "a", "A(fn)", 1);
     let b = repo
         .transfer_sheet_between_groups(&a, &p.templates_group_id, 2)
@@ -166,8 +166,8 @@ fn split_in_manual_order_must_keep_halves_adjacent() {
     let (_dir, store, repo) = setup();
     let a = add(&store, "inbox", "a", "AB", 1);
     let _c = add(&store, "inbox", "c", "C", 2);
-    store.split_sheet(&a, 1, true, 3).unwrap();
-    let rows = repo.list_sheets_in_group(&GroupId("inbox".into())).unwrap();
+    store.split_note(&a, 1, true, 3).unwrap();
+    let rows = repo.list_sheets_in_group(&FolderId("inbox".into())).unwrap();
     let titles: Vec<_> = rows.iter().map(|r| r.title.as_str()).collect();
     assert_eq!(titles, ["A", "B", "C"]);
 }
@@ -175,8 +175,8 @@ fn split_in_manual_order_must_keep_halves_adjacent() {
 fn split_again_must_extend_the_chain() {
     let (_dir, store, _) = setup();
     let a = add(&store, "inbox", "a", "ABC", 1);
-    let (_, bc, chain) = store.split_sheet(&a, 1, true, 2).unwrap();
-    let (_, c, _) = store.split_sheet(&bc.id, 1, true, 3).unwrap();
+    let (_, bc, chain) = store.split_note(&a, 1, true, 2).unwrap();
+    let (_, c, _) = store.split_note(&bc.id, 1, true, 3).unwrap();
     assert_eq!(
         store.list_glued_sheets(&chain.unwrap()).unwrap(),
         vec![a, bc.id, c.id]
@@ -187,9 +187,9 @@ fn archived_group_must_reject_merge() {
     let (_dir, store, repo) = setup();
     let a = add(&store, "chapter", "a", "A", 1);
     let b = add(&store, "chapter", "b", "B", 2);
-    repo.set_node_archived(&GroupId("chapter".into()), true)
+    repo.set_node_archived(&FolderId("chapter".into()), true)
         .unwrap();
-    let result = store.merge_sheets(&a, &b, "\n\n", 3);
+    let result = store.merge_notes(&a, &b, "\n\n", 3);
     assert!(
         result.is_err(),
         "merged in archive: {:?}",
@@ -199,9 +199,9 @@ fn archived_group_must_reject_merge() {
 #[test]
 fn duplicate_project_must_include_nested_groups() {
     let (_dir, store, repo) = setup();
-    let p = repo.create_project(GroupId("p".into()), "P").unwrap();
+    let p = repo.create_project(FolderId("p".into()), "P").unwrap();
     let nested = repo
-        .create_group(GroupId("nested".into()), "child", Some(p.main_group_id))
+        .create_group(FolderId("nested".into()), "child", Some(p.main_group_id))
         .unwrap();
     let a = add(&store, &nested.id.0, "a", "A(fn)", 1);
     let (_, map) = repo.duplicate_project(&p.project_id, "P2", 2).unwrap();
@@ -222,7 +222,7 @@ fn group_merge_succeeds_or_leaves_all_rows_untouched() {
     assert!(store.merge_many(&ids, "\n\n", 4).is_err());
     assert!(repo.list_trashed_sheets().unwrap().is_empty());
     assert_eq!(store.load_sheet(&a).unwrap().rev, Revision(0));
-    repo.transfer_sheet_between_groups(&c, &GroupId("inbox".into()), 5)
+    repo.transfer_sheet_between_groups(&c, &FolderId("inbox".into()), 5)
         .unwrap();
     store.set_faults(FaultInjector {
         fail_before_commit: true,
@@ -242,7 +242,7 @@ fn group_merge_succeeds_or_leaves_all_rows_untouched() {
 #[test]
 fn project_seed_rolls_back_and_duplicate_preserves_layout() {
     let (_dir, store, repo) = setup();
-    let pid = GroupId("p".into());
+    let pid = FolderId("p".into());
     let seeds = [
         ("main", "text"),
         ("pending", "idea"),
@@ -277,7 +277,7 @@ fn project_seed_rolls_back_and_duplicate_preserves_layout() {
 #[test]
 fn reordering_filtered_rows_keeps_hidden_positions_and_glue_members_survive() {
     let (_dir, store, repo) = setup();
-    let group = GroupId("inbox".into());
+    let group = FolderId("inbox".into());
     let a = add(&store, "inbox", "a", "redapple", 1);
     let b = add(&store, "inbox", "b", "secret", 2);
     let c = add(&store, "inbox", "c", "redwood", 3);
@@ -399,9 +399,9 @@ fn batch_transfer_and_glue_changes_commit_as_one() {
     store.unglue_sheet(&b).unwrap();
     let ids = [a.clone(), c.clone()];
     assert_eq!(store.list_glued_sheets(&chain).unwrap(), ids);
-    let target = GroupId("other".into());
+    let target = FolderId("other".into());
     assert!(
-        repo.transfer_many(&[a.clone(), SheetId("missing".into())], &target, 5)
+        repo.transfer_many(&[a.clone(), NoteId("missing".into())], &target, 5)
             .is_err()
     );
     assert_eq!(store.list_glued_sheets(&chain).unwrap(), ids);
@@ -409,7 +409,7 @@ fn batch_transfer_and_glue_changes_commit_as_one() {
     assert_eq!(repo.transfer_many(&ids, &target, 6).unwrap(), ids);
     assert_eq!(store.list_glued_sheets(&chain).unwrap(), ids);
     assert_eq!(store.load_sheet(&a).unwrap().group_id, target);
-    let dest = repo.create_project(GroupId("p".into()), "Test").unwrap();
+    let dest = repo.create_project(FolderId("p".into()), "Test").unwrap();
     let copies = repo
         .transfer_many(&ids, &dest.templates_group_id, 7)
         .unwrap();
@@ -445,7 +445,7 @@ fn metadata_is_local_to_each_sheet_and_persists() {
     assert_eq!(repo.keywords_for_sheet(&b).unwrap(), ["Revised"]);
     repo.clear_sheet_goal(&b).unwrap();
     assert!(repo.load_goals().unwrap().is_empty());
-    repo.set_node_archived(&GroupId("inbox".into()), true)
+    repo.set_node_archived(&FolderId("inbox".into()), true)
         .unwrap();
     assert!(repo.set_sheet_goal(&b, 500, GoalDirection::About).is_err());
     assert!(repo.remove_keyword_from_sheet(&b, "Revised").is_err());
@@ -456,9 +456,9 @@ fn scoped_quick_open_keeps_case_paths_and_child_text() {
     use sanxiu_store::library::SearchScope;
     let (_dir, store, repo) = setup();
     repo.create_group(
-        GroupId("child".into()),
+        FolderId("child".into()),
         "纸船",
-        Some(GroupId("inbox".into())),
+        Some(FolderId("inbox".into())),
     )
     .unwrap();
     let a = add(&store, "child", "a", "# 开篇\nThe Road Ahead (fn)", 1);
@@ -655,7 +655,7 @@ fn workspace_extras_are_optional_and_layout_failure_never_blocks_content() {
 #[test]
 fn study_topics_preserve_roles_after_copy_and_move_notes_into_practice() {
     let (_temp, store, repo) = setup();
-    let id = GroupId("study".into());
+    let id = FolderId("study".into());
     let layout = store
         .create_study_project(id.clone(), "电路设计", 1)
         .unwrap();
@@ -695,7 +695,7 @@ fn study_topics_preserve_roles_after_copy_and_move_notes_into_practice() {
         copied
     );
     let old = repo
-        .create_project(GroupId("classic".into()), "旧项目")
+        .create_project(FolderId("classic".into()), "旧项目")
         .unwrap();
     assert_ne!(
         repo.transfer_sheet_between_groups(&note, &old.templates_group_id, 6)

@@ -1,6 +1,6 @@
 #![cfg(unix)]
 use std::process::Command;
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_store::{library::LibraryRepository, schema::StoreError, writer_queue::WriterStore};
 
 #[test]
@@ -11,7 +11,7 @@ fn duplicate_writer_is_stopped_before_sqlite_and_readers_still_work() {
     let store = WriterStore::open_exclusive(&root).unwrap();
     store
         .create_sheet(
-            SheetSnapshot::new(SheetId("one".into()), GroupId("inbox".into()), "原稿"),
+            NoteSnapshot::new(NoteId("one".into()), FolderId("inbox".into()), "原稿"),
             1,
         )
         .unwrap();
@@ -47,7 +47,7 @@ fn duplicate_writer_is_stopped_before_sqlite_and_readers_still_work() {
             .success()
     );
     let repo = LibraryRepository::read_only(store.db_path());
-    assert!(repo.trash_sheet(&SheetId("one".into()), 2).is_err());
+    assert!(repo.trash_sheet(&NoteId("one".into()), 2).is_err());
     assert_eq!(repo.list_all_sheet_summaries().unwrap().len(), 1);
     drop(store);
     assert!(cli(&alias, &["new-sheet"]).status.success());

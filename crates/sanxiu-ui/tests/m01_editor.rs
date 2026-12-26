@@ -3,8 +3,8 @@ use gpui_kit::{
     point, px,
 };
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection, SheetId,
-    SheetSnapshot, SubDocument,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, Revision, Selection, NoteId,
+    NoteSnapshot, SubDocument,
 };
 use sanxiu_ui::{editor_element::EditorView, editor_session::EditorSession};
 
@@ -14,7 +14,7 @@ use sanxiu_ui::{editor_element::EditorView, editor_session::EditorSession};
 #[gpui_kit::test]
 fn t01_ime_replace_undo_and_cancel(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let snap = SheetSnapshot::new(SheetId("t01".into()), GroupId("g1".into()), "A🙂Z");
+    let snap = NoteSnapshot::new(NoteId("t01".into()), FolderId("g1".into()), "A🙂Z");
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
     vcx.run_until_parked();
@@ -69,9 +69,9 @@ fn t01_ime_replace_undo_and_cancel(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn t03_grapheme_footnote_atomicity_and_cross_paragraph_selection(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let mut snap = SheetSnapshot::new(
-        SheetId("t03".into()),
-        GroupId("g1".into()),
+    let mut snap = NoteSnapshot::new(
+        NoteId("t03".into()),
+        FolderId("g1".into()),
         "中A🙂尾(fn)\n前\u{FFFC}后",
     );
     let fn_start = "中A🙂尾".len(); // 11
@@ -132,9 +132,9 @@ fn t03_grapheme_footnote_atomicity_and_cross_paragraph_selection(cx: &mut TestAp
 #[gpui_kit::test]
 fn t04_stale_layout_generation_and_footnote_focus_roundtrip(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let mut snap = SheetSnapshot::new(
-        SheetId("t04".into()),
-        GroupId("g1".into()),
+    let mut snap = NoteSnapshot::new(
+        NoteId("t04".into()),
+        FolderId("g1".into()),
         "雨(fn)停\n第二段继续写。",
     );
     let fn_id = ObjectId("fn-t04".into());
@@ -220,7 +220,7 @@ fn selection_collapse_visual_vertical_and_heading_folding(cx: &mut TestAppContex
     cx.update(gpui_kit::init);
     let long_para = "这是一段用于测试自动折行的很长很长的中文段落，用来验证按住 Shift 加上下方向键时是按照显示行扩大或缩小选区，而不是整段跳到下一个逻辑段落。";
     let text = format!("# 第一章\n## 第一节\n{long_para}\n# 第二章\n尾声");
-    let snap = SheetSnapshot::new(SheetId("nav-test".into()), GroupId("g1".into()), &text);
+    let snap = NoteSnapshot::new(NoteId("nav-test".into()), FolderId("g1".into()), &text);
 
     // 1. Heading fold visibility logic
     let parsed = sanxiu_core::parse_xl(&snap);
@@ -288,7 +288,7 @@ fn slash_command_picker_open_dismiss_and_insert_elements(cx: &mut TestAppContext
             sanxiu_ui::editor_session::SlashCommandKind::Date,
         ]
     );
-    let snap = SheetSnapshot::new(SheetId("slash-test".into()), GroupId("g1".into()), "Hello ");
+    let snap = NoteSnapshot::new(NoteId("slash-test".into()), FolderId("g1".into()), "Hello ");
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 420.0));
     vcx.run_until_parked();
@@ -372,7 +372,7 @@ fn multilevel_list_rendering_and_sublist_folding(cx: &mut TestAppContext) {
 \t1. Tab-Indented Child
 Plain paragraph";
 
-    let snap = SheetSnapshot::new(SheetId("list-test".into()), GroupId("g1".into()), text);
+    let snap = NoteSnapshot::new(NoteId("list-test".into()), FolderId("g1".into()), text);
     let parsed = sanxiu_core::parse_xl(&snap);
     assert_eq!(parsed.blocks.len(), 10);
 
@@ -463,7 +463,7 @@ def greet(name: str) -> str:
 ```
 After code.";
 
-    let snap = SheetSnapshot::new(SheetId("code-test".into()), GroupId("g1".into()), src);
+    let snap = NoteSnapshot::new(NoteId("code-test".into()), FolderId("g1".into()), src);
     let parsed = sanxiu_core::parse_xl(&snap);
 
     // Verify FenceOpen / Body / FenceClose classification
@@ -577,9 +577,9 @@ fn code_block_ide_auto_indent_and_bracket_pairing(cx: &mut TestAppContext) {
         gpui_kit::init(cx);
         sanxiu_ui::editor_element::init_editor_keybindings(cx);
     });
-    let snap = SheetSnapshot::new(
-        SheetId("ide-code".into()),
-        GroupId("g1".into()),
+    let snap = NoteSnapshot::new(
+        NoteId("ide-code".into()),
+        FolderId("g1".into()),
         "```rust\nfn main() \n```\n```python\ndef hi():\n```",
     );
     let session = cx.new(|cx| EditorSession::new(snap, cx));
@@ -625,9 +625,9 @@ fn list_body_projection_and_tab_hierarchy_constraint(cx: &mut TestAppContext) {
         gpui_kit::init(cx);
         sanxiu_ui::editor_element::init_editor_keybindings(cx);
     });
-    let snap = SheetSnapshot::new(
-        SheetId("list-tab".into()),
-        GroupId("g1".into()),
+    let snap = NoteSnapshot::new(
+        NoteId("list-tab".into()),
+        FolderId("g1".into()),
         "- First\n- Second\n- Third",
     );
     let session = cx.new(|cx| EditorSession::new(snap, cx));
@@ -750,7 +750,7 @@ fn math_and_image_preview_mode_toggles_with_edit_state(cx: &mut TestAppContext) 
 
     // 3. Preview vs Edit mode leaf toggling in EditorView
     let src = "Intro\n$$E = mc^2$$\n![Demo](/tmp/nonexistent.png)\nOutro";
-    let snap = SheetSnapshot::new(SheetId("prev-test".into()), GroupId("g1".into()), src);
+    let snap = NoteSnapshot::new(NoteId("prev-test".into()), FolderId("g1".into()), src);
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 460.0));
     vcx.run_until_parked();
@@ -808,9 +808,9 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
         "/tmp/diagram.svg"
     )));
 
-    let snap = SheetSnapshot::new(
-        SheetId("drop-img".into()),
-        GroupId("g1".into()),
+    let snap = NoteSnapshot::new(
+        NoteId("drop-img".into()),
+        FolderId("g1".into()),
         "Line 0\nLine 1\nLine 2",
     );
     let session = cx.new(|cx| EditorSession::new(snap, cx));
@@ -869,7 +869,7 @@ fn platform_drop_accepts_animated_webp(cx: &mut TestAppContext) {
         gpui_kit::init(cx);
         sanxiu_ui::editor_element::init_editor_keybindings(cx);
     });
-    let snap = SheetSnapshot::new(SheetId("drop-webp".into()), GroupId("g1".into()), "Intro");
+    let snap = NoteSnapshot::new(NoteId("drop-webp".into()), FolderId("g1".into()), "Intro");
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 460.0));
     vcx.run_until_parked();
@@ -912,7 +912,7 @@ fn p0_b02_b03_b04_footnote_isolation_ime_cancel_and_bold_preserves_objects(
     });
 
     // B03: Explicit marked-range cancellation (`review_cancel.rs` probe)
-    let snap_b03 = SheetSnapshot::new(SheetId("b03".into()), GroupId("g1".into()), "ABC");
+    let snap_b03 = NoteSnapshot::new(NoteId("b03".into()), FolderId("g1".into()), "ABC");
     let sess_b03 = cx.new(|cx| EditorSession::new(snap_b03, cx));
     let (_, vcx_b03) = cx.add_window_view(|_, _| EditorView::new(sess_b03.clone(), 420.0));
     vcx_b03.run_until_parked();
@@ -931,9 +931,9 @@ fn p0_b02_b03_b04_footnote_isolation_ime_cancel_and_bold_preserves_objects(
     });
 
     // B02 + B04: Sheet with footnote
-    let mut snap = SheetSnapshot::new(
-        SheetId("b02-b04".into()),
-        GroupId("g1".into()),
+    let mut snap = NoteSnapshot::new(
+        NoteId("b02-b04".into()),
+        FolderId("g1".into()),
         "正文(fn)结尾",
     );
     let fn_id = ObjectId("fn-p0".into());
@@ -991,7 +991,7 @@ fn p0_b05_b12_split_shared_undo_and_exact_shortcut_modifiers(cx: &mut TestAppCon
         sanxiu_ui::editor_element::init_editor_keybindings(cx);
     });
 
-    let snap = SheetSnapshot::new(SheetId("b05".into()), GroupId("g1".into()), "ab");
+    let snap = NoteSnapshot::new(NoteId("b05".into()), FolderId("g1".into()), "ab");
     let sess_left = cx.new(|cx| EditorSession::new(snap.clone(), cx));
     let sess_right = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(sess_left.clone(), 420.0));
@@ -1054,9 +1054,9 @@ fn p0_b05_b12_split_shared_undo_and_exact_shortcut_modifiers(cx: &mut TestAppCon
 #[gpui_kit::test]
 fn batch_a2_multiline_indent_table_editor_and_internal_link_jump(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let snap = SheetSnapshot::new(
-        SheetId("a2".into()),
-        GroupId("g1".into()),
+    let snap = NoteSnapshot::new(
+        NoteId("a2".into()),
+        FolderId("g1".into()),
         "# Intro\nSee [Details]\nline1\nline2\n## Details\nBody",
     );
     let session = cx.new(|cx| EditorSession::new(snap, cx));
@@ -1126,12 +1126,12 @@ fn continuous_group_stream_renders_neighbors_and_crosses_boundaries(cx: &mut Tes
     use sanxiu_ui::editor_element::ContinuousSheetItem;
 
     cx.update(gpui_kit::init);
-    let s1 = SheetId("day-1".into());
-    let s2 = SheetId("day-2".into());
-    let s3 = SheetId("day-3".into());
-    let snap2 = SheetSnapshot::new(s2.clone(), GroupId("daily".into()), "# Day 2\nMiddle");
+    let s1 = NoteId("day-1".into());
+    let s2 = NoteId("day-2".into());
+    let s3 = NoteId("day-3".into());
+    let snap2 = NoteSnapshot::new(s2.clone(), FolderId("daily".into()), "# Day 2\nMiddle");
     let session = cx.new(|cx| EditorSession::new(snap2, cx));
-    let transitions: Rc<RefCell<Vec<(SheetId, bool)>>> = Rc::new(RefCell::new(Vec::new()));
+    let transitions: Rc<RefCell<Vec<(NoteId, bool)>>> = Rc::new(RefCell::new(Vec::new()));
     let transitions_cb = transitions.clone();
 
     let (view, vcx) = cx.add_window_view(|_, _| {

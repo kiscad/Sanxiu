@@ -7,7 +7,7 @@ use crate::{
     writer_queue::{DurableReceipt, WriterStore},
 };
 use std::{path::PathBuf, sync::Arc};
-use sanxiu_core::{SheetSnapshot, model::AssetMetadata};
+use sanxiu_core::{NoteSnapshot, model::AssetMetadata};
 
 #[derive(Clone)]
 pub struct PendingAsset {
@@ -38,7 +38,7 @@ impl PendingAsset {
 
     /// Reject a batch before changing the editor if Markdown context would
     /// turn one of its links into a code sample rather than a real reference.
-    pub fn all_referenced(sheet: &SheetSnapshot, assets: &[Self]) -> bool {
+    pub fn all_referenced(sheet: &NoteSnapshot, assets: &[Self]) -> bool {
         let refs = references::collect(&sheet.text_string(), &sheet.objects);
         assets.iter().all(|a| refs.contains_key(a.hash()))
     }
@@ -72,7 +72,7 @@ impl WriterStore {
     /// Plan B commit, including inline objects and nested notes.
     pub fn create_sheet_with_assets(
         &self,
-        sheet: SheetSnapshot,
+        sheet: NoteSnapshot,
         assets: Vec<PendingAsset>,
         created: i64,
     ) -> Result<DurableReceipt, StoreError> {
@@ -81,7 +81,7 @@ impl WriterStore {
 
     pub fn create_recovery_sheet(
         &self,
-        sheet: SheetSnapshot,
+        sheet: NoteSnapshot,
         assets: Vec<PendingAsset>,
         unbound: Vec<String>,
         created: i64,

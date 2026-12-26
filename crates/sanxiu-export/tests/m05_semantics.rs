@@ -1,6 +1,6 @@
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, InlineSpanKind, ObjectId, ObjectKind, SheetId,
-    SheetSnapshot, TableCell, parse_xl,
+    ByteOffset, FolderId, InlineObject, InlineSpanKind, ObjectId, ObjectKind, NoteId,
+    NoteSnapshot, TableCell, parse_xl,
 };
 use sanxiu_export::{ExportMode, ExportScope, build_export_plan, render_export_ir};
 
@@ -10,7 +10,7 @@ use sanxiu_export::{ExportMode, ExportScope, build_export_plan, render_export_ir
 fn t12_extended_xl_objects_table_placeholders_and_annotations() {
     let src = "# 语义测试\n{受批注文字} $$E=mc^2$$ ~<b>raw</b>~ (tbl)\n~~原始块\n`{非批注}`";
     let tbl_pos = src.find("(tbl)").unwrap();
-    let mut snap = SheetSnapshot::new(SheetId("t12".into()), GroupId("g1".into()), src);
+    let mut snap = NoteSnapshot::new(NoteId("t12".into()), FolderId("g1".into()), src);
 
     // Default 3x4 table with placeholders; only row 0 col 0 is real user input
     let mut tbl = InlineObject::default_table(
@@ -57,7 +57,7 @@ fn t12_extended_xl_objects_table_placeholders_and_annotations() {
 
     // Export retains annotated body text & real table cell, excludes sample placeholder text ("示例1-2")
     let plan = build_export_plan(
-        &[SheetId("t12".into())],
+        &[NoteId("t12".into())],
         std::slice::from_ref(&snap),
         &[],
         ExportScope::SingleSheet,

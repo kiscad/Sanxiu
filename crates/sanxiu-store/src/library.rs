@@ -17,15 +17,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use sanxiu_core::{
-    BlockKind, GoalDirection, GroupId, InlineObject, ObjectKind, ParsedBlock, SheetId,
-    SheetSnapshot, parse_xl,
+    BlockKind, GoalDirection, FolderId, InlineObject, ObjectKind, ParsedBlock, NoteId,
+    NoteSnapshot, parse_xl,
 };
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct GroupNode {
-    pub id: GroupId,
+pub struct FolderNode {
+    pub id: FolderId,
     pub space_id: String,
-    pub parent_id: Option<GroupId>,
+    pub parent_id: Option<FolderId>,
     pub name: String,
     pub manual_order: i64,
     pub sort_mode: String,
@@ -33,9 +33,9 @@ pub struct GroupNode {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct SheetSummary {
-    pub id: SheetId,
-    pub group_id: GroupId,
+pub struct NoteSummary {
+    pub id: NoteId,
+    pub group_id: FolderId,
     pub title: String,
     pub preview: String,
     pub manual_order: i64,
@@ -52,8 +52,8 @@ pub struct SheetSummary {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkspaceState {
-    pub active_group_id: GroupId,
-    pub active_sheet_id: Option<SheetId>,
+    pub active_group_id: FolderId,
+    pub active_sheet_id: Option<NoteId>,
     pub caret_byte: usize,
     pub show_library: bool,
     pub show_sheet_list: bool,
@@ -62,7 +62,7 @@ pub struct WorkspaceState {
 impl Default for WorkspaceState {
     fn default() -> Self {
         Self {
-            active_group_id: GroupId("inbox".into()),
+            active_group_id: FolderId("inbox".into()),
             active_sheet_id: None,
             caret_byte: 0,
             show_library: true,
@@ -75,14 +75,14 @@ impl Default for WorkspaceState {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WorkspaceExtras {
-    pub anchors: HashMap<SheetId, sanxiu_core::Selection>,
-    pub scroll: HashMap<SheetId, f32>,
+    pub anchors: HashMap<NoteId, sanxiu_core::Selection>,
+    pub scroll: HashMap<NoteId, f32>,
     /// Most recently opened first, separate from back/forward history.
-    pub recent: Vec<SheetId>,
+    pub recent: Vec<NoteId>,
     /// Device-local recency hints. Opaque source IDs only.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent_captures: Vec<String>,
-    pub nav_history: Vec<SheetId>,
+    pub nav_history: Vec<NoteId>,
     pub nav_history_index: usize,
     pub split_ratio: f32,
     pub library_width: f32,
@@ -276,7 +276,7 @@ impl LibraryRepository {
         Ok(receipt)
     }
 
-    pub fn list_groups(&self) -> Result<Vec<GroupNode>, StoreError> {
+    pub fn list_groups(&self) -> Result<Vec<FolderNode>, StoreError> {
         let view = self.view()?;
         let mut counts: HashMap<String, usize> = HashMap::new();
         for row in view.all_note_rows()? {
@@ -294,10 +294,10 @@ impl LibraryRepository {
                 }
                 let id = n["id"].as_str().unwrap_or_default().to_owned();
                 let count = counts.get(&id).copied().unwrap_or(0);
-                groups.push(GroupNode {
-                    id: GroupId(id),
+                groups.push(FolderNode {
+                    id: FolderId(id),
                     space_id: n["space_id"].as_str().unwrap_or("notes").to_owned(),
-                    parent_id: n["parent_id"].as_str().map(|s| GroupId(s.to_owned())),
+                    parent_id: n["parent_id"].as_str().map(|s| FolderId(s.to_owned())),
                     name: n["name"].as_str().unwrap_or_default().to_owned(),
                     manual_order: n["manual_order"].as_i64().unwrap_or(0),
                     sort_mode: n["sort_mode"].as_str().unwrap_or("manual").to_owned(),
@@ -316,10 +316,10 @@ impl LibraryRepository {
 
     pub fn create_group(
         &self,
-        id: GroupId,
+        id: FolderId,
         name: &str,
-        parent_id: Option<GroupId>,
-    ) -> Result<GroupNode, StoreError> {
+        parent_id: Option<FolderId>,
+    ) -> Result<FolderNode, StoreError> {
         self.commit_op(
             Operation::CreateGroup {
                 id: id.0.clone(),
@@ -335,7 +335,7 @@ impl LibraryRepository {
             .ok_or_else(|| StoreError::NotFound(id.0))
     }
 
-    pub fn rename_group(&self, group_id: &GroupId, new_name: &str) -> Result<(), StoreError> {
+    pub fn rename_group(&self, group_id: &FolderId, new_name: &str) -> Result<(), StoreError> {
         self.commit_op(
             Operation::RenameGroup {
                 id: group_id.0.clone(),
@@ -347,7 +347,7 @@ impl LibraryRepository {
         Ok(())
     }
 
-    pub fn delete_group(&self, group_id: &GroupId, now_secs: i64) -> Result<(), StoreError> {
+    pub fn delete_group(&self, group_id: &FolderId, now_secs: i64) -> Result<(), StoreError> {
         self.commit_op(
             Operation::DeleteGroup {
                 id: group_id.0.clone(),
@@ -360,9 +360,9 @@ impl LibraryRepository {
 
     pub fn duplicate_sheet(
         &self,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
         now_secs: i64,
-    ) -> Result<SheetId, StoreError> {
+    ) -> Result<NoteId, StoreError> {
         let view = self.view()?;
         let row = view
             .note_row(&sheet_id.0)?
@@ -383,11 +383,11 @@ impl LibraryRepository {
             .created
             .into_iter()
             .next()
-            .map(SheetId)
+            .map(NoteId)
             .ok_or_else(|| StoreError::IntegrityFailed("missing duplicated sheet id".into()))
     }
 
-    pub fn reorder_sheets(&self, group: &GroupId, ids: &[SheetId]) -> Result<(), StoreError> {
+    pub fn reorder_sheets(&self, group: &FolderId, ids: &[NoteId]) -> Result<(), StoreError> {
         self.commit_op(
             Operation::Reorder {
                 group: group.0.clone(),
@@ -399,7 +399,7 @@ impl LibraryRepository {
         Ok(())
     }
 
-    pub fn load_goals(&self) -> Result<HashMap<SheetId, (usize, GoalDirection)>, StoreError> {
+    pub fn load_goals(&self) -> Result<HashMap<NoteId, (usize, GoalDirection)>, StoreError> {
         let view = self.view()?;
         let mut out = HashMap::new();
         if let Some(goals) = view.relations()["sheet_goals"].as_array() {
@@ -416,7 +416,7 @@ impl LibraryRepository {
                     Some("about") => GoalDirection::About,
                     _ => GoalDirection::AtLeast,
                 };
-                out.insert(SheetId(sid.to_owned()), (target, dir));
+                out.insert(NoteId(sid.to_owned()), (target, dir));
             }
         }
         Ok(out)
@@ -424,7 +424,7 @@ impl LibraryRepository {
 
     pub fn set_sheet_goal(
         &self,
-        id: &SheetId,
+        id: &NoteId,
         words: usize,
         direction: GoalDirection,
     ) -> Result<(), StoreError> {
@@ -440,7 +440,7 @@ impl LibraryRepository {
         Ok(())
     }
 
-    pub fn clear_sheet_goal(&self, id: &SheetId) -> Result<(), StoreError> {
+    pub fn clear_sheet_goal(&self, id: &NoteId) -> Result<(), StoreError> {
         self.commit_op(
             Operation::Goal {
                 id: id.0.clone(),
@@ -469,8 +469,8 @@ impl LibraryRepository {
 
     pub fn list_sheets_in_group(
         &self,
-        group_id: &GroupId,
-    ) -> Result<Vec<SheetSummary>, StoreError> {
+        group_id: &FolderId,
+    ) -> Result<Vec<NoteSummary>, StoreError> {
         self.stats.summary_queries.fetch_add(1, Ordering::Relaxed);
         let view = self.view()?;
         let (pins, chains) = relation_maps(&view);
@@ -494,7 +494,7 @@ impl LibraryRepository {
         Ok(summaries)
     }
 
-    pub fn sheet_summary(&self, id: &SheetId) -> Result<SheetSummary, StoreError> {
+    pub fn sheet_summary(&self, id: &NoteId) -> Result<NoteSummary, StoreError> {
         self.stats.summary_queries.fetch_add(1, Ordering::Relaxed);
         let view = self.view()?;
         let row = view
@@ -508,7 +508,7 @@ impl LibraryRepository {
         summary_from_row(&view, &row, &pins, &chains)
     }
 
-    pub fn list_all_sheet_summaries(&self) -> Result<Vec<SheetSummary>, StoreError> {
+    pub fn list_all_sheet_summaries(&self) -> Result<Vec<NoteSummary>, StoreError> {
         self.stats.summary_queries.fetch_add(1, Ordering::Relaxed);
         let view = self.view()?;
         let (pins, chains) = relation_maps(&view);
@@ -530,7 +530,7 @@ impl LibraryRepository {
         Ok(summaries)
     }
 
-    pub fn recent_sheets(&self, ids: &[SheetId]) -> Result<Vec<SheetSummary>, StoreError> {
+    pub fn recent_sheets(&self, ids: &[NoteId]) -> Result<Vec<NoteSummary>, StoreError> {
         if ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -547,7 +547,7 @@ impl LibraryRepository {
         Ok(out)
     }
 
-    pub fn list_trashed_sheets(&self) -> Result<Vec<SheetSummary>, StoreError> {
+    pub fn list_trashed_sheets(&self) -> Result<Vec<NoteSummary>, StoreError> {
         let view = self.view()?;
         let (pins, chains) = relation_maps(&view);
         let mut out = Vec::new();
@@ -561,7 +561,7 @@ impl LibraryRepository {
         Ok(out)
     }
 
-    pub fn load_for_export(&self, ids: &[SheetId]) -> Result<Vec<SheetSnapshot>, StoreError> {
+    pub fn load_for_export(&self, ids: &[NoteId]) -> Result<Vec<NoteSnapshot>, StoreError> {
         self.stats.sheet_batches.fetch_add(1, Ordering::Relaxed);
         let view = self.view()?;
         let mut out = Vec::with_capacity(ids.len());
@@ -613,7 +613,7 @@ impl LibraryRepository {
         for h in page.hits {
             results.push((
                 sanxiu_core::QuickOpenCandidate {
-                    sheet_id: SheetId(h.sheet_id),
+                    sheet_id: NoteId(h.sheet_id),
                     title: h.title,
                     group_name: h.group_label,
                     score: h.score.max(0) as u32,
@@ -631,7 +631,7 @@ impl LibraryRepository {
         &self,
         query: &str,
         scope: SearchScope,
-    ) -> Result<HashMap<SheetId, String>, StoreError> {
+    ) -> Result<HashMap<NoteId, String>, StoreError> {
         self.stats.search_queries.fetch_add(1, Ordering::Relaxed);
         let view = self.view()?;
         let reader = index::IndexReader::open_for(&view).ok().flatten();
@@ -645,7 +645,7 @@ impl LibraryRepository {
         let page = index::search(&view, reader.as_ref(), &req)?;
         let mut map = HashMap::with_capacity(page.hits.len());
         for h in page.hits {
-            map.insert(SheetId(h.sheet_id), h.snippet);
+            map.insert(NoteId(h.sheet_id), h.snippet);
         }
         self.stats
             .search_rows
@@ -653,7 +653,7 @@ impl LibraryRepository {
         Ok(map)
     }
 
-    pub fn load_all_active_sheets(&self) -> Result<Vec<(SheetSnapshot, String)>, StoreError> {
+    pub fn load_all_active_sheets(&self) -> Result<Vec<(NoteSnapshot, String)>, StoreError> {
         let view = self.view()?;
         let mut out = Vec::new();
         for row in view.all_note_rows()? {
@@ -668,20 +668,20 @@ impl LibraryRepository {
         Ok(out)
     }
 
-    pub fn list_all_glued_chains(&self) -> Result<Vec<Vec<SheetId>>, StoreError> {
+    pub fn list_all_glued_chains(&self) -> Result<Vec<Vec<NoteId>>, StoreError> {
         let view = self.view()?;
-        let mut by_chain: HashMap<String, Vec<(i64, SheetId)>> = HashMap::new();
+        let mut by_chain: HashMap<String, Vec<(i64, NoteId)>> = HashMap::new();
         if let Some(members) = view.relations()["glue_members"].as_array() {
             for m in members {
                 if let (Some(cid), Some(sid)) = (m["chain_id"].as_str(), m["sheet_id"].as_str()) {
                     by_chain
                         .entry(cid.to_owned())
                         .or_default()
-                        .push((m["seq"].as_i64().unwrap_or(0), SheetId(sid.to_owned())));
+                        .push((m["seq"].as_i64().unwrap_or(0), NoteId(sid.to_owned())));
                 }
             }
         }
-        let mut chains: Vec<Vec<SheetId>> = by_chain
+        let mut chains: Vec<Vec<NoteId>> = by_chain
             .into_values()
             .map(|mut members| {
                 members.sort_by_key(|(seq, _)| *seq);
@@ -692,11 +692,11 @@ impl LibraryRepository {
         Ok(chains)
     }
 
-    pub fn trash_sheet(&self, id: &SheetId, now_secs: i64) -> Result<(), StoreError> {
+    pub fn trash_sheet(&self, id: &NoteId, now_secs: i64) -> Result<(), StoreError> {
         self.trash_sheets(std::slice::from_ref(id), now_secs)
     }
 
-    pub fn trash_sheets(&self, ids: &[SheetId], now_secs: i64) -> Result<(), StoreError> {
+    pub fn trash_sheets(&self, ids: &[NoteId], now_secs: i64) -> Result<(), StoreError> {
         self.commit_op(
             Operation::Trash {
                 ids: ids.iter().map(|i| i.0.clone()).collect(),
@@ -709,7 +709,7 @@ impl LibraryRepository {
 
     pub fn trash_if_current(
         &self,
-        ids: &[SheetId],
+        ids: &[NoteId],
         revs: &[u64],
         now_secs: i64,
     ) -> Result<(), StoreError> {
@@ -736,9 +736,9 @@ impl LibraryRepository {
 
     pub fn restore_trashed_sheet(
         &self,
-        id: &SheetId,
+        id: &NoteId,
         now_secs: i64,
-    ) -> Result<GroupId, StoreError> {
+    ) -> Result<FolderId, StoreError> {
         self.commit_op(
             Operation::Restore { id: id.0.clone() },
             now_secs,
@@ -748,15 +748,15 @@ impl LibraryRepository {
         let row = view
             .note_row(&id.0)?
             .ok_or_else(|| StoreError::NotFound(id.0.clone()))?;
-        Ok(GroupId(
+        Ok(FolderId(
             row["group_id"].as_str().unwrap_or("inbox").to_owned(),
         ))
     }
 
     pub fn set_sheet_pinned(
         &self,
-        _group: &GroupId,
-        sheet: &SheetId,
+        _group: &FolderId,
+        sheet: &NoteId,
         pinned: bool,
     ) -> Result<(), StoreError> {
         self.commit_op(
@@ -772,7 +772,7 @@ impl LibraryRepository {
 
     pub fn set_sheet_flags(
         &self,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
         favorite: Option<bool>,
         material: Option<bool>,
     ) -> Result<(), StoreError> {
@@ -790,9 +790,9 @@ impl LibraryRepository {
 
     pub fn read_version(
         &self,
-        id: &SheetId,
+        id: &NoteId,
         version: &str,
-    ) -> Result<SheetSnapshot, StoreError> {
+    ) -> Result<NoteSnapshot, StoreError> {
         let snap = self.snapshot()?;
         let doc = snap
             .version_doc(version)
@@ -808,13 +808,13 @@ impl LibraryRepository {
         FastView::snapshot_from_doc(row, doc)
     }
 
-    pub fn version_source(&self, id: &SheetId, version: &str) -> Result<String, StoreError> {
+    pub fn version_source(&self, id: &NoteId, version: &str) -> Result<String, StoreError> {
         Ok(self.read_version(id, version)?.text_string())
     }
 
     pub fn list_versions(
         &self,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
     ) -> Result<Vec<(String, u64, String, i64)>, StoreError> {
         let snap = self.snapshot()?;
         let mut versions: Vec<(String, u64, String, i64)> = snap
@@ -839,7 +839,7 @@ impl LibraryRepository {
         Ok(versions)
     }
 
-    pub fn list_projects(&self) -> Result<Vec<GroupNode>, StoreError> {
+    pub fn list_projects(&self) -> Result<Vec<FolderNode>, StoreError> {
         Ok(self
             .list_groups()?
             .into_iter()
@@ -942,14 +942,14 @@ fn summary_from_row(
     row: &Value,
     pins: &HashSet<String>,
     chains: &HashMap<String, String>,
-) -> Result<SheetSummary, StoreError> {
+) -> Result<NoteSummary, StoreError> {
     let id = row["id"].as_str().unwrap_or_default().to_owned();
     let doc = view.load_note_doc(row)?;
     let snap = FastView::snapshot_from_doc(row, &doc)?;
     let (title, preview) = derive_clean_title_and_preview(&snap);
-    Ok(SheetSummary {
-        id: SheetId(id.clone()),
-        group_id: GroupId(row["group_id"].as_str().unwrap_or("inbox").to_owned()),
+    Ok(NoteSummary {
+        id: NoteId(id.clone()),
+        group_id: FolderId(row["group_id"].as_str().unwrap_or("inbox").to_owned()),
         title,
         preview,
         manual_order: row["manual_order"].as_i64().unwrap_or(0),
@@ -963,7 +963,7 @@ fn summary_from_row(
     })
 }
 
-fn sort_summaries(items: &mut [SheetSummary], mode: &str) {
+fn sort_summaries(items: &mut [NoteSummary], mode: &str) {
     items.sort_by(|a, b| {
         b.pinned.cmp(&a.pinned).then_with(|| match mode {
             "title_asc" | "title" => a
@@ -1005,7 +1005,7 @@ fn sort_summaries(items: &mut [SheetSummary], mode: &str) {
 }
 
 /// Derive a clean display title (heading-first) and short preview from a sheet snapshot.
-pub fn derive_clean_title_and_preview(sheet: &SheetSnapshot) -> (String, String) {
+pub fn derive_clean_title_and_preview(sheet: &NoteSnapshot) -> (String, String) {
     let src = sheet.text_string();
     let parsed = parse_xl(sheet);
     let body = |blk: &ParsedBlock| -> &str {

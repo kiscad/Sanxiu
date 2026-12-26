@@ -1,5 +1,5 @@
 use std::{fs, os::unix::fs::symlink, path::Path};
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_store::{
     library::LibraryRepository,
     markdown::{Folder, Import, open_source},
@@ -17,16 +17,16 @@ fn one_commit_covers_all_folders_notes_and_bindings() {
     let hash = file.hash().to_string();
     let batch = || Import {
         groups: vec![Folder {
-            id: GroupId("folder".into()),
+            id: FolderId("folder".into()),
             parent: None,
             name: "A".into(),
         }],
         notes: ["md-1", "md-2"]
             .into_iter()
             .map(|id| {
-                SheetSnapshot::new(
-                    SheetId(id.into()),
-                    GroupId("folder".into()),
+                NoteSnapshot::new(
+                    NoteId(id.into()),
+                    FolderId("folder".into()),
                     &format!("# {id}\n\n[file](asset://{hash}.txt)"),
                 )
             })
@@ -50,12 +50,12 @@ fn one_commit_covers_all_folders_notes_and_bindings() {
     assert_eq!(snapshot.assets[&hash], "a.txt");
     assert_eq!(snapshot.groups.len(), 2);
     assert_eq!(repo.markdown_origins().unwrap().len(), 2);
-    let id = SheetId("md-1".into());
+    let id = NoteId("md-1".into());
     repo.trash_sheet(&id, 50).unwrap();
     let mut next = batch();
     next.skipped = vec![(id, 42)];
     next.notes.truncate(1);
-    next.notes[0].id = SheetId::generate();
+    next.notes[0].id = NoteId::generate();
     assert!(store.import_markdown(next, pending()).is_err());
     assert_eq!(repo.markdown_snapshot().unwrap().notes.len(), 1);
 }
@@ -68,10 +68,10 @@ fn draft_asset_binding_requires_matching_bytes_and_rolls_back_with_note() {
     let file = store
         .stage_editor_asset(b"portable", "text/plain", "a.txt")
         .unwrap();
-    let id = SheetId("draft".into());
-    let sheet = SheetSnapshot::new(
+    let id = NoteId("draft".into());
+    let sheet = NoteSnapshot::new(
         id.clone(),
-        GroupId("inbox".into()),
+        FolderId("inbox".into()),
         &format!("[file](asset://{}.txt)", file.hash()),
     );
     assert!(

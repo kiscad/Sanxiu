@@ -1,8 +1,8 @@
 //! Exercise `read_document` against disposable Plan B vaults.
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Selection, SheetId,
-    SheetSnapshot, SubDocument, TableCell, TextEdit,
+    ByteOffset, EditTransaction, FolderId, InlineObject, ObjectId, ObjectKind, Selection, NoteId,
+    NoteSnapshot, SubDocument, TableCell, TextEdit,
 };
 use sanxiu_store::{
     documents::read_document,
@@ -17,9 +17,9 @@ fn setup() -> (TempDir, WriterStore, LibraryRepository) {
     (dir, store, repo)
 }
 
-fn add(store: &WriterStore, name: &str, text: &str) -> SheetId {
-    let id = SheetId(name.to_owned());
-    let mut note = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), text);
+fn add(store: &WriterStore, name: &str, text: &str) -> NoteId {
+    let id = NoteId(name.to_owned());
+    let mut note = NoteSnapshot::new(id.clone(), FolderId("inbox".into()), text);
     if let Some(start) = text.find("(fn)") {
         note.objects.push(InlineObject {
             id: ObjectId::generate(),
@@ -34,7 +34,7 @@ fn add(store: &WriterStore, name: &str, text: &str) -> SheetId {
     id
 }
 
-fn insert(sheet: &SheetSnapshot, text: &str) -> EditTransaction {
+fn insert(sheet: &NoteSnapshot, text: &str) -> EditTransaction {
     EditTransaction::simple_text(
         sheet,
         TextEdit::insert(ByteOffset(0), text),
@@ -73,7 +73,7 @@ fn read_is_exact_per_vault_even_for_glued_notes_and_tag_only_changes() {
     assert!(read_document(repo.db_path(), &left).is_err());
     repo.restore_trashed_sheet(&left, 3).unwrap();
     assert_eq!(read_document(repo.db_path(), &left).unwrap(), tagged);
-    let (a, b, _) = store.split_sheet(&left, "# 只读\n".len(), true, 4).unwrap();
+    let (a, b, _) = store.split_note(&left, "# 只读\n".len(), true, 4).unwrap();
     assert!(
         !read_document(repo.db_path(), &a.id)
             .unwrap()
@@ -87,7 +87,7 @@ fn read_is_exact_per_vault_even_for_glued_notes_and_tag_only_changes() {
             .trim(),
         "第一篇"
     );
-    store.merge_sheets(&a.id, &b.id, "", 5).unwrap();
+    store.merge_notes(&a.id, &b.id, "", 5).unwrap();
     assert!(read_document(repo.db_path(), &b.id).is_err());
     assert_eq!(
         read_document(repo.db_path(), &left).unwrap().markdown,
@@ -123,7 +123,7 @@ fn rollback_and_retry_keep_document_and_editor_in_one_commit() {
 #[test]
 fn final_copy_preserves_math_tables_and_footnotes_without_review_payloads() {
     let (_dir, store, repo) = setup();
-    let id = SheetId("a".into());
+    let id = NoteId("a".into());
     let text = concat!(
         "%%私密行\n",
         "#电路🙂++私密短评++\n",
@@ -137,7 +137,7 @@ fn final_copy_preserves_math_tables_and_footnotes_without_review_payloads() {
         "'' 代码\n",
         "行内 `||字面代码||`",
     );
-    let mut note = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), text);
+    let mut note = NoteSnapshot::new(id.clone(), FolderId("inbox".into()), text);
     let object = |anchor: &str, kind| {
         let start = text.find(anchor).unwrap();
         InlineObject {

@@ -1,6 +1,6 @@
 //! Exercise offline recovery through the real binary, isolated from the active profile.
 use std::{fs, path::Path, process::Command};
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_store::writer_queue::WriterStore;
 
 fn cli(root: &Path, command: &str, args: &[&Path], code: i32) -> String {
@@ -27,11 +27,11 @@ fn cli(root: &Path, command: &str, args: &[&Path], code: i32) -> String {
     message
 }
 
-fn note(store: &WriterStore, id: &str) -> SheetId {
-    let sheet = SheetId(id.into());
+fn note(store: &WriterStore, id: &str) -> NoteId {
+    let sheet = NoteId(id.into());
     store
         .create_sheet(
-            SheetSnapshot::new(sheet.clone(), GroupId("inbox".into()), id),
+            NoteSnapshot::new(sheet.clone(), FolderId("inbox".into()), id),
             1,
         )
         .unwrap();
@@ -43,7 +43,7 @@ fn attachment(store: &WriterStore, bytes: &[u8]) -> (std::path::PathBuf, String)
     fs::write(&source, bytes).unwrap();
     let hash = store
         .import_asset_for_sheet(
-            &SheetId("first".into()),
+            &NoteId("first".into()),
             &source,
             "application/octet-stream",
             "attachment",
@@ -75,9 +75,9 @@ fn verify_reports_a_missing_asset_without_auto_repairing_it() {
     let (blob, hash) = attachment(&store, b"intact bytes");
     store
         .create_sheet(
-            SheetSnapshot::new(
-                SheetId("second".into()),
-                GroupId("inbox".into()),
+            NoteSnapshot::new(
+                NoteId("second".into()),
+                FolderId("inbox".into()),
                 &format!("![photo](asset://{hash}.png)"),
             ),
             3,
@@ -98,8 +98,8 @@ fn recovery_copy_cli_never_uses_the_active_vault_or_overwrites_a_destination() {
     let dir = tempfile::tempdir().unwrap();
     let copy = dir.path().join("drafts");
     let target = dir.path().join("restored");
-    let id = SheetId("draft".into());
-    let draft = SheetSnapshot::new(id.clone(), GroupId("old".into()), "未提交的中文草稿");
+    let id = NoteId("draft".into());
+    let draft = NoteSnapshot::new(id.clone(), FolderId("old".into()), "未提交的中文草稿");
     sanxiu_export::exchange::export_native_exchange_bundle(
         &copy,
         "recovery",

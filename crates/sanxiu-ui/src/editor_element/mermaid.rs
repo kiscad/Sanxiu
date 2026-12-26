@@ -130,7 +130,7 @@ pub(super) struct Viewer {
 pub(super) struct Fence {
     pub start: usize,
     pub at: ByteOffset,
-    pub sheet: SheetId,
+    pub sheet: NoteId,
     pub rev: Revision,
     pub above: Option<bool>,
     pub available: f32,

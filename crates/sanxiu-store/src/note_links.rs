@@ -3,42 +3,48 @@
 //! Neither machine-local identity nor a title participates in resolution.
 use crate::{
     file_library::fast::FastView,
-    library::{LibraryRepository, SheetSummary},
+    library::{LibraryRepository, NoteSummary},
     schema::StoreError,
 };
 use std::collections::HashSet;
-use sanxiu_core::{InlineObject, ObjectKind, SheetId, xl::markdown_destinations};
+use sanxiu_core::{InlineObject, ObjectKind, NoteId, xl::markdown_destinations};
 
 /// Parse and validate local deep-links (`writer-local://sheet/<id>` or `writer-local://group/<id>`).
 /// Strictly rejects arbitrary external URLs or write-triggering web links.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum LocalDeepLink {
-    Sheet(SheetId),
-    Group(sanxiu_core::GroupId),
+    Sheet(NoteId),
+    Group(sanxiu_core::FolderId),
 }
 
 pub fn parse_deep_link(uri: &str) -> Option<LocalDeepLink> {
-    let rest = uri.strip_prefix("writer-local://")?;
-    if let Some(sid) = rest.strip_prefix("sheet/")
+    let rest = uri
+        .strip_prefix("sanxiu://")
+        .or_else(|| uri.strip_prefix("writer-local://"))?;
+    if let Some(sid) = rest
+        .strip_prefix("note/")
+        .or_else(|| rest.strip_prefix("sheet/"))
         && !sid.is_empty()
         && !sid.contains('/')
         && !sid.contains('?')
     {
-        return Some(LocalDeepLink::Sheet(SheetId(sid.to_string())));
+        return Some(LocalDeepLink::Sheet(NoteId(sid.to_string())));
     }
-    if let Some(gid) = rest.strip_prefix("group/")
+    if let Some(gid) = rest
+        .strip_prefix("folder/")
+        .or_else(|| rest.strip_prefix("group/"))
         && !gid.is_empty()
         && !gid.contains('/')
         && !gid.contains('?')
     {
-        return Some(LocalDeepLink::Group(sanxiu_core::GroupId(gid.to_string())));
+        return Some(LocalDeepLink::Group(sanxiu_core::FolderId(gid.to_string())));
     }
     None
 }
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct NoteLink {
-    pub id: SheetId,
+    pub id: NoteId,
     pub created: Option<i64>,
 }
 impl NoteLink {
@@ -67,13 +73,13 @@ impl NoteLink {
         }
         uri
     }
-    pub fn for_sheet(row: &SheetSummary) -> Self {
+    pub fn for_sheet(row: &NoteSummary) -> Self {
         Self {
             id: row.id.clone(),
             created: Some(row.created_at),
         }
     }
-    pub fn matches(&self, row: &SheetSummary) -> bool {
+    pub fn matches(&self, row: &NoteSummary) -> bool {
         self.id == row.id && self.created.is_none_or(|t| t == row.created_at)
     }
 }
@@ -181,7 +187,7 @@ impl LibraryRepository {
         Ok(hits)
     }
 
-    pub fn resolve_note_link(&self, target: &NoteLink) -> Result<SheetSummary, StoreError> {
+    pub fn resolve_note_link(&self, target: &NoteLink) -> Result<NoteSummary, StoreError> {
         let row = self.sheet_summary(&target.id)?;
         if !target.matches(&row) {
             return Err(StoreError::NotFound("note identity mismatch".into()));
@@ -190,7 +196,7 @@ impl LibraryRepository {
     }
 
     /// Read all relations in one consistent Plan B snapshot.
-    pub fn note_relations(&self, id: &SheetId) -> Result<Relations, StoreError> {
+    pub fn note_relations(&self, id: &NoteId) -> Result<Relations, StoreError> {
         let view = self.view()?;
         let target_row = view
             .note_row(&id.0)?
@@ -243,7 +249,7 @@ impl LibraryRepository {
             {
                 result.incoming.push(Destination {
                     link: NoteLink {
-                        id: SheetId(sid_str.to_owned()),
+                        id: NoteId(sid_str.to_owned()),
                         created: Some(row["created_at"].as_i64().unwrap_or(0)),
                     },
                     title: Some(title(&source)),

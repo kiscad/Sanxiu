@@ -25,7 +25,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use sanxiu_core::{GroupId, Revision, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, Revision, NoteId, NoteSnapshot};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct AccessStats {
@@ -60,11 +60,11 @@ pub enum ActiveTarget {
 pub struct ActiveOpen {
     pub target: ActiveTarget,
     pub group_id: String,
-    pub sheet: Option<SheetSnapshot>,
+    pub sheet: Option<NoteSnapshot>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
-pub struct SheetCard {
+pub struct NoteCard {
     pub id: String,
     pub group_id: String,
     pub title: String,
@@ -82,7 +82,7 @@ pub struct SheetCard {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SidebarPage {
-    pub cards: Vec<SheetCard>,
+    pub cards: Vec<NoteCard>,
     pub total: usize,
     pub cancelled: bool,
     pub used_index: bool,
@@ -258,12 +258,12 @@ impl FastView {
         Ok(doc)
     }
 
-    /// Convert a verified metadata row + document JSON into a `SheetSnapshot`.
-    pub fn snapshot_from_doc(row: &Value, doc: &Value) -> Result<SheetSnapshot> {
+    /// Convert a verified metadata row + document JSON into a `NoteSnapshot`.
+    pub fn snapshot_from_doc(row: &Value, doc: &Value) -> Result<NoteSnapshot> {
         let id = string(&row["id"])?;
         let group_id = string(&row["group_id"])?;
         let source = string(&doc["source"])?;
-        let mut sheet = SheetSnapshot::new(SheetId(id.into()), GroupId(group_id.into()), source);
+        let mut sheet = NoteSnapshot::new(NoteId(id.into()), FolderId(group_id.into()), source);
         sheet.created_at = Some(
             doc["created_at"]
                 .as_i64()
@@ -279,7 +279,7 @@ impl FastView {
     }
 
     /// Load an active (non-deleted) note by ID. Opens at most 1 bucket and 1 note file.
-    pub fn load_note(&self, id: &str) -> Result<SheetSnapshot> {
+    pub fn load_note(&self, id: &str) -> Result<NoteSnapshot> {
         let row = self
             .note_row(id)?
             .ok_or_else(|| StoreError::NotFound(id.into()))?;
@@ -380,7 +380,7 @@ impl FastView {
         })
     }
 
-    fn first_active_in_group(&self, group_id: &str) -> Result<Option<SheetSnapshot>> {
+    fn first_active_in_group(&self, group_id: &str) -> Result<Option<NoteSnapshot>> {
         let mut best: Option<Value> = None;
         for bucket in self.bucket_names() {
             for row in self.bucket_rows(&bucket)? {
@@ -577,7 +577,7 @@ impl FastView {
                 let (title, preview) = derive_clean_title_and_preview(&sheet);
                 let text = sheet.text_string();
                 let id = sheet.id.0;
-                all_cards.push(SheetCard {
+                all_cards.push(NoteCard {
                     pinned: pinned.contains(&id),
                     tags: tags_map.get(&id).cloned().unwrap_or_default(),
                     id,
@@ -658,7 +658,7 @@ impl FastView {
             let (title, preview) = derive_clean_title_and_preview(&sheet);
             let text = sheet.text_string();
             let id = sheet.id.0;
-            cards.push(SheetCard {
+            cards.push(NoteCard {
                 pinned: pinned.contains(&id),
                 tags: tags_map.get(&id).cloned().unwrap_or_default(),
                 id,

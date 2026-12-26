@@ -21,8 +21,8 @@ struct Write {
 
 #[derive(Default)]
 pub(super) struct Saves {
-    by_sheet: BTreeMap<SheetId, VecDeque<Write>>,
-    pub(super) drafts: BTreeMap<SheetId, SheetSnapshot>,
+    by_sheet: BTreeMap<NoteId, VecDeque<Write>>,
+    pub(super) drafts: BTreeMap<NoteId, NoteSnapshot>,
     pub(super) committed: u64,
     pub(super) last_rev: Option<u64>,
     pub(super) polling: bool,
@@ -35,7 +35,7 @@ impl Saves {
         !self.by_sheet.is_empty()
     }
 
-    fn matches(&self, snapshots: &[SheetSnapshot]) -> bool {
+    fn matches(&self, snapshots: &[NoteSnapshot]) -> bool {
         self.drafts.len() == snapshots.len()
             && snapshots.iter().all(|s| {
                 self.drafts
@@ -48,7 +48,7 @@ impl Saves {
         &mut self,
         pane: EditorPaneSide,
         store: &WriterStore,
-        sid: SheetId,
+        sid: NoteId,
         tx: EditTransaction,
         assets: Vec<sanxiu_store::assets::PendingAsset>,
     ) -> Result<(), String> {

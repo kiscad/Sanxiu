@@ -2,7 +2,7 @@
 //! enclosing list, neighboring inline math, or target publishing format.
 use std::{fs, io::Read, path::Path};
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, NoteId, NoteSnapshot,
 };
 use sanxiu_export::{
     ExportIr, ExportMode, ExportScope, build_export_plan,
@@ -15,12 +15,12 @@ use sanxiu_export::{
 fn output(sources: &[&str]) -> ExportIr {
     let sheets = sources
         .iter()
-        .map(|s| SheetSnapshot::new(SheetId::generate(), GroupId("g".into()), s))
+        .map(|s| NoteSnapshot::new(NoteId::generate(), FolderId("g".into()), s))
         .collect::<Vec<_>>();
     output_sheets(&sheets)
 }
 
-fn output_sheets(sheets: &[SheetSnapshot]) -> ExportIr {
+fn output_sheets(sheets: &[NoteSnapshot]) -> ExportIr {
     let ids = sheets.iter().map(|s| s.id.clone()).collect::<Vec<_>>();
     let plan = build_export_plan(&ids, sheets, &[], ExportScope::Collection, "html", "book");
     render_export_ir(plan, sheets, ExportMode::Final)
@@ -100,7 +100,7 @@ fn numbering_restarts_per_sheet_and_ignores_markers_in_non_equation_lines() {
 #[test]
 fn standalone_anchored_block_equations_share_the_source_numbering_sequence() {
     let source = "  (eq) \n- 公式\n  1. [ ] $单$  \n说明 (in)\n$small$\n$$z$$";
-    let mut sheet = SheetSnapshot::new(SheetId::generate(), GroupId("g".into()), source);
+    let mut sheet = NoteSnapshot::new(NoteId::generate(), FolderId("g".into()), source);
     for (token, latex, is_block) in [
         ("(eq)", r"\sigma^\theta", true),
         ("$单$", "a^2", true),

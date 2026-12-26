@@ -22,9 +22,9 @@ pub(super) struct PendingDraft {
 // fill that gap from a matching revision and body. A failed identity lookup
 // must never block the independent recovery copy.
 fn with_identities<'a>(
-    drafts: &'a [SheetSnapshot],
+    drafts: &'a [NoteSnapshot],
     repo: Option<&LibraryRepository>,
-) -> Cow<'a, [SheetSnapshot]> {
+) -> Cow<'a, [NoteSnapshot]> {
     let mut result = Cow::Borrowed(drafts);
     let Some(repo) = repo else {
         return result;
@@ -45,7 +45,7 @@ fn with_identities<'a>(
 #[cfg(test)]
 pub(super) fn save(
     parent: &Path,
-    drafts: &[SheetSnapshot],
+    drafts: &[NoteSnapshot],
     assets: &AssetStore,
 ) -> Result<PathBuf> {
     save_with_pending(parent, drafts, assets, &BTreeMap::new())
@@ -53,9 +53,9 @@ pub(super) fn save(
 
 pub(super) fn save_with_pending(
     parent: &Path,
-    drafts: &[SheetSnapshot],
+    drafts: &[NoteSnapshot],
     assets: &AssetStore,
-    pending: &BTreeMap<SheetId, PendingDraft>,
+    pending: &BTreeMap<NoteId, PendingDraft>,
 ) -> Result<PathBuf> {
     if drafts.is_empty() {
         return Err("No unsaved drafts".into());
@@ -153,7 +153,7 @@ pub(super) fn restore(root: &Path, target: &Path) -> Result<&'static str> {
         for mut draft in drafts {
             let expected = draft.content_id();
             let id = draft.id.clone();
-            draft.group_id = GroupId("inbox".into());
+            draft.group_id = FolderId("inbox".into());
             draft.rev = sanxiu_core::Revision(0);
             let created = draft.created_at.unwrap_or_else(now_secs);
             let mut assets = Vec::new();
@@ -199,7 +199,7 @@ pub(super) fn restore(root: &Path, target: &Path) -> Result<&'static str> {
 pub(super) struct Ready {
     pub store: Arc<WriterStore>,
     pub repo: LibraryRepository,
-    pub sheets: Vec<SheetSnapshot>,
+    pub sheets: Vec<NoteSnapshot>,
     pub target: PathBuf,
     pub link_warning: &'static str,
 }
@@ -233,10 +233,10 @@ mod tests {
         let store = WriterStore::open_exclusive(dir.path().join("source")).unwrap();
         let orphan = store.assets().write_blob(b"not in this note").unwrap().0;
         let body = format!("[literal](asset://{orphan}.txt)");
-        let id = SheetId("literal".into());
+        let id = NoteId("literal".into());
         store
             .create_sheet(
-                SheetSnapshot::new(id.clone(), GroupId("inbox".into()), &body),
+                NoteSnapshot::new(id.clone(), FolderId("inbox".into()), &body),
                 10,
             )
             .unwrap();
@@ -249,13 +249,13 @@ mod tests {
             std::slice::from_ref(&orphan)
         );
 
-        let owner = SheetId("owner".into());
+        let owner = NoteId("owner".into());
         let staged = store
             .stage_editor_asset(b"not in this note", "text/plain", "chosen.txt")
             .unwrap();
         store
             .create_sheet_with_assets(
-                SheetSnapshot::new(owner.clone(), GroupId("inbox".into()), &body),
+                NoteSnapshot::new(owner.clone(), FolderId("inbox".into()), &body),
                 vec![staged],
                 11,
             )
@@ -280,7 +280,7 @@ mod tests {
         let (files, marks) = store.assets().recovery_assets(&ahead, base, &[]).unwrap();
         assert!(files.is_empty());
         assert_eq!(marks, std::slice::from_ref(&orphan));
-        let edit = |s: &SheetSnapshot, text: &str| {
+        let edit = |s: &NoteSnapshot, text: &str| {
             EditTransaction::simple_text(
                 s,
                 sanxiu_core::TextEdit::insert(ByteOffset(0), text),
@@ -342,10 +342,10 @@ mod tests {
             .unwrap();
         let hash = staged.hash().to_owned();
         let missing = "a".repeat(64);
-        let id = SheetId("draft".into());
+        let id = NoteId("draft".into());
         store
             .create_sheet(
-                SheetSnapshot::new(id.clone(), GroupId("inbox".into()), ""),
+                NoteSnapshot::new(id.clone(), FolderId("inbox".into()), ""),
                 12,
             )
             .unwrap();
@@ -387,9 +387,9 @@ mod tests {
     fn a_literal_marker_cannot_excuse_a_missing_inline_object_or_legacy_attachment() {
         let dir = tempfile::tempdir().unwrap();
         let hash = "a".repeat(64);
-        let mut draft = SheetSnapshot::new(
-            SheetId("sheet".into()),
-            GroupId("inbox".into()),
+        let mut draft = NoteSnapshot::new(
+            NoteId("sheet".into()),
+            FolderId("inbox".into()),
             &format!("X [file](asset://{hash}.txt)"),
         );
         let legacy = dir.path().join("legacy");
@@ -432,17 +432,17 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let store = WriterStore::open_exclusive(dir.path().join("original")).unwrap();
         let first = NoteLink {
-            id: SheetId("first".into()),
+            id: NoteId("first".into()),
             created: Some(1000),
         };
         let second = NoteLink {
-            id: SheetId("second".into()),
+            id: NoteId("second".into()),
             created: Some(1001),
         };
         let note = |from: &NoteLink, to: &NoteLink| {
-            let draft = SheetSnapshot::new(
+            let draft = NoteSnapshot::new(
                 from.id.clone(),
-                GroupId("inbox".into()),
+                FolderId("inbox".into()),
                 &format!("[link]({}) [self]({})", to.uri(), from.uri()),
             );
             store
@@ -477,7 +477,7 @@ mod tests {
             assert!(repo.resolve_note_link(&wrong).is_err());
         }
         let (left, right, _) = restored
-            .split_sheet(&second.id, "中文".len(), true, 2000)
+            .split_note(&second.id, "中文".len(), true, 2000)
             .unwrap();
         assert_eq!(left.created_at, second.created);
         assert_eq!(right.created_at, Some(2000));
@@ -494,9 +494,9 @@ mod tests {
         let structured = assets.write_blob(b"structured").unwrap();
         let markdown = assets.write_blob(b"Markdown").unwrap();
         let cell = assets.write_blob(b"cell").unwrap();
-        let mut note = SheetSnapshot::new(
-            SheetId("sheet".into()),
-            GroupId("unavailable".into()),
+        let mut note = NoteSnapshot::new(
+            NoteId("sheet".into()),
+            FolderId("unavailable".into()),
             &format!("123中文 ![图片](asset://{}.png)", markdown.0),
         );
         let mut footnote = SubDocument::new("1脚注");

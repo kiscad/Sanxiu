@@ -1,7 +1,7 @@
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
-    SheetId, SheetSnapshot, SubDocument, TextEdit,
+    ByteOffset, EditTransaction, FolderId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
+    NoteId, NoteSnapshot, SubDocument, TextEdit,
 };
 use sanxiu_store::{
     library::LibraryRepository,
@@ -25,10 +25,10 @@ fn purging_old_trash_releases_sheet_asset_references() {
     let dir = TempDir::new().unwrap();
     let staging = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();
-    let sheet_id = SheetId("sheet-purge-assets".into());
+    let sheet_id = NoteId("sheet-purge-assets".into());
     store
         .create_sheet(
-            SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "asset"),
+            NoteSnapshot::new(sheet_id.clone(), FolderId("inbox".into()), "asset"),
             10,
         )
         .unwrap();
@@ -54,8 +54,8 @@ fn t05_durability_fault_injection_and_idempotent_replay() {
     let dir = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();
 
-    let sheet_id = SheetId("sheet-t05".into());
-    let snap0 = SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "雨中写信");
+    let sheet_id = NoteId("sheet-t05".into());
+    let snap0 = NoteSnapshot::new(sheet_id.clone(), FolderId("inbox".into()), "雨中写信");
     let r0 = store.create_sheet(snap0, 1_700_000_000).unwrap();
     assert_eq!(r0.rev, Revision(0));
 
@@ -143,11 +143,11 @@ fn t06_split_glue_unglue_merge_and_persistence() {
     let dir = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();
     LibraryRepository::new(store.db_path())
-        .create_group(GroupId("G".into()), "G", None)
+        .create_group(FolderId("G".into()), "G", None)
         .unwrap();
 
-    let sheet_a_id = SheetId("A".into());
-    let mut snap_a = SheetSnapshot::new(sheet_a_id.clone(), GroupId("G".into()), "潮起(fn)潮落");
+    let sheet_a_id = NoteId("A".into());
+    let mut snap_a = NoteSnapshot::new(sheet_a_id.clone(), FolderId("G".into()), "潮起(fn)潮落");
     let fn_id = ObjectId("fn-a".into());
     snap_a.objects.push(InlineObject {
         id: fn_id.clone(),
@@ -162,7 +162,7 @@ fn t06_split_glue_unglue_merge_and_persistence() {
 
     // Split right before (fn) at byte 6 in manual order group -> auto-glued
     let (left, right, chain_id) = store
-        .split_sheet(&sheet_a_id, 6, true, 1_700_000_110)
+        .split_note(&sheet_a_id, 6, true, 1_700_000_110)
         .unwrap();
     let cid = chain_id.expect("manual order split must auto-glue");
     assert_eq!(left.id, sheet_a_id);
@@ -181,7 +181,7 @@ fn t06_split_glue_unglue_merge_and_persistence() {
 
     // Merge back into left
     let merged = store
-        .merge_sheets(&left.id, &right.id, "", 1_700_000_120)
+        .merge_notes(&left.id, &right.id, "", 1_700_000_120)
         .unwrap();
     assert_eq!(merged.id, sheet_a_id);
     assert_eq!(merged.text_string(), "潮起(fn)潮落");
@@ -211,8 +211,8 @@ fn t16_versions_and_duplicate_footnote_remapping() {
     let staging = TempDir::new().unwrap();
 
     let store = WriterStore::open(lib_dir.path()).unwrap();
-    let sheet_id = SheetId("sheet-b01".into());
-    let snap = SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "第一版正文");
+    let sheet_id = NoteId("sheet-b01".into());
+    let snap = NoteSnapshot::new(sheet_id.clone(), FolderId("inbox".into()), "第一版正文");
     store.create_sheet(snap, 1_700_000_000).unwrap();
 
     // Write content-addressed asset & register reference
@@ -250,9 +250,9 @@ fn t16_versions_and_duplicate_footnote_remapping() {
     assert_eq!(restored_v1.rev, Revision(2)); // strictly monotonic
 
     // B06: Duplicate a sheet WITH a footnote object, edit the duplicate, and verify zero UNIQUE constraint error
-    let mut with_fn = SheetSnapshot::new(
-        SheetId("b06-orig".into()),
-        GroupId("inbox".into()),
+    let mut with_fn = NoteSnapshot::new(
+        NoteId("b06-orig".into()),
+        FolderId("inbox".into()),
         "原稿(fn)内容",
     );
     let fn_pos = "原稿".len();
@@ -267,7 +267,7 @@ fn t16_versions_and_duplicate_footnote_remapping() {
     store.create_sheet(with_fn, 1_700_000_060).unwrap();
     let repo = sanxiu_store::library::LibraryRepository::new(store.db_path());
     let dup_id = repo
-        .duplicate_sheet(&SheetId("b06-orig".into()), 1_700_000_070)
+        .duplicate_sheet(&NoteId("b06-orig".into()), 1_700_000_070)
         .unwrap();
     let dup_loaded = store.load_sheet(&dup_id).unwrap();
     assert_eq!(dup_loaded.objects.len(), 1);

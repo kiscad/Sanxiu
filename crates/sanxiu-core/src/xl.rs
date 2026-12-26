@@ -1,7 +1,7 @@
 //! Lossless Markdown XL v1 parser (M03 subset: X01-X15, X18, X23-X26, X30).
 //! Preserves exact byte ranges, delimiters, escapes, and code isolation without destructive regexes.
 
-use crate::model::{InlineObject, ObjectId, ObjectKind, SheetSnapshot};
+use crate::model::{InlineObject, ObjectId, ObjectKind, NoteSnapshot};
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
 
@@ -88,7 +88,7 @@ pub struct ExtractedHeading {
     pub byte_range: Range<usize>,
 }
 
-/// Complete lossless syntax parse of a `SheetSnapshot`.
+/// Complete lossless syntax parse of a `NoteSnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ParsedDocument {
     pub blocks: Vec<ParsedBlock>,
@@ -114,8 +114,8 @@ impl ParsedDocument {
     }
 }
 
-/// Parse a `SheetSnapshot` into a lossless `ParsedDocument`.
-pub fn parse_xl(snapshot: &SheetSnapshot) -> ParsedDocument {
+/// Parse a `NoteSnapshot` into a lossless `ParsedDocument`.
+pub fn parse_xl(snapshot: &NoteSnapshot) -> ParsedDocument {
     let source = snapshot.text_string();
     parse_xl_str(&source, &snapshot.objects)
 }
@@ -126,7 +126,7 @@ pub fn parse_xl_str(source: &str, objects: &[InlineObject]) -> ParsedDocument {
 }
 
 /// Keep link destinations out of the styled spans of the surrounding prose.
-pub fn parse_for_display(snapshot: &SheetSnapshot) -> ParsedDocument {
+pub fn parse_for_display(snapshot: &NoteSnapshot) -> ParsedDocument {
     parse_blocks(&snapshot.text_string(), &snapshot.objects, true)
 }
 
@@ -1148,7 +1148,7 @@ pub fn markdown_destinations(source: &str) -> Vec<Range<usize>> {
 mod tests {
     use super::*;
     use crate::coords::ByteOffset;
-    use crate::model::{GroupId, SheetId, SubDocument};
+    use crate::model::{FolderId, NoteId, SubDocument};
 
     #[test]
     fn display_links_preserve_xl_boundaries_and_isolate_destinations() {
@@ -1362,7 +1362,7 @@ mod tests {
     fn parses_headings_inline_styles_and_code_isolation() {
         let src = "# 卷首\n##潮汐\n####### 不是标题\n**粗体** _斜体_ ||删节|| ++评论++ `(fn)` (fn) [内链]\n----\n%% 整段注释";
         let fn_pos = src.rfind("(fn)").unwrap();
-        let mut snap = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), src);
+        let mut snap = NoteSnapshot::new(NoteId("s1".into()), FolderId("g1".into()), src);
         snap.objects.push(InlineObject {
             id: ObjectId("fn1".into()),
             start: ByteOffset(fn_pos),

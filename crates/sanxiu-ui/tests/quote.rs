@@ -1,18 +1,18 @@
 //! Quote continuation through GPUI's editing, clipboard, layout and undo paths.
 use gpui_kit::{AppContext, ClipboardItem, Entity, TestAppContext, VisualTestContext};
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, Selection, SheetId, SheetSnapshot,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, Selection, NoteId, NoteSnapshot,
     SubDocument,
 };
 use sanxiu_ui::{editor_element::EditorView, editor_session::EditorSession};
 
-fn sheet(text: &str) -> SheetSnapshot {
-    SheetSnapshot::new(SheetId("quote".into()), GroupId("g".into()), text)
+fn sheet(text: &str) -> NoteSnapshot {
+    NoteSnapshot::new(NoteId("quote".into()), FolderId("g".into()), text)
 }
 
 fn open(
     cx: &mut TestAppContext,
-    snap: SheetSnapshot,
+    snap: NoteSnapshot,
 ) -> (Entity<EditorSession>, &mut VisualTestContext) {
     cx.update(|c| {
         gpui_kit::init(c);

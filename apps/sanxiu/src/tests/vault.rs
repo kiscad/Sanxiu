@@ -67,15 +67,15 @@ fn setup() -> (PathBuf, PathBuf, Arc<WriterStore>, LibraryRepository) {
     for (dir, src) in [(&a, "Alpha"), (&b, "Bravo")] {
         let store = WriterStore::open(dir).unwrap();
         store
-            .create_sheet(SheetSnapshot::new(sid(), GroupId("inbox".into()), src), 1)
+            .create_sheet(NoteSnapshot::new(sid(), FolderId("inbox".into()), src), 1)
             .unwrap();
     }
     let store = Arc::new(WriterStore::open(&a).unwrap());
     let repo = LibraryRepository::new(store.db_path());
     (a, b, store, repo)
 }
-fn sid() -> SheetId {
-    SheetId("same-id".into())
+fn sid() -> NoteId {
+    NoteId("same-id".into())
 }
 fn switch(s: &mut WriterWorkspace, to: &Path, w: &mut Window, cx: &mut Context<WriterWorkspace>) {
     s.vault_path_input.update(cx, |input, cx| {
@@ -173,7 +173,7 @@ fn restore_workspace_state_in_destination(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
     let (a, b, store, repo) = setup();
     let saved = WorkspaceState {
-        active_group_id: GroupId("inbox".into()),
+        active_group_id: FolderId("inbox".into()),
         active_sheet_id: Some(sid()),
         caret_byte: 3,
         show_library: false,
@@ -411,10 +411,10 @@ fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppCont
     }
     cx.update(gpui_kit::init);
     let (a, b, store, repo) = setup();
-    let other = SheetId("only-in-a".into());
+    let other = NoteId("only-in-a".into());
     store
         .create_sheet(
-            SheetSnapshot::new(other.clone(), GroupId("inbox".into()), "Second"),
+            NoteSnapshot::new(other.clone(), FolderId("inbox".into()), "Second"),
             2,
         )
         .unwrap();

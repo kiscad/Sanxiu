@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 use sanxiu_core::{
-    EditTransaction, GroupId, InlineObject, ObjectKind, Revision, SheetId, SheetSnapshot,
+    EditTransaction, FolderId, InlineObject, ObjectKind, Revision, NoteId, NoteSnapshot,
 };
 
 /// Fault injection points for durability tests (never fills real user disk).
@@ -28,7 +28,7 @@ pub struct FaultInjector {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DurableReceipt {
-    pub sheet_id: SheetId,
+    pub sheet_id: NoteId,
     pub rev: Revision,
     pub bound_assets: Arc<BTreeSet<String>>,
 }
@@ -37,7 +37,7 @@ pub struct DurableReceipt {
 #[derive(Debug)]
 #[must_use = "queue admission is not durable storage; consume the completion"]
 pub struct PendingCommit {
-    pub sheet_id: SheetId,
+    pub sheet_id: NoteId,
     pub tx_id: String,
     pub base_rev: Revision,
     rx: mpsc::Receiver<Result<DurableReceipt, StoreError>>,
@@ -63,7 +63,7 @@ fn writer_closed() -> StoreError {
 
 enum StoreCommand {
     CommitTx {
-        sheet_id: SheetId,
+        sheet_id: NoteId,
         tx: Box<EditTransaction>,
         now_secs: i64,
         reply: mpsc::Sender<Result<DurableReceipt, StoreError>>,
@@ -78,7 +78,7 @@ enum StoreCommand {
     Shutdown,
 }
 
-fn ensure_flushed(failures: &HashMap<SheetId, (String, String)>) -> Result<(), StoreError> {
+fn ensure_flushed(failures: &HashMap<NoteId, (String, String)>) -> Result<(), StoreError> {
     if let Some((id, (tx, reason))) = failures.iter().next() {
         return Err(StoreError::IntegrityFailed(format!(
             "unsaved transaction {tx} in sheet {}: {reason}",
@@ -144,7 +144,7 @@ impl WriterStore {
         let worker_root = root.clone();
 
         let worker = thread::spawn(move || {
-            let mut failures: HashMap<SheetId, (String, String)> = HashMap::new();
+            let mut failures: HashMap<NoteId, (String, String)> = HashMap::new();
             let mut receipts: HashMap<String, DurableReceipt> = HashMap::new();
             let mut receipt_order: VecDeque<String> = VecDeque::new();
             while let Ok(cmd) = rx.recv() {
@@ -317,7 +317,7 @@ impl WriterStore {
 
     pub fn import_asset_for_sheet(
         &self,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
         source: impl AsRef<Path>,
         mime: &str,
         _role: &str,
@@ -350,7 +350,7 @@ impl WriterStore {
 
     pub fn create_sheet(
         &self,
-        sheet: SheetSnapshot,
+        sheet: NoteSnapshot,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
         let id = sheet.id.clone();
@@ -374,7 +374,7 @@ impl WriterStore {
 
     pub fn create_sheet_at_start(
         &self,
-        sheet: SheetSnapshot,
+        sheet: NoteSnapshot,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
         let id = sheet.id.clone();
@@ -398,7 +398,7 @@ impl WriterStore {
 
     pub fn create_seeded_project(
         &self,
-        pid: GroupId,
+        pid: FolderId,
         name: &str,
         seeds: &[(&str, &str)],
         now_secs: i64,
@@ -412,16 +412,16 @@ impl WriterStore {
             now_secs,
             Vec::new(),
         )?;
-        let main_group = GroupId(format!("{}-main", pid.0));
-        let pending_group = GroupId(format!("{}-pending", pid.0));
-        let templates_group = GroupId(format!("{}-templates", pid.0));
+        let main_group = FolderId(format!("{}-main", pid.0));
+        let pending_group = FolderId(format!("{}-pending", pid.0));
+        let templates_group = FolderId(format!("{}-templates", pid.0));
         for (target_suffix, body) in seeds {
             let target = match *target_suffix {
                 "pending" => &pending_group,
                 "templates" => &templates_group,
                 _ => &main_group,
             };
-            let snap = SheetSnapshot::new(SheetId::generate(), target.clone(), *body);
+            let snap = NoteSnapshot::new(NoteId::generate(), target.clone(), *body);
             self.create_sheet(snap, now_secs)?;
         }
         Ok(crate::m04_ops::ProjectLayout {
@@ -435,7 +435,7 @@ impl WriterStore {
 
     pub fn commit_transaction(
         &self,
-        sheet_id: SheetId,
+        sheet_id: NoteId,
         tx: EditTransaction,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
@@ -455,7 +455,7 @@ impl WriterStore {
 
     pub fn commit_transaction_async(
         &self,
-        sheet_id: SheetId,
+        sheet_id: NoteId,
         tx: EditTransaction,
         now_secs: i64,
     ) -> Result<PendingCommit, StoreError> {
@@ -464,7 +464,7 @@ impl WriterStore {
 
     pub fn commit_transaction_with_assets_async(
         &self,
-        sheet_id: SheetId,
+        sheet_id: NoteId,
         tx: EditTransaction,
         now_secs: i64,
         pending: Vec<PendingAsset>,
@@ -490,18 +490,18 @@ impl WriterStore {
         })
     }
 
-    pub fn load_sheet(&self, sheet_id: &SheetId) -> Result<SheetSnapshot, StoreError> {
+    pub fn load_sheet(&self, sheet_id: &NoteId) -> Result<NoteSnapshot, StoreError> {
         self.flush()?;
         self.writer.snapshot()?.load(&sheet_id.0)
     }
 
-    pub fn split_sheet(
+    pub fn split_note(
         &self,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
         split_byte: usize,
         _manual_order_group: bool,
         now_secs: i64,
-    ) -> Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError> {
+    ) -> Result<(NoteSnapshot, NoteSnapshot, Option<String>), StoreError> {
         let receipt = self.commit_operation(
             Operation::Split {
                 id: sheet_id.0.clone(),
@@ -534,12 +534,12 @@ impl WriterStore {
 
     pub fn split_if_current(
         &self,
-        id: &SheetId,
+        id: &NoteId,
         rev: u64,
         split_byte: usize,
         manual: bool,
         now_secs: i64,
-    ) -> Result<(SheetSnapshot, SheetSnapshot, Option<String>), StoreError> {
+    ) -> Result<(NoteSnapshot, NoteSnapshot, Option<String>), StoreError> {
         let cur = self.load_sheet(id)?;
         if cur.rev.0 != rev {
             return Err(StoreError::Core(sanxiu_core::CoreError::RevisionMismatch {
@@ -547,10 +547,10 @@ impl WriterStore {
                 actual: cur.rev,
             }));
         }
-        self.split_sheet(id, split_byte, manual, now_secs)
+        self.split_note(id, split_byte, manual, now_secs)
     }
 
-    pub fn glue_sheets(&self, ids: &[SheetId]) -> Result<String, StoreError> {
+    pub fn glue_sheets(&self, ids: &[NoteId]) -> Result<String, StoreError> {
         let receipt = self.commit_operation(
             Operation::Glue {
                 ids: ids.iter().map(|i| i.0.clone()).collect(),
@@ -576,7 +576,7 @@ impl WriterStore {
             .ok_or_else(|| StoreError::IntegrityFailed("missing glue chain".into()))
     }
 
-    pub fn extend_glue_chain(&self, chain_id: &str, ids: &[SheetId]) -> Result<(), StoreError> {
+    pub fn extend_glue_chain(&self, chain_id: &str, ids: &[NoteId]) -> Result<(), StoreError> {
         let mut all = self.list_glued_sheets(chain_id)?;
         for id in ids {
             if !all.contains(id) {
@@ -598,7 +598,7 @@ impl WriterStore {
         Ok(())
     }
 
-    pub fn unglue_sheet(&self, sheet_id: &SheetId) -> Result<(), StoreError> {
+    pub fn unglue_sheet(&self, sheet_id: &NoteId) -> Result<(), StoreError> {
         self.commit_operation(
             Operation::Unglue {
                 id: sheet_id.0.clone(),
@@ -609,22 +609,22 @@ impl WriterStore {
         Ok(())
     }
 
-    pub fn merge_sheets(
+    pub fn merge_notes(
         &self,
-        left_id: &SheetId,
-        right_id: &SheetId,
+        left_id: &NoteId,
+        right_id: &NoteId,
         separator: &str,
         now_secs: i64,
-    ) -> Result<SheetSnapshot, StoreError> {
+    ) -> Result<NoteSnapshot, StoreError> {
         self.merge_many(&[left_id.clone(), right_id.clone()], separator, now_secs)
     }
 
     pub fn merge_many(
         &self,
-        ids: &[SheetId],
+        ids: &[NoteId],
         separator: &str,
         now_secs: i64,
-    ) -> Result<SheetSnapshot, StoreError> {
+    ) -> Result<NoteSnapshot, StoreError> {
         let first = ids
             .first()
             .ok_or_else(|| StoreError::IntegrityFailed("empty merge selection".into()))?;
@@ -641,11 +641,11 @@ impl WriterStore {
 
     pub fn merge_many_if_current(
         &self,
-        ids: &[SheetId],
+        ids: &[NoteId],
         revs: &[u64],
         separator: &str,
         now_secs: i64,
-    ) -> Result<SheetSnapshot, StoreError> {
+    ) -> Result<NoteSnapshot, StoreError> {
         if ids.len() != revs.len() {
             return Err(StoreError::IntegrityFailed("revision list length mismatch".into()));
         }
@@ -664,7 +664,7 @@ impl WriterStore {
 
     pub fn restore_snapshot(
         &self,
-        sheet: SheetSnapshot,
+        sheet: NoteSnapshot,
         now_secs: i64,
     ) -> Result<DurableReceipt, StoreError> {
         let id = sheet.id.clone();
@@ -685,7 +685,7 @@ impl WriterStore {
         })
     }
 
-    pub fn list_glued_sheets(&self, chain_id: &str) -> Result<Vec<SheetId>, StoreError> {
+    pub fn list_glued_sheets(&self, chain_id: &str) -> Result<Vec<NoteId>, StoreError> {
         let snap = self.writer.snapshot()?;
         let mut rows: Vec<(i64, String)> = snap.state().relations["glue_members"]
             .as_array()
@@ -700,12 +700,12 @@ impl WriterStore {
             })
             .collect();
         rows.sort_by_key(|(seq, _)| *seq);
-        Ok(rows.into_iter().map(|(_, id)| SheetId(id)).collect())
+        Ok(rows.into_iter().map(|(_, id)| NoteId(id)).collect())
     }
 
     pub fn create_version(
         &self,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
         label: &str,
         now_secs: i64,
     ) -> Result<String, StoreError> {
@@ -744,11 +744,11 @@ impl WriterStore {
 
     pub fn restore_if_current(
         &self,
-        id: &SheetId,
+        id: &NoteId,
         version: &str,
         expected: Revision,
         now_secs: i64,
-    ) -> Result<SheetSnapshot, StoreError> {
+    ) -> Result<NoteSnapshot, StoreError> {
         self.check_writable()?;
         self.flush()?;
         let snap = self
@@ -760,10 +760,10 @@ impl WriterStore {
 
     pub fn restore_version(
         &self,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
         version_id: &str,
         now_secs: i64,
-    ) -> Result<SheetSnapshot, StoreError> {
+    ) -> Result<NoteSnapshot, StoreError> {
         self.check_writable()?;
         self.flush()?;
         let snap = self
@@ -790,12 +790,12 @@ const MAX_CACHED_RECEIPTS: usize = 2048;
 fn execute_commit_tx(
     writer: &Writer,
     session: u64,
-    sheet_id: &SheetId,
+    sheet_id: &NoteId,
     mut tx: EditTransaction,
     now_secs: i64,
     pending: &[PendingAsset],
     faults: &Arc<Mutex<FaultInjector>>,
-    failures: &HashMap<SheetId, (String, String)>,
+    failures: &HashMap<NoteId, (String, String)>,
     receipts: &mut HashMap<String, DurableReceipt>,
     receipt_order: &mut VecDeque<String>,
 ) -> Result<DurableReceipt, StoreError> {

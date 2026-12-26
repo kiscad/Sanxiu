@@ -12,7 +12,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs::{self, File};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use sanxiu_core::SheetId;
+use sanxiu_core::NoteId;
 
 pub const SYNC_STATE_REL: &str = "local/p2p_sync.json";
 pub const P2P_FORMAT_VERSION: u32 = 1;
@@ -603,8 +603,8 @@ pub fn update_local_relay(
     save_local_state(vault, &local)
 }
 
-/// Helper to read a `SheetId` title safely for status banners.
-pub fn sheet_title(store: &WriterStore, id: &SheetId) -> String {
+/// Helper to read a `NoteId` title safely for status banners.
+pub fn sheet_title(store: &WriterStore, id: &NoteId) -> String {
     store
         .load_sheet(id)
         .ok()

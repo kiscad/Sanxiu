@@ -9,7 +9,7 @@ pub use query::{
 
 use super::{
     Result,
-    fast::{FastView, SheetCard},
+    fast::{FastView, NoteCard},
     format::digest,
     invalid,
     model::{number, string},
@@ -31,7 +31,7 @@ use std::{
     sync::{LazyLock, Mutex},
     time::UNIX_EPOCH,
 };
-use sanxiu_core::SheetSnapshot;
+use sanxiu_core::NoteSnapshot;
 
 pub const INDEX_VERSION: u32 = 2;
 pub const PARSER_VERSION: u32 = 1;
@@ -135,7 +135,7 @@ pub(crate) struct ExtractedNote {
     pub links: Vec<NoteLink>,
 }
 
-pub(crate) fn extract_note(row: &Value, sheet: &SheetSnapshot) -> Result<ExtractedNote> {
+pub(crate) fn extract_note(row: &Value, sheet: &NoteSnapshot) -> Result<ExtractedNote> {
     let sheet_id = string(&row["id"])?.to_owned();
     let bucket = digest(&sheet_id)[..2].to_owned();
     let group_id = string(&row["group_id"])?.to_owned();
@@ -375,7 +375,7 @@ impl IndexReader {
         pinned: &BTreeSet<String>,
         tags_map: &BTreeMap<String, Vec<String>>,
         range: Range<usize>,
-    ) -> Result<(Vec<SheetCard>, usize)> {
+    ) -> Result<(Vec<NoteCard>, usize)> {
         let total: usize = self.conn.query_row(
             "SELECT COUNT(*) FROM index_notes WHERE group_id = ?1 AND deleted = 0",
             [group_id],
@@ -413,7 +413,7 @@ impl IndexReader {
             let mut page = Vec::with_capacity(limit);
             while let Some(r) = rows.next()? {
                 let id: String = r.get(0)?;
-                page.push(SheetCard {
+                page.push(NoteCard {
                     pinned: false,
                     tags: tags_map.get(&id).cloned().unwrap_or_default(),
                     id,
@@ -441,7 +441,7 @@ impl IndexReader {
         let mut all = Vec::with_capacity(total);
         while let Some(r) = rows.next()? {
             let id: String = r.get(0)?;
-            all.push(SheetCard {
+            all.push(NoteCard {
                 pinned: pinned.contains(&id),
                 tags: tags_map.get(&id).cloned().unwrap_or_default(),
                 id,

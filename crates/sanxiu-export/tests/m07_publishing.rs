@@ -5,7 +5,7 @@ use std::{
 };
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot, SubDocument,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, NoteId, NoteSnapshot, SubDocument,
 };
 use sanxiu_export::{
     ExportMode, ExportScope, build_export_plan,
@@ -19,9 +19,9 @@ use sanxiu_export::{
 /// and ULSS parser preserving unknown properties with warnings.
 #[test]
 fn t11_toc_depth_final_vs_revision_and_ulss_style_ir() {
-    let mut a = SheetSnapshot::new(
-        SheetId("A".into()),
-        GroupId("G".into()),
+    let mut a = NoteSnapshot::new(
+        NoteId("A".into()),
+        FolderId("G".into()),
         "# 卷首\n(toc)\n## 潮汐\n潮起++内部意见++(fn)",
     );
     let fn_pos = a.text_string().find("(fn)").unwrap();
@@ -33,16 +33,16 @@ fn t11_toc_depth_final_vs_revision_and_ulss_style_ir() {
             body: SubDocument::new("海图"),
         },
     });
-    let b = SheetSnapshot::new(
-        SheetId("B".into()),
-        GroupId("G".into()),
+    let b = NoteSnapshot::new(
+        NoteId("B".into()),
+        FolderId("G".into()),
         "## 归航\n### 尾声\n潮落",
     );
     let sheets = vec![a, b];
-    let glued = vec![vec![SheetId("A".into()), SheetId("B".into())]];
+    let glued = vec![vec![NoteId("A".into()), NoteId("B".into())]];
 
     let plan = build_export_plan(
-        &[SheetId("A".into())],
+        &[NoteId("A".into())],
         &sheets,
         &glued,
         ExportScope::Collection,
@@ -110,13 +110,13 @@ fn older_print_settings_do_not_discard_the_saved_style_or_its_source() {
 #[test]
 fn t19_epub3_structure_and_cancellation_preserves_target() {
     let dir = TempDir::new().unwrap();
-    let s = SheetSnapshot::new(
-        SheetId("t19".into()),
-        GroupId("g1".into()),
+    let s = NoteSnapshot::new(
+        NoteId("t19".into()),
+        FolderId("g1".into()),
         "# 第一章\n## 潮汐\n中文正文与公式 $$E=mc^2$$\n----\n第二页正文",
     );
     let plan = build_export_plan(
-        &[SheetId("t19".into())],
+        &[NoteId("t19".into())],
         std::slice::from_ref(&s),
         &[],
         ExportScope::SingleSheet,

@@ -1,7 +1,7 @@
 //! Snapshot-based search (S01 in-sheet find/replace including footnotes, S03 quick-open ranking).
 
 use crate::coords::{ByteOffset, is_grapheme_boundary};
-use crate::model::{ObjectId, ObjectKind, Revision, SheetId, SheetSnapshot};
+use crate::model::{ObjectId, ObjectKind, Revision, NoteId, NoteSnapshot};
 use crate::xl::parse_xl;
 use serde::{Deserialize, Serialize};
 use std::ops::Range;
@@ -14,7 +14,7 @@ pub enum MatchField {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SearchHit {
-    pub sheet_id: SheetId,
+    pub sheet_id: NoteId,
     pub source_rev: Revision,
     pub field: MatchField,
     pub byte_range: Range<usize>,
@@ -28,7 +28,7 @@ pub struct SearchOptions {
 }
 
 /// S01: Find all matches inside a sheet's body AND footnote sub-documents.
-pub fn find_in_sheet(snapshot: &SheetSnapshot, query: &str, opts: SearchOptions) -> Vec<SearchHit> {
+pub fn find_in_note(snapshot: &NoteSnapshot, query: &str, opts: SearchOptions) -> Vec<SearchHit> {
     if query.is_empty() {
         return Vec::new();
     }
@@ -145,7 +145,7 @@ fn boundary_ok(text: &str, start: usize, end: usize, opts: SearchOptions) -> boo
 /// Candidate returned by S03 Quick Open.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct QuickOpenCandidate {
-    pub sheet_id: SheetId,
+    pub sheet_id: NoteId,
     pub title: String,
     pub group_name: String,
     pub score: u32,
@@ -153,7 +153,7 @@ pub struct QuickOpenCandidate {
 
 /// S03 Quick Open ranking: exact title > prefix title > body/title substring > stable sheet_id tiebreak.
 /// Duplicate titles are never merged.
-pub fn rank_quick_open(sheets: &[(SheetSnapshot, String)], query: &str) -> Vec<QuickOpenCandidate> {
+pub fn rank_quick_open(sheets: &[(NoteSnapshot, String)], query: &str) -> Vec<QuickOpenCandidate> {
     let q = query.trim().to_lowercase();
     let mut ranked = Vec::new();
     for (snap, group_name) in sheets {
@@ -194,7 +194,7 @@ pub fn rank_quick_open(sheets: &[(SheetSnapshot, String)], query: &str) -> Vec<Q
 
 /// A search result is a write capability only for the specific revision
 /// and field that produced it. Keep objects (including nested notes) intact.
-pub fn can_replace_hit(snapshot: &SheetSnapshot, hit: &SearchHit) -> bool {
+pub fn can_replace_hit(snapshot: &NoteSnapshot, hit: &SearchHit) -> bool {
     if hit.sheet_id != snapshot.id || hit.source_rev != snapshot.rev {
         return false;
     }
@@ -217,7 +217,7 @@ pub fn can_replace_hit(snapshot: &SheetSnapshot, hit: &SearchHit) -> bool {
 /// replacements through the same transaction machinery so nested anchors
 /// move with the text. Any invalid range rejects the entire request.
 pub fn replacement_transaction(
-    snapshot: &SheetSnapshot,
+    snapshot: &NoteSnapshot,
     hits: &[SearchHit],
     replacement: &str,
     selection: crate::Selection,
@@ -266,7 +266,7 @@ pub fn replacement_transaction(
             return None;
         };
         let mut draft =
-            SheetSnapshot::new(snapshot.id.clone(), snapshot.group_id.clone(), &body.source);
+            NoteSnapshot::new(snapshot.id.clone(), snapshot.group_id.clone(), &body.source);
         draft.objects = body.objects.clone();
         let sub_tx = EditTransaction {
             id: TransactionId::generate(),
@@ -294,12 +294,12 @@ pub fn replacement_transaction(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::{GroupId, InlineObject, SubDocument};
+    use crate::model::{FolderId, InlineObject, SubDocument};
 
     #[test]
     fn mapped_case_expansion_and_undo_across_fields() {
         let mut snapshot =
-            SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "İ Straße(fn)");
+            NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "İ Straße(fn)");
         let end = snapshot.len_bytes();
         snapshot.objects.push(InlineObject {
             start: ByteOffset(end - 4),
@@ -310,8 +310,8 @@ mod tests {
             },
         });
         let opts = SearchOptions::default();
-        assert_eq!(find_in_sheet(&snapshot, "İ", opts)[0].byte_range, 0..2);
-        let hits = find_in_sheet(&snapshot, "strasse", opts);
+        assert_eq!(find_in_note(&snapshot, "İ", opts)[0].byte_range, 0..2);
+        let hits = find_in_note(&snapshot, "strasse", opts);
         assert_eq!(hits.len(), 2);
         let tx =
             replacement_transaction(&snapshot, &hits, "路", crate::Selection::default()).unwrap();
@@ -328,9 +328,9 @@ mod tests {
 
     #[test]
     fn finds_body_and_footnote_and_ranks_quick_open() {
-        let mut s1 = SheetSnapshot::new(
-            SheetId("s1".into()),
-            GroupId("g1".into()),
+        let mut s1 = NoteSnapshot::new(
+            NoteId("s1".into()),
+            FolderId("g1".into()),
             "# 潮汐\n潮起(fn)",
         );
         s1.objects.push(InlineObject {
@@ -341,19 +341,19 @@ mod tests {
                 body: SubDocument::new("海图记录"),
             },
         });
-        let s2 = SheetSnapshot::new(
-            SheetId("s2".into()),
-            GroupId("g1".into()),
+        let s2 = NoteSnapshot::new(
+            NoteId("s2".into()),
+            FolderId("g1".into()),
             "# 潮汐观察\n普通正文",
         );
 
-        let hits = find_in_sheet(&s1, "海图", SearchOptions::default());
+        let hits = find_in_note(&s1, "海图", SearchOptions::default());
         assert_eq!(hits.len(), 1);
         assert_eq!(hits[0].field, MatchField::Footnote(ObjectId("fn1".into())));
 
         let ranked = rank_quick_open(&[(s2, "旅行".into()), (s1, "旅行".into())], "潮汐");
         assert_eq!(ranked.len(), 2);
-        assert_eq!(ranked[0].sheet_id, SheetId("s1".into())); // exact title beats prefix
-        assert_eq!(ranked[1].sheet_id, SheetId("s2".into()));
+        assert_eq!(ranked[0].sheet_id, NoteId("s1".into())); // exact title beats prefix
+        assert_eq!(ranked[1].sheet_id, NoteId("s2".into()));
     }
 }

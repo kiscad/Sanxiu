@@ -47,7 +47,7 @@ pub fn write_epub3(
         now.minute(),
         now.second()
     );
-    let identifier = sanxiu_core::SheetId::generate().0;
+    let identifier = sanxiu_core::NoteId::generate().0;
     if nav_items.is_empty() {
         nav_items.push_str(&format!(
             "<li><a href=\"chapter1.xhtml\">{}</a></li>\n",

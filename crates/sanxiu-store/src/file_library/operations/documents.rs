@@ -2,7 +2,7 @@ use super::*;
 use crate::writer_queue::remap_objects;
 use std::sync::Arc;
 use sanxiu_core::{
-    ByteOffset, GroupId, Revision, SheetId, SheetSnapshot, merge_sheets, split_sheet,
+    ByteOffset, FolderId, Revision, NoteId, NoteSnapshot, merge_notes, split_note,
 };
 
 fn position(state: &State, group: &str) -> Result<i64> {
@@ -21,7 +21,7 @@ fn origin(state: &State, id: &str, kind: &str) -> Result<Value> {
     Ok(json!({"id":id,"created_at":note["created_at"],"revision":note["head_rev"],"kind":kind}))
 }
 
-fn insert(state: &mut State, note: &SheetSnapshot, now: i64, derived: Option<Value>) -> Result<()> {
+fn insert(state: &mut State, note: &NoteSnapshot, now: i64, derived: Option<Value>) -> Result<()> {
     let order = position(state, &note.group_id.0)?;
     let key = next(state.notes.values(), "order_key", 1)?;
     insert_at(state, note, now, derived, order, key)
@@ -29,7 +29,7 @@ fn insert(state: &mut State, note: &SheetSnapshot, now: i64, derived: Option<Val
 
 fn insert_at(
     state: &mut State,
-    note: &SheetSnapshot,
+    note: &NoteSnapshot,
     now: i64,
     derived: Option<Value>,
     order: i64,
@@ -61,7 +61,7 @@ fn insert_at(
     Ok(())
 }
 
-fn revise(state: &mut State, note: &SheetSnapshot, now: i64) -> Result<()> {
+fn revise(state: &mut State, note: &NoteSnapshot, now: i64) -> Result<()> {
     let id = &note.id.0;
     let row = change(state, id)?;
     row["head_rev"] = json!(note.rev.0);
@@ -138,7 +138,7 @@ pub(super) fn create(
     now: i64,
     staged: &[Attachment],
 ) -> Result<()> {
-    let mut note = SheetSnapshot::new(SheetId(id.into()), GroupId(group.into()), source);
+    let mut note = NoteSnapshot::new(NoteId(id.into()), FolderId(group.into()), source);
     note.objects = objects.to_vec();
     insert(state, &note, now, None)?;
     grant(
@@ -168,7 +168,7 @@ pub(super) fn create_at_start(
         .unwrap_or(0);
     let order = min_order - 1;
     let key = next(state.notes.values(), "order_key", 1)?;
-    let mut note = SheetSnapshot::new(SheetId(id.into()), GroupId(group.into()), source);
+    let mut note = NoteSnapshot::new(NoteId(id.into()), FolderId(group.into()), source);
     note.objects = objects.to_vec();
     insert_at(state, &note, now, None, order, key)?;
     grant(
@@ -191,7 +191,7 @@ pub(super) fn restore_snapshot(
     let old = load(state, id)?;
     let allowed = (*old.bound_assets).clone();
     let attached = attachments(state, id)?;
-    let mut note = SheetSnapshot::new(old.id, old.group_id, source);
+    let mut note = NoteSnapshot::new(old.id, old.group_id, source);
     note.created_at = old.created_at;
     note.markup = old.markup;
     note.material = old.material;
@@ -236,9 +236,9 @@ pub(super) fn import(
             }
             used.insert(hash);
         }
-        let mut note = SheetSnapshot::new(
-            SheetId(item.id.clone()),
-            GroupId(item.group.clone()),
+        let mut note = NoteSnapshot::new(
+            NoteId(item.id.clone()),
+            FolderId(item.group.clone()),
             &item.source,
         );
         note.objects = item.objects.clone();
@@ -321,8 +321,8 @@ pub(super) fn copy(
     }
     let mut note = load(state, id)?;
     let original = origin(state, id, kind)?;
-    note.id = SheetId::generate();
-    note.group_id = GroupId(target.into());
+    note.id = NoteId::generate();
+    note.group_id = FolderId(target.into());
     note.rev = Revision(0);
     remap_objects(&mut note.objects);
     insert(state, &note, now, Some(original))?;
@@ -348,9 +348,9 @@ pub(super) fn restore_version(
         "id": id, "created_at": owner["created_at"], "revision": original["revision"],
         "version": version, "kind": "restore_version_copy"
     });
-    let mut note = SheetSnapshot::new(
-        SheetId::generate(),
-        GroupId(target.into()),
+    let mut note = NoteSnapshot::new(
+        NoteId::generate(),
+        FolderId(target.into()),
         text(original, "source")?,
     );
     note.objects = serde_json::from_value(original["objects"].clone())?;
@@ -371,7 +371,7 @@ pub(super) fn split(state: &mut State, id: &str, at: usize, now: i64) -> Result<
     let mut order = structure::order(state, &group);
     let note = load(state, id)?;
     let attached = attachments(state, id)?;
-    let pair = split_sheet(
+    let pair = split_note(
         &note,
         ByteOffset(at),
         node(state, &group)?["sort_mode"] == "manual",
@@ -419,7 +419,7 @@ pub(super) fn merge(state: &mut State, ids: &[String], separator: &str, now: i64
         // The originals remain recoverable in trash. Do not create a live
         // object identity collision when one of those originals is restored.
         remap_objects(&mut other.objects);
-        note = merge_sheets(&note, &other, separator)?.merged;
+        note = merge_notes(&note, &other, separator)?.merged;
         note.rev = rev;
         inherit(state, id, first, false)?;
     }

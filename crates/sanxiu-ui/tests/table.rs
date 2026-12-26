@@ -3,15 +3,15 @@ use gpui_kit::{
     AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext, px, size,
 };
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot, TableCell,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, NoteId, NoteSnapshot, TableCell,
 };
 use sanxiu_ui::{
     editor_element::{EditorView, init_editor_keybindings},
     editor_session::EditorSession,
 };
 
-fn fixture() -> SheetSnapshot {
-    let mut sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "(tbl)\nafter");
+fn fixture() -> NoteSnapshot {
+    let mut sheet = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "(tbl)\nafter");
     sheet.objects.push(InlineObject::default_table(
         ObjectId("t".into()),
         ByteOffset(0),
@@ -22,7 +22,7 @@ fn fixture() -> SheetSnapshot {
 
 fn setup(
     cx: &mut TestAppContext,
-    sheet: SheetSnapshot,
+    sheet: NoteSnapshot,
 ) -> (
     Entity<EditorSession>,
     Entity<EditorView>,
@@ -423,7 +423,7 @@ fn table_empty_import_can_be_edited_and_read_only_or_cancel_leaves_original(
 
 #[gpui_kit::test]
 fn table_in_neighbor_sheet_activates_owner_and_clicked_cell(cx: &mut TestAppContext) {
-    let first = SheetSnapshot::new(SheetId("first".into()), GroupId("g".into()), "first");
+    let first = NoteSnapshot::new(NoteId("first".into()), FolderId("g".into()), "first");
     let second = fixture();
     let (s, view, v) = setup(cx, first.clone());
     v.update(|_, cx| {
@@ -454,7 +454,7 @@ fn table_in_neighbor_sheet_activates_owner_and_clicked_cell(cx: &mut TestAppCont
 #[gpui_kit::test]
 fn table_in_list_and_quote_renders_beneath_its_own_line(cx: &mut TestAppContext) {
     let text = "- parent\n  - [ ] (tbl)\n> (tbl)\n> next";
-    let mut sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), text);
+    let mut sheet = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), text);
     for (index, (at, _)) in text.match_indices("(tbl)").enumerate() {
         sheet.objects.push(InlineObject::default_table(
             ObjectId(format!("t{index}")),

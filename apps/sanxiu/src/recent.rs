@@ -4,13 +4,13 @@ use super::*;
 
 #[derive(Default)]
 pub(super) struct Panel {
-    rows: Vec<SheetSummary>,
+    rows: Vec<NoteSummary>,
     scroll: gpui_kit::ScrollHandle,
     selected: usize,
 }
 
 impl WriterWorkspace {
-    pub(super) fn remember_opened(&mut self, id: &SheetId) {
+    pub(super) fn remember_opened(&mut self, id: &NoteId) {
         let recent = &mut self.navigation.recent;
         recent.retain(|old| old != id);
         recent.insert(0, id.clone());
@@ -212,9 +212,9 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         let (ws, v, _dir) = crate::tests::interaction::setup(cx);
-        let a = SheetId("alpha".into());
-        let b = SheetId("beta".into());
-        let c = SheetId("gamma".into());
+        let a = NoteId("alpha".into());
+        let b = NoteId("beta".into());
+        let c = NoteId("gamma".into());
         v.update(|_, app| {
             ws.update(app, |s, cx| {
                 s.open_sheet(b.clone(), cx);

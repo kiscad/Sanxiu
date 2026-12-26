@@ -4,7 +4,7 @@
 use crate::{ExportIr, ExportMode};
 use std::collections::HashMap;
 use sanxiu_core::{
-    BlockKind, CodeLineRole, ExportPlan, InlineObject, InlineSpanKind, ObjectKind, SheetSnapshot,
+    BlockKind, CodeLineRole, ExportPlan, InlineObject, InlineSpanKind, ObjectKind, NoteSnapshot,
     parse_xl_str,
     xl::{list_prefix, parse_inline_spans},
 };
@@ -93,7 +93,7 @@ struct Builder {
     warnings: Vec<String>,
 }
 
-pub(super) fn build(plan: ExportPlan, sheets: &[SheetSnapshot], mode: ExportMode) -> ExportIr {
+pub(super) fn build(plan: ExportPlan, sheets: &[NoteSnapshot], mode: ExportMode) -> ExportIr {
     let mut builder = Builder {
         mode,
         notes: vec![],

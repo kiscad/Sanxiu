@@ -293,7 +293,7 @@ mod tests {
             &FilterDefinition::new(
                 "f",
                 "当前组",
-                Some(sanxiu_core::GroupId("g".into())),
+                Some(sanxiu_core::FolderId("g".into())),
                 sanxiu_core::FilterCombinator::All,
                 vec![],
             ),

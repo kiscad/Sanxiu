@@ -5,7 +5,7 @@ use crate::file_library::read_note::read_note_from_view;
 use crate::schema::StoreError;
 use serde::Serialize;
 use std::path::Path;
-use sanxiu_core::{BlockKind, CodeLineRole, InlineObject, SheetId, xl::BlockScanner};
+use sanxiu_core::{BlockKind, CodeLineRole, InlineObject, NoteId, xl::BlockScanner};
 
 mod markdown;
 use markdown::note_markdown;
@@ -70,7 +70,7 @@ pub(crate) fn render_final(source: &str, objects: &[InlineObject]) -> (String, S
 }
 
 /// The startup reader only needs the active note IDs in a library or backup.
-pub fn preview_ids(path: &Path) -> Result<Vec<SheetId>, StoreError> {
+pub fn preview_ids(path: &Path) -> Result<Vec<NoteId>, StoreError> {
     let root = vault_root(path);
     let view = FastView::open(root)?;
     let active_groups = view.active_group_ids();
@@ -98,13 +98,13 @@ pub fn preview_ids(path: &Path) -> Result<Vec<SheetId>, StoreError> {
         rows.push((updated, id.to_owned()));
     }
     rows.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    Ok(rows.into_iter().map(|(_, id)| SheetId(id)).collect())
+    Ok(rows.into_iter().map(|(_, id)| NoteId(id)).collect())
 }
 
 /// Read one current document and its tags from a single pinned Plan B snapshot.
 /// Does not open a WriterStore, initialize the vault, repair a stale copy,
 /// follow glued sheets, or export raw editor data.
-pub fn read_document(path: &Path, id: &SheetId) -> Result<NoteDocument, StoreError> {
+pub fn read_document(path: &Path, id: &NoteId) -> Result<NoteDocument, StoreError> {
     let root = vault_root(path);
     let view = FastView::open(root)?;
     read_note_from_view(&view, &id.0)

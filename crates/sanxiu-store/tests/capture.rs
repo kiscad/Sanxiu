@@ -5,7 +5,7 @@ use image::{DynamicImage, ImageFormat};
 use rusqlite::Connection;
 use std::{fs, io::Cursor, os::unix::fs::symlink};
 use tempfile::TempDir;
-use sanxiu_core::GroupId;
+use sanxiu_core::FolderId;
 use sanxiu_store::{
     capture::{self, Anchor, Block, CaptureInput, CaptureStore, Filter, Selection},
     writer_queue::WriterStore,
@@ -437,7 +437,7 @@ fn replay_conflicts_concurrent_retries_and_downgrades_leave_one_best_copy() {
 #[test]
 fn project_and_progress_are_local_and_quotes_reject_broken_graphemes() {
     let (root, notes, db) = fixture();
-    let topic = GroupId("study".into());
+    let topic = FolderId("study".into());
     notes
         .create_study_project(topic.clone(), "读书", 123)
         .unwrap();
@@ -866,7 +866,7 @@ fn demo_b_missing_parent_distinct_image_owners_and_revision_pinned_quote() {
     db.rename(&a.source_id, "数据与假设").unwrap();
     for id in ["topic-a", "topic-b"] {
         notes
-            .create_study_project(GroupId(id.into()), id, 1)
+            .create_study_project(FolderId(id.into()), id, 1)
             .unwrap();
         db.set_project(&a.source_id, id, true).unwrap();
     }

@@ -13,7 +13,7 @@ mod math;
 
 use document::Block;
 use std::collections::{HashMap, HashSet};
-use sanxiu_core::{ExportExclusion, ExportPlan, GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{ExportExclusion, ExportPlan, FolderId, NoteId, NoteSnapshot};
 /// Scope intent when generating an `ExportPlan` (Section 10.1).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ExportScope {
@@ -32,9 +32,9 @@ pub enum ExportMode {
 
 /// Build an `ExportPlan` preserving order and glued chains, including legacy Material notes.
 pub fn build_export_plan(
-    selected_ids: &[SheetId],
-    all_sheets: &[SheetSnapshot],
-    glued_chains: &[Vec<SheetId>],
+    selected_ids: &[NoteId],
+    all_sheets: &[NoteSnapshot],
+    glued_chains: &[Vec<NoteId>],
     _scope: ExportScope,
     format: impl Into<String>,
     style: impl Into<String>,
@@ -104,14 +104,14 @@ pub struct ExportIr {
 }
 
 /// Freeze export policy, object numbering and revisions once for all formats.
-pub fn render_export_ir(plan: ExportPlan, sheets: &[SheetSnapshot], mode: ExportMode) -> ExportIr {
+pub fn render_export_ir(plan: ExportPlan, sheets: &[NoteSnapshot], mode: ExportMode) -> ExportIr {
     document::build(plan, sheets, mode)
 }
 
-/// I02: Import a plain-text or Markdown string into a new `SheetSnapshot`, normalizing CRLF to LF.
-pub fn import_text_as_sheet(group_id: GroupId, raw: &str) -> SheetSnapshot {
+/// I02: Import a plain-text or Markdown string into a new `NoteSnapshot`, normalizing CRLF to LF.
+pub fn import_text_as_note(group_id: FolderId, raw: &str) -> NoteSnapshot {
     let normalized = raw.replace("\r\n", "\n");
-    SheetSnapshot::new(SheetId::generate(), group_id, &normalized)
+    NoteSnapshot::new(NoteId::generate(), group_id, &normalized)
 }
 
 #[cfg(test)]
@@ -121,9 +121,9 @@ mod tests {
 
     #[test]
     fn t08_export_plan_glued_material_and_toc() {
-        let mut a = SheetSnapshot::new(
-            SheetId("A".into()),
-            GroupId("G".into()),
+        let mut a = NoteSnapshot::new(
+            NoteId("A".into()),
+            FolderId("G".into()),
             "# 卷首\n(toc)\n## 潮汐\n潮起++内部意见++(fn)",
         );
         let fn_pos = a.text_string().find("(fn)").unwrap();
@@ -135,21 +135,21 @@ mod tests {
                 body: SubDocument::new("海图"),
             },
         });
-        let b = SheetSnapshot::new(
-            SheetId("B".into()),
-            GroupId("G".into()),
+        let b = NoteSnapshot::new(
+            NoteId("B".into()),
+            FolderId("G".into()),
             "## 归航\n### 尾声\n潮落",
         );
         let mut m =
-            SheetSnapshot::new(SheetId("M".into()), GroupId("G".into()), "已标记的学习笔记");
+            NoteSnapshot::new(NoteId("M".into()), FolderId("G".into()), "已标记的学习笔记");
         m.material = true;
 
         let all = vec![a, b, m];
-        let glued = vec![vec![SheetId("A".into()), SheetId("B".into())]];
+        let glued = vec![vec![NoteId("A".into()), NoteId("B".into())]];
 
         // 1. Selecting A expands glued chain A + B
         let plan_a = build_export_plan(
-            &[SheetId("A".into())],
+            &[NoteId("A".into())],
             &all,
             &glued,
             ExportScope::SingleSheet,
@@ -158,15 +158,15 @@ mod tests {
         );
         assert_eq!(
             plan_a.included_ids,
-            vec![SheetId("A".into()), SheetId("B".into())]
+            vec![NoteId("A".into()), NoteId("B".into())]
         );
 
         // 2. Selecting group G (A, B, M) includes legacy Material M
         let plan_g = build_export_plan(
             &[
-                SheetId("A".into()),
-                SheetId("B".into()),
-                SheetId("M".into()),
+                NoteId("A".into()),
+                NoteId("B".into()),
+                NoteId("M".into()),
             ],
             &all,
             &glued,
@@ -177,9 +177,9 @@ mod tests {
         assert_eq!(
             plan_g.included_ids,
             vec![
-                SheetId("A".into()),
-                SheetId("B".into()),
-                SheetId("M".into())
+                NoteId("A".into()),
+                NoteId("B".into()),
+                NoteId("M".into())
             ]
         );
         assert!(plan_g.excluded.is_empty());
@@ -192,14 +192,14 @@ mod tests {
 
         // 3. Explicit single-sheet export of Material M succeeds
         let plan_m = build_export_plan(
-            &[SheetId("M".into())],
+            &[NoteId("M".into())],
             &all,
             &glued,
             ExportScope::SingleSheet,
             "plain",
             "final",
         );
-        assert_eq!(plan_m.included_ids, vec![SheetId("M".into())]);
+        assert_eq!(plan_m.included_ids, vec![NoteId("M".into())]);
     }
 
     /// P0 Regression B09 (`review_final.rs` probe):
@@ -207,9 +207,9 @@ mod tests {
     /// literal `(fn)` / `(tbl)` strings when no attached object exists.
     #[test]
     fn p0_b09_final_strips_nested_comments_and_keeps_literal_markers() {
-        let s = SheetSnapshot::new(
-            SheetId("b09".into()),
-            GroupId("g".into()),
+        let s = NoteSnapshot::new(
+            NoteId("b09".into()),
+            FolderId("g".into()),
             "**正文++内部意见++**\nA(fn)B\nA(tbl)B",
         );
         let plan = build_export_plan(

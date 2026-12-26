@@ -62,7 +62,7 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    pub(super) fn insert_note_link(&mut self, id: SheetId, w: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn insert_note_link(&mut self, id: NoteId, w: &mut Window, cx: &mut Context<Self>) {
         let Some(target) = self.note_links.picker.clone() else {
             return;
         };
@@ -350,7 +350,7 @@ mod tests {
             s.store.flush().unwrap();
             assert_eq!(
                 s.repo
-                    .note_relations(&SheetId("beta".into()))
+                    .note_relations(&NoteId("beta".into()))
                     .unwrap()
                     .incoming
                     .len(),

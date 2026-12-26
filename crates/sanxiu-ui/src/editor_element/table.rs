@@ -180,7 +180,7 @@ impl Column {
 }
 
 struct TableTarget {
-    sheet: SheetId,
+    sheet: NoteId,
     rev: Revision,
     object: ObjectId,
     neighbor_above: Option<bool>,
@@ -235,7 +235,7 @@ impl EditorView {
         &self,
         proj: &DocumentProjection,
         visible: &[bool],
-        neighbor: Option<(&SheetId, &Neighbor, bool)>,
+        neighbor: Option<(&NoteId, &Neighbor, bool)>,
         window: &Window,
         style: &TextStyle,
         cx: &Context<Self>,

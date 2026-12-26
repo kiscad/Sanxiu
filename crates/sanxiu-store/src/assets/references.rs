@@ -2,7 +2,7 @@
 use super::valid_hash;
 use std::collections::BTreeMap;
 use sanxiu_core::{
-    BlockKind, InlineObject, InlineSpanKind, ObjectKind, SheetSnapshot,
+    BlockKind, InlineObject, InlineSpanKind, ObjectKind, NoteSnapshot,
     xl::{BlockScanner, parse_inline_spans},
 };
 
@@ -128,7 +128,7 @@ pub(crate) fn collect(source: &str, objects: &[InlineObject]) -> Refs {
 }
 
 /// Extract all `asset://` and inline-object asset hashes referenced by a sheet.
-pub fn referenced_hashes(sheet: &SheetSnapshot) -> Vec<String> {
+pub fn referenced_hashes(sheet: &NoteSnapshot) -> Vec<String> {
     collect(&sheet.text_string(), &sheet.objects)
         .into_keys()
         .collect()

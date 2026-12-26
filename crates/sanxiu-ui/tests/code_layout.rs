@@ -1,6 +1,6 @@
 //! Preview keeps real code leaves, source coordinates and editing behavior.
 use gpui_kit::{AppContext, Entity, TestAppContext, VisualTestContext, px, size};
-use sanxiu_core::{ByteOffset, GroupId, Selection, SheetId, SheetSnapshot};
+use sanxiu_core::{ByteOffset, FolderId, Selection, NoteId, NoteSnapshot};
 use sanxiu_ui::{
     editor_element::{EditorView, init_editor_keybindings},
     editor_session::EditorSession,
@@ -18,7 +18,7 @@ fn setup<'a>(
         gpui_kit::init(c);
         init_editor_keybindings(c);
     });
-    let sheet = SheetSnapshot::new(SheetId("code".into()), GroupId("g".into()), text);
+    let sheet = NoteSnapshot::new(NoteId("code".into()), FolderId("g".into()), text);
     let s = cx.new(|c| EditorSession::new(sheet, c));
     let (view, v) = cx.add_window_view(|_, c| EditorView::new_observing(s.clone(), 520., c));
     v.simulate_resize(size(px(720.), px(700.)));

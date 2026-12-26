@@ -223,18 +223,18 @@ fn link_scan_is_scoped_to_the_current_vault_and_does_not_fetch_urls() {
     let b = tempfile::tempdir().unwrap();
     let store = WriterStore::open(a.path()).unwrap();
     let stray = store.assets().write_blob(b"unrelated").unwrap();
-    let literal = SheetSnapshot::new(
-        SheetId("missing".into()),
-        GroupId("inbox".into()),
+    let literal = NoteSnapshot::new(
+        NoteId("missing".into()),
+        FolderId("inbox".into()),
         &format!("![not mine](asset://{}.png)", stray.0),
     );
     store.create_sheet(literal.clone(), 1).unwrap();
     let saved = store.load_sheet(&literal.id).unwrap();
     assert_eq!(scan(&saved, a.path(), &store)[0].found, Some(false));
     std::fs::write(a.path().join("local note.txt"), b"text").unwrap();
-    let mut sheet = SheetSnapshot::new(
-        SheetId("one".into()),
-        GroupId("inbox".into()),
+    let mut sheet = NoteSnapshot::new(
+        NoteId("one".into()),
+        FolderId("inbox".into()),
         "[r](local%20note.txt) [web](https://invalid.example/) ![abs](file://invalid-host/share)\n`[code](no)`",
     );
     let link = InlineObject {

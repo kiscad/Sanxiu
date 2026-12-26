@@ -11,7 +11,7 @@ fn setup() -> (Scratch, Arc<WriterStore>, LibraryRepository) {
     std::fs::create_dir(&dir.0).unwrap();
     let store = Arc::new(WriterStore::open(&dir.0).unwrap());
     let repo = LibraryRepository::new(store.db_path());
-    repo.create_group(GroupId("other".into()), "Other", None)
+    repo.create_group(FolderId("other".into()), "Other", None)
         .unwrap();
     for (i, (g, id, text)) in [
         ("inbox", "a", "aa"),
@@ -23,7 +23,7 @@ fn setup() -> (Scratch, Arc<WriterStore>, LibraryRepository) {
     {
         store
             .create_sheet(
-                SheetSnapshot::new(SheetId(id.into()), GroupId(g.into()), text),
+                NoteSnapshot::new(NoteId(id.into()), FolderId(g.into()), text),
                 i as i64,
             )
             .unwrap();
@@ -37,11 +37,11 @@ fn merge_then_type_xy(cx: &mut TestAppContext) {
     let (ws, vcx) = cx.add_window_view(|w, c| {
         WriterWorkspace::new(store.clone(), repo, dir.0.clone(), w, c)
     });
-    let a = SheetId("a".into());
+    let a = NoteId("a".into());
     vcx.update(|_, cx| {
         ws.update(cx, |s, cx| {
             assert_eq!(s.active_sheet_id, Some(a.clone()));
-            s.selected_sheets.push(SheetId("b".into()));
+            s.selected_sheets.push(NoteId("b".into()));
             s.merge_selected_sheets(cx);
             eprintln!(
                 "merge: selected {:?}, disk {:?}, memory {:?}",
@@ -92,7 +92,7 @@ fn merge_three_across_groups_must_be_atomic(cx: &mut TestAppContext) {
     vcx.update(|_, cx| {
         ws.update(cx, |s, cx| {
             s.select_library_view(LibraryFilterView::All, cx);
-            s.selected_sheets = ["a", "b", "c"].map(|x| SheetId(x.into())).to_vec();
+            s.selected_sheets = ["a", "b", "c"].map(|x| NoteId(x.into())).to_vec();
             s.merge_selected_sheets(cx);
             eprintln!(
                 "{}; remaining active {:?}",
@@ -106,7 +106,7 @@ fn merge_three_across_groups_must_be_atomic(cx: &mut TestAppContext) {
             );
             assert_eq!(
                 store
-                    .load_sheet(&SheetId("a".into()))
+                    .load_sheet(&NoteId("a".into()))
                     .unwrap()
                     .text_string(),
                 "aa"
@@ -123,7 +123,7 @@ fn deleting_group_must_clear_active_editor(cx: &mut TestAppContext) {
     });
     vcx.update(|_, cx| {
         ws.update(cx, |s, cx| {
-            let g = GroupId("other".into());
+            let g = FolderId("other".into());
             s.select_library_view(LibraryFilterView::Group(g.clone()), cx);
             s.delete_group_node(g, cx);
             eprintln!(
@@ -132,7 +132,7 @@ fn deleting_group_must_clear_active_editor(cx: &mut TestAppContext) {
                 s.active_sheet_id,
                 s.editor_session.read(cx).snapshot.text_string()
             );
-            assert_ne!(s.active_sheet_id, Some(SheetId("c".into())));
+            assert_ne!(s.active_sheet_id, Some(NoteId("c".into())));
         })
     });
 }
@@ -145,7 +145,7 @@ fn glue_two_different_sheets(cx: &mut TestAppContext) {
     });
     vcx.update(|_, cx| {
         ws.update(cx, |s, cx| {
-            s.selected_sheets.push(SheetId("b".into()));
+            s.selected_sheets.push(NoteId("b".into()));
             s.glue_selected_sheets(cx);
             eprintln!("{}", s.status_banner);
             assert_eq!(s.repo.list_all_glued_chains().unwrap().len(), 1);

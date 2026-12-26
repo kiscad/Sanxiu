@@ -15,17 +15,17 @@ use std::{
     fs::File,
     path::{Component, Path},
 };
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 
 #[derive(Clone, Debug)]
 pub struct Folder {
-    pub id: GroupId,
-    pub parent: Option<GroupId>,
+    pub id: FolderId,
+    pub parent: Option<FolderId>,
     pub name: String,
 }
 
 pub struct Note {
-    pub sheet: SheetSnapshot,
+    pub sheet: NoteSnapshot,
     pub title: String,
     pub created: i64,
     /// Includes independent attachments which have no inline token.
@@ -53,8 +53,8 @@ impl LibraryRepository {
                 Some((
                     n["manual_order"].as_i64().unwrap_or(0),
                     Folder {
-                        id: GroupId(n["id"].as_str()?.to_owned()),
-                        parent: n["parent_id"].as_str().map(|s| GroupId(s.to_owned())),
+                        id: FolderId(n["id"].as_str()?.to_owned()),
+                        parent: n["parent_id"].as_str().map(|s| FolderId(s.to_owned())),
                         name: n["name"].as_str().unwrap_or_default().to_owned(),
                     },
                 ))
@@ -131,7 +131,7 @@ impl LibraryRepository {
     }
 
     /// Deleted targets also reserve their IDs.
-    pub fn markdown_origins(&self) -> Result<HashMap<SheetId, (i64, bool)>, StoreError> {
+    pub fn markdown_origins(&self) -> Result<HashMap<NoteId, (i64, bool)>, StoreError> {
         let view = self.view()?;
         let mut out = HashMap::new();
         for row in view.all_note_rows()? {
@@ -139,7 +139,7 @@ impl LibraryRepository {
                 && id.starts_with("md-")
             {
                 out.insert(
-                    SheetId(id.to_owned()),
+                    NoteId(id.to_owned()),
                     (row["created_at"].as_i64().unwrap_or(0), row["deleted"] != 0),
                 );
             }
@@ -152,8 +152,8 @@ pub struct Import {
     /// Ordered parents first. Reuse an earlier import's folder only if its
     /// original name and placement still match.
     pub groups: Vec<Folder>,
-    pub notes: Vec<SheetSnapshot>,
-    pub skipped: Vec<(SheetId, i64)>,
+    pub notes: Vec<NoteSnapshot>,
+    pub skipped: Vec<(NoteId, i64)>,
     pub created: i64,
 }
 

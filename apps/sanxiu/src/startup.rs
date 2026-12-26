@@ -507,7 +507,7 @@ impl Render for Startup {
 struct Preview {
     candidate: usize,
     db: PathBuf,
-    notes: Vec<SheetId>,
+    notes: Vec<NoteId>,
     selected: usize,
     title: String,
     body: String,

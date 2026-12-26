@@ -7,7 +7,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::fs;
 use std::path::{Component, Path, PathBuf};
 use thiserror::Error;
-use sanxiu_core::{GroupId, InlineObject, Revision, SheetId, SheetSnapshot, model::AssetMetadata};
+use sanxiu_core::{FolderId, InlineObject, Revision, NoteId, NoteSnapshot, model::AssetMetadata};
 pub mod markdown;
 
 #[derive(Debug, Error)]
@@ -67,15 +67,15 @@ pub struct ExchangeManifest {
     pub asset_metadata: BTreeMap<String, AssetMetadata>,
     /// Populated from the checksummed sheet records only.
     #[serde(skip)]
-    pub unbound_asset_uris: BTreeMap<SheetId, Vec<String>>,
+    pub unbound_asset_uris: BTreeMap<NoteId, Vec<String>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExchangeSheetRecord {
-    pub id: SheetId,
+    pub id: NoteId,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub created_at: Option<i64>,
-    pub group_id: GroupId,
+    pub group_id: FolderId,
     pub rev: Revision,
     pub markup: String,
     pub material: bool,
@@ -90,7 +90,7 @@ pub struct ExchangeSheetRecord {
 pub fn export_native_exchange_bundle(
     out_dir: impl AsRef<Path>,
     source_library_id: &str,
-    sheets: &[SheetSnapshot],
+    sheets: &[NoteSnapshot],
     assets: &HashMap<String, Vec<u8>>,
 ) -> Result<ExchangeManifest, ExchangeError> {
     export_native_exchange_bundle_with_metadata(
@@ -108,10 +108,10 @@ pub fn export_native_exchange_bundle(
 pub fn export_native_exchange_bundle_with_metadata(
     out_dir: impl AsRef<Path>,
     source_library_id: &str,
-    sheets: &[SheetSnapshot],
+    sheets: &[NoteSnapshot],
     assets: &HashMap<String, Vec<u8>>,
     asset_metadata: BTreeMap<String, AssetMetadata>,
-    unbound_asset_uris: BTreeMap<SheetId, Vec<String>>,
+    unbound_asset_uris: BTreeMap<NoteId, Vec<String>>,
 ) -> Result<ExchangeManifest, ExchangeError> {
     if let Some(hash) = asset_metadata.keys().find(|k| !assets.contains_key(*k)) {
         return Err(ExchangeError::MissingFile(hash.clone()));
@@ -182,7 +182,7 @@ pub fn export_native_exchange_bundle_with_metadata(
 
 pub type ImportedExchangeBundle = (
     ExchangeManifest,
-    Vec<SheetSnapshot>,
+    Vec<NoteSnapshot>,
     HashMap<String, Vec<u8>>,
 );
 
@@ -240,7 +240,7 @@ pub fn import_native_exchange_bundle(
                 .unbound_asset_uris
                 .insert(rec.id.clone(), rec.unbound_asset_uris);
         }
-        let mut snap = SheetSnapshot::new(rec.id, rec.group_id, &rec.source);
+        let mut snap = NoteSnapshot::new(rec.id, rec.group_id, &rec.source);
         snap.created_at = rec.created_at;
         snap.rev = rec.rev;
         snap.markup = rec.markup;

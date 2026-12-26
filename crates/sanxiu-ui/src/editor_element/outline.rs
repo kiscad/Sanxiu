@@ -97,7 +97,7 @@ impl ListLayout {
 pub(super) struct OutlineDrag {
     origin: gpui_kit::Point<Pixels>,
     index: usize,
-    sheet: SheetId,
+    sheet: NoteId,
     rev: Revision,
     moved: bool,
     target: Option<(usize, Placement)>,

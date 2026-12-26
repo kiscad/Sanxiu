@@ -13,41 +13,41 @@ const PIN_OUTLINE: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20
 const PIN_SOLID: &[u8] = br#"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="20" viewBox="0 0 20 20"><path d="M11.5 1.8 18.2 8.5H16l-4.3 4.3.2 3-7.7-7.7 3 .2L11.5 4zM8 12 2 18" stroke="black" stroke-linejoin="round" stroke-linecap="round" stroke-width="1.6" fill="black"/></svg>"#;
 
 #[derive(Default)]
-pub(super) struct SheetList {
+pub(super) struct NoteList {
     pub(super) visible: Vec<usize>,
-    pub(super) anchor: Option<SheetId>,
-    pub(super) lead: Option<SheetId>,
+    pub(super) anchor: Option<NoteId>,
+    pub(super) lead: Option<NoteId>,
     filter: Option<(String, SearchScope)>,
     pub(super) scope: Option<SearchScope>,
-    snippets: HashMap<SheetId, String>,
+    snippets: HashMap<NoteId, String>,
     search: Option<gpui_kit::Task<()>>,
     request: u64,
     pub(super) pending: bool,
-    preserve_edit: Option<(SheetId, String, SearchScope)>,
+    preserve_edit: Option<(NoteId, String, SearchScope)>,
     empty_result: bool,
     scroll: UniformListScrollHandle,
-    undo: Option<(GroupId, Vec<SheetId>)>,
+    undo: Option<(FolderId, Vec<NoteId>)>,
 }
-impl SheetList {
+impl NoteList {
     pub(super) fn invalidate(&mut self) {
         self.filter = None;
         self.request += 1;
     }
-    pub(super) fn refresh_after_edit(&mut self, id: &SheetId) {
+    pub(super) fn refresh_after_edit(&mut self, id: &NoteId) {
         if let Some((query, scope)) = &self.filter
             && !query.is_empty()
         {
             self.preserve_edit = Some((id.clone(), query.clone(), *scope));
         }
     }
-    pub(super) fn includes(&self, id: &SheetId) -> bool {
+    pub(super) fn includes(&self, id: &NoteId) -> bool {
         self.filter.as_ref().is_none_or(|(q, _)| q.is_empty()) || self.snippets.contains_key(id)
     }
 }
 
 #[derive(Clone)]
 pub(super) struct DraggedSheet {
-    pub(super) id: SheetId,
+    pub(super) id: NoteId,
     pub(super) generation: u64,
     title: String,
 }
@@ -266,7 +266,7 @@ impl WriterWorkspace {
             )
     }
 
-    fn select_row(&mut self, id: SheetId, shift: bool, ctrl: bool, cx: &mut Context<Self>) {
+    fn select_row(&mut self, id: NoteId, shift: bool, ctrl: bool, cx: &mut Context<Self>) {
         if self.has_child(cx) {
             return;
         }
@@ -323,7 +323,7 @@ impl WriterWorkspace {
 
     pub(super) fn request_pin(
         &mut self,
-        id: SheetId,
+        id: NoteId,
         pinned: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -377,7 +377,7 @@ impl WriterWorkspace {
         });
     }
 
-    fn reorder(&mut self, id: &SheetId, target: &SheetId, cx: &mut Context<Self>) {
+    fn reorder(&mut self, id: &NoteId, target: &NoteId, cx: &mut Context<Self>) {
         if id == target || !self.saved(cx) {
             return;
         }
@@ -497,7 +497,7 @@ impl WriterWorkspace {
         .track_scroll(&self.list.scroll)
         .into_any_element()
     }
-    fn render_row(&self, row: &SheetSummary, focused: bool, cx: &mut Context<Self>) -> AnyElement {
+    fn render_row(&self, row: &NoteSummary, focused: bool, cx: &mut Context<Self>) -> AnyElement {
         let theme = self.theme();
         let selected = self.selected_sheets.contains(&row.id);
         let bg = if selected && focused {
@@ -924,7 +924,7 @@ impl WriterWorkspace {
     pub(super) fn group_drop(
         &self,
         row: gpui_kit::Stateful<gpui_kit::Div>,
-        gid: GroupId,
+        gid: FolderId,
         cx: &mut Context<Self>,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let theme = self.theme();
@@ -950,7 +950,7 @@ impl WriterWorkspace {
             s.after_save(w, cx, move |s, _, cx| s.move_to_group(&ids, &dest, cx));
         }))
     }
-    fn move_to_group(&mut self, ids: &[SheetId], dest: &GroupId, cx: &mut Context<Self>) {
+    fn move_to_group(&mut self, ids: &[NoteId], dest: &FolderId, cx: &mut Context<Self>) {
         match self.repo.transfer_many(ids, dest, now_secs()) {
             Ok(moved) => {
                 for session in std::iter::once(&self.editor_session).chain(&self.secondary_session)

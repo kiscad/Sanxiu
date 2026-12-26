@@ -19,7 +19,7 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
-use sanxiu_core::SheetSnapshot;
+use sanxiu_core::NoteSnapshot;
 
 static ACTIVE_WRITERS: LazyLock<Mutex<HashMap<PathBuf, Weak<Inner>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
@@ -85,7 +85,7 @@ impl Snapshot {
     pub fn version_doc(&self, version_id: &str) -> Option<&serde_json::Value> {
         self.generation.versions.get(version_id).map(|v| v.as_ref())
     }
-    pub fn load(&self, id: &str) -> Result<SheetSnapshot> {
+    pub fn load(&self, id: &str) -> Result<NoteSnapshot> {
         if self
             .state()
             .notes
@@ -553,7 +553,7 @@ impl Writer {
         version_id: &str,
         expected_rev: Option<u64>,
         now: i64,
-    ) -> Result<SheetSnapshot> {
+    ) -> Result<NoteSnapshot> {
         let mut head = self.head()?;
         let mut g = (*head.now).clone();
         let seq = g

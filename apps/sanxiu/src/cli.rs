@@ -5,27 +5,27 @@ use std::{ffi::OsString, io::Read};
 
 fn help() {
     println!(
-        "{} — local writing workspace
+        "{} — local-first workspace for learning and writing
 Usage:
-  writer                             Launch desktop GUI
-  writer --version                   Show build and supported formats
-  writer doctor                      Inspect the local environment without opening a vault
-  writer update <check|apply|rollback>  Check for, install, or roll back Sanxiu releases
-  writer sync-daemon [--port PORT]   Run headless P2P sync peer (for always-on Mac mini / server)
-  writer sync-now                    Run one-shot P2P sync with all enabled peers
-  writer sync-status                 Show P2P device info, pairing token, peers & Tailscale scan
-  writer verify-vault DIR            Check a local vault without editing
-  writer restore-drafts COPY DIR     Reopen a recovery copy in a new, unbound vault
-  writer capture --help              Save, read and transfer local web captures
-  writer new-sheet [--group ID]      Insert UTF-8 stdin as a new note
-  writer list-sheets [--group ID]    List notes (default group: inbox)
-  writer export <SHEET_ID>           Export a note as Markdown
-  writer read-note <ID> [--json]     Read one saved note
-  writer open <writer-local://...>   Validate and print a deep-link target
-  writer import-markdown VAULT DIR [--copies] [--apply]  Preview or import a Markdown folder
-  writer export-markdown VAULT NEW [--apply]  Preview or export to a new Markdown folder
+  sanxiu                             Launch desktop GUI
+  sanxiu --version                   Show build and supported formats
+  sanxiu doctor                      Inspect the local environment without opening a vault
+  sanxiu update <check|apply|rollback>  Check for, install, or roll back Sanxiu releases
+  sanxiu sync-daemon [--port PORT]   Run headless P2P sync peer (for always-on Mac mini / server)
+  sanxiu sync-now                    Run one-shot P2P sync with all enabled peers
+  sanxiu sync-status                 Show P2P device info, pairing token, peers & Tailscale scan
+  sanxiu verify-vault DIR            Check a local vault without editing
+  sanxiu restore-drafts COPY DIR     Reopen a recovery copy in a new, unbound vault
+  sanxiu capture --help              Save, read and transfer local web captures
+  sanxiu new-sheet [--group ID]      Insert UTF-8 stdin as a new note
+  sanxiu list-sheets [--group ID]    List notes (default group: inbox)
+  sanxiu export <NOTE_ID>            Export a note as Markdown
+  sanxiu read-note <ID> [--json]     Read one saved note
+  sanxiu open <sanxiu://...>         Validate and print a deep-link target
+  sanxiu import-markdown VAULT DIR [--copies] [--apply]  Preview or import a Markdown folder
+  sanxiu export-markdown VAULT NEW [--apply]  Preview or export to a new Markdown folder
 
-SANXIU_PROFILE=dev|daily selects the environment. WRITER_DATA_DIR overrides its vault.",
+SANXIU_PROFILE=dev|daily selects the environment. SANXIU_DATA_DIR (or legacy WRITER_DATA_DIR) overrides its vault.",
         brand::BILINGUAL_NAME
     );
 }
@@ -41,8 +41,8 @@ fn usage(reason: &str) -> i32 {
 }
 
 enum Command<'a> {
-    New(GroupId),
-    List(GroupId),
+    New(FolderId),
+    List(FolderId),
     Export(&'a str),
     Read(&'a str, bool),
     SyncDaemon(Option<u16>),
@@ -130,7 +130,7 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                 [flag, id] if flag == "--group" => text(id),
                 _ => None,
             };
-            let Some(group) = group.map(|name| GroupId(name.into())) else {
+            let Some(group) = group.map(|name| FolderId(name.into())) else {
                 return usage("usage: writer new-sheet|list-sheets [--group ID]");
             };
             if name == "new-sheet" {
@@ -183,8 +183,8 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                 eprintln!("Cannot read UTF-8 input · {e}");
                 return 1;
             }
-            let sid = SheetId::generate();
-            let snap = SheetSnapshot::new(sid.clone(), group, &body);
+            let sid = NoteId::generate();
+            let snap = NoteSnapshot::new(sid.clone(), group, &body);
             match WriterStore::open_exclusive(root)
                 .and_then(|store| store.create_sheet_at_start(snap, now_secs()))
             {
@@ -213,7 +213,7 @@ pub(super) fn run(args: &[OsString]) -> i32 {
             }
         },
         Command::Export(id) => {
-            match delivery::export_cli(&LibraryRepository::read_only(db), SheetId(id.into())) {
+            match delivery::export_cli(&LibraryRepository::read_only(db), NoteId(id.into())) {
                 Ok(text) => println!("{text}"),
                 Err(err) => {
                     eprintln!("Export failed · {err}");

@@ -4,11 +4,11 @@ use std::{
     path::Path,
 };
 
-use sanxiu_core::SheetId;
+use sanxiu_core::NoteId;
 use sanxiu_store::documents::read_document;
 
 pub(super) fn read_note(path: &Path, id: &str, json: bool) -> i32 {
-    let doc = match read_document(path, &SheetId(id.into())) {
+    let doc = match read_document(path, &NoteId(id.into())) {
         Ok(doc) => doc,
         Err(e) => {
             eprintln!("Cannot read saved note · {e}");

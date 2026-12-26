@@ -135,7 +135,7 @@ fn resource_rewrites_ignore_code_and_preserve_extensions_across_roundtrips() {
         assert!(snapshot.assets[&hash].ends_with(".png"));
         assert_eq!(snapshot.notes.len(), 2);
         let sheets: Vec<_> = snapshot.notes.into_iter().map(|n| n.sheet).collect();
-        let bodies: Vec<_> = sheets.iter().map(SheetSnapshot::text_string).collect();
+        let bodies: Vec<_> = sheets.iter().map(NoteSnapshot::text_string).collect();
         assert!(bodies.contains(&format!(
             "# 共用\n\n[file](asset://{hash}.bin) ![](asset://{hash}.png)"
         )));
@@ -186,9 +186,9 @@ fn unresolved_current_attachment_blocks_markdown_publication() {
     let vault = temp.path().join("vault");
     let store = WriterStore::open_exclusive(&vault).unwrap();
     let hash = digest(b"not present");
-    let sheet = SheetSnapshot::new(
-        SheetId("unbound".into()),
-        GroupId("inbox".into()),
+    let sheet = NoteSnapshot::new(
+        NoteId("unbound".into()),
+        FolderId("inbox".into()),
         &format!("![missing](asset://{hash}.png)"),
     );
     store.create_sheet(sheet, 1).unwrap();
@@ -204,10 +204,10 @@ fn unresolved_current_attachment_blocks_markdown_publication() {
     assert!(plan.apply(None).is_err());
     assert!(!target.exists());
     // A second sheet can own those bytes without satisfying this one.
-    let owner = SheetId("other".into());
+    let owner = NoteId("other".into());
     store
         .create_sheet(
-            SheetSnapshot::new(owner.clone(), GroupId("inbox".into()), "Other"),
+            NoteSnapshot::new(owner.clone(), FolderId("inbox".into()), "Other"),
             2,
         )
         .unwrap();
@@ -227,10 +227,10 @@ fn standalone_attachments_are_exported_only_for_live_bindings() {
     let store = WriterStore::open_exclusive(&vault).unwrap();
     let repo = LibraryRepository::new(store.db_path());
     let attach = |note: &str, payload: &str, role: &str| {
-        let id = SheetId(note.into());
+        let id = NoteId(note.into());
         store
             .create_sheet(
-                SheetSnapshot::new(id.clone(), GroupId("inbox".into()), note),
+                NoteSnapshot::new(id.clone(), FolderId("inbox".into()), note),
                 1,
             )
             .unwrap();

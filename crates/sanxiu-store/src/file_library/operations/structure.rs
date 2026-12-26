@@ -56,7 +56,7 @@ pub(super) fn project(
         created.push(child);
     }
     if study {
-        let first = sanxiu_core::SheetId::generate().0;
+        let first = sanxiu_core::NoteId::generate().0;
         documents::create(state, &first, &created[1], "", &[], now, &[])?;
         created.push(first);
     }

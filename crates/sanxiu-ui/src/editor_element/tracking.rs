@@ -273,12 +273,12 @@ impl TextGeometry {
 mod tests {
     use super::*;
     use crate::projection::{DocumentProjection, PreeditOverlay};
-    use sanxiu_core::{GroupId, SheetId, SheetSnapshot, parse_xl};
+    use sanxiu_core::{FolderId, NoteId, NoteSnapshot, parse_xl};
 
     #[test]
     fn only_prose_pairs_receive_an_advance_and_both_sides_share_one_caret() {
         let source = "汉字，𠀀学。ABC 甲（乙）丙\u{e0100}丁 **思考** `代码` ~原文~ $变量$ **$公式$**\n~~~原文\n```\n代码\n```\n输入测试";
-        let snap = SheetSnapshot::new(SheetId("gap".into()), GroupId("g".into()), source);
+        let snap = NoteSnapshot::new(NoteId("gap".into()), FolderId("g".into()), source);
         let parsed = parse_xl(&snap);
         let formulas = super::super::equations::collect(&snap, &parsed);
         let insert = source.find("测试").unwrap();

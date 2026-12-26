@@ -4,7 +4,7 @@ use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot, SubDocument,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, NoteId, NoteSnapshot, SubDocument,
 };
 use sanxiu_export::{
     ExportMode, ExportScope, build_export_plan,
@@ -21,9 +21,9 @@ fn t14_native_exchange_and_html_rtf_export() {
     let dir = TempDir::new().unwrap();
 
     // 1. Native I06 lossless exchange bundle roundtrip
-    let mut s1 = SheetSnapshot::new(
-        SheetId("s-1".into()),
-        GroupId("g-1".into()),
+    let mut s1 = NoteSnapshot::new(
+        NoteId("s-1".into()),
+        FolderId("g-1".into()),
         "# 卷首\n雨(fn)停\n(tbl)",
     );
     let fn_pos = s1.text_string().find("(fn)").unwrap();
@@ -63,7 +63,7 @@ fn t14_native_exchange_and_html_rtf_export() {
 
     // 3. E02 HTML + RTF export with explicit RTF table degradation warning
     let plan = build_export_plan(
-        &[SheetId("s-1".into())],
+        &[NoteId("s-1".into())],
         std::slice::from_ref(&s1),
         &[],
         ExportScope::SingleSheet,

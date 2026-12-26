@@ -48,7 +48,7 @@ impl Trace {
         generation: u64,
         pane: EditorPaneSide,
         what: Action,
-        id: &SheetId,
+        id: &NoteId,
         rev: u64,
         tx: Option<&str>,
     ) {

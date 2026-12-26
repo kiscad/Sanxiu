@@ -1,7 +1,7 @@
 //! HTML and EPUB must put a child list inside its owning item.
 use std::{fs::File, io::Read};
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, NoteId, NoteSnapshot,
 };
 use sanxiu_export::{
     ExportIr, ExportMode, ExportScope, build_export_plan,
@@ -12,14 +12,14 @@ use sanxiu_export::{
 };
 
 fn output(src: &str) -> ExportIr {
-    output_sheet(SheetSnapshot::new(
-        SheetId("outline".into()),
-        GroupId("g".into()),
+    output_sheet(NoteSnapshot::new(
+        NoteId("outline".into()),
+        FolderId("g".into()),
         src,
     ))
 }
 
-fn output_sheet(sheet: SheetSnapshot) -> ExportIr {
+fn output_sheet(sheet: NoteSnapshot) -> ExportIr {
     let plan = build_export_plan(
         std::slice::from_ref(&sheet.id),
         std::slice::from_ref(&sheet),
@@ -34,7 +34,7 @@ fn output_sheet(sheet: SheetSnapshot) -> ExportIr {
 #[test]
 fn real_link_at_list_start_takes_precedence_over_task_syntax() {
     let src = "- [x] 完成\n  3. [x] 链接\n  - [ ] [x] 旁注";
-    let mut sheet = SheetSnapshot::new(SheetId("outline".into()), GroupId("g".into()), src);
+    let mut sheet = NoteSnapshot::new(NoteId("outline".into()), FolderId("g".into()), src);
     for (index, (start, _)) in src.match_indices("[x]").enumerate().skip(1) {
         sheet.objects.push(InlineObject {
             id: ObjectId(format!("link-{index}")),

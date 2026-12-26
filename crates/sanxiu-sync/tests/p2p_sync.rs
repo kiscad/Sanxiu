@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
+    ByteOffset, EditTransaction, FolderId, Selection, NoteId, NoteSnapshot, TextEdit,
 };
 use sanxiu_store::library::{LibraryRepository, WorkspaceState};
 use sanxiu_sync::{
@@ -74,14 +74,14 @@ impl TestPeer {
         sync_with_peer(&self.store, addr, &self.lock).unwrap()
     }
 
-    fn create_note(&self, text: &str) -> SheetId {
-        let id = SheetId(uuid::Uuid::new_v4().to_string());
-        let snap = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), text);
+    fn create_note(&self, text: &str) -> NoteId {
+        let id = NoteId(uuid::Uuid::new_v4().to_string());
+        let snap = NoteSnapshot::new(id.clone(), FolderId("inbox".into()), text);
         self.store.create_sheet(snap, now_unix_secs()).unwrap();
         id
     }
 
-    fn append_text(&self, id: &SheetId, text: &str) {
+    fn append_text(&self, id: &NoteId, text: &str) {
         let sheet = self.store.load_sheet(id).unwrap();
         let end = sheet.len_bytes();
         let tx = EditTransaction::simple_text(
@@ -135,7 +135,7 @@ fn two_peers_sync_all_six_domains_and_short_circuit() {
     a.append_text(&sheet_id, "\n追加段落。");
 
     // Domain 2: Group + Tag
-    let grp_id = GroupId("proj-1".into());
+    let grp_id = FolderId("proj-1".into());
     a.store
         .create_study_project(grp_id.clone(), "课题一", now)
         .unwrap();
@@ -208,7 +208,7 @@ fn two_peers_sync_all_six_domains_and_short_circuit() {
 
     // Domain 6: Relay / Workspace handoff state on A
     let ws_a = WorkspaceState {
-        active_group_id: GroupId("inbox".into()),
+        active_group_id: FolderId("inbox".into()),
         active_sheet_id: Some(sheet_id.clone()),
         caret_byte: 18,
         ..WorkspaceState::default()
@@ -293,7 +293,7 @@ fn three_peers_relay_via_always_on_mac_mini() {
     // Ubuntu writes a note and updates relay state.
     let id = ubuntu.create_note("# 夜间灵感\n\n通过 Mac mini 接力。");
     let ws = WorkspaceState {
-        active_group_id: GroupId("inbox".into()),
+        active_group_id: FolderId("inbox".into()),
         active_sheet_id: Some(id.clone()),
         caret_byte: 15,
         ..WorkspaceState::default()
@@ -360,7 +360,7 @@ fn offline_concurrent_edits_auto_merge_and_deterministic_conflict_copy() {
     assert_eq!(res.conflicts_created.len(), 1);
     let (orig_id, copy_id_str) = &res.conflicts_created[0];
     assert_eq!(orig_id, &n2.0);
-    let copy_id = SheetId(copy_id_str.clone());
+    let copy_id = NoteId(copy_id_str.clone());
 
     let a_primary = a.store.load_sheet(&n2).unwrap().text_string();
     let b_primary = b.store.load_sheet(&n2).unwrap().text_string();
@@ -500,10 +500,10 @@ fn concurrent_offline_group_creation_converges_without_order_key_collision() {
     let repo_a = sanxiu_store::library::LibraryRepository::new(a.store.db_path());
     let repo_b = sanxiu_store::library::LibraryRepository::new(b.store.db_path());
     let ga = repo_a
-        .create_group(GroupId(uuid::Uuid::new_v4().to_string()), "GroupFromA", None)
+        .create_group(FolderId(uuid::Uuid::new_v4().to_string()), "GroupFromA", None)
         .unwrap();
     let gb = repo_b
-        .create_group(GroupId(uuid::Uuid::new_v4().to_string()), "GroupFromB", None)
+        .create_group(FolderId(uuid::Uuid::new_v4().to_string()), "GroupFromB", None)
         .unwrap();
 
     let _ = b.sync_to(&a.addr());

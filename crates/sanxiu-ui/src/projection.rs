@@ -1,7 +1,7 @@
 use std::ops::Range;
-use sanxiu_core::{ByteOffset, InlineObject, ObjectId, ObjectKind, ParsedDocument, SheetSnapshot};
+use sanxiu_core::{ByteOffset, InlineObject, ObjectId, ObjectKind, ParsedDocument, NoteSnapshot};
 
-/// One visual paragraph projected from a `SheetSnapshot`.
+/// One visual paragraph projected from a `NoteSnapshot`.
 #[derive(Debug, Clone)]
 pub struct DisplayBlock {
     /// Stable leaf key for `editor_host` (`Paragraph::with_leaf_key`).
@@ -74,7 +74,7 @@ pub enum ProjectedSegment {
         object_id: Option<ObjectId>,
         latex: String,
     },
-    /// Temporary IME preedit composition overlay (exists only in display, not in `SheetSnapshot`).
+    /// Temporary IME preedit composition overlay (exists only in display, not in `NoteSnapshot`).
     Composition {
         source_anchor: usize,
         display_range: Range<usize>,
@@ -93,7 +93,7 @@ impl ProjectedSegment {
     }
 }
 
-/// Optional active IME preedit composition rendered inline without mutating `SheetSnapshot`.
+/// Optional active IME preedit composition rendered inline without mutating `NoteSnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreeditOverlay {
     /// Source byte range that will be replaced when composition commits.
@@ -104,7 +104,7 @@ pub struct PreeditOverlay {
     pub selected_utf16_in_preedit: Range<usize>,
 }
 
-/// Complete display projection of a `SheetSnapshot` (+ optional IME preedit).
+/// Complete display projection of a `NoteSnapshot` (+ optional IME preedit).
 #[derive(Debug, Clone)]
 pub struct DocumentProjection {
     pub blocks: Vec<DisplayBlock>,
@@ -114,7 +114,7 @@ pub struct DocumentProjection {
 }
 
 impl DocumentProjection {
-    pub fn build(snapshot: &SheetSnapshot, preedit: Option<&PreeditOverlay>) -> Self {
+    pub fn build(snapshot: &NoteSnapshot, preedit: Option<&PreeditOverlay>) -> Self {
         let source = snapshot.text_string();
         let total_source_bytes = source.len();
         let outline = crate::outline::Outline::new(&source, &snapshot.objects);
@@ -551,13 +551,13 @@ impl DocumentProjection {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sanxiu_core::{GroupId, InlineObject, ObjectKind, SheetId, SubDocument};
+    use sanxiu_core::{FolderId, InlineObject, ObjectKind, NoteId, SubDocument};
 
     #[test]
     fn footnote_projection_and_literal_fffc_distinction() {
-        let mut snap = SheetSnapshot::new(
-            SheetId("s1".into()),
-            GroupId("g1".into()),
+        let mut snap = NoteSnapshot::new(
+            NoteId("s1".into()),
+            FolderId("g1".into()),
             "雨(fn)停\n前\u{FFFC}后",
         );
         snap.objects.push(InlineObject {

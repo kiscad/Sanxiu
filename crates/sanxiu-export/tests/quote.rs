@@ -1,6 +1,6 @@
 //! One quote block must span every contiguous quoted paragraph in all formats.
 use std::{fs, io::Read, path::Path};
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_export::{
     ExportIr, ExportMode, ExportScope, build_export_plan,
     document::{Block, Line},
@@ -12,7 +12,7 @@ use sanxiu_export::{
 
 fn output() -> ExportIr {
     let src = "> **first**++internal++\n> second\nprose\n> third";
-    let sheet = SheetSnapshot::new(SheetId("q".into()), GroupId("g".into()), src);
+    let sheet = NoteSnapshot::new(NoteId("q".into()), FolderId("g".into()), src);
     let plan = build_export_plan(
         std::slice::from_ref(&sheet.id),
         std::slice::from_ref(&sheet),

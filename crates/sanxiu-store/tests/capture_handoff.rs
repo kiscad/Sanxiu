@@ -4,7 +4,7 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::io::Cursor;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, Selection as Caret, SheetId, SheetSnapshot, TextEdit,
+    ByteOffset, EditTransaction, FolderId, Selection as Caret, NoteId, NoteSnapshot, TextEdit,
 };
 use sanxiu_store::{
     capture::{Anchor, Block, CaptureInput, CaptureStore, Selection},
@@ -65,7 +65,7 @@ fn material(request: &str, reading: &str, image: &[u8]) -> CaptureInput {
     }
 }
 
-fn append(store: &WriterStore, note: &SheetId, text: &str) -> Result {
+fn append(store: &WriterStore, note: &NoteId, text: &str) -> Result {
     let sheet = store.load_sheet(note)?;
     let at = sheet.text_string().len();
     let edit = EditTransaction::simple_text(
@@ -82,7 +82,7 @@ fn append(store: &WriterStore, note: &SheetId, text: &str) -> Result {
 
 // Verify the exact set of currently navigable notes, including creation
 // identity. A sheet containing several selected anchors is still one hit.
-fn backlinks(store: &WriterStore, anchors: &[&Anchor], expected: &[&SheetId]) -> Result {
+fn backlinks(store: &WriterStore, anchors: &[&Anchor], expected: &[&NoteId]) -> Result {
     let repo = LibraryRepository::new(store.db_path());
     let ids = anchors.iter().map(|a| a.id.clone()).collect();
     let hits = repo.citation_backlinks(&ids)?;
@@ -108,11 +108,11 @@ fn demo_b_backlinks_follow_live_note_parts_and_copies_across_restart() -> Result
     let old = db.cite(&first.revision_id, &measurement(FIRST))?;
     let revision = db.save(material("after", LATER, &image))?;
     let new = db.cite(&revision.revision_id, &measurement(LATER))?;
-    let original = SheetId("measurements".into());
+    let original = NoteId("measurements".into());
     let left = format!("# 初始测量{}\n\n", excerpt(&old));
     let right = format!("# 复查{}", excerpt(&new));
     store.create_sheet(
-        SheetSnapshot::new(original.clone(), GroupId("inbox".into()), &left),
+        NoteSnapshot::new(original.clone(), FolderId("inbox".into()), &left),
         10,
     )?;
     append(&store, &original, &right)?;
@@ -126,19 +126,19 @@ fn demo_b_backlinks_follow_live_note_parts_and_copies_across_restart() -> Result
         new.id
     );
     store.create_sheet(
-        SheetSnapshot::new(SheetId("samples".into()), GroupId("inbox".into()), &control),
+        NoteSnapshot::new(NoteId("samples".into()), FolderId("inbox".into()), &control),
         21,
     )?;
     let both = [&old, &new];
     backlinks(&store, &both, &[&original])?;
-    let (_, part, _) = store.split_sheet(&original, left.len(), true, 22)?;
+    let (_, part, _) = store.split_note(&original, left.len(), true, 22)?;
     backlinks(&store, &[&old], &[&original])?;
     backlinks(&store, &[&new], &[&part.id])?;
 
     let repo = LibraryRepository::new(store.db_path());
     let copy = repo.duplicate_sheet(&part.id, 23)?;
     backlinks(&store, &[&new], &[&part.id, &copy])?;
-    store.merge_sheets(&original, &part.id, "", 24)?;
+    store.merge_notes(&original, &part.id, "", 24)?;
     backlinks(&store, &[&old], &[&original])?;
     backlinks(&store, &[&new], &[&original, &copy])?;
     repo.trash_sheet(&original, 25)?;

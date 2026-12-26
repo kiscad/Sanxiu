@@ -217,7 +217,10 @@ pub fn default_vault_dir() -> PathBuf {
 }
 
 fn explicit_vault() -> Option<PathBuf> {
-    if let Some(path) = std::env::var_os("WRITER_DATA_DIR").filter(|p| !p.is_empty()) {
+    if let Some(path) = std::env::var_os("SANXIU_DATA_DIR")
+        .filter(|p| !p.is_empty())
+        .or_else(|| std::env::var_os("WRITER_DATA_DIR").filter(|p| !p.is_empty()))
+    {
         return Some(PathBuf::from(path));
     }
     let config: VaultBootstrap =

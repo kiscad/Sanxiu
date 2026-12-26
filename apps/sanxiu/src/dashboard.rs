@@ -1,25 +1,25 @@
 //! Dashboard actions carry the sheet and revision that were visible when
 //! their control was rendered. Metadata writes are scoped to that sheet.
 use super::*;
-use sanxiu_core::{StandardPageConfig, compute_sheet_statistics};
+use sanxiu_core::{StandardPageConfig, compute_note_statistics};
 use sanxiu_ui::dashboard::{DashboardIndex, SidebarState};
 
 pub(super) struct Dashboard {
     input: Entity<InputState>,
     index: Option<DashboardIndex>,
-    editing: Option<(SheetId, Option<String>)>,
-    renamed: Option<(SheetId, String, String)>,
-    keywords: Option<(SheetId, Vec<String>)>,
+    editing: Option<(NoteId, Option<String>)>,
+    renamed: Option<(NoteId, String, String)>,
+    keywords: Option<(NoteId, Vec<String>)>,
     group_stats: Option<Aggregate>,
     sections: SidebarState,
     keyword_request: u64,
     feedback: String,
 }
 struct Aggregate {
-    target: SheetId,
+    target: NoteId,
     count: usize,
-    selected: Option<Vec<SheetId>>,
-    group: GroupId,
+    selected: Option<Vec<NoteId>>,
+    group: FolderId,
     revision: sanxiu_core::Revision,
     words: Option<Result<usize, String>>,
     request: uuid::Uuid,
@@ -43,7 +43,7 @@ impl Dashboard {
         self.sections.reveal(section);
     }
 
-    fn update_keywords(&mut self, id: &SheetId, repo: &LibraryRepository, failed: &str) {
+    fn update_keywords(&mut self, id: &NoteId, repo: &LibraryRepository, failed: &str) {
         self.keyword_request += 1;
         match repo.keywords_for_sheet(id) {
             Ok(words) => self.keywords = Some((id.clone(), words)),
@@ -56,7 +56,7 @@ impl Dashboard {
 }
 
 impl WriterWorkspace {
-    fn project_for_group(&self, group: &GroupId) -> Option<&GroupId> {
+    fn project_for_group(&self, group: &FolderId) -> Option<&FolderId> {
         let mut current = group;
         for _ in 0..=self.groups.len() {
             if let Some(p) = self.project_layouts.get(current) {
@@ -269,7 +269,7 @@ impl WriterWorkspace {
             for chunk in ids.chunks(64) {
                 for sheet in repo.load_for_export(chunk).map_err(|e| e.to_string())? {
                     count += 1;
-                    words += compute_sheet_statistics(&sheet, StandardPageConfig::default()).words;
+                    words += compute_note_statistics(&sheet, StandardPageConfig::default()).words;
                 }
             }
             Ok::<_, String>((count, words))
@@ -524,10 +524,10 @@ mod tests {
         for selected in [false, true] {
             v.update(|_, c| {
                 ws.update(c, |s, c| {
-                    let beta = SheetId("beta".into());
+                    let beta = NoteId("beta".into());
                     s.repo.set_sheet_flags(&beta, None, Some(true)).unwrap();
                     if selected {
-                        s.selected_sheets = vec![SheetId("alpha".into()), beta];
+                        s.selected_sheets = vec![NoteId("alpha".into()), beta];
                     }
                     s.count_range(c);
                 });
@@ -547,8 +547,8 @@ mod tests {
         with_workspace(cx, |ws, window, cx| {
             use DashboardAction::*;
             use gpui_kit::EntityInputHandler;
-            let left = SheetId("left".into());
-            let right = SheetId("right".into());
+            let left = NoteId("left".into());
+            let right = NoteId("right".into());
             ws.open_sheet_in_secondary(right.clone(), cx);
             ws.active_editor_pane = EditorPaneSide::Secondary;
             ws.show_dashboard = true;

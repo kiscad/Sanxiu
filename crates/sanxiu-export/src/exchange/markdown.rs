@@ -7,7 +7,7 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 use sanxiu_core::{
-    SheetSnapshot,
+    NoteSnapshot,
     xl::{display_links, local_citation_suffix},
 };
 
@@ -126,7 +126,7 @@ pub fn relative(source: &Path, target: &Path) -> String {
     result
 }
 
-pub fn portable_body(sheet: &SheetSnapshot, report: &mut ImportItemReport) -> String {
+pub fn portable_body(sheet: &NoteSnapshot, report: &mut ImportItemReport) -> String {
     if sheet.objects.is_empty() {
         return sheet.text_string();
     }

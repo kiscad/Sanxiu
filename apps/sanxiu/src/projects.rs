@@ -7,7 +7,7 @@ use std::path::Path;
 type Root = gpui_kit::Stateful<gpui_kit::Div>;
 #[derive(Default)]
 pub(super) struct ProjectUi {
-    copying: Option<GroupId>,
+    copying: Option<FolderId>,
     error: String,
     scroll: gpui_kit::ScrollHandle,
     request: u64,
@@ -46,7 +46,7 @@ struct VersionChoice {
     old: String,
     latest: String,
     stamp: Stamp,
-    target: GroupId,
+    target: FolderId,
     diff_start: usize,
 }
 struct Scan {
@@ -79,10 +79,10 @@ impl Scan {
 }
 
 fn project_rows<'a>(
-    pid: &GroupId,
-    children: &HashMap<&GroupId, Vec<&'a GroupNode>>,
-    collapsed: &HashSet<GroupId>,
-) -> Vec<(&'a GroupNode, usize, bool)> {
+    pid: &FolderId,
+    children: &HashMap<&FolderId, Vec<&'a FolderNode>>,
+    collapsed: &HashSet<FolderId>,
+) -> Vec<(&'a FolderNode, usize, bool)> {
     let mut rows = vec![];
     let mut visited = HashSet::new();
     // Iterative depth-first traversal avoids a depth limit for imported trees.
@@ -164,7 +164,7 @@ impl WriterWorkspace {
             cx.notify();
             return;
         }
-        let pid = GroupId(format!("proj-{}", uuid::Uuid::new_v4()));
+        let pid = FolderId(format!("proj-{}", uuid::Uuid::new_v4()));
         match self.store.create_study_project(pid, &name, now_secs()) {
             Ok(layout) => {
                 self.expanded_projects.insert(layout.project_id);
@@ -187,7 +187,7 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn copy_project(&mut self, pid: GroupId, cx: &mut Context<Self>) {
+    fn copy_project(&mut self, pid: FolderId, cx: &mut Context<Self>) {
         if self.project_ui.copying.is_some() || self.has_child(cx) {
             self.status_banner = self
                 .ui
@@ -505,7 +505,7 @@ impl WriterWorkspace {
         } else {
             &choice.latest
         };
-        let snap = sanxiu_export::import_text_as_sheet(choice.target.clone(), text);
+        let snap = sanxiu_export::import_text_as_note(choice.target.clone(), text);
         let sid = snap.id.clone();
         if let Err(e) = self.store.create_sheet(snap, now_secs()) {
             self.import_error(&choice.path, &e.to_string(), cx);
@@ -676,7 +676,7 @@ impl WriterWorkspace {
 
     /// Localize the stock group names only. User-created or renamed groups
     /// must keep the title the author chose, even if it matches a resource.
-    pub(super) fn project_group_name<'a>(&self, group: &'a GroupNode) -> &'a str {
+    pub(super) fn project_group_name<'a>(&self, group: &'a FolderNode) -> &'a str {
         if group.id.0 == "inbox" && group.name == "Inbox" {
             return self.ui.text("Inbox", "收件箱");
         }
@@ -734,7 +734,7 @@ impl WriterWorkspace {
             }
         };
         let id = |s: String| ElementId::Name(s.into());
-        let mut children: HashMap<&GroupId, Vec<&GroupNode>> = HashMap::new();
+        let mut children: HashMap<&FolderId, Vec<&FolderNode>> = HashMap::new();
         for g in &self.groups {
             if let Some(parent) = g.parent_id.as_ref() {
                 children.entry(parent).or_default().push(g);
@@ -1504,16 +1504,16 @@ mod tests {
                 let pid = s.projects[0].id.clone();
                 let mut parent = s.active_group_id.clone();
                 for name in ["一层", "二层"] {
-                    let gid = GroupId(uuid::Uuid::new_v4().to_string());
+                    let gid = FolderId(uuid::Uuid::new_v4().to_string());
                     s.repo
                         .create_group(gid.clone(), name, Some(parent))
                         .unwrap();
                     parent = gid;
                 }
-                let target = SheetId::generate();
+                let target = NoteId::generate();
                 s.store
                     .create_sheet(
-                        SheetSnapshot::new(target.clone(), parent.clone(), "深层原稿"),
+                        NoteSnapshot::new(target.clone(), parent.clone(), "深层原稿"),
                         now_secs(),
                     )
                     .unwrap();
@@ -1530,7 +1530,7 @@ mod tests {
             let snapshot = &s.editor_session.read(c).snapshot;
             assert_ne!(snapshot.id, source);
             assert_eq!(snapshot.text_string(), "深层原稿");
-            let mut children: HashMap<&GroupId, Vec<&GroupNode>> = HashMap::new();
+            let mut children: HashMap<&FolderId, Vec<&FolderNode>> = HashMap::new();
             for g in &s.groups {
                 if let Some(parent) = &g.parent_id {
                     children.entry(parent).or_default().push(g);

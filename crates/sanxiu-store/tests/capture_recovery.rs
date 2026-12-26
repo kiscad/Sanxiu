@@ -3,7 +3,7 @@ use base64::{Engine, engine::general_purpose::STANDARD};
 use sha2::{Digest, Sha256};
 use std::{fs, io::Cursor, os::unix::fs::symlink, path::Path};
 use tempfile::TempDir;
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_store::{
     backup::CapturePackage,
     capture::{Block, CaptureInput, CaptureStore, Receipt, Selection},
@@ -16,7 +16,7 @@ fn vault(root: &Path, text: &str) -> WriterStore {
     let store = WriterStore::open_exclusive(root).unwrap();
     store
         .create_sheet(
-            SheetSnapshot::new(SheetId("test".into()), GroupId("inbox".into()), text),
+            NoteSnapshot::new(NoteId("test".into()), FolderId("inbox".into()), text),
             1,
         )
         .unwrap();
@@ -102,7 +102,7 @@ fn portable_capture_transfer_is_explicit_repeatable_and_never_overwrites_other_d
     let root = tmp.path().join("local");
     let r = sample(&root, "import");
     let pkg = tmp.path().join("reading.bundle");
-    let topic = GroupId("device-private-topic".into());
+    let topic = FolderId("device-private-topic".into());
     store
         .create_study_project(topic.clone(), "test", 4)
         .unwrap();

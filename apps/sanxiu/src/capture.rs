@@ -146,7 +146,7 @@ pub(super) struct Panel {
     launched_from_note: bool,
     open_pending: Option<(String, String)>,
     projects: Vec<(String, String)>,
-    note_rows: Vec<SheetSummary>,
+    note_rows: Vec<NoteSummary>,
     note_filter: Option<Entity<InputState>>,
     filter_author: bool,
     bound: bool,

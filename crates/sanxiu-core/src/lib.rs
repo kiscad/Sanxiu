@@ -21,20 +21,20 @@ pub use library_ops::{
     project_multi_selection,
 };
 pub use model::{
-    AssetHash, ExportExclusion, ExportPlan, GroupId, HeadingId, InlineObject, ObjectId, ObjectKind,
-    Revision, Selection, SheetId, SheetSnapshot, SubDocument, TableCell,
+    AssetHash, ExportExclusion, ExportPlan, FolderId, HeadingId, InlineObject, ObjectId, ObjectKind,
+    Revision, Selection, NoteId, NoteSnapshot, SubDocument, TableCell,
 };
 pub use search::{
-    MatchField, QuickOpenCandidate, SearchHit, SearchOptions, find_in_sheet, rank_quick_open,
+    MatchField, QuickOpenCandidate, SearchHit, SearchOptions, find_in_note, rank_quick_open,
 };
 pub use shortcuts::CommandId;
 pub use stats::{
-    GoalDirection, StandardPageConfig, TextStatistics, compute_sheet_statistics,
+    GoalDirection, StandardPageConfig, TextStatistics, compute_note_statistics,
     compute_text_statistics, extract_countable_text,
 };
 pub use transaction::{
     CoreError, EditTransaction, HistoryStack, MergePlan, ObjectOp, SplitResult, TextEdit,
-    TransactionId, apply_transaction, merge_sheets, split_sheet,
+    TransactionId, apply_transaction, merge_notes, split_note,
 };
 pub use xl::{
     BlockKind, CodeLineRole, ExtractedHeading, InlineSpanKind, ParsedBlock, ParsedDocument,

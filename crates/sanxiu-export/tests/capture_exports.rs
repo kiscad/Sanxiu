@@ -1,7 +1,7 @@
 //! C15. Inspect the delivered artifacts, including the metadata and navigation
 //! members of the EPUB. A selected quote stays readable without its local ID.
 use std::{fs, io::Read};
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_export::{
     ExportScope, build_export_plan,
     html_rtf::{render_html_with_style, render_rtf},
@@ -48,10 +48,10 @@ fn citation_destinations_stay_local_in_all_five_publication_formats()
         "# 复查 [依据](<{uri}> \"版本\")\n\n> {QUOTE}\n\n—— {TITLE} · {AUTHOR} · {PUBLIC}  [回到原句]({uri})"
     );
     let sheets = [
-        SheetSnapshot::new(SheetId("note".into()), GroupId("inbox".into()), &source),
-        SheetSnapshot::new(
-            SheetId("other".into()),
-            GroupId("inbox".into()),
+        NoteSnapshot::new(NoteId("note".into()), FolderId("inbox".into()), &source),
+        NoteSnapshot::new(
+            NoteId("other".into()),
+            FolderId("inbox".into()),
             "unselected-material",
         ),
     ];

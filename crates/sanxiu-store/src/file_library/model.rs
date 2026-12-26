@@ -13,7 +13,7 @@ use std::{
     sync::Arc,
 };
 use sanxiu_core::{
-    EditTransaction, GroupId, InlineObject, ObjectKind, Revision, SheetId, SheetSnapshot,
+    EditTransaction, FolderId, InlineObject, ObjectKind, Revision, NoteId, NoteSnapshot,
 };
 
 #[derive(Clone, Debug)]
@@ -84,7 +84,7 @@ pub(super) fn hashes(v: &Value) -> Result<BTreeSet<String>> {
     }
     Ok(set)
 }
-pub(super) fn load(state: &State, id: &str) -> Result<SheetSnapshot> {
+pub(super) fn load(state: &State, id: &str) -> Result<NoteSnapshot> {
     let row = state
         .notes
         .get(id)
@@ -93,9 +93,9 @@ pub(super) fn load(state: &State, id: &str) -> Result<SheetSnapshot> {
         .docs
         .get(id)
         .ok_or_else(|| invalid("missing original"))?;
-    let mut sheet = SheetSnapshot::new(
-        SheetId(id.into()),
-        GroupId(string(&row["group_id"])?.into()),
+    let mut sheet = NoteSnapshot::new(
+        NoteId(id.into()),
+        FolderId(string(&row["group_id"])?.into()),
         string(&doc["source"])?,
     );
     sheet.created_at = Some(
@@ -286,7 +286,7 @@ impl Request {
         state: &mut State,
         sequence: u64,
         digest: String,
-        cursor: &mut Option<SheetSnapshot>,
+        cursor: &mut Option<NoteSnapshot>,
     ) -> Result<Receipt> {
         let (Action::Edit { created_at, tx }, Some(id)) = (&self.action, &self.key.lane) else {
             return Err(invalid("wrong edit lane"));

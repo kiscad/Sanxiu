@@ -1,7 +1,7 @@
 //! M04 library rules: sorting (L02), 50-sheet multi-select view cap (L07),
 //! and customizable keybinding registry with conflict detection (Section 6.2).
 
-use crate::model::SheetId;
+use crate::model::NoteId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -63,14 +63,14 @@ impl SortMode {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MultiSelectProjection {
     pub total_selected: usize,
-    pub visible_ids: Vec<SheetId>,
-    pub full_ids: Vec<SheetId>,
+    pub visible_ids: Vec<NoteId>,
+    pub full_ids: Vec<NoteId>,
     pub banner: Option<String>,
 }
 
-pub fn project_multi_selection(selected: &[SheetId]) -> MultiSelectProjection {
+pub fn project_multi_selection(selected: &[NoteId]) -> MultiSelectProjection {
     let total_selected = selected.len();
-    let visible_ids: Vec<SheetId> = selected
+    let visible_ids: Vec<NoteId> = selected
         .iter()
         .take(MULTI_SELECT_VIEW_CAP)
         .cloned()
@@ -146,7 +146,7 @@ mod tests {
 
     #[test]
     fn multi_select_caps_preview_at_50_but_retains_all_51() {
-        let ids: Vec<SheetId> = (1..=51).map(|i| SheetId(format!("s-{i:02}"))).collect();
+        let ids: Vec<NoteId> = (1..=51).map(|i| NoteId(format!("s-{i:02}"))).collect();
         let proj = project_multi_selection(&ids);
         assert_eq!(proj.visible_ids.len(), 50);
         assert_eq!(proj.full_ids.len(), 51);

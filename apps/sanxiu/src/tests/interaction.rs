@@ -38,9 +38,9 @@ pub(crate) fn setup_platform(
     for name in ["alpha", "beta", "gamma"] {
         store
             .create_sheet(
-                SheetSnapshot::new(
-                    SheetId(name.into()),
-                    GroupId("inbox".into()),
+                NoteSnapshot::new(
+                    NoteId(name.into()),
+                    FolderId("inbox".into()),
                     if name == "beta" { &middle } else { name },
                 ),
                 now_secs(),
@@ -174,7 +174,7 @@ fn sidebar_sections_follow_the_note_and_shortcuts(cx: &mut TestAppContext) {
         assert!(v.debug_bounds(section).is_none(), "{section}");
     }
     v.update(|_, c| {
-        ws.update(c, |s, c| s.open_sheet(SheetId("beta".into()), c));
+        ws.update(c, |s, c| s.open_sheet(NoteId("beta".into()), c));
     });
     v.run_until_parked();
     for (section, entry, keys, anchor) in [
@@ -214,7 +214,7 @@ fn sidebar_sections_follow_the_note_and_shortcuts(cx: &mut TestAppContext) {
     v.update(|_, c| {
         let repo = &ws.read(c).repo;
         assert_eq!(
-            repo.keywords_for_sheet(&SheetId("beta".into())).unwrap(),
+            repo.keywords_for_sheet(&NoteId("beta".into())).unwrap(),
             ["电路"]
         );
     });
@@ -374,7 +374,7 @@ fn preferences_must_not_write_behind_dialog(cx: &mut TestAppContext) {
         assert_eq!(ws.editor_session.read(c).snapshot.text_string(), "alpha");
         assert_eq!(
             ws.store
-                .load_sheet(&SheetId("alpha".into()))
+                .load_sheet(&NoteId("alpha".into()))
                 .unwrap()
                 .text_string(),
             "alpha"
@@ -433,7 +433,7 @@ fn shift_range_must_use_visible_ids(cx: &mut TestAppContext) {
         );
         assert_eq!(
             ws.build_current_export_preview().0.plan.included_ids,
-            vec![SheetId("alpha".into()), SheetId("gamma".into())]
+            vec![NoteId("alpha".into()), NoteId("gamma".into())]
         );
     });
 }
@@ -456,7 +456,7 @@ fn workspace_boundary_round_trip_100(cx: &mut TestAppContext) {
     v.run_until_parked();
     v.update(|_, cx| {
         let s = ws.read(cx);
-        let snap = s.store.load_sheet(&SheetId("alpha".into())).unwrap();
+        let snap = s.store.load_sheet(&NoteId("alpha".into())).unwrap();
         assert_eq!(snap.text_string(), "alpha终");
         assert_eq!(snap.rev.0, 1);
     });
@@ -550,7 +550,7 @@ fn receipt_diagnostics_omit_body(cx: &mut TestAppContext) {
             ] {
                 assert!(!log.contains(data));
             }
-            let disk = s.store.load_sheet(&SheetId("alpha".into())).unwrap();
+            let disk = s.store.load_sheet(&NoteId("alpha".into())).unwrap();
             assert_eq!(disk.text_string(), "alphaPRIVATE-NOTE-END");
             assert_eq!(disk.rev.0, 3);
         })
@@ -576,7 +576,7 @@ fn failed_batch_retries_without_skipping_or_duplicating(cx: &mut TestAppContext)
                     cx.notify();
                 });
                 assert!(!s.saved(cx));
-                let id = SheetId("alpha".into());
+                let id = NoteId("alpha".into());
                 assert!(s.save_error.is_some());
                 assert!(
                     s.saves
@@ -630,7 +630,7 @@ fn create_paste_first_key_and_reopen(cx: &mut TestAppContext) {
         "早晨"
     );
     let rows = repo
-        .list_sheets_in_group(&GroupId("inbox".into()))
+        .list_sheets_in_group(&FolderId("inbox".into()))
         .unwrap();
     assert_eq!(rows[0].id, id);
 }
@@ -638,13 +638,13 @@ fn create_paste_first_key_and_reopen(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn new_sheet_uses_the_target_groups_own_sort_mode(cx: &mut TestAppContext) {
     let (ws, v, _root) = setup(cx);
-    let group = GroupId("chapter".into());
+    let group = FolderId("chapter".into());
     v.update(|w, cx| {
         ws.update(cx, |s, cx| {
             s.repo.create_group(group.clone(), "Chapter", None).unwrap();
             s.store
                 .create_sheet(
-                    SheetSnapshot::new(SheetId("old".into()), group.clone(), "Apple"),
+                    NoteSnapshot::new(NoteId("old".into()), group.clone(), "Apple"),
                     now_secs(),
                 )
                 .unwrap();
@@ -714,7 +714,7 @@ fn compact_panels_and_edge_reveal_are_reachable(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn crossing_selected_stream_keeps_scope_and_anchor(cx: &mut TestAppContext) {
     let (ws, v, _root) = setup(cx);
-    let ids = vec![SheetId("alpha".into()), SheetId("gamma".into())];
+    let ids = vec![NoteId("alpha".into()), NoteId("gamma".into())];
     v.update(|_, cx| {
         ws.update(cx, |s, cx| {
             s.selected_sheets = ids.clone();
@@ -738,7 +738,7 @@ fn receipt_before_sidebar_refresh_can_merge_edited_first_row(cx: &mut TestAppCon
     let (ws, v, _root) = setup(cx);
     v.update(|_, cx| {
         ws.update(cx, |s, cx| {
-            let ids = vec![SheetId("alpha".into()), SheetId("beta".into())];
+            let ids = vec![NoteId("alpha".into()), NoteId("beta".into())];
             s.editor_session.update(cx, |ed, cx| {
                 assert!(ed.insert_text_plain("X", "edit"));
                 cx.notify();
@@ -815,12 +815,12 @@ fn repeated_shift_arrows_extend_and_contract_the_visible_range(cx: &mut TestAppC
     v.update(|_, cx| {
         assert_eq!(
             ws.read(cx).selected_sheets,
-            vec![SheetId("alpha".into()), SheetId("beta".into())]
+            vec![NoteId("alpha".into()), NoteId("beta".into())]
         )
     });
     v.simulate_keystrokes("down enter");
     v.run_until_parked();
-    v.update(|_, cx| assert_eq!(ws.read(cx).command_target(), Some(SheetId("gamma".into()))));
+    v.update(|_, cx| assert_eq!(ws.read(cx).command_target(), Some(NoteId("gamma".into()))));
 }
 
 #[gpui_kit::test]
@@ -990,11 +990,11 @@ fn editing_away_a_match_never_redirects_the_next_keystroke(cx: &mut TestAppConte
         ws.update(cx, |s, cx| {
             assert!(!s.show_sheet_filter);
             assert!(s.saved(cx));
-            assert_eq!(s.command_target(), Some(SheetId("alpha".into())));
+            assert_eq!(s.command_target(), Some(NoteId("alpha".into())));
             for (name, text) in [("alpha", "xy"), ("beta", "beta"), ("gamma", "gamma")] {
                 assert_eq!(
                     s.store
-                        .load_sheet(&SheetId(name.into()))
+                        .load_sheet(&NoteId(name.into()))
                         .unwrap()
                         .text_string(),
                     text
@@ -1055,10 +1055,10 @@ fn group_pins_stay_first_for_every_sort_and_do_not_leak_into_other_views(cx: &mu
     let (ws, v, _root) = setup(cx);
     v.update(|window, cx| {
         ws.update(cx, |s, cx| {
-            let inbox = GroupId("inbox".into());
-            let alpha = SheetId("alpha".into());
-            let beta = SheetId("beta".into());
-            let gamma = SheetId("gamma".into());
+            let inbox = FolderId("inbox".into());
+            let alpha = NoteId("alpha".into());
+            let beta = NoteId("beta".into());
+            let gamma = NoteId("gamma".into());
             let group = LibraryFilterView::Group(inbox.clone());
             s.request_pin(gamma.clone(), true, window, cx);
             assert_eq!(s.library_view, group);
@@ -1125,7 +1125,7 @@ fn removing_active_favorite_waits_for_the_child_draft(cx: &mut TestAppContext) {
         ws.update(c, |ws, c| {
             assert!(ws.context_menu.is_none());
             let id = ws.active_sheet_id.clone().unwrap();
-            let beta = SheetId("beta".into());
+            let beta = NoteId("beta".into());
             for count in [1, 2] {
                 if count == 2 {
                     ws.set_favorite(&beta, true, c);

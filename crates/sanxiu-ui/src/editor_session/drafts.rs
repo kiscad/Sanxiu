@@ -2,7 +2,7 @@
 use super::*;
 
 pub(super) struct Origin {
-    sheet: SheetId,
+    sheet: NoteId,
     created_at: Option<i64>,
     marker: String,
 }
@@ -12,7 +12,7 @@ impl EditorSession {
         self.child_active() || self.ime_state.is_some() || self.interrupted_draft.is_some()
     }
 
-    pub(super) fn rebase_child(&mut self, next: &SheetSnapshot) {
+    pub(super) fn rebase_child(&mut self, next: &NoteSnapshot) {
         let (id, selection) = if let Some(note) = &mut self.active_footnote {
             (&note.object_id, &mut note.return_selection)
         } else if let Some(table) = &mut self.active_table {

@@ -26,7 +26,7 @@ pub(super) struct Attachments {
 pub(super) struct Target {
     pub(super) editor: Entity<EditorSession>,
     generation: u64,
-    sheet: SheetId,
+    sheet: NoteId,
     rev: sanxiu_core::Revision,
     content: [u8; 32],
     selection: Selection,

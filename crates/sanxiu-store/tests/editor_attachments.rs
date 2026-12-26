@@ -1,13 +1,13 @@
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
+    ByteOffset, EditTransaction, FolderId, Selection, NoteId, NoteSnapshot, TextEdit,
 };
 use sanxiu_store::writer_queue::{FaultInjector, WriterStore};
 #[test]
 fn abandoned_or_rejected_assets_do_not_change_the_synced_snapshot_and_retries_are_atomic() {
     let root = tempfile::tempdir().unwrap();
     let store = WriterStore::open(root.path().join("vault")).unwrap();
-    let id = SheetId("a".into());
-    let first = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "hello");
+    let id = NoteId("a".into());
+    let first = NoteSnapshot::new(id.clone(), FolderId("inbox".into()), "hello");
     store.create_sheet(first.clone(), 1).unwrap();
     let abandoned = store
         .stage_editor_asset(b"unused", "image/png", "never.png")

@@ -12,8 +12,8 @@ use gpui_kit::{
 };
 use std::rc::Rc;
 use sanxiu_core::{
-    ByteOffset, InlineSpanKind, ObjectKind, Selection, SheetSnapshot, StandardPageConfig,
-    compute_sheet_statistics, compute_text_statistics, xl::parse_for_display,
+    ByteOffset, InlineSpanKind, ObjectKind, Selection, NoteSnapshot, StandardPageConfig,
+    compute_note_statistics, compute_text_statistics, xl::parse_for_display,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -86,7 +86,7 @@ pub enum DashboardAction {
 pub struct DashboardProps<'a> {
     pub state: &'a mut SidebarState,
     pub index: &'a DashboardIndex,
-    pub snapshot: &'a SheetSnapshot,
+    pub snapshot: &'a NoteSnapshot,
     pub selection: Selection,
     pub keywords: &'a [String],
     pub theme: crate::theme::WriterTheme,
@@ -401,7 +401,7 @@ struct Entry {
 /// Reuse the same index across tab, selection and focus changes. This also
 /// preserves source coordinates when two sections have identical labels.
 pub struct DashboardIndex {
-    pub id: sanxiu_core::SheetId,
+    pub id: sanxiu_core::NoteId,
     pub revision: sanxiu_core::Revision,
     pub chinese: bool,
     pub title: String,
@@ -423,7 +423,7 @@ impl DashboardIndex {
             })
     }
 
-    pub fn new(snapshot: &SheetSnapshot, chinese: bool) -> Self {
+    pub fn new(snapshot: &NoteSnapshot, chinese: bool) -> Self {
         use sanxiu_core::BlockKind;
         let parsed = parse_for_display(snapshot);
         let source = snapshot.text_string();
@@ -549,7 +549,7 @@ impl DashboardIndex {
             revision: snapshot.rev,
             chinese,
             title,
-            stats: compute_sheet_statistics(snapshot, StandardPageConfig::default()),
+            stats: compute_note_statistics(snapshot, StandardPageConfig::default()),
             source,
             outline,
             annotations,
@@ -561,13 +561,13 @@ impl DashboardIndex {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sanxiu_core::{GroupId, InlineObject, ObjectId, SheetId, SubDocument};
+    use sanxiu_core::{FolderId, InlineObject, ObjectId, NoteId, SubDocument};
 
     #[test]
     fn sidebar_index_omits_empty_sections_and_ignores_code() {
         use SidebarSection::*;
         let index = |source: &str| {
-            let note = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), source);
+            let note = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), source);
             DashboardIndex::new(&note, true)
         };
         let bare =
@@ -592,7 +592,7 @@ mod tests {
     #[test]
     fn dashboard_entries_keep_distinct_heading_and_attachment_anchors() {
         let source = "# 重复\n## 重复\n注(fn)\n![diagram](a.jpg)\n```\n![literal](b.jpg)\n```\n";
-        let mut sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), source);
+        let mut sheet = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), source);
         let note = source.find("(fn)").unwrap();
         sheet.objects.push(InlineObject {
             id: ObjectId("note".into()),

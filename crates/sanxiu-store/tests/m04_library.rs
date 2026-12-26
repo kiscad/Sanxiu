@@ -1,7 +1,7 @@
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, FilterCombinator, FilterCondition, FilterDefinition, GroupId,
-    Selection, SheetId, SheetSnapshot, SortMode, TextEdit, TextFieldScope, project_multi_selection,
+    ByteOffset, EditTransaction, FilterCombinator, FilterCondition, FilterDefinition, FolderId,
+    Selection, NoteId, NoteSnapshot, SortMode, TextEdit, TextFieldScope, project_multi_selection,
 };
 use sanxiu_store::{library::LibraryRepository, schema::StoreError, writer_queue::WriterStore};
 
@@ -10,8 +10,8 @@ fn new_drafts_precede_reordered_and_restored_sheets_without_renumbering() {
     let dir = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();
     let repo = LibraryRepository::new(store.db_path());
-    let group = GroupId("inbox".into());
-    let sheet = |name: &str| SheetSnapshot::new(SheetId(name.into()), group.clone(), name);
+    let group = FolderId("inbox".into());
+    let sheet = |name: &str| NoteSnapshot::new(NoteId(name.into()), group.clone(), name);
     let rows = || repo.list_sheets_in_group(&group).unwrap();
     for name in ["a", "b"] {
         store.create_sheet(sheet(name), 5).unwrap();
@@ -40,29 +40,29 @@ fn t09_persistent_filter_scoping_move_and_short_cjk_search() {
     let store = WriterStore::open(dir.path()).unwrap();
     let repo = LibraryRepository::new(store.db_path());
 
-    let travel = GroupId("travel".into());
-    let east = GroupId("east".into());
-    let other = GroupId("other".into());
+    let travel = FolderId("travel".into());
+    let east = FolderId("east".into());
+    let other = FolderId("other".into());
     repo.create_group(travel.clone(), "旅行", None).unwrap();
     repo.create_group(east.clone(), "东岸", Some(travel.clone()))
         .unwrap();
     repo.create_group(other.clone(), "其他", None).unwrap();
 
     let now = 1_700_800_000i64;
-    let n1_id = SheetId("N1".into());
-    let n2_id = SheetId("N2".into());
-    let n3_id = SheetId("N3".into());
+    let n1_id = NoteId("N1".into());
+    let n2_id = NoteId("N2".into());
+    let n3_id = NoteId("N3".into());
     store
         .create_sheet(
-            SheetSnapshot::new(n1_id.clone(), travel.clone(), "雨中写信"),
+            NoteSnapshot::new(n1_id.clone(), travel.clone(), "雨中写信"),
             now - 8 * 86_400,
         )
         .unwrap();
     store
-        .create_sheet(SheetSnapshot::new(n2_id.clone(), east.clone(), "海风"), now)
+        .create_sheet(NoteSnapshot::new(n2_id.clone(), east.clone(), "海风"), now)
         .unwrap();
     store
-        .create_sheet(SheetSnapshot::new(n3_id.clone(), other.clone(), "雨"), now)
+        .create_sheet(NoteSnapshot::new(n3_id.clone(), other.clone(), "雨"), now)
         .unwrap();
 
     repo.add_keyword_to_sheet("notes", &n1_id, "雨", "#3b82f6")
@@ -120,15 +120,15 @@ fn t10_projects_templates_copy_duplication_and_archive_readonly() {
     let repo = LibraryRepository::new(store.db_path());
 
     let proj = repo
-        .create_project(GroupId("P".into()), "海岛手记")
+        .create_project(FolderId("P".into()), "海岛手记")
         .unwrap();
     let now = 1_700_800_000i64;
 
     // Seed template T in Extras/Templates
-    let tmpl_id = SheetId("T".into());
+    let tmpl_id = NoteId("T".into());
     store
         .create_sheet(
-            SheetSnapshot::new(
+            NoteSnapshot::new(
                 tmpl_id.clone(),
                 proj.templates_group_id.clone(),
                 "# 章节模板\n待写",
@@ -178,7 +178,7 @@ fn t10_projects_templates_copy_duplication_and_archive_readonly() {
         Err(StoreError::ReadOnly)
     ));
     assert!(matches!(
-        store.split_sheet(&copied_id, 0, true, now + 4),
+        store.split_note(&copied_id, 0, true, now + 4),
         Err(StoreError::ReadOnly)
     ));
 
@@ -197,7 +197,7 @@ fn t10_projects_templates_copy_duplication_and_archive_readonly() {
     // Group sort mode persistence (L02) + 51-sheet multi-select view cap (L07)
     repo.set_group_sort_mode(&proj.main_group_id, SortMode::CreatedAt { reversed: true })
         .unwrap();
-    let fifty_one: Vec<SheetId> = (1..=51).map(|i| SheetId(format!("s-{i}"))).collect();
+    let fifty_one: Vec<NoteId> = (1..=51).map(|i| NoteId(format!("s-{i}"))).collect();
     let multi = project_multi_selection(&fifty_one);
     assert_eq!(multi.visible_ids.len(), 50);
     assert_eq!(multi.full_ids.len(), 51);
@@ -209,8 +209,8 @@ fn group_rename_subgroup_delete_and_sheet_duplicate() {
     let store = WriterStore::open(dir.path()).unwrap();
     let repo = LibraryRepository::new(store.db_path());
 
-    let parent_id = GroupId("g-parent".into());
-    let child_id = GroupId("g-child".into());
+    let parent_id = FolderId("g-parent".into());
+    let child_id = FolderId("g-child".into());
     repo.create_group(parent_id.clone(), "Drafts", None)
         .unwrap();
     repo.create_group(child_id.clone(), "Sub 1", Some(parent_id.clone()))
@@ -234,10 +234,10 @@ fn group_rename_subgroup_delete_and_sheet_duplicate() {
     );
 
     // Seed sheet in subgroup & duplicate it
-    let sid = SheetId("s-sub".into());
+    let sid = NoteId("s-sub".into());
     store
         .create_sheet(
-            SheetSnapshot::new(sid.clone(), child_id.clone(), "# 2026 Note\nBody"),
+            NoteSnapshot::new(sid.clone(), child_id.clone(), "# 2026 Note\nBody"),
             1_700_000_000,
         )
         .unwrap();
@@ -247,7 +247,7 @@ fn group_rename_subgroup_delete_and_sheet_duplicate() {
 
     // Built-in inbox cannot be deleted
     assert!(matches!(
-        repo.delete_group(&GroupId("inbox".into()), 1_700_000_020),
+        repo.delete_group(&FolderId("inbox".into()), 1_700_000_020),
         Err(StoreError::ReadOnly)
     ));
 

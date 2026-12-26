@@ -135,7 +135,7 @@ fn visit_kind(kind: &mut ObjectKind, f: &mut impl FnMut(&str) -> Option<String>)
     }
 }
 
-pub(super) fn scan(sheet: &SheetSnapshot, base: &Path, store: &WriterStore) -> Vec<Link> {
+pub(super) fn scan(sheet: &NoteSnapshot, base: &Path, store: &WriterStore) -> Vec<Link> {
     let mut rows = Vec::new();
     let mut collect = |raw: &str, site| {
         let (kind, path) = classify(raw, base);

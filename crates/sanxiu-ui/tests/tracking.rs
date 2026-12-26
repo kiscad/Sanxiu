@@ -4,7 +4,7 @@
 use gpui_kit::{
     AppContext, EntityInputHandler, TestAppContext, TestDispatcher, VisualTestContext, px,
 };
-use sanxiu_core::{ByteOffset, GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{ByteOffset, FolderId, NoteId, NoteSnapshot};
 use sanxiu_ui::{editor_element::EditorView, editor_session::EditorSession};
 
 fn draw(v: &mut VisualTestContext) {
@@ -42,7 +42,7 @@ fn changing_cjk_keeps_latin_advances_and_inherited_fallbacks() {
     cx.update(gpui_kit::init);
     let latin = "Designing Text 123";
     let src = format!("中文{latin}排版");
-    let snap = SheetSnapshot::new(SheetId("mixed".into()), GroupId("g".into()), &src);
+    let snap = NoteSnapshot::new(NoteId("mixed".into()), FolderId("g".into()), &src);
     let session = cx.new(|c| EditorSession::new(snap, c));
     let (editor, v) =
         cx.add_window_view(|_, c| EditorView::new_observing(session.clone(), 600., c));
@@ -79,7 +79,7 @@ fn han_spacing_preserves_wrapping_hit_targets_clipboard_and_composition() {
         sanxiu_ui::editor_element::init_editor_keybindings(c);
     });
     let src = "学学学学 ABC，知识（回顾）学学学学学习知识学习知识学习知识学习知识学习知识学习知识\n学\n学学\n学学 $x$ 学学";
-    let snap = SheetSnapshot::new(SheetId("tracking".into()), GroupId("g".into()), src);
+    let snap = NoteSnapshot::new(NoteId("tracking".into()), FolderId("g".into()), src);
     let s = cx.new(|c| EditorSession::new(snap, c));
     let (editor, v) = cx.add_window_view(|_, c| EditorView::new_observing(s.clone(), 260., c));
     v.update(|w, c| w.focus(&s.read(c).focus_handle.clone(), c));

@@ -1,13 +1,13 @@
 //! Exercise GPUI key dispatch, hidden prefixes, selection and source ownership.
 use gpui_kit::{AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, Selection, SheetId, SheetSnapshot,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, Selection, NoteId, NoteSnapshot,
     SubDocument,
 };
 use sanxiu_ui::{editor_element::EditorView, editor_session::EditorSession};
 
-fn sheet(text: &str) -> SheetSnapshot {
-    let mut snap = SheetSnapshot::new(SheetId("outline".into()), GroupId("g".into()), text);
+fn sheet(text: &str) -> NoteSnapshot {
+    let mut snap = NoteSnapshot::new(NoteId("outline".into()), FolderId("g".into()), text);
     for (n, (at, _)) in text.match_indices("(fn)").enumerate() {
         snap.objects.push(InlineObject {
             id: ObjectId(n.to_string()),
@@ -23,7 +23,7 @@ fn sheet(text: &str) -> SheetSnapshot {
 
 fn setup(
     cx: &mut TestAppContext,
-    snap: SheetSnapshot,
+    snap: NoteSnapshot,
 ) -> (
     Entity<EditorSession>,
     Entity<EditorView>,

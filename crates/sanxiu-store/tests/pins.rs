@@ -2,18 +2,18 @@
 use std::sync::{Arc, Barrier};
 
 use rusqlite::Connection;
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_store::{library::LibraryRepository, schema::StoreError, writer_queue::WriterStore};
 
-fn seed(store: &WriterStore, group: &GroupId, names: &[&str]) -> Vec<SheetId> {
+fn seed(store: &WriterStore, group: &FolderId, names: &[&str]) -> Vec<NoteId> {
     names
         .iter()
         .enumerate()
         .map(|(i, name)| {
-            let id = SheetId((*name).into());
+            let id = NoteId((*name).into());
             store
                 .create_sheet(
-                    SheetSnapshot::new(id.clone(), group.clone(), name),
+                    NoteSnapshot::new(id.clone(), group.clone(), name),
                     i as i64 + 1,
                 )
                 .unwrap();
@@ -22,7 +22,7 @@ fn seed(store: &WriterStore, group: &GroupId, names: &[&str]) -> Vec<SheetId> {
         .collect()
 }
 
-fn order(repo: &LibraryRepository, group: &GroupId) -> Vec<String> {
+fn order(repo: &LibraryRepository, group: &FolderId) -> Vec<String> {
     repo.list_sheets_in_group(group)
         .unwrap()
         .into_iter()
@@ -33,7 +33,7 @@ fn order(repo: &LibraryRepository, group: &GroupId) -> Vec<String> {
 #[test]
 fn pins_are_persistent_stable_and_independent_of_favorites() {
     let root = tempfile::tempdir().unwrap();
-    let inbox = GroupId("inbox".into());
+    let inbox = FolderId("inbox".into());
     let ids = {
         let store = WriterStore::open(root.path()).unwrap();
         let repo = LibraryRepository::new(store.db_path());
@@ -48,7 +48,7 @@ fn pins_are_persistent_stable_and_independent_of_favorites() {
         ));
         store
             .create_sheet_at_start(
-                SheetSnapshot::new(SheetId("new".into()), inbox.clone(), "Fresh"),
+                NoteSnapshot::new(NoteId("new".into()), inbox.clone(), "Fresh"),
                 9,
             )
             .unwrap();
@@ -86,9 +86,9 @@ fn a_pin_leaves_with_its_sheet_but_is_not_transferred_or_duplicated() {
     let root = tempfile::tempdir().unwrap();
     let store = WriterStore::open(root.path()).unwrap();
     let repo = LibraryRepository::new(store.db_path());
-    let inbox = GroupId("inbox".into());
+    let inbox = FolderId("inbox".into());
     let other = repo
-        .create_group(GroupId("books".into()), "Books", None)
+        .create_group(FolderId("books".into()), "Books", None)
         .unwrap()
         .id;
     let a = seed(&store, &inbox, &["a", "b", "c", "d"]);
@@ -125,7 +125,7 @@ fn a_pin_leaves_with_its_sheet_but_is_not_transferred_or_duplicated() {
 #[test]
 fn old_vault_is_readable_before_upgrading_and_gains_empty_pin_slots() {
     let root = tempfile::tempdir().unwrap();
-    let inbox = GroupId("inbox".into());
+    let inbox = FolderId("inbox".into());
     let db = {
         let store = WriterStore::open(root.path()).unwrap();
         seed(&store, &inbox, &["a", "b"]);
@@ -137,7 +137,7 @@ fn old_vault_is_readable_before_upgrading_and_gains_empty_pin_slots() {
         .unwrap();
     let old = LibraryRepository::new(&db);
     assert_eq!(order(&old, &inbox), ["a", "b"]);
-    let b = SheetId("b".into());
+    let b = NoteId("b".into());
     let store = WriterStore::open(root.path()).unwrap();
     let repo = LibraryRepository::new(store.db_path());
     repo.set_sheet_pinned(&inbox, &b, true).unwrap();
@@ -149,7 +149,7 @@ fn concurrent_connections_cannot_overbook_a_group() {
     let root = tempfile::tempdir().unwrap();
     let store = WriterStore::open(root.path()).unwrap();
     let repo = LibraryRepository::new(store.db_path());
-    let inbox = GroupId("inbox".into());
+    let inbox = FolderId("inbox".into());
     let ids = seed(&store, &inbox, &["a", "b", "c", "d", "e", "f"]);
     let barrier = Arc::new(Barrier::new(ids.len()));
     let handles: Vec<_> = ids

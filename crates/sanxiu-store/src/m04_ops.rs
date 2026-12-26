@@ -5,24 +5,24 @@ use crate::library::LibraryRepository;
 use crate::schema::StoreError;
 use crate::writer_queue::now_unix_secs;
 use std::collections::{HashMap, HashSet};
-use sanxiu_core::{FilterDefinition, GroupId, SheetId, SheetSnapshot, SortMode};
+use sanxiu_core::{FilterDefinition, FolderId, NoteId, NoteSnapshot, SortMode};
 
 /// Stable slots shared with legacy projects. For a study topic, main is Notes,
 /// pending is Sources, and templates is Practice (without template semantics).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectLayout {
-    pub project_id: GroupId,
+    pub project_id: FolderId,
     pub is_study: bool,
-    pub main_group_id: GroupId,
-    pub pending_group_id: GroupId,
-    pub templates_group_id: GroupId,
+    pub main_group_id: FolderId,
+    pub pending_group_id: FolderId,
+    pub templates_group_id: FolderId,
 }
 
 impl crate::writer_queue::WriterStore {
     /// A topic and its first empty note are created in one Plan B commit.
     pub fn create_study_project(
         &self,
-        id: GroupId,
+        id: FolderId,
         name: &str,
         now_secs: i64,
     ) -> Result<ProjectLayout, StoreError> {
@@ -36,9 +36,9 @@ impl crate::writer_queue::WriterStore {
             Vec::new(),
         )?;
         Ok(ProjectLayout {
-            main_group_id: GroupId(format!("{}-notes", id.0)),
-            pending_group_id: GroupId(format!("{}-sources", id.0)),
-            templates_group_id: GroupId(format!("{}-practice", id.0)),
+            main_group_id: FolderId(format!("{}-notes", id.0)),
+            pending_group_id: FolderId(format!("{}-sources", id.0)),
+            templates_group_id: FolderId(format!("{}-practice", id.0)),
             project_id: id,
             is_study: true,
         })
@@ -48,7 +48,7 @@ impl crate::writer_queue::WriterStore {
 impl LibraryRepository {
     pub fn create_study_project(
         &self,
-        id: GroupId,
+        id: FolderId,
         name: &str,
         now_secs: i64,
     ) -> Result<ProjectLayout, StoreError> {
@@ -62,9 +62,9 @@ impl LibraryRepository {
             Vec::new(),
         )?;
         Ok(ProjectLayout {
-            main_group_id: GroupId(format!("{}-notes", id.0)),
-            pending_group_id: GroupId(format!("{}-sources", id.0)),
-            templates_group_id: GroupId(format!("{}-practice", id.0)),
+            main_group_id: FolderId(format!("{}-notes", id.0)),
+            pending_group_id: FolderId(format!("{}-sources", id.0)),
+            templates_group_id: FolderId(format!("{}-practice", id.0)),
             project_id: id,
             is_study: true,
         })
@@ -72,7 +72,7 @@ impl LibraryRepository {
 
     pub fn create_project(
         &self,
-        project_id: GroupId,
+        project_id: FolderId,
         name: &str,
     ) -> Result<ProjectLayout, StoreError> {
         self.commit_op(
@@ -85,15 +85,15 @@ impl LibraryRepository {
             Vec::new(),
         )?;
         Ok(ProjectLayout {
-            main_group_id: GroupId(format!("{}-main", project_id.0)),
-            pending_group_id: GroupId(format!("{}-pending", project_id.0)),
-            templates_group_id: GroupId(format!("{}-templates", project_id.0)),
+            main_group_id: FolderId(format!("{}-main", project_id.0)),
+            pending_group_id: FolderId(format!("{}-pending", project_id.0)),
+            templates_group_id: FolderId(format!("{}-templates", project_id.0)),
             project_id,
             is_study: false,
         })
     }
 
-    pub fn project_layout(&self, id: &GroupId) -> Result<ProjectLayout, StoreError> {
+    pub fn project_layout(&self, id: &FolderId) -> Result<ProjectLayout, StoreError> {
         let view = self.view()?;
         let nodes = view.directory()["nodes"]
             .as_array()
@@ -115,8 +115,8 @@ impl LibraryRepository {
                 .iter()
                 .find(|c| c["kind"] == kind)
                 .and_then(|c| c["id"].as_str())
-                .map(|s| GroupId(s.to_owned()))
-                .unwrap_or_else(|| GroupId(format!("{}-{fallback_suffix}", id.0)))
+                .map(|s| FolderId(s.to_owned()))
+                .unwrap_or_else(|| FolderId(format!("{}-{fallback_suffix}", id.0)))
         };
         if is_study {
             Ok(ProjectLayout {
@@ -137,7 +137,7 @@ impl LibraryRepository {
         }
     }
 
-    pub fn set_node_archived(&self, node_id: &GroupId, archived: bool) -> Result<(), StoreError> {
+    pub fn set_node_archived(&self, node_id: &FolderId, archived: bool) -> Result<(), StoreError> {
         self.commit_op(
             Operation::Archive {
                 id: node_id.0.clone(),
@@ -151,20 +151,20 @@ impl LibraryRepository {
 
     pub fn transfer_sheet_between_groups(
         &self,
-        sheet_id: &SheetId,
-        target_group: &GroupId,
+        sheet_id: &NoteId,
+        target_group: &FolderId,
         now_secs: i64,
-    ) -> Result<SheetId, StoreError> {
+    ) -> Result<NoteId, StoreError> {
         let moved = self.transfer_many(std::slice::from_ref(sheet_id), target_group, now_secs)?;
         Ok(moved.into_iter().next().unwrap_or_else(|| sheet_id.clone()))
     }
 
     pub fn transfer_many(
         &self,
-        sheet_ids: &[SheetId],
-        target: &GroupId,
+        sheet_ids: &[NoteId],
+        target: &FolderId,
         now_secs: i64,
-    ) -> Result<Vec<SheetId>, StoreError> {
+    ) -> Result<Vec<NoteId>, StoreError> {
         let receipt = self.commit_op(
             Operation::Move {
                 ids: sheet_ids.iter().map(|i| i.0.clone()).collect(),
@@ -174,7 +174,7 @@ impl LibraryRepository {
             Vec::new(),
         )?;
         if !receipt.created.is_empty() {
-            Ok(receipt.created.into_iter().map(SheetId).collect())
+            Ok(receipt.created.into_iter().map(NoteId).collect())
         } else {
             Ok(sheet_ids.to_vec())
         }
@@ -182,11 +182,11 @@ impl LibraryRepository {
 
     pub fn duplicate_project(
         &self,
-        source_project_id: &GroupId,
+        source_project_id: &FolderId,
         new_name: &str,
         now_secs: i64,
-    ) -> Result<(GroupId, HashMap<SheetId, SheetId>), StoreError> {
-        let new_id = GroupId(format!("proj-{}", uuid::Uuid::new_v4()));
+    ) -> Result<(FolderId, HashMap<NoteId, NoteId>), StoreError> {
+        let new_id = FolderId(format!("proj-{}", uuid::Uuid::new_v4()));
         self.commit_op(
             Operation::DuplicateProject {
                 project_id: source_project_id.0.clone(),
@@ -205,7 +205,7 @@ impl LibraryRepository {
                 && gid.starts_with(&new_id.0)
                 && let Some(sid) = row["id"].as_str()
             {
-                mapping.insert(SheetId(orig.to_owned()), SheetId(sid.to_owned()));
+                mapping.insert(NoteId(orig.to_owned()), NoteId(sid.to_owned()));
             }
         }
         Ok((new_id, mapping))
@@ -213,8 +213,8 @@ impl LibraryRepository {
 
     pub fn move_group(
         &self,
-        group_id: &GroupId,
-        new_parent: Option<&GroupId>,
+        group_id: &FolderId,
+        new_parent: Option<&FolderId>,
     ) -> Result<(), StoreError> {
         self.commit_op(
             Operation::MoveGroup {
@@ -227,7 +227,7 @@ impl LibraryRepository {
         Ok(())
     }
 
-    pub fn set_group_sort_mode(&self, group_id: &GroupId, mode: SortMode) -> Result<(), StoreError> {
+    pub fn set_group_sort_mode(&self, group_id: &FolderId, mode: SortMode) -> Result<(), StoreError> {
         self.commit_op(
             Operation::Sort {
                 group: group_id.0.clone(),
@@ -242,7 +242,7 @@ impl LibraryRepository {
     pub fn add_keyword_to_sheet(
         &self,
         scope_id: &str,
-        sheet_id: &SheetId,
+        sheet_id: &NoteId,
         name: &str,
         color: &str,
     ) -> Result<String, StoreError> {
@@ -266,7 +266,7 @@ impl LibraryRepository {
     pub fn rename_sheet_keyword(
         &self,
         _scope_id: &str,
-        _id: &SheetId,
+        _id: &NoteId,
         from: &str,
         to: &str,
     ) -> Result<(), StoreError> {
@@ -281,7 +281,7 @@ impl LibraryRepository {
         Ok(())
     }
 
-    pub fn remove_keyword_from_sheet(&self, id: &SheetId, name: &str) -> Result<(), StoreError> {
+    pub fn remove_keyword_from_sheet(&self, id: &NoteId, name: &str) -> Result<(), StoreError> {
         self.commit_op(
             Operation::Untag {
                 id: id.0.clone(),
@@ -293,7 +293,7 @@ impl LibraryRepository {
         Ok(())
     }
 
-    pub fn keywords_for_sheet(&self, sheet_id: &SheetId) -> Result<Vec<String>, StoreError> {
+    pub fn keywords_for_sheet(&self, sheet_id: &NoteId) -> Result<Vec<String>, StoreError> {
         let view = self.view()?;
         let mut tags = view.note_tags_map().remove(&sheet_id.0).unwrap_or_default();
         tags.sort();
@@ -326,7 +326,7 @@ impl LibraryRepository {
         &self,
         filter: &FilterDefinition,
         now_secs: i64,
-    ) -> Result<Vec<SheetSnapshot>, StoreError> {
+    ) -> Result<Vec<NoteSnapshot>, StoreError> {
         let view = self.view()?;
         let allowed_groups: Option<HashSet<String>> = match &filter.parent_group_id {
             Some(root_gid) => {

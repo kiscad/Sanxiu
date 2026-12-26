@@ -1,13 +1,13 @@
 //! GPUI-level regressions from the third UI review, plus edge cases around the same workflows.
 use gpui_kit::{AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext};
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, Selection, SheetId, SheetSnapshot,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, Selection, NoteId, NoteSnapshot,
     SubDocument,
 };
 use sanxiu_ui::{editor_element::EditorView, editor_session::EditorSession};
 
-fn fixture() -> SheetSnapshot {
-    let mut s = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "A(fn)B");
+fn fixture() -> NoteSnapshot {
+    let mut s = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "A(fn)B");
     s.objects.push(InlineObject {
         id: ObjectId("note".into()),
         start: ByteOffset(1),
@@ -20,7 +20,7 @@ fn fixture() -> SheetSnapshot {
 }
 fn setup(
     cx: &mut TestAppContext,
-    snap: SheetSnapshot,
+    snap: NoteSnapshot,
 ) -> (
     Entity<EditorSession>,
     Entity<EditorView>,
@@ -40,7 +40,7 @@ fn setup(
 
 #[gpui_kit::test]
 fn ime_explicit_mark_update_keeps_suffix(cx: &mut TestAppContext) {
-    let snap = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "ABC");
+    let snap = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "ABC");
     let (s, _v, vcx) = setup(cx, snap);
     vcx.update(|w, c| {
         s.update(c, |s, c| {
@@ -108,7 +108,7 @@ fn local_clipboard_preserves_footnote(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn split_peer_anchor_for_multi_edit(cx: &mut TestAppContext) {
-    let snap = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "abcd");
+    let snap = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "abcd");
     let (left, _v, vcx) = setup(cx, snap.clone());
     vcx.update(|_, c| {
         let right = c.new(|c| EditorSession::new(snap, c));
@@ -156,7 +156,7 @@ fn split_peer_deleted_note_cannot_leave_invalid_caret(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn duplicate_titles_fold_independently(cx: &mut TestAppContext) {
-    let snap = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "# H\na\n# H\nb");
+    let snap = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "# H\na\n# H\nb");
     let (s, v, vcx) = setup(cx, snap);
     vcx.update(|_, c| {
         v.update(c, |v, c| {
@@ -196,7 +196,7 @@ fn right_after_one_grapheme_must_not_eat_footnote(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn undo_combining_mark_must_not_consume_history_on_failure(cx: &mut TestAppContext) {
-    let snap = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "e");
+    let snap = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "e");
     let (s, _v, vcx) = setup(cx, snap);
     vcx.update(|_, c| {
         s.update(c, |s, _| {
@@ -235,7 +235,7 @@ fn footnote_typing_via_keyboard(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn table_typing_via_keyboard(cx: &mut TestAppContext) {
-    let mut snap = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), "(tbl)");
+    let mut snap = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), "(tbl)");
     let id = ObjectId("table".into());
     snap.objects.push(InlineObject::default_table(
         id.clone(),
@@ -269,8 +269,8 @@ fn redraw(cx: &mut VisualTestContext) {
     }
 }
 
-fn sheet(id: &str, body: &str) -> SheetSnapshot {
-    SheetSnapshot::new(SheetId(id.into()), GroupId("g".into()), body)
+fn sheet(id: &str, body: &str) -> NoteSnapshot {
+    NoteSnapshot::new(NoteId(id.into()), FolderId("g".into()), body)
 }
 
 #[gpui_kit::test]

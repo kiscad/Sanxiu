@@ -2,7 +2,7 @@
 use std::{collections::BTreeSet, fs, path::Path};
 use tempfile::TempDir;
 use sanxiu_core::{
-    AssetHash, ByteOffset, FilterCombinator, FilterDefinition, GoalDirection, GroupId,
+    AssetHash, ByteOffset, FilterCombinator, FilterDefinition, GoalDirection, FolderId,
     InlineObject, ObjectId, ObjectKind, SortMode, SubDocument,
 };
 use sanxiu_store::file_library::operations::Operation;
@@ -185,7 +185,7 @@ fn metadata_only_changes_preserve_original_bytes_reopen_and_enforce_precondition
     let mut filter = FilterDefinition::new(
         "f",
         "筛选",
-        Some(GroupId("child".into())),
+        Some(FolderId("child".into())),
         FilterCombinator::All,
         vec![],
     );
@@ -664,13 +664,13 @@ fn import_grants_are_per_note_and_bad_tail_aborts_whole_batch() {
 
 #[test]
 fn restore_named_version_uses_only_its_historical_permissions() {
-    use sanxiu_core::{EditTransaction, Selection, SheetId, SheetSnapshot, TextEdit};
+    use sanxiu_core::{EditTransaction, Selection, NoteId, NoteSnapshot, TextEdit};
     use sanxiu_store::writer_queue::WriterStore;
     let temp = tempfile::tempdir().unwrap();
     let dest = temp.path().join("library");
     let old = WriterStore::open(&dest).unwrap();
-    let id = SheetId("owner".into());
-    let empty = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "");
+    let id = NoteId("owner".into());
+    let empty = NoteSnapshot::new(id.clone(), FolderId("inbox".into()), "");
     old.create_sheet(empty, 10).unwrap();
     let pending = old
         .stage_editor_asset(b"from a named version", "text/plain", "old.txt")

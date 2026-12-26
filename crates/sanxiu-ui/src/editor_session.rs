@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::ops::Range;
 use sanxiu_core::{
     ByteOffset, EditTransaction, HistoryStack, ObjectId, ObjectKind, ObjectOp, Revision, Selection,
-    SheetId, SheetSnapshot, SubDocument, TextEdit, Utf16Offset, apply_transaction, byte_to_utf16,
+    NoteId, NoteSnapshot, SubDocument, TextEdit, Utf16Offset, apply_transaction, byte_to_utf16,
     clamp_to_grapheme_boundary, next_grapheme_boundary, prev_grapheme_boundary, utf16_to_byte,
 };
 
@@ -176,7 +176,7 @@ fn step_boundary(
 /// Active IME composition state bound to `(sheet_id, focus_generation, base_rev)`.
 #[derive(Debug, Clone)]
 pub struct ImeSessionState {
-    pub sheet_id: SheetId,
+    pub sheet_id: NoteId,
     pub focus_generation: u64,
     pub base_rev: Revision,
     pub original_selection: Selection,
@@ -348,7 +348,7 @@ pub(crate) struct InlineLayout {
 
 /// Core interactive GPUI entity for the writing editor.
 pub struct EditorSession {
-    pub snapshot: SheetSnapshot,
+    pub snapshot: NoteSnapshot,
     pub history: HistoryStack,
     pub selection: Selection,
     pub focus_handle: FocusHandle,
@@ -385,7 +385,7 @@ pub struct EditorSession {
     child_undo: Vec<ChildState>,
     child_redo: Vec<ChildState>,
     child_objects: Vec<sanxiu_core::InlineObject>,
-    pending_transactions: Vec<(SheetId, EditTransaction)>,
+    pending_transactions: Vec<(NoteId, EditTransaction)>,
     /// A second Enter here exits a quote even after splitting a paragraph
     /// with text to the right. A new selection or edit cancels this shortcut.
     quote_split: Option<ByteOffset>,
@@ -400,7 +400,7 @@ pub struct EditorSession {
 }
 
 impl EditorSession {
-    pub fn new(snapshot: SheetSnapshot, cx: &mut Context<Self>) -> Self {
+    pub fn new(snapshot: NoteSnapshot, cx: &mut Context<Self>) -> Self {
         let source = snapshot.text_string();
         let first = Self::outline_caret(&source, 0, &snapshot.objects);
         let n_lines = source.split('\n').count() as u64;
@@ -458,7 +458,7 @@ impl EditorSession {
         !self.pending_transactions.is_empty()
     }
 
-    pub fn take_pending_transactions(&mut self) -> Vec<(SheetId, EditTransaction)> {
+    pub fn take_pending_transactions(&mut self) -> Vec<(NoteId, EditTransaction)> {
         self.last_tx = None;
         std::mem::take(&mut self.pending_transactions)
     }
@@ -2156,7 +2156,7 @@ impl EditorSession {
         if range.is_empty() && text.is_empty() {
             return false;
         }
-        let mut draft = SheetSnapshot::new(
+        let mut draft = NoteSnapshot::new(
             self.snapshot.id.clone(),
             self.snapshot.group_id.clone(),
             src,
@@ -2684,7 +2684,7 @@ impl EditorSession {
     }
 
     /// Switch active sheet safely: converge any active IME session first so late events cannot leak.
-    pub fn switch_sheet(&mut self, next: SheetSnapshot) {
+    pub fn switch_sheet(&mut self, next: NoteSnapshot) {
         self.cancel_ime_composition();
         self.interrupt_child();
         self.next_block_id = next.text_string().split('\n').count() as u64;
@@ -2737,7 +2737,7 @@ impl EditorSession {
     /// without ever corrupting text at stale byte coordinates.
     pub fn apply_peer_sync(
         &mut self,
-        next_snapshot: SheetSnapshot,
+        next_snapshot: NoteSnapshot,
         peer_history: HistoryStack,
         peer_tx: &EditTransaction,
     ) {
@@ -2746,7 +2746,7 @@ impl EditorSession {
 
     pub fn apply_peer_sync_batch(
         &mut self,
-        next_snapshot: SheetSnapshot,
+        next_snapshot: NoteSnapshot,
         peer_history: HistoryStack,
         peer_txs: &[EditTransaction],
     ) {
@@ -2855,7 +2855,7 @@ impl EditorSession {
     fn finish_transaction(
         &mut self,
         tx: EditTransaction,
-        next: SheetSnapshot,
+        next: NoteSnapshot,
         entry: sanxiu_core::transaction::HistoryEntry,
     ) {
         self.relocate_blocks(&tx);

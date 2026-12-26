@@ -19,7 +19,7 @@ pub(super) struct SearchState {
     pub(super) quick_error: Option<String>,
     pub(super) open_pending: Option<bool>,
     options: SearchOptions,
-    key: Option<(SheetId, Revision, EditorPaneSide, String, SearchOptions)>,
+    key: Option<(NoteId, Revision, EditorPaneSide, String, SearchOptions)>,
     hits: Vec<SearchHit>,
     replaceable: usize,
     last_selection: Option<Selection>,
@@ -77,7 +77,7 @@ impl WriterWorkspace {
             return;
         }
         self.search.hits = if self.command_target().as_ref() == Some(&key.0) {
-            find_in_sheet(&editor.snapshot, &key.3, self.search.options)
+            find_in_note(&editor.snapshot, &key.3, self.search.options)
         } else {
             Vec::new()
         };
@@ -278,7 +278,7 @@ impl WriterWorkspace {
 
     pub(super) fn activate_quick_result(
         &mut self,
-        id: SheetId,
+        id: NoteId,
         reveal: bool,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -313,7 +313,7 @@ impl WriterWorkspace {
         if !query.trim().is_empty() && self.search.quick_scope != Some(SearchScope::Keywords) {
             self.editor_session.update(cx, |s, cx| {
                 if let Some(hit) =
-                    find_in_sheet(&s.snapshot, query.trim(), SearchOptions::default()).first()
+                    find_in_note(&s.snapshot, query.trim(), SearchOptions::default()).first()
                 {
                     Self::show_hit(s, hit);
                     cx.notify();
@@ -897,9 +897,9 @@ mod tests {
         let store = Arc::new(WriterStore::open(&dir.0).unwrap());
         let repo = LibraryRepository::new(store.db_path());
         for i in 0..12 {
-            let mut snap = SheetSnapshot::new(
-                SheetId(format!("s{i:02}")),
-                GroupId("inbox".into()),
+            let mut snap = NoteSnapshot::new(
+                NoteId(format!("s{i:02}")),
+                FolderId("inbox".into()),
                 &format!("# Chapter {i}\n{} road(fn)", "details ".repeat(32)),
             );
             let end = snap.len_bytes();
@@ -913,7 +913,7 @@ mod tests {
             });
             store.create_sheet(snap, now_secs()).unwrap();
         }
-        repo.add_keyword_to_sheet("inbox", &SheetId("s11".into()), "road", "red")
+        repo.add_keyword_to_sheet("inbox", &NoteId("s11".into()), "road", "red")
             .unwrap();
         let (workspace, v) = cx.add_window_view(|w, cx| {
             WriterWorkspace::new(store, repo, dir.0.clone(), w, cx)
@@ -1049,7 +1049,7 @@ mod tests {
         v.update(|_, c| {
             let s = workspace.read(c);
             assert_eq!(s.overlay, OverlayMode::None);
-            assert_eq!(s.active_sheet_id, Some(SheetId("s11".into())));
+            assert_eq!(s.active_sheet_id, Some(NoteId("s11".into())));
             assert_eq!(s.editor_session.read(c).selected_text(), "road");
         });
     }

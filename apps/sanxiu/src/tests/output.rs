@@ -22,9 +22,9 @@ pub(crate) fn with_workspace(
     let repo = LibraryRepository::new(store.db_path());
     store
         .create_sheet(
-            SheetSnapshot::new(
-                SheetId("left".into()),
-                GroupId("inbox".into()),
+            NoteSnapshot::new(
+                NoteId("left".into()),
+                FolderId("inbox".into()),
                 "# Left\n\n**one**\n\n    indent",
             ),
             1,
@@ -32,9 +32,9 @@ pub(crate) fn with_workspace(
         .unwrap();
     store
         .create_sheet(
-            SheetSnapshot::new(
-                SheetId("right".into()),
-                GroupId("inbox".into()),
+            NoteSnapshot::new(
+                NoteId("right".into()),
+                FolderId("inbox".into()),
                 "# Right\n\ntwo",
             ),
             2,
@@ -46,7 +46,7 @@ pub(crate) fn with_workspace(
     vcx.run_until_parked();
     vcx.update(|window, app| {
         workspace.update(app, |ws, cx| {
-            ws.open_sheet(SheetId("left".into()), cx);
+            ws.open_sheet(NoteId("left".into()), cx);
             callback(ws, window, cx);
         })
     });
@@ -65,7 +65,7 @@ fn plain_export_cannot_keep_format_markers(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn secondary_export_target(cx: &mut TestAppContext) {
     with_workspace(cx, |ws, _, cx| {
-        let id = SheetId("right".into());
+        let id = NoteId("right".into());
         ws.open_sheet_in_secondary(id.clone(), cx);
         ws.active_editor_pane = EditorPaneSide::Secondary;
         let (ir, txt, _) = ws.build_current_export_preview();

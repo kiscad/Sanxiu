@@ -60,7 +60,7 @@ pub(super) fn preview_export(vault: &Path, target: &Path) -> Outcome<Plan> {
     let mut report = Report::new("export");
     let mut names = Names::default();
     names.allocate(Path::new(""), "assets", "");
-    let mut folders: HashMap<GroupId, PathBuf> = HashMap::new();
+    let mut folders: HashMap<FolderId, PathBuf> = HashMap::new();
     let mut groups = snapshot.groups;
     while !groups.is_empty() {
         let before = groups.len();

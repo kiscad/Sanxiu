@@ -7,12 +7,12 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct GroupId(pub String);
+pub struct FolderId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct SheetId(pub String);
+pub struct NoteId(pub String);
 
-impl SheetId {
+impl NoteId {
     pub fn generate() -> Self {
         Self(Uuid::new_v4().to_string())
     }
@@ -240,15 +240,15 @@ impl Selection {
 
 /// Immutable structural-sharing snapshot of a sheet at a specific revision.
 #[derive(Debug, Clone)]
-pub struct SheetSnapshot {
-    pub id: SheetId,
+pub struct NoteSnapshot {
+    pub id: NoteId,
     /// Part of the persisted note link identity. New, detached snapshots
     /// acquire this on insertion and ordinary text edits preserve it.
     pub created_at: Option<i64>,
     /// Local preview permissions provided by the store. They are neither
     /// editable content nor evidence that a file exists on another machine.
     pub bound_assets: Arc<BTreeSet<String>>,
-    pub group_id: GroupId,
+    pub group_id: FolderId,
     pub rev: Revision,
     pub markup: String,
     pub material: bool,
@@ -257,8 +257,8 @@ pub struct SheetSnapshot {
     pub objects: Vec<InlineObject>,
 }
 
-impl SheetSnapshot {
-    pub fn new(id: SheetId, group_id: GroupId, source: &str) -> Self {
+impl NoteSnapshot {
+    pub fn new(id: NoteId, group_id: FolderId, source: &str) -> Self {
         Self {
             id,
             created_at: None,
@@ -315,7 +315,7 @@ impl SheetSnapshot {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ExportExclusion {
-    pub id: SheetId,
+    pub id: NoteId,
     pub reason: String,
 }
 
@@ -324,7 +324,7 @@ pub struct ExportExclusion {
 pub struct ExportPlan {
     pub format: String,
     pub style: String,
-    pub included_ids: Vec<SheetId>,
+    pub included_ids: Vec<NoteId>,
     pub excluded: Vec<ExportExclusion>,
-    pub revisions: Vec<(SheetId, Revision)>,
+    pub revisions: Vec<(NoteId, Revision)>,
 }

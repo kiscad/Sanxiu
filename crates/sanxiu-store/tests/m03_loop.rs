@@ -1,7 +1,7 @@
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, SearchOptions,
-    Selection, SheetId, SheetSnapshot, SubDocument, TextEdit, find_in_sheet, rank_quick_open,
+    ByteOffset, EditTransaction, FolderId, InlineObject, ObjectId, ObjectKind, SearchOptions,
+    Selection, NoteId, NoteSnapshot, SubDocument, TextEdit, find_in_note, rank_quick_open,
 };
 use sanxiu_store::{
     library::{LibraryRepository, WorkspaceState},
@@ -15,18 +15,18 @@ use sanxiu_store::{
 fn m03_full_writing_loop_restart_search_trash() {
     let lib_dir = TempDir::new().unwrap();
 
-    let sheet_id = SheetId("m03-draft".into());
-    let right_id: SheetId;
+    let sheet_id = NoteId("m03-draft".into());
+    let right_id: NoteId;
 
     {
         let store = WriterStore::open(lib_dir.path()).unwrap();
         let repo = LibraryRepository::new(store.db_path());
 
-        let travel_gid = GroupId("travel".into());
+        let travel_gid = FolderId("travel".into());
         repo.create_group(travel_gid.clone(), "旅行", None).unwrap();
 
         let mut snap =
-            SheetSnapshot::new(sheet_id.clone(), travel_gid.clone(), "# 潮汐\n雨(fn)停了。");
+            NoteSnapshot::new(sheet_id.clone(), travel_gid.clone(), "# 潮汐\n雨(fn)停了。");
         let fn_pos = snap.text_string().find("(fn)").unwrap();
         snap.objects.push(InlineObject {
             id: ObjectId("fn-m03".into()),
@@ -53,7 +53,7 @@ fn m03_full_writing_loop_restart_search_trash() {
 
         // Split right before (fn) -> auto-glued
         let (left, right, chain) = store
-            .split_sheet(&sheet_id, fn_pos, true, 1_700_000_020)
+            .split_note(&sheet_id, fn_pos, true, 1_700_000_020)
             .unwrap();
         assert!(chain.is_some());
         right_id = right.id.clone();
@@ -89,7 +89,7 @@ fn m03_full_writing_loop_restart_search_trash() {
 
     // Search inside footnote of the split right sheet
     let right_snap = reopened.load_sheet(&right_id).unwrap();
-    let fn_hits = find_in_sheet(&right_snap, "海图", SearchOptions::default());
+    let fn_hits = find_in_note(&right_snap, "海图", SearchOptions::default());
     assert_eq!(fn_hits.len(), 1);
 
     // Quick Open across all active sheets

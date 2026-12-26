@@ -2,7 +2,7 @@
 use gpui_kit::{
     AppContext, Entity, EntityInputHandler, TestAppContext, VisualTestContext, px, size,
 };
-use sanxiu_core::{ByteOffset, GroupId, Selection, SheetId, SheetSnapshot};
+use sanxiu_core::{ByteOffset, FolderId, Selection, NoteId, NoteSnapshot};
 use sanxiu_ui::{
     editor_element::{EditorView, init_editor_keybindings},
     editor_session::EditorSession,
@@ -13,8 +13,8 @@ const TEXT: &str =
 const ROOT: &str = "outline-rail-0";
 const INNER: &str = "outline-rail-1";
 
-fn sheet(id: &str, text: &str) -> SheetSnapshot {
-    SheetSnapshot::new(SheetId(id.into()), GroupId("g".into()), text)
+fn sheet(id: &str, text: &str) -> NoteSnapshot {
+    NoteSnapshot::new(NoteId(id.into()), FolderId("g".into()), text)
 }
 
 fn setup<'a>(

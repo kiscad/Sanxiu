@@ -7,13 +7,13 @@ use std::{
     os::unix::fs::MetadataExt,
     time::SystemTime,
 };
-use sanxiu_core::{SheetId, model::AssetMetadata};
+use sanxiu_core::{NoteId, model::AssetMetadata};
 
 impl AssetStore {
     /// Separate explicit staged imports and managed files from literal URLs.
     pub fn recovery_assets(
         &self,
-        draft: &sanxiu_core::SheetSnapshot,
+        draft: &sanxiu_core::NoteSnapshot,
         _base: Option<(sanxiu_core::Revision, [u8; 32])>,
         pending: &[PendingAsset],
     ) -> Result<(BTreeMap<String, AssetMetadata>, Vec<String>), StoreError> {
@@ -77,7 +77,7 @@ pub struct AssetCleanup {
 
 #[derive(Debug, Clone, Eq, PartialEq)]
 pub struct AssetLocation {
-    pub sheet: Option<SheetId>,
+    pub sheet: Option<NoteId>,
     pub title: String,
     pub history: bool,
     pub trash: bool,
@@ -147,7 +147,7 @@ impl WriterStore {
                 .map(str::to_owned)
                 .unwrap_or_else(|| owner_id.clone());
             let location = AssetLocation {
-                sheet: (owner_kind == "sheet").then_some(SheetId(owner_id)),
+                sheet: (owner_kind == "sheet").then_some(NoteId(owner_id)),
                 title,
                 history,
                 trash,

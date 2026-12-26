@@ -5,23 +5,23 @@ use sha2::{Digest, Sha256};
 use std::fs;
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
+    ByteOffset, EditTransaction, FolderId, Selection, NoteId, NoteSnapshot, TextEdit,
 };
 use sanxiu_store::{library::LibraryRepository, writer_queue::WriterStore};
 
-fn inbox() -> GroupId {
-    GroupId("inbox".into())
+fn inbox() -> FolderId {
+    FolderId("inbox".into())
 }
 
-fn note() -> SheetId {
-    SheetId("note".into())
+fn note() -> NoteId {
+    NoteId("note".into())
 }
 
 fn fixture() -> (TempDir, WriterStore) {
     let dir = tempfile::tempdir().unwrap();
     let store = WriterStore::open(dir.path().join("vault")).unwrap();
     store
-        .create_sheet(SheetSnapshot::new(note(), inbox(), "第一段\n"), 1)
+        .create_sheet(NoteSnapshot::new(note(), inbox(), "第一段\n"), 1)
         .unwrap();
     (dir, store)
 }
@@ -36,7 +36,7 @@ fn import(store: &WriterStore, bytes: &[u8], role: &str) -> String {
     hash.0
 }
 
-fn replace(store: &WriterStore, id: &SheetId, text: &str) {
+fn replace(store: &WriterStore, id: &NoteId, text: &str) {
     let sheet = store.load_sheet(id).unwrap();
     let tx = EditTransaction::simple_text(
         &sheet,
@@ -49,7 +49,7 @@ fn replace(store: &WriterStore, id: &SheetId, text: &str) {
     store.commit_transaction(id.clone(), tx, 10).unwrap();
 }
 
-fn roles(store: &WriterStore, id: &SheetId, hash: &str) -> Vec<String> {
+fn roles(store: &WriterStore, id: &NoteId, hash: &str) -> Vec<String> {
     let db = Connection::open(store.db_path()).unwrap();
     db.prepare("SELECT role FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1 AND sha256=?2 ORDER BY role")
         .unwrap().query_map(params![id.0,hash], |r| r.get::<_, String>(0)).unwrap()
@@ -82,7 +82,7 @@ fn wrong_owner_and_invalid_length_fail_integrity_check() {
     replace(&store, &note(), &format!("![](asset://{hash}.png)"));
     store
         .create_sheet(
-            SheetSnapshot::new(SheetId("wrong".into()), inbox(), "other"),
+            NoteSnapshot::new(NoteId("wrong".into()), inbox(), "other"),
             15,
         )
         .unwrap();
@@ -260,14 +260,14 @@ fn duplicates_splits_merges_and_backup_copies_preserve_attachment_ownership() {
     replace(&store, &owner, &format!("bound\n{uri}"));
     let copy = repo.duplicate_sheet(&note(), 13).unwrap();
     assert!(roles(&store, &copy, &hash).is_empty());
-    let (_, right, _) = store.split_sheet(&copy, 5, true, 14).unwrap();
+    let (_, right, _) = store.split_note(&copy, 5, true, 14).unwrap();
     assert!(roles(&store, &right.id, &hash).is_empty());
-    store.merge_sheets(&copy, &right.id, "", 15).unwrap();
+    store.merge_notes(&copy, &right.id, "", 15).unwrap();
     assert!(roles(&store, &copy, &hash).is_empty());
     assert!(store.create_version(&copy, "literal", 16).is_err());
     assert_eq!(roles(&store, &owner, &hash), ["image"]);
     store.create_version(&owner, "restorable", 17).unwrap();
-    store.merge_sheets(&copy, &owner, "\n", 18).unwrap();
+    store.merge_notes(&copy, &owner, "\n", 18).unwrap();
     store.create_version(&copy, "both", 19).unwrap();
     assert_eq!(store.verify_integrity().unwrap(), 1);
 }

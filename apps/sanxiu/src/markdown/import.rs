@@ -202,9 +202,9 @@ pub(super) fn preview_import(vault: &Path, source: &Path, copies: bool) -> Outco
             links.push((range, to));
         }
         let id = if copies {
-            SheetId::generate()
+            NoteId::generate()
         } else {
-            SheetId(format!("md-{:x}", fingerprint.finalize()))
+            NoteId(format!("md-{:x}", fingerprint.finalize()))
         };
         let mut skip = false;
         let mut created = now;
@@ -248,7 +248,7 @@ pub(super) fn preview_import(vault: &Path, source: &Path, copies: bool) -> Outco
         });
     }
     let mut groups = HashMap::new();
-    let inbox = GroupId("inbox".into());
+    let inbox = FolderId("inbox".into());
     for path in dirs {
         if !needed.contains(&path) && !layout.folders.contains_key(&path) {
             continue;
@@ -258,9 +258,9 @@ pub(super) fn preview_import(vault: &Path, source: &Path, copies: bool) -> Outco
             continue;
         }
         let id = if copies {
-            GroupId(uuid::Uuid::new_v4().to_string())
+            FolderId(uuid::Uuid::new_v4().to_string())
         } else {
-            GroupId(format!(
+            FolderId(format!(
                 "md-folder-{}",
                 digest(path.as_os_str().as_encoded_bytes())
             ))
@@ -321,7 +321,7 @@ pub(super) fn preview_import(vault: &Path, source: &Path, copies: bool) -> Outco
                 .and_then(|p| groups.get(p))
                 .unwrap_or(&inbox)
                 .clone();
-            let sheet = SheetSnapshot::new(ids[&path].id.clone(), group, &body);
+            let sheet = NoteSnapshot::new(ids[&path].id.clone(), group, &body);
             if referenced_hashes(&sheet)
                 .into_iter()
                 .collect::<HashSet<_>>()

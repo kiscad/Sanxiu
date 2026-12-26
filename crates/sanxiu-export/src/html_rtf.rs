@@ -283,7 +283,7 @@ fn html_blocks(blocks: &[Block], epub_depth: Option<u8>, main: bool) -> (String,
     (body, nav)
 }
 
-pub fn render_rtf(ir: &ExportIr, sheets: &[sanxiu_core::SheetSnapshot]) -> ExportOutputWithReport {
+pub fn render_rtf(ir: &ExportIr, sheets: &[sanxiu_core::NoteSnapshot]) -> ExportOutputWithReport {
     let mut warnings = ir.warnings.clone();
     for s in sheets {
         if ir.plan.included_ids.contains(&s.id)

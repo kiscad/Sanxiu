@@ -16,17 +16,17 @@ pub(super) const FORMATS: [ExportFormatKind; 5] = [
 ];
 
 struct Sources {
-    sheets: Vec<SheetSnapshot>,
-    requested: Vec<SheetId>,
-    chains: Vec<Vec<SheetId>>,
-    hidden: Vec<SheetId>,
+    sheets: Vec<NoteSnapshot>,
+    requested: Vec<NoteId>,
+    chains: Vec<Vec<NoteId>>,
+    hidden: Vec<NoteId>,
 }
 
 impl Sources {
     fn load(
         repo: &LibraryRepository,
-        requested: Vec<SheetId>,
-        visible: Option<HashSet<SheetId>>,
+        requested: Vec<NoteId>,
+        visible: Option<HashSet<NoteId>>,
     ) -> Result<Self, String> {
         if requested.is_empty() {
             return Err("Select at least one visible note".into());
@@ -104,7 +104,7 @@ impl Sources {
     }
 }
 
-pub(super) fn export_cli(repo: &LibraryRepository, id: SheetId) -> Result<String, String> {
+pub(super) fn export_cli(repo: &LibraryRepository, id: NoteId) -> Result<String, String> {
     let sources = Sources::load(repo, vec![id], None)?;
     let ir = sources.render(ExportFormatKind::Markdown, &ExportStyleIr::manuscript())?;
     for warning in ir.warnings {
@@ -330,7 +330,7 @@ impl WriterWorkspace {
         format!("{position} · {description}")
     }
 
-    fn delivery_targets(&self) -> (Vec<SheetId>, Option<HashSet<SheetId>>) {
+    fn delivery_targets(&self) -> (Vec<NoteId>, Option<HashSet<NoteId>>) {
         if self.active_editor_pane == EditorPaneSide::Secondary {
             return (self.command_target().into_iter().collect(), None);
         }
@@ -1524,10 +1524,10 @@ mod tests {
         let text = format!(
             "# 读数 {link}\n\n> 指针稳定后再读数。\n\n—— 实验记录 · 林青 · https://capture.invalid/read  {link}"
         );
-        let sheet = SheetId("note".into());
+        let sheet = NoteId("note".into());
         store
             .create_sheet(
-                SheetSnapshot::new(sheet.clone(), GroupId("inbox".into()), &text),
+                NoteSnapshot::new(sheet.clone(), FolderId("inbox".into()), &text),
                 1,
             )
             .unwrap();
@@ -1570,8 +1570,8 @@ mod tests {
         cx: &mut TestAppContext,
     ) {
         with_workspace(cx, |ws, _, _| {
-            let left = SheetId("left".into());
-            let right = SheetId("right".into());
+            let left = NoteId("left".into());
+            let right = NoteId("right".into());
             ws.store
                 .glue_sheets(&[left.clone(), right.clone()])
                 .unwrap();
@@ -1585,7 +1585,7 @@ mod tests {
             ws.selected_sheets.clear();
             let (requested, visible) = ws.delivery_targets();
             assert!(Sources::load(&ws.repo, requested, visible).is_err());
-            assert!(export_cli(&ws.repo, SheetId("gone".into())).is_err());
+            assert!(export_cli(&ws.repo, NoteId("gone".into())).is_err());
             let text = export_cli(&ws.repo, left).unwrap();
             assert!(text.find("Left").unwrap() < text.find("Right").unwrap());
         });

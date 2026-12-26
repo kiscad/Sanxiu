@@ -3,7 +3,7 @@
 use super::*;
 
 impl WriterWorkspace {
-    pub(super) fn command_target(&self) -> Option<SheetId> {
+    pub(super) fn command_target(&self) -> Option<NoteId> {
         match self.active_editor_pane {
             EditorPaneSide::Primary => self.active_sheet_id.clone(),
             EditorPaneSide::Secondary => self.secondary_id.clone(),
@@ -154,7 +154,7 @@ impl WriterWorkspace {
         }
     }
 
-    fn target_revisions(&self, ids: &[SheetId], cx: &Context<Self>) -> Option<Vec<u64>> {
+    fn target_revisions(&self, ids: &[NoteId], cx: &Context<Self>) -> Option<Vec<u64>> {
         let wanted = ids.iter().collect::<HashSet<_>>();
         let mut revisions = self
             .sheets
@@ -174,7 +174,7 @@ impl WriterWorkspace {
         };
         self.trash_ids(vec![sid], cx);
     }
-    pub(super) fn trash_ids(&mut self, ids: Vec<SheetId>, cx: &mut Context<Self>) {
+    pub(super) fn trash_ids(&mut self, ids: Vec<NoteId>, cx: &mut Context<Self>) {
         if ids.is_empty() || !self.saved(cx) || self.has_child(cx) {
             return;
         }
@@ -223,7 +223,7 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    pub(super) fn replace_snapshot(&mut self, snap: SheetSnapshot, cx: &mut Context<Self>) {
+    pub(super) fn replace_snapshot(&mut self, snap: NoteSnapshot, cx: &mut Context<Self>) {
         for e in std::iter::once(&self.editor_session).chain(&self.secondary_session) {
             if e.read(cx).snapshot.id == snap.id {
                 e.update(cx, |s, cx| {
@@ -368,7 +368,7 @@ impl WriterWorkspace {
         }
         cx.notify();
     }
-    pub(super) fn set_favorite(&mut self, id: &SheetId, favorite: bool, cx: &mut Context<Self>) {
+    pub(super) fn set_favorite(&mut self, id: &NoteId, favorite: bool, cx: &mut Context<Self>) {
         // Leaving Favorites may switch to the next note or clear the editor.
         // Check before changing either the persisted flag or the visible list.
         let removing = self.library_view == LibraryFilterView::Favorites && !favorite;

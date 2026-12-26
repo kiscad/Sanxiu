@@ -3,7 +3,7 @@
 use sha2::{Digest, Sha256};
 use std::{fs, os::unix::fs::symlink};
 use tempfile::TempDir;
-use sanxiu_core::{GroupId, SheetId, SheetSnapshot};
+use sanxiu_core::{FolderId, NoteId, NoteSnapshot};
 use sanxiu_store::{assets::resolve_blob_path, writer_queue::WriterStore};
 
 fn digest(bytes: &[u8]) -> String {
@@ -15,7 +15,7 @@ fn vault() -> (TempDir, WriterStore) {
     let store = WriterStore::open(test.path().join("vault")).unwrap();
     store
         .create_sheet(
-            SheetSnapshot::new(SheetId("s".into()), GroupId("inbox".into()), "Note"),
+            NoteSnapshot::new(NoteId("s".into()), FolderId("inbox".into()), "Note"),
             1,
         )
         .unwrap();

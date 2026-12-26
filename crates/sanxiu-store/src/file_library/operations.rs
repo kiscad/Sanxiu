@@ -308,7 +308,7 @@ fn selection(state: &State, ids: &[String]) -> Result<String> {
     let group = writable(state, &ids[0])?;
     for id in &ids[1..] {
         if writable(state, id)? != group {
-            return Err(sanxiu_core::CoreError::GroupMismatch.into());
+            return Err(sanxiu_core::CoreError::FolderMismatch.into());
         }
     }
     Ok(group)

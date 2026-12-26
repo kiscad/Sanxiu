@@ -1,12 +1,12 @@
 use sanxiu_core::{
-    ByteOffset, GroupId, InlineObject, ObjectId, ObjectKind, SheetId, SheetSnapshot, SubDocument,
+    ByteOffset, FolderId, InlineObject, ObjectId, ObjectKind, NoteId, NoteSnapshot, SubDocument,
 };
 use sanxiu_export::{
     ExportIr, ExportMode, ExportScope, build_export_plan, render_export_ir, styles::parse_ulss,
 };
 
 fn final_output(src: &str, note: Option<&str>) -> ExportIr {
-    let mut sheet = SheetSnapshot::new(SheetId("A".into()), GroupId("G".into()), src);
+    let mut sheet = NoteSnapshot::new(NoteId("A".into()), FolderId("G".into()), src);
     if let Some(body) = note {
         let start = src.find("(fn)").unwrap();
         sheet.objects.push(InlineObject {
@@ -47,7 +47,7 @@ fn links_cannot_hide_review_markers_from_final_output() {
         "**_[link](<https://host/a_b> \"caption )\") ||deleted_data||_**\n",
         "`[literal](a_b) ++code_data++` and ``literal `tick` [file](a_b)``",
     );
-    let sheet = SheetSnapshot::new(SheetId("A".into()), GroupId("G".into()), src);
+    let sheet = NoteSnapshot::new(NoteId("A".into()), FolderId("G".into()), src);
     let render = |mode| {
         let plan = build_export_plan(
             std::slice::from_ref(&sheet.id),
@@ -123,7 +123,7 @@ use sanxiu_export::{
 
 fn compound(mode: ExportMode) -> ExportIr {
     let src = "(toc)\n## _前言++internal++_\n**_正文(fn)_** $$E=mc^2$$ [站点](https://example.invalid/)\n(tbl)\n`++literal++`\n----\nI paid @home\nRight bracket ]\n测试 // 第二段不见了\nA <Tag> B";
-    let mut sheet = SheetSnapshot::new(SheetId("test".into()), GroupId("g".into()), src);
+    let mut sheet = NoteSnapshot::new(NoteId("test".into()), FolderId("g".into()), src);
     let start = src.find("(fn)").unwrap();
     sheet.objects.push(InlineObject {
         id: ObjectId("note".into()),
@@ -321,7 +321,7 @@ fn rescans_remove_deleted_clean_external_files() {
 #[test]
 fn edited_media_metadata_replaces_stale_tokens_and_warns_before_export() {
     let src = "(img) $$x$$ (fn)";
-    let mut sheet = SheetSnapshot::new(SheetId::generate(), GroupId("g".into()), src);
+    let mut sheet = NoteSnapshot::new(NoteId::generate(), FolderId("g".into()), src);
     for (token, kind) in [
         (
             "(img)",

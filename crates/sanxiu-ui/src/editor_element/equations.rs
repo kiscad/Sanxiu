@@ -11,7 +11,7 @@ use gpui_kit::{
 };
 use latex_rust::{Color, Dim, MathFont, MathStyle, SvgOptions};
 use std::sync::{Arc, LazyLock};
-use sanxiu_core::{ObjectId, ObjectKind, SheetSnapshot, xl::equation_spans};
+use sanxiu_core::{ObjectId, ObjectKind, NoteSnapshot, xl::equation_spans};
 
 /// Computed once per revision, before filtering folded lines.
 pub(super) struct Formula {
@@ -23,7 +23,7 @@ pub(super) struct Formula {
     number: Option<usize>,
 }
 
-pub(super) fn collect(sheet: &SheetSnapshot, parsed: &ParsedDocument) -> Vec<Formula> {
+pub(super) fn collect(sheet: &NoteSnapshot, parsed: &ParsedDocument) -> Vec<Formula> {
     let src = sheet.text_string();
     let mut result = Vec::new();
     let mut ordinal = 0;
@@ -520,7 +520,7 @@ impl EditorView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use sanxiu_core::{GroupId, SheetId};
+    use sanxiu_core::{FolderId, NoteId};
 
     #[test]
     fn greek_scripts_have_their_own_glyphs_above_the_base() {
@@ -535,7 +535,7 @@ mod tests {
     #[test]
     fn inline_equations_separated_by_chinese_punctuation() {
         let src = "    - 代入 $a=3$、$b=4$，得到 **答案** $c=5$。";
-        let sheet = SheetSnapshot::new(SheetId("s".into()), GroupId("g".into()), src);
+        let sheet = NoteSnapshot::new(NoteId("s".into()), FolderId("g".into()), src);
         let formulas = collect(&sheet, &parse_for_display(&sheet));
         assert_eq!(
             formulas

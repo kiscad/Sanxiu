@@ -57,8 +57,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 use sanxiu_core::CommandId as Cmd;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, InlineObject, MatchField, ObjectId, ObjectKind,
-    SearchOptions, Selection, SheetId, SheetSnapshot, SortMode, SubDocument, find_in_sheet,
+    ByteOffset, EditTransaction, FolderId, InlineObject, MatchField, ObjectId, ObjectKind,
+    SearchOptions, Selection, NoteId, NoteSnapshot, SortMode, SubDocument, find_in_note,
     project_multi_selection,
 };
 use sanxiu_export::{
@@ -71,7 +71,7 @@ use sanxiu_export::{
 };
 use sanxiu_store::library::SearchScope;
 use sanxiu_store::{
-    library::{GroupNode, LibraryRepository, SheetSummary, WorkspaceState},
+    library::{FolderNode, LibraryRepository, NoteSummary, WorkspaceState},
     preferences::{ThemeMode, WriterPreferences, resolve_active_vault_dir, save_active_vault_dir},
     writer_queue::WriterStore,
 };
@@ -89,7 +89,7 @@ use sanxiu_ui::{
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ActiveResizeDivider {
     Library,
-    SheetList,
+    NoteList,
     SplitEditor,
     Dashboard,
 }
@@ -100,7 +100,7 @@ enum LibraryFilterView {
     Last7Days,
     Favorites,
     Trash,
-    Group(GroupId),
+    Group(FolderId),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -111,8 +111,8 @@ enum EditorPaneSide {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ContextMenuTarget {
-    Group(GroupId),
-    Sheet { id: SheetId, trashed: bool },
+    Group(FolderId),
+    Sheet { id: NoteId, trashed: bool },
     Editor(EditorPaneSide),
 }
 
@@ -202,20 +202,20 @@ struct WriterWorkspace {
     search: find::SearchState,
     dashboard: dashboard::Dashboard,
     waiting_for_save: bool,
-    changed_sheets: HashSet<SheetId>,
-    secondary_id: Option<SheetId>,
+    changed_sheets: HashSet<NoteId>,
+    secondary_id: Option<NoteId>,
     applied_prefs: Option<WriterPreferences>,
     navigation: navigation::Navigation,
     delivery: delivery::Delivery,
-    list: library_view::SheetList,
+    list: library_view::NoteList,
     ui: toolbar::Chrome,
-    keyword_undo: Option<(SheetId, String, bool)>,
+    keyword_undo: Option<(NoteId, String, bool)>,
     attachments: attachments::Attachments,
     capture: capture::Panel,
     note_links: note_links::State,
     recent_panel: recent::Panel,
     markdown_panel: markdown::Panel,
-    project_layouts: HashMap<GroupId, sanxiu_store::m04_ops::ProjectLayout>,
+    project_layouts: HashMap<FolderId, sanxiu_store::m04_ops::ProjectLayout>,
     prior_focus: Option<FocusHandle>,
 
     sync: sync::Panel,
@@ -224,19 +224,19 @@ struct WriterWorkspace {
     store: Arc<WriterStore>,
     repo: LibraryRepository,
     data_root: PathBuf,
-    groups: Vec<GroupNode>,
-    projects: Vec<GroupNode>,
-    sheets: Vec<SheetSummary>,
+    groups: Vec<FolderNode>,
+    projects: Vec<FolderNode>,
+    sheets: Vec<NoteSummary>,
     library_view: LibraryFilterView,
-    active_group_id: GroupId,
-    active_sheet_id: Option<SheetId>,
+    active_group_id: FolderId,
+    active_sheet_id: Option<NoteId>,
     active_editor_pane: EditorPaneSide,
     sort_mode: SortMode,
     editor_session: Entity<EditorSession>,
     editor_view: Entity<EditorView>,
     secondary_session: Option<Entity<EditorSession>>,
     secondary_view: Option<Entity<EditorView>>,
-    selected_sheets: Vec<SheetId>,
+    selected_sheets: Vec<NoteId>,
     shell_focus: FocusHandle,
     show_library: bool,
     show_sheet_list: bool,
@@ -257,13 +257,13 @@ struct WriterWorkspace {
     find_input: Entity<InputState>,
     replace_input: Entity<InputState>,
     rename_input: Entity<InputState>,
-    renaming_group: Option<GroupId>,
-    collapsed_groups: std::collections::HashSet<GroupId>,
+    renaming_group: Option<FolderId>,
+    collapsed_groups: std::collections::HashSet<FolderId>,
     context_menu: Option<ContextMenuState>,
     find_hit_index: Option<usize>,
     find_show_replace: bool,
     quick_open_selected: usize,
-    nav_history: Vec<SheetId>,
+    nav_history: Vec<NoteId>,
     nav_history_index: usize,
     saved_hide_dashboard: bool,
     // Export dialog & custom ULSS style state
@@ -273,7 +273,7 @@ struct WriterWorkspace {
     custom_ulss_input: Entity<InputState>,
     custom_style_override: Option<ExportStyleIr>,
     // Project management UI state
-    expanded_projects: std::collections::HashSet<GroupId>,
+    expanded_projects: std::collections::HashSet<FolderId>,
     project_name_input: Entity<InputState>,
     // External Folder sync UI state (I07)
     external_folder_input: Entity<InputState>,
@@ -330,7 +330,7 @@ impl WriterWorkspace {
         let active_group_id = if groups.iter().any(|g| g.id == saved.active_group_id) {
             saved.active_group_id
         } else {
-            GroupId("inbox".into())
+            FolderId("inbox".into())
         };
 
         let mut sheets = repo
@@ -352,7 +352,7 @@ impl WriterWorkspace {
                 .unwrap_or_default();
         }
 
-        let mut active_sheet_id: Option<SheetId> = saved
+        let mut active_sheet_id: Option<NoteId> = saved
             .active_sheet_id
             .filter(|id| sheets.iter().any(|s| &s.id == id))
             .or_else(|| sheets.first().map(|s| s.id.clone()));
@@ -369,8 +369,8 @@ impl WriterWorkspace {
             })
             .unwrap_or_else(|| {
                 active_sheet_id = None;
-                SheetSnapshot::new(
-                    SheetId("empty-placeholder".into()),
+                NoteSnapshot::new(
+                    NoteId("empty-placeholder".into()),
                     active_group_id.clone(),
                     "",
                 )
@@ -745,8 +745,8 @@ impl WriterWorkspace {
         self.active_sheet_id = None;
         self.active_editor_pane = EditorPaneSide::Primary;
         self.selected_sheets.clear();
-        let placeholder = SheetSnapshot::new(
-            SheetId("empty-placeholder".into()),
+        let placeholder = NoteSnapshot::new(
+            NoteId("empty-placeholder".into()),
             self.active_group_id.clone(),
             "",
         );
@@ -765,17 +765,17 @@ impl WriterWorkspace {
 
     fn create_sheet_in_group(
         &mut self,
-        target: Option<GroupId>,
+        target: Option<FolderId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         if !self.saved(cx) || self.has_child(cx) {
             return;
         }
-        let new_id = SheetId::generate();
+        let new_id = NoteId::generate();
         // L04: Brand-new sheet starts truly empty (0 words, no placeholder `# Untitled`)
         let group = target.as_ref().unwrap_or(&self.active_group_id).clone();
-        let snap = SheetSnapshot::new(new_id.clone(), group.clone(), "");
+        let snap = NoteSnapshot::new(new_id.clone(), group.clone(), "");
         if let Err(e) = self.store.create_sheet_at_start(snap, now_secs()) {
             self.status_banner = format!("New note failed · {e}");
             cx.notify();
@@ -809,12 +809,12 @@ impl WriterWorkspace {
 
     fn create_new_group(
         &mut self,
-        parent: Option<GroupId>,
+        parent: Option<FolderId>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let idx = self.groups.len() + 1;
-        let gid = GroupId(format!("grp-{}", &uuid::Uuid::new_v4().to_string()[..8]));
+        let gid = FolderId(format!("grp-{}", &uuid::Uuid::new_v4().to_string()[..8]));
         let name = if parent.is_some() {
             format!("Subgroup {idx}")
         } else {
@@ -836,7 +836,7 @@ impl WriterWorkspace {
 
     fn begin_rename_group(
         &mut self,
-        gid: GroupId,
+        gid: FolderId,
         current_name: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -869,7 +869,7 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn delete_group_node(&mut self, gid: GroupId, cx: &mut Context<Self>) {
+    fn delete_group_node(&mut self, gid: FolderId, cx: &mut Context<Self>) {
         self.context_menu = None;
         if !self.saved(cx) || self.has_child(cx) {
             return;
@@ -878,7 +878,7 @@ impl WriterWorkspace {
             Ok(()) => {
                 self.refresh_lists();
                 if !self.groups.iter().any(|g| g.id == self.active_group_id) {
-                    self.active_group_id = GroupId("inbox".into());
+                    self.active_group_id = FolderId("inbox".into());
                     self.library_view = LibraryFilterView::Group(self.active_group_id.clone());
                 }
                 self.reconcile_deleted(cx);
@@ -889,7 +889,7 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn duplicate_sheet_action(&mut self, sid: SheetId, cx: &mut Context<Self>) {
+    fn duplicate_sheet_action(&mut self, sid: NoteId, cx: &mut Context<Self>) {
         self.context_menu = None;
         if !self.saved(cx) {
             return;
@@ -905,20 +905,20 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    /// Build depth-first flattened list of Notes groups `(GroupNode, depth, has_children)` respecting `collapsed_groups`.
-    fn flattened_notes_tree(&self) -> Vec<(GroupNode, usize, bool)> {
-        let notes: Vec<&GroupNode> = self
+    /// Build depth-first flattened list of Notes groups `(FolderNode, depth, has_children)` respecting `collapsed_groups`.
+    fn flattened_notes_tree(&self) -> Vec<(FolderNode, usize, bool)> {
+        let notes: Vec<&FolderNode> = self
             .groups
             .iter()
             .filter(|g| g.space_id == "notes")
             .collect();
         let mut out = Vec::new();
         fn walk(
-            notes: &[&GroupNode],
-            parent: Option<&GroupId>,
+            notes: &[&FolderNode],
+            parent: Option<&FolderId>,
             depth: usize,
-            collapsed: &std::collections::HashSet<GroupId>,
-            out: &mut Vec<(GroupNode, usize, bool)>,
+            collapsed: &std::collections::HashSet<FolderId>,
+            out: &mut Vec<(FolderNode, usize, bool)>,
         ) {
             for &g in notes {
                 if g.parent_id.as_ref() == parent {
@@ -972,7 +972,7 @@ impl WriterWorkspace {
         cx.notify();
     }
 
-    fn put_back_trashed_sheet(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
+    fn put_back_trashed_sheet(&mut self, sheet_id: NoteId, cx: &mut Context<Self>) {
         if let Ok(target_group) = self.repo.restore_trashed_sheet(&sheet_id, now_secs()) {
             self.status_banner = format!("Restored note to '{}'", target_group.0);
             self.refresh_lists();
@@ -990,7 +990,7 @@ impl WriterWorkspace {
         }
     }
 
-    fn open_sheet_in_secondary(&mut self, sheet_id: SheetId, cx: &mut Context<Self>) {
+    fn open_sheet_in_secondary(&mut self, sheet_id: NoteId, cx: &mut Context<Self>) {
         if self.has_child(cx) || !self.saved(cx) {
             return;
         }
@@ -1055,7 +1055,7 @@ impl WriterWorkspace {
 
     fn spawn_secondary_pane(
         &mut self,
-        snap: SheetSnapshot,
+        snap: NoteSnapshot,
         initial_history: Option<sanxiu_core::HistoryStack>,
         cx: &mut Context<Self>,
     ) {
@@ -1350,7 +1350,7 @@ impl WriterWorkspace {
             ActiveResizeDivider::Library => {
                 self.library_width = (start_val + dx).clamp(150.0, 420.0);
             }
-            ActiveResizeDivider::SheetList => {
+            ActiveResizeDivider::NoteList => {
                 self.sheet_list_width = (start_val + dx).clamp(190.0, 480.0);
             }
             ActiveResizeDivider::SplitEditor => {
@@ -1921,7 +1921,7 @@ impl Render for WriterWorkspace {
                                 return;
                             }
                             this.resizing = Some((
-                                ActiveResizeDivider::SheetList,
+                                ActiveResizeDivider::NoteList,
                                 f32::from(ev.position.x),
                                 this.sheet_list_width,
                             ));
@@ -2904,11 +2904,11 @@ fn now_secs() -> i64 {
         .unwrap_or(0)
 }
 
-fn seed_initial_sheet(store: &WriterStore, group_id: &GroupId) -> SheetSnapshot {
-    let demo_id = SheetId("demo-m03".into());
+fn seed_initial_sheet(store: &WriterStore, group_id: &FolderId) -> NoteSnapshot {
+    let demo_id = NoteId("demo-m03".into());
     let text = "# 合上书，我还记得什么？\n## 先试着讲一遍\n主动回忆(fn)时，我才发现，有些概念读着很熟，自己却讲不清楚。\n\n## 给自己出一道题\n> 如果要教朋友一个刚学会的概念，我会举什么例子？\n\n- 合上资料，用自己的话解释一次。\n- 对照原文，补上刚才漏掉的条件。\n- 明天换个例子，再试一次。";
     let fn_start = text.find("(fn)").expect("demo marker");
-    let mut snap = SheetSnapshot::new(demo_id, group_id.clone(), text);
+    let mut snap = NoteSnapshot::new(demo_id, group_id.clone(), text);
     snap.objects.push(InlineObject {
         id: ObjectId("fn-demo-1".into()),
         start: ByteOffset(fn_start),

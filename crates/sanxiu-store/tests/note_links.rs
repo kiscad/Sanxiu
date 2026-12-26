@@ -1,16 +1,16 @@
 use sanxiu_core::{
-    ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
+    ByteOffset, EditTransaction, FolderId, Selection, NoteId, NoteSnapshot, TextEdit,
 };
 use sanxiu_store::{
     library::LibraryRepository,
     note_links::NoteLink,
     writer_queue::WriterStore,
 };
-fn make(store: &WriterStore, id: &str, text: &str, created: i64) -> SheetId {
-    let id = SheetId(id.into());
+fn make(store: &WriterStore, id: &str, text: &str, created: i64) -> NoteId {
+    let id = NoteId(id.into());
     store
         .create_sheet(
-            SheetSnapshot::new(id.clone(), GroupId("inbox".into()), text),
+            NoteSnapshot::new(id.clone(), FolderId("inbox".into()), text),
             created,
         )
         .unwrap();
@@ -51,7 +51,7 @@ fn links_and_backlinks_follow_current_identity_across_rename_move_trash_and_hand
     );
     a.commit_transaction(target.clone(), tx, 15).unwrap();
     let group = repo
-        .create_group(GroupId("test".into()), "Group", None)
+        .create_group(FolderId("test".into()), "Group", None)
         .unwrap();
     repo.transfer_sheet_between_groups(&target, &group.id, 17)
         .unwrap();
