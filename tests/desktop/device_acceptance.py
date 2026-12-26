@@ -15,7 +15,7 @@ import sys
 from pathlib import Path
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packaging"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/sanxiu/packaging"))
 from candidate import digest, parse_version, require
 from mac_bundle import identity as bundle_identity
 
@@ -203,7 +203,7 @@ def mac(pid, writer, meta):
 def verify_bundle(writer, meta):
     app = writer.parent.parent.parent
     require(
-        app.suffix == ".app" and writer == app / "Contents/MacOS/writer",
+        app.suffix == ".app" and writer == app / "Contents/MacOS/sanxiu",
         "Use the bundle CLI",
     )
     run("/usr/bin/codesign", "--verify", "--strict", app)

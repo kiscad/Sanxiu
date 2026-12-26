@@ -1,0 +1,39 @@
+[package]
+name = "sanxiu"
+description = "Sanxiu — a local-first workspace for learning and writing"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+base64 = "0.22"
+unicode-segmentation.workspace = true
+gpui-kit.workspace = true
+image = { version = "0.25", default-features = false, features = ["png"] }
+resvg = { version = "0.49", default-features = false }
+serde_json.workspace = true
+serde.workspace = true
+sha2.workspace = true
+tempfile.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+uuid.workspace = true
+sanxiu-core.workspace = true
+sanxiu-export.workspace = true
+sanxiu-store.workspace = true
+sanxiu-sync.workspace = true
+sanxiu-ui.workspace = true
+sanxiu-updater.workspace = true
+libc = "0.2"
+async-channel = "2.5"
+
+[dev-dependencies]
+gpui-kit = { version = "=0.13.0", features = ["test-support"] }
+rusqlite.workspace = true
+
+[features]
+frame-metrics = ["gpui-kit/profiler"]
+daily = ["sanxiu-store/daily"]
+
+[build-dependencies]
+sha2.workspace = true

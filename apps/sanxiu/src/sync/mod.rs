@@ -1,0 +1,860 @@
+//! Minimalist Tailscale LAN P2P sync controller for Sanxiu.
+//!
+//! Responsibilities:
+//! - Runs an embedded `P2pServer` on `0.0.0.0:<port>` while the vault is open.
+//! - Automatically syncs on launch, after >= 30s away on window return, ~2s after local saves/prefs,
+//!   on incoming peer `NOTIFY`, and via a lightweight 20s heartbeat (`summary_digest` < 5ms).
+//! - Applies remote updates in place without rebuilding the workspace.
+//! - Automatically hands off to a peer's active note/caret ONLY on launch or after >= 30s away
+//!   when local has no unsaved edits — NEVER forcibly switches pages while actively editing.
+mod view;
+
+use super::*;
+use gpui_kit::{Div, Stateful};
+use std::collections::VecDeque;
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+use sanxiu_sync::{
+    ApplyResult, DEFAULT_PORT, LocalSyncState, P2pServer, PeerConfig, RelayState, ServerEvent,
+    TailscalePeer, discover_tailscale_peers, generate_sync_token, load_local_state,
+    normalize_peer_addr, save_local_state, sync_with_peer, update_local_relay,
+};
+
+const AWAY_HANDOFF_SECS: u64 = 30;
+const SAVE_DEBOUNCE_SECS: u64 = 2;
+const HEARTBEAT_SECS: u64 = 20;
+
+pub(crate) struct Panel {
+    pub(crate) config: LocalSyncState,
+    pub(crate) sync_lock: Arc<Mutex<()>>,
+    server: Option<P2pServer>,
+    events: Arc<Mutex<VecDeque<ServerEvent>>>,
+    pub(crate) busy: bool,
+    pub(crate) message: String,
+    pub(crate) warning: bool,
+    pub(crate) last_sync_at: Option<Instant>,
+    pub(crate) last_edit: Instant,
+    pending_push: bool,
+    deactivated_at: Option<Instant>,
+    pub(crate) allow_handoff: bool,
+    pub(crate) discovered: Vec<TailscalePeer>,
+    pub(crate) discovering: bool,
+    pub(crate) device_name_input: Entity<InputState>,
+    pub(crate) port_input: Entity<InputState>,
+    pub(crate) token_input: Entity<InputState>,
+    pub(crate) peer_addr_input: Entity<InputState>,
+    pub(crate) peer_name_input: Entity<InputState>,
+    timer: Option<gpui_kit::Task<()>>,
+    _activation: gpui_kit::Subscription,
+}
+
+impl Panel {
+    pub(crate) fn new(
+        data_root: &Path,
+        window: &mut Window,
+        cx: &mut Context<WriterWorkspace>,
+    ) -> Self {
+        let config = load_local_state(data_root).unwrap_or_default();
+        let device_name_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("设备名称 (e.g. MacBook Pro)");
+            s.set_value(config.device_name.clone(), window, cx);
+            s
+        });
+        let port_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder(DEFAULT_PORT.to_string());
+            s.set_value(config.listen_port.to_string(), window, cx);
+            s
+        });
+        let token_input = cx.new(|cx| {
+            let mut s = InputState::new(window, cx).placeholder("配对口令 (多台设备填相同值)");
+            s.set_value(config.sync_token.clone(), window, cx);
+            s
+        });
+        let peer_addr_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("Tailscale 主机名或 IP (如 mac-mini:47321)")
+        });
+        let peer_name_input = cx.new(|cx| InputState::new(window, cx).placeholder("设备备注名"));
+
+        let activation = cx.observe_window_activation(window, |ws, w, cx| {
+            if w.is_window_active() {
+                let away = ws
+                    .sync
+                    .deactivated_at
+                    .take()
+                    .map(|t| t.elapsed())
+                    .unwrap_or_default();
+                if away >= Duration::from_secs(AWAY_HANDOFF_SECS)
+                    && ws.sync.config.auto_sync
+                    && ws.sync.has_enabled_peers()
+                {
+                    ws.sync.allow_handoff = true;
+                    ws.trigger_p2p_sync(false, cx);
+                }
+            } else {
+                ws.sync.deactivated_at = Some(Instant::now());
+            }
+        });
+
+        Self {
+            config,
+            sync_lock: Arc::new(Mutex::new(())),
+            server: None,
+            events: Arc::new(Mutex::new(VecDeque::new())),
+            busy: false,
+            message: String::new(),
+            warning: false,
+            last_sync_at: None,
+            last_edit: Instant::now(),
+            pending_push: false,
+            deactivated_at: None,
+            allow_handoff: true,
+            discovered: Vec::new(),
+            discovering: false,
+            device_name_input,
+            port_input,
+            token_input,
+            peer_addr_input,
+            peer_name_input,
+            timer: None,
+            _activation: activation,
+        }
+    }
+
+    pub(crate) fn busy(&self) -> bool {
+        self.busy
+    }
+
+    pub(crate) fn blocking(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn waiting_to_leave(&self) -> bool {
+        false
+    }
+
+    pub(crate) fn has_enabled_peers(&self) -> bool {
+        self.config.peers.iter().any(|p| p.enabled)
+    }
+
+    pub(crate) fn edited(&mut self) {
+        self.last_edit = Instant::now();
+        self.pending_push = true;
+        self.allow_handoff = false;
+    }
+
+    pub(crate) fn saved(&mut self) {
+        self.pending_push = true;
+    }
+
+    pub(crate) fn activity(&mut self) {
+        self.allow_handoff = false;
+    }
+
+    pub(crate) fn server_port(&self) -> Option<u16> {
+        self.server.as_ref().map(|s| s.local_addr().port())
+    }
+}
+
+impl WriterWorkspace {
+    pub(super) fn open_sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.prefs_tab = PrefsTab::Sync;
+        self.open_preferences_dialog(window, cx);
+        self.refresh_tailscale_discovery(cx);
+    }
+
+    pub(crate) fn sync_shield(&self, root: Stateful<Div>, _cx: &Context<Self>) -> Stateful<Div> {
+        root
+    }
+
+    pub(super) fn delivery_label(&self) -> String {
+        if self.sync.busy {
+            return self.ui.text("Syncing…", "正在同步…").into();
+        }
+        let enabled = self.sync.config.peers.iter().filter(|p| p.enabled).count();
+        if enabled == 0 {
+            return self.ui.text("Local", "本地").into();
+        }
+        if self.sync.warning {
+            return self.ui.text("Sync issue", "同步异常").into();
+        }
+        if self.ui.chinese {
+            format!("P2P · {enabled} 台")
+        } else {
+            format!("P2P · {enabled}")
+        }
+    }
+
+    /// Start the embedded P2P TCP server and background auto-sync loop.
+    pub(super) fn start_sync_timer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.sync.timer = None;
+        self.restart_p2p_server();
+        if self.store.is_read_only() {
+            return;
+        }
+        self.sync.timer = Some(cx.spawn_in(window, async move |this, cx| {
+            // Brief settle delay, then run startup sync (with handoff enabled until user interacts).
+            cx.background_executor()
+                .timer(Duration::from_millis(350))
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.sync.config.auto_sync && s.sync.has_enabled_peers() {
+                    s.trigger_p2p_sync(false, cx);
+                }
+            });
+
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let ok = this.update(cx, |s, cx| {
+                    s.drain_p2p_server_events(cx);
+
+                    if s.sync.busy || !s.sync.config.auto_sync || !s.sync.has_enabled_peers() {
+                        return;
+                    }
+                    let push_due = s.sync.pending_push
+                        && s.sync.last_edit.elapsed() >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
+                        && s.saved(cx);
+                    let heartbeat_due = s
+                        .sync
+                        .last_sync_at
+                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
+                    if push_due || heartbeat_due {
+                        s.sync.pending_push = false;
+                        s.trigger_p2p_sync(false, cx);
+                    }
+                });
+                if ok.is_err() {
+                    break;
+                }
+            }
+        }));
+    }
+
+    pub(super) fn restart_p2p_server(&mut self) {
+        self.sync.server = None;
+        if self.store.is_read_only() {
+            return;
+        }
+        let port = self.sync.config.listen_port;
+        let bind_addr = format!("0.0.0.0:{port}");
+        let events = Arc::clone(&self.sync.events);
+        let cb = Arc::new(move |ev: ServerEvent| {
+            if let Ok(mut q) = events.lock() {
+                q.push_back(ev);
+            }
+        });
+        match P2pServer::start(
+            &bind_addr,
+            Arc::clone(&self.store),
+            Arc::clone(&self.sync.sync_lock),
+            cb,
+        ) {
+            Ok(srv) => {
+                self.sync.server = Some(srv);
+            }
+            Err(err) => {
+                tracing::warn!(%bind_addr, %err, "p2p listener failed to bind");
+                self.sync.warning = true;
+                self.sync.message = if self.ui.chinese {
+                    format!("端口 {port} 监听失败：{err}")
+                } else {
+                    format!("Failed to listen on port {port}: {err}")
+                };
+            }
+        }
+    }
+
+    fn drain_p2p_server_events(&mut self, cx: &mut Context<Self>) {
+        let mut drained = Vec::new();
+        if let Ok(mut q) = self.sync.events.lock() {
+            while let Some(ev) = q.pop_front() {
+                drained.push(ev);
+            }
+        }
+        if drained.is_empty() {
+            return;
+        }
+        let mut trigger_pull = false;
+        for ev in drained {
+            match ev {
+                ServerEvent::Synced(res) => {
+                    self.sync.last_sync_at = Some(Instant::now());
+                    self.sync.warning = false;
+                    self.apply_p2p_result(res, cx);
+                }
+                ServerEvent::Notify { .. } => {
+                    trigger_pull = true;
+                }
+                ServerEvent::Error(e) => {
+                    tracing::debug!(error = %e, "p2p incoming connection error");
+                }
+            }
+        }
+        if trigger_pull && !self.sync.busy && self.sync.has_enabled_peers() {
+            self.trigger_p2p_sync(false, cx);
+        }
+    }
+
+    pub(super) fn trigger_p2p_sync(&mut self, manual: bool, cx: &mut Context<Self>) {
+        if self.sync.busy || self.store.is_read_only() {
+            return;
+        }
+        let peers: Vec<PeerConfig> = self
+            .sync
+            .config
+            .peers
+            .iter()
+            .filter(|p| p.enabled)
+            .cloned()
+            .collect();
+        if peers.is_empty() {
+            if manual {
+                self.sync.warning = true;
+                self.sync.message = self
+                    .ui
+                    .text(
+                        "Add at least one peer device first",
+                        "请先添加至少一台同步设备",
+                    )
+                    .into();
+                cx.notify();
+            }
+            return;
+        }
+
+        // Persist latest workspace relay before syncing so peers get fresh cursor/page position.
+        if let Some(ws) = self.current_workspace_state(cx) {
+            let extras = self.layout_snapshot(cx);
+            let _ = update_local_relay(&self.store, &ws, Some(&extras));
+        }
+
+        self.sync.busy = true;
+        if manual {
+            self.sync.warning = false;
+            self.sync.message = self.ui.text("Syncing with peers…", "正在与局域网设备同步…").into();
+        }
+        cx.notify();
+
+        let store = Arc::clone(&self.store);
+        let lock = Arc::clone(&self.sync.sync_lock);
+        let generation = self.generation;
+        let chinese = self.ui.chinese;
+
+        cx.spawn(async move |this, cx| {
+            let outcome = cx
+                .background_spawn(async move {
+                    let mut results = Vec::new();
+                    let mut errors = Vec::new();
+                    for peer in &peers {
+                        match sync_with_peer(&store, &peer.address, &lock) {
+                            Ok(res) => results.push((peer.name.clone(), res)),
+                            Err(err) => errors.push((peer.name.clone(), err.to_string())),
+                        }
+                    }
+                    let refreshed = load_local_state(store.vault_root()).ok();
+                    (results, errors, refreshed)
+                })
+                .await;
+
+            let _ = this.update(cx, |s, cx| {
+                if s.generation != generation {
+                    return;
+                }
+                let (results, errors, refreshed) = outcome;
+                s.sync.busy = false;
+                s.sync.last_sync_at = Some(Instant::now());
+                if let Some(cfg) = refreshed {
+                    s.sync.config = cfg;
+                }
+
+                let mut total_changes = 0usize;
+                for (_, res) in results {
+                    if res.any_local_change() {
+                        total_changes += 1;
+                    }
+                    s.apply_p2p_result(res, cx);
+                }
+
+                if errors.is_empty() {
+                    s.sync.warning = false;
+                    s.sync.message = if total_changes > 0 {
+                        if chinese {
+                            "同步完成 · 已更新本地文库".into()
+                        } else {
+                            "Sync complete · updated local vault".into()
+                        }
+                    } else if manual {
+                        if chinese {
+                            "已是最新状态".into()
+                        } else {
+                            "Already up to date".into()
+                        }
+                    } else {
+                        String::new()
+                    };
+                } else {
+                    let first = &errors[0];
+                    s.sync.warning = manual || total_changes == 0;
+                    s.sync.message = if chinese {
+                        format!("{} 暂不可达：{}", first.0, first.1)
+                    } else {
+                        format!("{} unreachable: {}", first.0, first.1)
+                    };
+                }
+                // After startup sync finishes once, don't keep auto-handoff armed indefinitely.
+                s.sync.allow_handoff = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn current_workspace_state(&self, cx: &Context<Self>) -> Option<WorkspaceState> {
+        let caret_byte = self.editor_session.read(cx).selection.head.0;
+        Some(WorkspaceState {
+            active_group_id: self.active_group_id.clone(),
+            active_sheet_id: self.active_sheet_id.clone(),
+            caret_byte,
+            show_library: self
+                .hidden_restore_stack
+                .as_ref()
+                .map_or(self.show_library, |s| s.show_library),
+            show_sheet_list: self
+                .hidden_restore_stack
+                .as_ref()
+                .map_or(self.show_sheet_list, |s| s.show_sheet_list),
+        })
+    }
+
+    /// Surgically hot-reload changed domains in place without destroying the workspace,
+    /// and apply automatic handoff ONLY when `allow_handoff` is true (launch / >= 30s away).
+    fn apply_p2p_result(&mut self, res: ApplyResult, cx: &mut Context<Self>) {
+        if res.any_local_change() {
+            self.refresh_lists();
+            self.rebuild_project_layouts();
+            self.invalidate_quick_open();
+
+            // Hot-reload active sheet in place if it changed remotely and local has no unsaved edits.
+            if let Some(active_id) = self.active_sheet_id.clone()
+                && res.notes_changed.iter().any(|id| id == &active_id.0)
+                && self.saved(cx)
+                && !self.editor_session.read(cx).has_pending_input()
+                && let Ok(fresh) = self.store.load_sheet(&active_id)
+            {
+                let old_caret = self.editor_session.read(cx).selection.head.0;
+                self.editor_session.update(cx, |sess, cx| {
+                    sess.switch_sheet(fresh);
+                    let clamped = sess
+                        .snapshot
+                        .text_string()
+                        .floor_char_boundary(old_caret.min(sess.snapshot.len_bytes()));
+                    sess.selection = Selection::caret(ByteOffset(clamped));
+                    cx.notify();
+                });
+            }
+
+            self.sync_continuous_stream(cx);
+
+            if res.prefs_changed {
+                self.prefs = WriterPreferences::load_from_vault(&self.data_root);
+                self.apply_preferences_to_ui(false, cx);
+            }
+
+            if !res.conflicts_created.is_empty() {
+                let n = res.conflicts_created.len();
+                self.status_banner = if self.ui.chinese {
+                    format!("同步保留了 {n} 份冲突副本，未丢失任何内容")
+                } else {
+                    format!("Preserved {n} conflict copy(ies) without data loss")
+                };
+            }
+        }
+
+        // Automatic handoff ONLY on launch or return after >= 30s away (never forcibly switch while working!).
+        if let Some(relay) = res.relay_update
+            && self.sync.allow_handoff
+            && self.saved(cx)
+            && !self.has_child(cx)
+            && self.overlay == OverlayMode::None
+        {
+            self.sync.allow_handoff = false;
+            self.apply_handoff_relay(relay, cx);
+        }
+
+        cx.notify();
+    }
+
+    fn apply_handoff_relay(&mut self, relay: RelayState, cx: &mut Context<Self>) {
+        let Some(target_sheet) = relay.workspace.active_sheet_id.clone() else {
+            return;
+        };
+        if self.store.load_sheet(&target_sheet).is_err() {
+            return;
+        }
+        let target_group = relay.workspace.active_group_id.clone();
+        if self.groups.iter().any(|g| g.id == target_group) {
+            self.active_group_id = target_group.clone();
+            self.library_view = LibraryFilterView::Group(target_group);
+            self.sheet_filter_off();
+            self.refresh_lists();
+        }
+        self.open_sheet(target_sheet.clone(), cx);
+        self.editor_session.update(cx, |sess, cx| {
+            let valid_exact = relay
+                .active_content_id
+                .is_none_or(|cid| cid == sess.snapshot.content_id());
+            if valid_exact {
+                let pos = sess
+                    .snapshot
+                    .text_string()
+                    .floor_char_boundary(relay.workspace.caret_byte.min(sess.snapshot.len_bytes()));
+                sess.selection = Selection::caret(ByteOffset(pos));
+                cx.notify();
+            }
+        });
+        if let Some(extras) = relay.extras {
+            self.restore_layout(extras, cx);
+        }
+        let title = if relay.active_title.trim().is_empty() {
+            sanxiu_sync::sheet_title(&self.store, &target_sheet)
+        } else {
+            relay.active_title
+        };
+        self.status_banner = if self.ui.chinese {
+            format!("已接力自 {} · 《{}》", relay.device_name, title)
+        } else {
+            format!("Handed off from {} · {}", relay.device_name, title)
+        };
+    }
+
+    pub(super) fn refresh_tailscale_discovery(&mut self, cx: &mut Context<Self>) {
+        if self.sync.discovering {
+            return;
+        }
+        self.sync.discovering = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let peers = cx
+                .background_spawn(async move { discover_tailscale_peers() })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                s.sync.discovered = peers;
+                s.sync.discovering = false;
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub(super) fn save_p2p_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = self
+            .sync
+            .device_name_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        let port_raw = self.sync.port_input.read(cx).value().trim().to_owned();
+        let token = self.sync.token_input.read(cx).value().trim().to_owned();
+
+        let port = port_raw.parse::<u16>().unwrap_or(DEFAULT_PORT);
+        if !name.is_empty() {
+            self.sync.config.device_name = name;
+        }
+        let port_changed = self.sync.config.listen_port != port;
+        self.sync.config.listen_port = port;
+        if !token.is_empty() {
+            self.sync.config.sync_token = token;
+        }
+        if let Err(err) = save_local_state(&self.data_root, &self.sync.config) {
+            self.sync.warning = true;
+            self.sync.message = format!("保存同步配置失败：{err}");
+        } else {
+            self.sync.warning = false;
+            self.sync.message = self.ui.text("Sync settings saved", "同步配置已保存").into();
+            if port_changed || self.sync.server.is_none() {
+                self.restart_p2p_server();
+            }
+            self.sync.port_input.update(cx, |i, cx| {
+                i.set_value(port.to_string(), window, cx);
+            });
+        }
+        cx.notify();
+    }
+
+    pub(super) fn regenerate_p2p_token(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let tok = generate_sync_token();
+        self.sync.config.sync_token = tok.clone();
+        self.sync
+            .token_input
+            .update(cx, |i, cx| i.set_value(tok, window, cx));
+        let _ = save_local_state(&self.data_root, &self.sync.config);
+        self.sync.warning = false;
+        self.sync.message = self
+            .ui
+            .text(
+                "Generated new token — copy it to your other devices",
+                "已生成新配对口令，请复制到其他设备",
+            )
+            .into();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_p2p_auto_sync(&mut self, cx: &mut Context<Self>) {
+        self.sync.config.auto_sync = !self.sync.config.auto_sync;
+        let _ = save_local_state(&self.data_root, &self.sync.config);
+        cx.notify();
+    }
+
+    pub(super) fn add_p2p_peer(
+        &mut self,
+        raw_addr: String,
+        raw_name: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let addr = normalize_peer_addr(&raw_addr);
+        if addr.is_empty() {
+            self.sync.warning = true;
+            self.sync.message = self
+                .ui
+                .text("Enter a Tailscale hostname or IP", "请输入 Tailscale 主机名或 IP")
+                .into();
+            cx.notify();
+            return;
+        }
+        if self
+            .sync
+            .config
+            .peers
+            .iter()
+            .any(|p| normalize_peer_addr(&p.address) == addr)
+        {
+            self.sync.message = self.ui.text("Peer already added", "该设备已在列表中").into();
+            cx.notify();
+            return;
+        }
+        let name = if raw_name.trim().is_empty() {
+            addr.split(':').next().unwrap_or(&addr).to_owned()
+        } else {
+            raw_name.trim().to_owned()
+        };
+        self.sync.config.peers.push(PeerConfig {
+            address: addr,
+            name,
+            enabled: true,
+            last_sync_ms: 0,
+            last_peer_device_id: None,
+        });
+        let _ = save_local_state(&self.data_root, &self.sync.config);
+        self.sync
+            .peer_addr_input
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        self.sync
+            .peer_name_input
+            .update(cx, |i, cx| i.set_value(String::new(), window, cx));
+        self.sync.warning = false;
+        self.sync.message = self.ui.text("Peer added", "已添加设备").into();
+        cx.notify();
+        self.trigger_p2p_sync(true, cx);
+    }
+
+    pub(super) fn toggle_p2p_peer(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if let Some(peer) = self.sync.config.peers.get_mut(idx) {
+            peer.enabled = !peer.enabled;
+            let _ = save_local_state(&self.data_root, &self.sync.config);
+            cx.notify();
+        }
+    }
+
+    pub(super) fn remove_p2p_peer(&mut self, idx: usize, cx: &mut Context<Self>) {
+        if idx < self.sync.config.peers.len() {
+            self.sync.config.peers.remove(idx);
+            let _ = save_local_state(&self.data_root, &self.sync.config);
+            cx.notify();
+        }
+    }
+}
+
+/// CLI helper: `writer sync-daemon [--port PORT]`
+pub(crate) fn run_daemon_cli(vault: &Path, port_override: Option<u16>) -> i32 {
+    let store = match WriterStore::open_exclusive(vault) {
+        Ok(s) => Arc::new(s),
+        Err(err) => {
+            eprintln!("Failed to open vault {}: {err}", vault.display());
+            return 1;
+        }
+    };
+    let mut cfg = load_local_state(store.vault_root()).unwrap_or_default();
+    if let Some(p) = port_override {
+        cfg.listen_port = p;
+        let _ = save_local_state(store.vault_root(), &cfg);
+    }
+    let bind = format!("0.0.0.0:{}", cfg.listen_port);
+    let lock = Arc::new(Mutex::new(()));
+    let notify_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let nf_clone = Arc::clone(&notify_flag);
+    let _server = match P2pServer::start(
+        &bind,
+        Arc::clone(&store),
+        Arc::clone(&lock),
+        Arc::new(move |ev| match ev {
+            ServerEvent::Synced(res) => {
+                println!(
+                    "[sync-daemon] synced with {} (notes={}, prefs={}, captures={}, blobs_in={}, blobs_out={})",
+                    res.peer_device_name,
+                    res.notes_changed.len(),
+                    res.prefs_changed,
+                    res.captures_changed,
+                    res.blobs_received,
+                    res.blobs_sent,
+                );
+            }
+            ServerEvent::Notify { device_name, .. } => {
+                println!("[sync-daemon] notify from {device_name}");
+                nf_clone.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+            ServerEvent::Error(e) => {
+                eprintln!("[sync-daemon] incoming error: {e}");
+            }
+        }),
+    ) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to start P2P daemon on {bind}: {err}");
+            return 1;
+        }
+    };
+
+    println!(
+        "Sanxiu P2P sync-daemon listening on {bind}\n  vault: {}\n  device: {} ({})\n  token: {}\n  peers: {}",
+        store.vault_root().display(),
+        cfg.device_name,
+        cfg.device_id,
+        redact_sync_token(&cfg.sync_token),
+        cfg.peers.len()
+    );
+
+    let mut last_poll = Instant::now() - Duration::from_secs(HEARTBEAT_SECS);
+    loop {
+        let triggered = notify_flag.swap(false, std::sync::atomic::Ordering::Relaxed);
+        if triggered || last_poll.elapsed() >= Duration::from_secs(HEARTBEAT_SECS) {
+            last_poll = Instant::now();
+            if let Ok(state) = load_local_state(store.vault_root()) {
+                for peer in state.peers.iter().filter(|p| p.enabled) {
+                    match sync_with_peer(&store, &peer.address, &lock) {
+                        Ok(res) if !res.already_up_to_date => {
+                            println!(
+                                "[sync-daemon] pulled from {} ({}): notes={}, prefs={}, captures={}",
+                                peer.name,
+                                peer.address,
+                                res.notes_changed.len(),
+                                res.prefs_changed,
+                                res.captures_changed
+                            );
+                        }
+                        Ok(_) => {}
+                        Err(err) => {
+                            eprintln!(
+                                "[sync-daemon] peer {} ({}) unreachable: {err}",
+                                peer.name, peer.address
+                            );
+                        }
+                    }
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn redact_sync_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return "<unset>".to_owned();
+    }
+    if trimmed.chars().count() <= 4 {
+        "****".to_owned()
+    } else {
+        let prefix: String = trimmed.chars().take(4).collect();
+        format!("{prefix}****")
+    }
+}
+
+/// CLI helper: `writer sync-now`
+pub(crate) fn run_sync_now_cli(vault: &Path) -> i32 {
+    let store = match WriterStore::open_exclusive(vault) {
+        Ok(s) => s,
+        Err(err) => {
+            eprintln!("Failed to open vault {}: {err}", vault.display());
+            return 1;
+        }
+    };
+    let cfg = load_local_state(store.vault_root()).unwrap_or_default();
+    let enabled: Vec<_> = cfg.peers.iter().filter(|p| p.enabled).collect();
+    if enabled.is_empty() {
+        println!("No enabled peers configured in {}", vault.display());
+        return 0;
+    }
+    let lock = Mutex::new(());
+    let mut exit_code = 0;
+    for peer in enabled {
+        match sync_with_peer(&store, &peer.address, &lock) {
+            Ok(res) if res.already_up_to_date => {
+                println!("✓ {} ({}) — already up to date", peer.name, peer.address);
+            }
+            Ok(res) => {
+                println!(
+                    "✓ {} ({}) — notes:{}, groups:{}, prefs:{}, captures:{}, conflicts:{}, blobs_in:{}, blobs_out:{}",
+                    peer.name,
+                    peer.address,
+                    res.notes_changed.len(),
+                    res.groups_changed,
+                    res.prefs_changed,
+                    res.captures_changed,
+                    res.conflicts_created.len(),
+                    res.blobs_received,
+                    res.blobs_sent,
+                );
+            }
+            Err(err) => {
+                eprintln!("✗ {} ({}) — {err}", peer.name, peer.address);
+                exit_code = 1;
+            }
+        }
+    }
+    exit_code
+}
+
+/// CLI helper: `writer sync-status`
+pub(crate) fn run_sync_status_cli(vault: &Path) -> i32 {
+    let cfg = load_local_state(vault).unwrap_or_default();
+    println!("Vault:       {}", vault.display());
+    println!("Device:      {} ({})", cfg.device_name, cfg.device_id);
+    println!("Listen port: {}", cfg.listen_port);
+    println!("Sync token:  {}", redact_sync_token(&cfg.sync_token));
+    println!("Auto sync:   {}", cfg.auto_sync);
+    println!("Peers ({}):", cfg.peers.len());
+    for p in &cfg.peers {
+        println!(
+            "  - [{}] {} ({})",
+            if p.enabled { "on" } else { "off" },
+            p.name,
+            p.address
+        );
+    }
+    let ts = discover_tailscale_peers();
+    if !ts.is_empty() {
+        println!("Tailscale peers discovered ({}):", ts.len());
+        for t in ts {
+            println!(
+                "  - [{}] {} ({} · {})",
+                if t.online { "online" } else { "offline" },
+                t.hostname,
+                t.ip,
+                t.os
+            );
+        }
+    }
+    0
+}

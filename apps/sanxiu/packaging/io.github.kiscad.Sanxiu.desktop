@@ -1,0 +1,16 @@
+[Desktop Entry]
+Type=Application
+Name=Sanxiu
+Name[zh_CN]=散修 Sanxiu
+GenericName=Personal Learning Center
+GenericName[zh_CN]=个人学习中心
+Comment=Organize reading notes and write in a personal library
+Comment[zh_CN]=整理阅读笔记，在个人文库中专注写作
+Exec=sanxiu
+Icon=io.github.kiscad.Sanxiu
+StartupWMClass=io.github.kiscad.Sanxiu
+Terminal=false
+Categories=Office;WordProcessor;
+Keywords=Learning;Notes;Writing;Markdown;
+Keywords[zh_CN]=学习;阅读;笔记;写作;Markdown;
+StartupNotify=true

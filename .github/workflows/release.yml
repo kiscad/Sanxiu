@@ -120,12 +120,12 @@ jobs:
           SANXIU_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
-          python3 -B apps/writer/packaging/candidate.py build dist/candidate-linux --profile daily
-          dist/candidate-linux/writer --version
-          dist/candidate-linux/writer doctor
+          python3 -B apps/sanxiu/packaging/candidate.py build dist/candidate-linux --profile daily
+          dist/candidate-linux/sanxiu --version
+          dist/candidate-linux/sanxiu doctor
 
           mkdir -p dist/out dist/nfpm-stage
-          cp -p dist/candidate-linux/writer dist/nfpm-stage/writer
+          cp -p dist/candidate-linux/sanxiu dist/nfpm-stage/sanxiu
           cp -p dist/candidate-linux/release.json dist/nfpm-stage/release.json
           cp -p dist/candidate-linux/io.github.kiscad.Sanxiu.desktop dist/nfpm-stage/io.github.kiscad.Sanxiu.desktop
           cp -p dist/candidate-linux/sanxiu.svg dist/nfpm-stage/sanxiu.svg
@@ -133,7 +133,7 @@ jobs:
           cp -p dist/candidate-linux/sanxiu-512.png dist/nfpm-stage/sanxiu-512.png
 
           export SANXIU_STAGE="$PWD/dist/nfpm-stage"
-          python3 -c 'import os, pathlib; p = pathlib.Path("apps/writer/packaging/nfpm.yaml").read_text(); p = p.replace("${SANXIU_VERSION}", os.environ["SANXIU_VERSION"]).replace("${SANXIU_STAGE}", os.environ["SANXIU_STAGE"]); pathlib.Path("dist/nfpm.yaml").write_text(p)'
+          python3 -c 'import os, pathlib; p = pathlib.Path("apps/sanxiu/packaging/nfpm.yaml").read_text(); p = p.replace("${SANXIU_VERSION}", os.environ["SANXIU_VERSION"]).replace("${SANXIU_STAGE}", os.environ["SANXIU_STAGE"]); pathlib.Path("dist/nfpm.yaml").write_text(p)'
 
           printf 'deb\n' > dist/nfpm-stage/install-mode
           DEB_OUT="dist/out/sanxiu_${SANXIU_VERSION}_amd64.deb"
@@ -174,10 +174,10 @@ jobs:
           SANXIU_TAG: ${{ needs.validate.outputs.tag }}
         run: |
           set -euo pipefail
-          python3 -B apps/writer/packaging/candidate.py build dist/candidate-macos --profile daily
+          python3 -B apps/sanxiu/packaging/candidate.py build dist/candidate-macos --profile daily
           mkdir -p dist/out
 
-          python3 -B apps/writer/packaging/mac_dmg.py \
+          python3 -B apps/sanxiu/packaging/mac_dmg.py \
             dist/candidate-macos \
             "dist/out/sanxiu-${SANXIU_TAG}-macos-arm64.dmg"
           ls -lh dist/out
@@ -218,7 +218,7 @@ jobs:
             echo "::warning::SANXIU_RELEASE_SIGNING_KEY secret is not configured; latest.json.sig will not be generated."
           fi
 
-          python3 -B apps/writer/packaging/publish_release.py manifest \
+          python3 -B apps/sanxiu/packaging/publish_release.py manifest \
             --dist-dir dist/artifacts \
             --version "${SANXIU_VERSION}" \
             --sequence "${SANXIU_SEQUENCE}" \

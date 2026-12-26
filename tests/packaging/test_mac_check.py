@@ -14,7 +14,7 @@ from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.dont_write_bytecode = True
-sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packaging"))
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/sanxiu/packaging"))
 import mac_check
 
 ARM = "aarch64-apple-darwin"
@@ -135,7 +135,7 @@ class MacCheckTests(unittest.TestCase):
         meta = {
             "commit": "a",
             "target": INTEL,
-            "writer_sha256": "digest",
+            "sanxiu_sha256": "digest",
             "build": "id",
             "source": "source",
         }

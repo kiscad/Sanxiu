@@ -1,11 +1,13 @@
 [workspace]
 resolver = "2"
 members = [
-    "apps/writer",
-    "crates/writer-core",
-    "crates/writer-io",
-    "crates/writer-store",
-    "crates/writer-ui",
+    "apps/sanxiu",
+    "crates/sanxiu-core",
+    "crates/sanxiu-export",
+    "crates/sanxiu-store",
+    "crates/sanxiu-sync",
+    "crates/sanxiu-ui",
+    "crates/sanxiu-updater",
 ]
 
 [workspace.package]
@@ -31,10 +33,12 @@ tempfile = "3.14"
 syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 
-writer-core = { path = "crates/writer-core" }
-writer-io = { path = "crates/writer-io" }
-writer-store = { path = "crates/writer-store" }
-writer-ui = { path = "crates/writer-ui" }
+sanxiu-core = { path = "crates/sanxiu-core" }
+sanxiu-export = { path = "crates/sanxiu-export" }
+sanxiu-store = { path = "crates/sanxiu-store" }
+sanxiu-sync = { path = "crates/sanxiu-sync" }
+sanxiu-ui = { path = "crates/sanxiu-ui" }
+sanxiu-updater = { path = "crates/sanxiu-updater" }
 
 [profile.release]
 strip = "symbols"

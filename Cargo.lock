@@ -6662,6 +6662,133 @@ dependencies = [
 ]
 
 [[package]]
+name = "sanxiu"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "base64 0.22.1",
+ "gpui-kit",
+ "image",
+ "libc",
+ "resvg",
+ "rusqlite",
+ "sanxiu-core",
+ "sanxiu-export",
+ "sanxiu-store",
+ "sanxiu-sync",
+ "sanxiu-ui",
+ "sanxiu-updater",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "tracing",
+ "tracing-subscriber",
+ "unicode-segmentation",
+ "uuid",
+]
+
+[[package]]
+name = "sanxiu-core"
+version = "0.1.0"
+dependencies = [
+ "ropey 1.6.1",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.21",
+ "unicode-segmentation",
+ "uuid",
+]
+
+[[package]]
+name = "sanxiu-export"
+version = "0.1.0"
+dependencies = [
+ "latex-rust",
+ "roxmltree",
+ "sanxiu-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "time",
+ "zip",
+]
+
+[[package]]
+name = "sanxiu-store"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "image",
+ "rusqlite",
+ "rustix",
+ "sanxiu-core",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "thiserror 2.0.21",
+ "unicode-segmentation",
+ "url",
+ "uuid",
+]
+
+[[package]]
+name = "sanxiu-sync"
+version = "0.1.0"
+dependencies = [
+ "flate2",
+ "rusqlite",
+ "sanxiu-core",
+ "sanxiu-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "uuid",
+]
+
+[[package]]
+name = "sanxiu-ui"
+version = "0.1.0"
+dependencies = [
+ "async-channel",
+ "async-io",
+ "core-text",
+ "gpui-kit",
+ "image",
+ "imagesize",
+ "latex-rust",
+ "libc",
+ "mermaid-rs-renderer",
+ "resvg",
+ "roxmltree",
+ "sanxiu-core",
+ "syntect",
+ "tempfile",
+ "two-face",
+]
+
+[[package]]
+name = "sanxiu-updater"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "ed25519-dalek",
+ "flate2",
+ "sanxiu-store",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "ureq",
+]
+
+[[package]]
 name = "schannel"
 version = "0.1.31"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -9172,106 +9299,6 @@ name = "writeable"
 version = "0.6.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3ad82d2a33cdc9674dc7465672f271e096168fcdbe0f799d9e6db8c5892679dc"
-
-[[package]]
-name = "writer"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "base64 0.22.1",
- "ed25519-dalek",
- "flate2",
- "gpui-kit",
- "image",
- "libc",
- "resvg",
- "rusqlite",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tar",
- "tempfile",
- "tracing",
- "tracing-subscriber",
- "unicode-segmentation",
- "ureq",
- "uuid",
- "writer-core",
- "writer-io",
- "writer-store",
- "writer-ui",
-]
-
-[[package]]
-name = "writer-core"
-version = "0.1.0"
-dependencies = [
- "ropey 1.6.1",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "thiserror 2.0.21",
- "unicode-segmentation",
- "uuid",
-]
-
-[[package]]
-name = "writer-io"
-version = "0.1.0"
-dependencies = [
- "latex-rust",
- "roxmltree",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "time",
- "writer-core",
- "zip",
-]
-
-[[package]]
-name = "writer-store"
-version = "0.1.0"
-dependencies = [
- "base64 0.22.1",
- "flate2",
- "image",
- "rusqlite",
- "rustix",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
- "thiserror 2.0.21",
- "unicode-segmentation",
- "url",
- "uuid",
- "writer-core",
-]
-
-[[package]]
-name = "writer-ui"
-version = "0.1.0"
-dependencies = [
- "async-channel",
- "async-io",
- "core-text",
- "gpui-kit",
- "image",
- "imagesize",
- "latex-rust",
- "libc",
- "mermaid-rs-renderer",
- "resvg",
- "roxmltree",
- "syntect",
- "tempfile",
- "two-face",
- "writer-core",
- "writer-store",
-]
 
 [[package]]
 name = "x11"
