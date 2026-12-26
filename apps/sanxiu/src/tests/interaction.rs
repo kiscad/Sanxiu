@@ -246,6 +246,106 @@ fn quick_open_keyboard_activation(cx: &mut TestAppContext) {
         );
     });
 }
+
+#[gpui_kit::test]
+fn library_tree_labels_align_siblings_and_indent_children(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    v.simulate_resize(size(px(1360.), px(840.)));
+    v.update(|_, cx| {
+        ws.update(cx, |s, cx| {
+            let parent = FolderId("notes-parent".into());
+            s.repo.create_group(parent.clone(), "Parent", None).unwrap();
+            s.repo
+                .create_group(FolderId("notes-child".into()), "Child", Some(parent))
+                .unwrap();
+            let layout = s
+                .store
+                .create_study_project(FolderId("project".into()), "Project", now_secs())
+                .unwrap();
+            s.repo
+                .create_group(
+                    FolderId("project-child".into()),
+                    "Project child",
+                    Some(layout.main_group_id),
+                )
+                .unwrap();
+            s.expanded_projects.insert(layout.project_id);
+            s.refresh_lists();
+            cx.notify();
+        });
+    });
+    v.run_until_parked();
+
+    let inbox = v.debug_bounds("grp-label-inbox").expect("leaf group");
+    let parent = v
+        .debug_bounds("grp-label-notes-parent")
+        .expect("parent group");
+    let child = v
+        .debug_bounds("grp-label-notes-child")
+        .expect("child group");
+    assert_eq!(parent.left(), inbox.left(), "sibling group labels");
+    assert_eq!(child.left() - parent.left(), px(22.), "nested group");
+
+    let project = v.debug_bounds("proj-label-project").expect("project");
+    let main = v
+        .debug_bounds("proj-group-label-project-notes")
+        .expect("project parent group");
+    let sources = v
+        .debug_bounds("proj-group-label-project-sources")
+        .expect("project leaf group");
+    let project_child = v
+        .debug_bounds("proj-group-label-project-child")
+        .expect("project child group");
+    assert_eq!(main.left(), sources.left(), "project sibling labels");
+    assert_eq!(main.left() - project.left(), px(22.), "project group");
+    assert_eq!(
+        project_child.left() - main.left(),
+        px(22.),
+        "nested project group"
+    );
+}
+
+#[gpui_kit::test]
+fn library_search_entry_opens_quick_open(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    let search = v.debug_bounds("lib-search").expect("library search");
+    v.simulate_click(search.center(), Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(ws.read(cx).overlay, OverlayMode::QuickOpen));
+}
+
+#[gpui_kit::test]
+fn library_capture_entry_opens_research_inbox(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    let capture = v.debug_bounds("cap-entry").expect("research inbox");
+    v.simulate_click(capture.center(), Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| assert_eq!(ws.read(cx).overlay, OverlayMode::Capture));
+}
+
+#[gpui_kit::test]
+fn preferences_external_folder_entry_opens_import_dialog(cx: &mut TestAppContext) {
+    let (ws, v, _root) = setup(cx);
+    v.simulate_resize(size(px(1360.), px(840.)));
+    assert!(v.debug_bounds("btn-add-external").is_none());
+    assert!(v.debug_bounds("lib-external-folder").is_none());
+    v.simulate_keystrokes("ctrl-,");
+    v.run_until_parked();
+    v.update(|_, cx| {
+        let s = ws.read(cx);
+        assert_eq!(s.overlay, OverlayMode::PreferencesDialog);
+        assert_eq!(s.prefs_tab, PrefsTab::General);
+    });
+    let manage = v
+        .debug_bounds("btn-prefs-external-folder")
+        .expect("external-folder settings entry");
+    v.simulate_click(manage.center(), Default::default());
+    v.run_until_parked();
+    v.update(|_, cx| {
+        assert_eq!(ws.read(cx).overlay, OverlayMode::ExternalFolderDialog);
+    });
+}
+
 #[gpui_kit::test]
 fn export_does_not_type_into_body(cx: &mut TestAppContext) {
     let (ws, v, _root) = setup(cx);

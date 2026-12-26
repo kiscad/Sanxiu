@@ -1,6 +1,6 @@
 //! Sanxiu · 散修 — Linux workspace for learning and writing (GPUI + Rust)
 //! Features:
-//! - Full Library sidebar (All, Last 7 Days, Favorites, Topics, Notes, Trash) + New Group / Topic
+//! - Full Library sidebar (All, Last 7 Days, Favorites, Projects, Notes, Trash) + New Group / Project
 //! - Sheet List with Sort modes, Multi-select, Glued chains, Favorite/Trash/Put Back actions
 //! - Centered Markdown XL Editor with IME, Clipboard, Drag-select, Split View & Markup Bar
 //! - Real interactive Find & Replace (`Ctrl+F`) and Quick Open (`Ctrl+O`) using GPUI Kit `Input`
@@ -406,8 +406,8 @@ impl WriterWorkspace {
             cx.new(|cx| InputState::new(window, cx).placeholder("Enter new group name..."));
         let sheet_filter_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filter notes in group..."));
-        let project_name_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Topic name, e.g. Circuit design"));
+        let project_name_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("Project name, e.g. Circuit design"));
         let external_folder_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder("Absolute folder path (e.g. /home/user/notes)...")
@@ -583,7 +583,7 @@ impl WriterWorkspace {
         ws
     }
 
-    /// Shared disclosure chevron button for collapsible groups and topics.
+    /// Shared disclosure chevron button for collapsible groups and projects.
     pub(crate) fn disclosure_toggle(
         element_id: String,
         expanded: bool,
@@ -592,9 +592,9 @@ impl WriterWorkspace {
         theme: sanxiu_ui::theme::WriterTheme,
     ) -> gpui_kit::Stateful<gpui_kit::Div> {
         let icon_color = if on_active_row {
-            theme.active_selection_fg.opacity(0.85)
+            theme.active_selection_fg.opacity(0.9)
         } else {
-            theme.fg_muted
+            theme.fg_secondary
         };
         let hover_bg = if on_active_row {
             theme.active_selection_fg.opacity(0.16)
@@ -611,8 +611,10 @@ impl WriterWorkspace {
         } else {
             theme.bg_button
         };
+        let group_name: gpui_kit::SharedString = format!("disc-{element_id}").into();
         div()
             .id(gpui_kit::ElementId::Name(element_id.into()))
+            .group(group_name.clone())
             .role(gpui_kit::Role::Button)
             .aria_expanded(expanded)
             .aria_label(aria_label)
@@ -634,8 +636,16 @@ impl WriterWorkspace {
                     } else {
                         "icons/chevron-right.svg"
                     })
-                    .size(px(14.0)),
+                    .size(px(14.0))
+                    .text_color(icon_color)
+                    .group_hover(group_name, move |s| s.text_color(hover_fg)),
             )
+    }
+
+    /// Reserve the same horizontal slot as a disclosure button on leaf rows.
+    /// This keeps every sibling label aligned instead of letting leaves drift left.
+    pub(crate) fn disclosure_spacer() -> gpui_kit::Div {
+        div().w(px(22.0)).h(px(22.0)).flex_shrink_0()
     }
 
     fn refresh_lists(&mut self) {
@@ -1425,26 +1435,123 @@ impl Render for WriterWorkspace {
                 .p(px(10.0))
                 .flex()
                 .flex_col()
-                .gap(px(4.0))
+                .gap(px(3.0))
                 .text_sm();
+
+            lib_col = lib_col
+                .child(
+                    div()
+                        .h(px(46.0))
+                        .px(px(4.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(
+                            div()
+                                .text_lg()
+                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                .text_color(fg)
+                                .child(self.ui.text("Library", "文库")),
+                        )
+                        .child(
+                            div()
+                                .id("lib-new-note")
+                                .group("lib-new-note")
+                                .debug_selector(|| "lib-new-note".into())
+                                .role(gpui_kit::Role::Button)
+                                .aria_label(self.ui.text("New note", "新建笔记"))
+                                .w(px(28.0))
+                                .h(px(28.0))
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .rounded(px(6.0))
+                                .text_color(theme.fg_secondary)
+                                .cursor_pointer()
+                                .hover(move |h| h.bg(theme.bg_button_hover).text_color(fg))
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(|this, _, window, cx| {
+                                        cx.stop_propagation();
+                                        this.after_save(window, cx, Self::create_new_sheet);
+                                    }),
+                                )
+                                .child(
+                                    gpui_kit::svg()
+                                        .path("icons/plus.svg")
+                                        .size(px(17.0))
+                                        .text_color(theme.fg_secondary)
+                                        .group_hover("lib-new-note", move |s| s.text_color(fg)),
+                                ),
+                        ),
+                )
+                .child({
+                    let quick_key = keys::label(Cmd::Quick, cx);
+                    div()
+                        .id("lib-search")
+                        .group("lib-search")
+                        .debug_selector(|| "lib-search".into())
+                        .role(gpui_kit::Role::Button)
+                        .aria_label(self.ui.text("Search library", "搜索文库"))
+                        .h(px(32.0))
+                        .mx(px(4.0))
+                        .mb(px(8.0))
+                        .px(px(10.0))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(8.0))
+                        .rounded(px(7.0))
+                        .border_1()
+                        .border_color(hairline)
+                        .bg(theme.bg_editor)
+                        .text_color(muted)
+                        .cursor_pointer()
+                        .hover(move |h| h.bg(theme.bg_button_hover).text_color(fg))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, _, window, cx| {
+                                cx.stop_propagation();
+                                this.run_command(Cmd::Quick, window, cx);
+                            }),
+                        )
+                        .child(
+                            gpui_kit::svg()
+                                .path("icons/search.svg")
+                                .size(px(14.0))
+                                .text_color(muted)
+                                .group_hover("lib-search", move |s| s.text_color(fg)),
+                        )
+                        .child(
+                            div()
+                                .min_w_0()
+                                .flex_1()
+                                .truncate()
+                                .child(self.ui.text("Search library", "搜索文库")),
+                        )
+                        .when(!quick_key.is_empty(), |row| {
+                            row.child(div().text_xs().text_color(muted).child(quick_key))
+                        })
+                });
 
             let smart_items = [
                 (
                     "lib-all",
                     "book-open",
-                    self.ui.text("All", "全部"),
+                    self.ui.text("All notes", "全部笔记"),
                     LibraryFilterView::All,
                 ),
                 (
                     "lib-7d",
                     "calendar",
-                    self.ui.text("Edited in 7 days", "近七天修改"),
+                    self.ui.text("Recent edits", "最近编辑"),
                     LibraryFilterView::Last7Days,
                 ),
                 (
                     "lib-fav",
                     "star",
-                    self.ui.text("Favorites", "个人收藏"),
+                    self.ui.text("Favorites", "收藏"),
                     LibraryFilterView::Favorites,
                 ),
             ];
@@ -1455,9 +1562,11 @@ impl Render for WriterWorkspace {
                         .id(id)
                         .role(gpui_kit::Role::TreeItem)
                         .aria_label(label)
+                        .flex_shrink_0()
                         .px(px(8.0))
                         .py(px(4.0))
-                        .rounded(px(5.0))
+                        .min_h(px(32.0))
+                        .rounded(px(6.0))
                         .bg(if is_active { sidebar_sel_bg } else { bg_lib })
                         .when(!is_active, |row| row.hover(|h| h.bg(theme.bg_button_hover)))
                         .text_color(if is_active && self.ui.library_focus.is_focused(window) {
@@ -1491,37 +1600,57 @@ impl Render for WriterWorkspace {
                                     },
                                 ),
                         )
-                        .child(label),
+                        .child(div().min_w_0().flex_1().truncate().child(label)),
                 );
             }
 
+            lib_col = lib_col.child(self.capture_entry(cx));
             lib_col = self.render_projects(lib_col, window, cx);
             // NOTES section
             lib_col = lib_col.child(
                 div()
+                    .mt(px(6.0))
                     .pt(px(10.0))
                     .pb(px(2.0))
+                    .pl(px(8.0))
+                    .pr(px(4.0))
+                    .border_t_1()
+                    .border_color(hairline)
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .justify_between()
                     .text_xs()
+                    .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                     .text_color(muted)
                     .child(self.ui.text("NOTES", "笔记"))
                     .child(
                         div()
                             .id("btn-add-group")
+                            .group("btn-add-group")
                             .role(gpui_kit::Role::Button)
                             .aria_label(self.ui.text("New group", "新建组"))
-                            .px(px(5.0))
-                            .rounded(px(3.0))
+                            .w(px(22.0))
+                            .h(px(22.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.0))
                             .cursor_pointer()
+                            .hover(move |h| h.bg(theme.bg_button_hover))
                             .on_mouse_down(
                                 MouseButton::Left,
                                 cx.listener(|this, _, window, cx| {
                                     this.create_new_group(None, window, cx)
                                 }),
                             )
-                            .child("+"),
+                            .child(
+                                gpui_kit::svg()
+                                    .path("icons/plus.svg")
+                                    .size(px(14.0))
+                                    .text_color(theme.fg_secondary)
+                                    .group_hover("btn-add-group", move |s| s.text_color(fg)),
+                            ),
                     ),
             );
             for (g, depth, has_children) in self.flattened_notes_tree() {
@@ -1533,7 +1662,7 @@ impl Render for WriterWorkspace {
                 let is_active = self.library_view == LibraryFilterView::Group(gid.clone());
                 let is_collapsed = self.collapsed_groups.contains(&gid);
                 let is_renaming = self.renaming_group.as_ref() == Some(&gid);
-                let indent_px = 8.0 + (depth as f32) * 14.0;
+                let indent_px = 4.0 + (depth.min(8) as f32) * 22.0;
 
                 if is_renaming {
                     lib_col = lib_col.child(
@@ -1543,7 +1672,14 @@ impl Render for WriterWorkspace {
                             .py(px(2.0))
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(6.0))
+                            .child(Self::disclosure_spacer())
+                            .child(
+                                gpui_kit::svg()
+                                    .path("icons/folder.svg")
+                                    .size(px(16.0))
+                                    .text_color(theme.fg_secondary),
+                            )
                             .child(div().flex_1().child(Input::new(&self.rename_input)))
                             .child(
                                 div()
@@ -1575,10 +1711,12 @@ impl Render for WriterWorkspace {
                         cx,
                     )
                     .pl(px(indent_px))
-                    .pr(px(8.0))
+                    .pr(px(4.0))
                     .py(px(4.0))
-                    .rounded(px(5.0))
+                    .min_h(px(32.0))
+                    .rounded(px(6.0))
                     .bg(if is_active { sidebar_sel_bg } else { bg_lib })
+                    .when(!is_active, |row| row.hover(|h| h.bg(theme.bg_button_hover)))
                     .text_color(if is_active && self.ui.library_focus.is_focused(window) {
                         theme.active_selection_fg
                     } else {
@@ -1586,7 +1724,7 @@ impl Render for WriterWorkspace {
                     })
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(6.0))
                     .cursor_pointer()
                     .on_mouse_down(
                         MouseButton::Left,
@@ -1640,6 +1778,8 @@ impl Render for WriterWorkspace {
                             }),
                         ),
                     );
+                } else {
+                    row = row.child(Self::disclosure_spacer());
                 }
 
                 let name = if g.id.0 == "inbox" && g.name == "Inbox" {
@@ -1647,95 +1787,104 @@ impl Render for WriterWorkspace {
                 } else {
                     &g.name
                 };
+                let label_debug = format!("grp-label-{}", g.id.0);
+                let row_focused = is_active && self.ui.library_focus.is_focused(window);
                 row = row
+                    .flex_shrink_0()
                     .role(gpui_kit::Role::TreeItem)
                     .aria_label(name.to_owned())
-                    .child(div().flex_1().min_w_0().truncate().child(name.to_owned()))
-                    .child(div().text_xs().child(g.sheet_count.to_string()));
-                lib_col = lib_col.child(row);
-            }
-
-            lib_col = lib_col.child(self.capture_entry(cx));
-
-            // EXTERNAL FOLDERS section (I07)
-            lib_col = lib_col.child(
-                div()
-                    .pt(px(10.0))
-                    .pb(px(2.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .text_xs()
-                    .text_color(muted)
-                    .child(self.ui.text("EXTERNAL FOLDERS", "外部文件夹"))
+                    .child(
+                        gpui_kit::svg()
+                            .path(if has_children && !is_collapsed {
+                                "icons/folder-open.svg"
+                            } else {
+                                "icons/folder.svg"
+                            })
+                            .size(px(16.0))
+                            .text_color(if row_focused {
+                                theme.active_selection_fg
+                            } else {
+                                theme.fg_secondary
+                            }),
+                    )
                     .child(
                         div()
-                            .id("btn-add-external")
-                            .role(gpui_kit::Role::Button)
-                            .aria_label(self.ui.text("External folder", "外部文件夹"))
-                            .px(px(5.0))
-                            .rounded(px(3.0))
-                            .cursor_pointer()
-                            .on_mouse_down(
-                                MouseButton::Left,
-                                cx.listener(|this, _, window, cx| {
-                                    this.open_external_folder_dialog(window, cx)
-                                }),
-                            )
-                            .child("+"),
-                    ),
-            );
-            if let Some(ext_path) = &self.external_mount_path {
-                let dir_label = ext_path
-                    .file_name()
-                    .map(|n| n.to_string_lossy().to_string())
-                    .unwrap_or_else(|| ext_path.display().to_string());
-                lib_col = lib_col.child(
-                    div()
-                        .id("lib-external-folder")
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(5.0))
-                        .text_xs()
-                        .cursor_pointer()
-                        .on_mouse_down(
-                            MouseButton::Left,
-                            cx.listener(|this, _, window, cx| {
-                                this.open_external_folder_dialog(window, cx)
-                            }),
-                        )
-                        .child(format!("📂 {dir_label} ({})", self.external_files.len())),
-                );
+                            .debug_selector(move || label_debug.clone())
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .child(name.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if row_focused {
+                                theme.active_selection_fg.opacity(0.85)
+                            } else {
+                                muted
+                            })
+                            .child(g.sheet_count.to_string()),
+                    );
+                lib_col = lib_col.child(row);
             }
 
             // TRASH
             let trash_active = self.library_view == LibraryFilterView::Trash;
             lib_col = lib_col.child(
                 div()
-                    .id("lib-trash")
-                    .mt(px(12.0))
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .rounded(px(5.0))
-                    .bg(if trash_active { sidebar_sel_bg } else { bg_lib })
-                    .text_color(
-                        if trash_active && self.ui.library_focus.is_focused(window) {
-                            theme.active_selection_fg
-                        } else {
-                            muted
-                        },
-                    )
-                    .cursor_pointer()
-                    .on_mouse_down(
-                        MouseButton::Left,
-                        cx.listener(|this, _, w, cx| {
-                            w.focus(&this.ui.library_focus, cx);
-                            this.after_save(w, cx, |s, _, cx| {
-                                s.select_library_view(LibraryFilterView::Trash, cx)
-                            });
-                        }),
-                    )
-                    .child(self.ui.text("Trash", "废纸篓")),
+                    .mt(px(8.0))
+                    .pt(px(8.0))
+                    .border_t_1()
+                    .border_color(hairline)
+                    .flex_shrink_0()
+                    .child(
+                        div()
+                            .id("lib-trash")
+                            .role(gpui_kit::Role::TreeItem)
+                            .aria_label(self.ui.text("Trash", "废纸篓"))
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .min_h(px(32.0))
+                            .rounded(px(6.0))
+                            .bg(if trash_active { sidebar_sel_bg } else { bg_lib })
+                            .when(!trash_active, |row| {
+                                row.hover(|h| h.bg(theme.bg_button_hover))
+                            })
+                            .text_color(
+                                if trash_active && self.ui.library_focus.is_focused(window) {
+                                    theme.active_selection_fg
+                                } else {
+                                    fg
+                                },
+                            )
+                            .cursor_pointer()
+                            .on_mouse_down(
+                                MouseButton::Left,
+                                cx.listener(|this, _, w, cx| {
+                                    w.focus(&this.ui.library_focus, cx);
+                                    this.after_save(w, cx, |s, _, cx| {
+                                        s.select_library_view(LibraryFilterView::Trash, cx)
+                                    });
+                                }),
+                            )
+                            .flex()
+                            .items_center()
+                            .gap(px(9.0))
+                            .child(
+                                gpui_kit::svg()
+                                    .path("icons/trash.svg")
+                                    .size(px(15.0))
+                                    .text_color(
+                                        if trash_active && self.ui.library_focus.is_focused(window)
+                                        {
+                                            theme.active_selection_fg
+                                        } else {
+                                            theme.fg_secondary
+                                        },
+                                    ),
+                            )
+                            .child(self.ui.text("Trash", "废纸篓")),
+                    ),
             );
 
             panes = panes.child(lib_col.overflow_y_scrollbar()).child(

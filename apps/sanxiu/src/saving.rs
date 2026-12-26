@@ -486,6 +486,17 @@ impl WriterWorkspace {
         cx.notify();
     }
 
+    /// Check the idle background-sync boundary without blocking the UI thread.
+    /// The sync worker calls `flush()` after capturing any newly queued edits.
+    pub(super) fn background_sync_ready(&mut self, cx: &mut Context<Self>) -> bool {
+        self.drain_edits(cx);
+        self.collect_receipts(cx);
+        self.save_error.is_none()
+            && !self.saves.pending()
+            && !self.has_child(cx)
+            && !self.has_interrupted_draft(cx)
+    }
+
     /// Guard synchronous command boundaries (also used by direct API callers).
     /// Interactive paths defer the command while receipts are outstanding.
     pub(super) fn saved(&mut self, cx: &mut Context<Self>) -> bool {

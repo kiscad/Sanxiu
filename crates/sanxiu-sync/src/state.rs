@@ -16,6 +16,121 @@ use sanxiu_core::NoteId;
 
 pub const SYNC_STATE_REL: &str = "local/p2p_sync.json";
 pub const P2P_FORMAT_VERSION: u32 = 1;
+pub const SEED_DEMO_NOTE_ID: &str = "demo-m03";
+pub const SEED_DEMO_NOTE_SOURCE: &str = "# 合上书，我还记得什么？\n## 先试着讲一遍\n主动回忆(fn)时，我才发现，有些概念读着很熟，自己却讲不清楚。\n\n## 给自己出一道题\n> 如果要教朋友一个刚学会的概念，我会举什么例子？\n\n- 合上资料，用自己的话解释一次。\n- 对照原文，补上刚才漏掉的条件。\n- 明天换个例子，再试一次。";
+
+pub(crate) fn is_pristine_seed_doc(id: &str, row: &Value, doc: &Value) -> bool {
+    id == SEED_DEMO_NOTE_ID
+        && row["group_id"].as_str() == Some("inbox")
+        && row["head_rev"].as_u64() == Some(0)
+        && row["deleted"] == 0
+        && row["favorite"] == 0
+        && row["material"] == 0
+        && doc["source"].as_str() == Some(SEED_DEMO_NOTE_SOURCE)
+        && doc["bound"].as_array().is_some_and(Vec::is_empty)
+}
+
+fn state_has_only_default_inbox(st: &sanxiu_store::file_library::State) -> bool {
+    let nodes = st.directory["nodes"]
+        .as_array()
+        .map(Vec::as_slice)
+        .unwrap_or(&[]);
+    nodes.iter().all(|n| {
+        n["id"].as_str() == Some("inbox")
+            && n["name"].as_str() == Some("Inbox")
+            && n["deleted"] == 0
+            && n["archived"] == 0
+    })
+}
+
+fn state_has_empty_relations(st: &sanxiu_store::file_library::State) -> bool {
+    [
+        "keywords",
+        "sheet_keywords",
+        "sheet_goals",
+        "sheet_pins",
+        "glue_members",
+        "filters",
+    ]
+    .iter()
+    .all(|t| st.relations[*t].as_array().is_none_or(Vec::is_empty))
+}
+
+pub(crate) fn state_is_pristine_seed_only(st: &sanxiu_store::file_library::State) -> bool {
+    if !st.history.is_empty()
+        || !st.media["assets"].as_array().is_none_or(Vec::is_empty)
+        || !state_has_only_default_inbox(st)
+        || !state_has_empty_relations(st)
+    {
+        return false;
+    }
+    if st.notes.is_empty() {
+        return true;
+    }
+    if st.notes.len() == 1
+        && let (Some(row), Some(doc)) = (st.notes.get(SEED_DEMO_NOTE_ID), st.docs.get(SEED_DEMO_NOTE_ID))
+    {
+        return is_pristine_seed_doc(SEED_DEMO_NOTE_ID, row, doc);
+    }
+    false
+}
+
+/// Returns `true` when the vault has no user data yet (completely empty, or only
+/// contains the unmodified first-launch welcome note `demo-m03` in the default Inbox).
+pub fn vault_is_pristine_for_adoption(store: &WriterStore, manifest: &SyncManifest) -> bool {
+    if !manifest.history.is_empty() || !manifest.captures.is_empty() {
+        return false;
+    }
+    if manifest.notes.is_empty() {
+        return true;
+    }
+    if manifest.notes.len() == 1
+        && manifest.notes.contains_key(SEED_DEMO_NOTE_ID)
+        && manifest.assets.is_empty()
+        && let Ok(snap) = store.writer().snapshot()
+    {
+        return state_is_pristine_seed_only(snap.state());
+    }
+    false
+}
+
+/// Atomically update ONLY user-editable sync settings (`device_name`, `listen_port`,
+/// `sync_token`, `auto_sync`, `peers`) on disk without clobbering causal state
+/// (`notes`, `groups`, `tombstones`, `clock`, `synced_library_id`, `peer_watermarks`).
+pub fn save_user_config(
+    vault_root: &Path,
+    config: &LocalSyncState,
+) -> Result<LocalSyncState, StoreError> {
+    let mut disk = load_local_state(vault_root)?;
+    disk.device_name = config.device_name.clone();
+    disk.listen_port = config.listen_port;
+    disk.sync_token = config.sync_token.clone();
+    disk.auto_sync = config.auto_sync;
+    let existing_by_addr: BTreeMap<String, PeerConfig> = disk
+        .peers
+        .iter()
+        .map(|p| (super::transport::normalize_peer_addr(&p.address), p.clone()))
+        .collect();
+    disk.peers = config
+        .peers
+        .iter()
+        .map(|p| {
+            let mut merged = p.clone();
+            let norm = super::transport::normalize_peer_addr(&p.address);
+            if let Some(prev) = existing_by_addr.get(&norm) {
+                if prev.last_sync_ms > merged.last_sync_ms {
+                    merged.last_sync_ms = prev.last_sync_ms;
+                }
+                if merged.last_peer_device_id.is_none() {
+                    merged.last_peer_device_id = prev.last_peer_device_id.clone();
+                }
+            }
+            merged
+        })
+        .collect();
+    save_local_state(vault_root, &disk)?;
+    Ok(disk)
+}
 
 pub fn sha256_hex(bytes: impl AsRef<[u8]>) -> String {
     format!("{:x}", Sha256::digest(bytes))
@@ -71,7 +186,7 @@ pub(super) fn relation_digest(val: &Value) -> String {
     canonical_bytes(val).map(sha256_hex).unwrap_or_default()
 }
 
-fn note_meta_digest(row: &Value) -> String {
+pub(super) fn note_meta_digest(row: &Value) -> String {
     let v = json!({
         "group_id": row["group_id"],
         "manual_order": row["manual_order"],
@@ -82,7 +197,7 @@ fn note_meta_digest(row: &Value) -> String {
     sha256_hex(serde_json::to_vec(&v).unwrap_or_default())
 }
 
-fn canonical_bytes(val: &Value) -> Result<Vec<u8>, StoreError> {
+pub(super) fn canonical_bytes(val: &Value) -> Result<Vec<u8>, StoreError> {
     let mut v = val.clone();
     v.sort_all_objects();
     Ok(serde_json::to_vec(&v)?)
@@ -166,7 +281,13 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
             }
             existing.clone()
         } else {
-            let t = local.clock.tick(&dev_id);
+            let t = if is_pristine_seed_doc(id, row, doc) {
+                // Untouched first-launch welcome note starts at Hlc::zero() so any real
+                // edit or deletion on another device wins cleanly without conflicting.
+                Hlc::zero()
+            } else {
+                local.clock.tick(&dev_id)
+            };
             let mut causal = NoteCausal {
                 content_sha256: content_sha.clone(),
                 content_hlc: t.clone(),
@@ -177,7 +298,9 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
             causal.push_ancestry(&content_sha);
             local.notes.insert(id.clone(), causal.clone());
             // Clear any older tombstone if this note was freshly recreated locally.
-            local.tombstones.remove(&format!("note:{id}"));
+            if !is_pristine_seed_doc(id, row, doc) {
+                local.tombstones.remove(&format!("note:{id}"));
+            }
             state_dirty = true;
             causal
         };
@@ -352,7 +475,7 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
 
     // 6. Observe `local/workspace.json` relay state.
     let ws_path = vault.join("local/workspace.json");
-    if ws_path.is_file() {
+    if ws_path.is_file() && !state_is_pristine_seed_only(st) {
         let raw = fs::read(&ws_path)?;
         let sha = sha256_hex(&raw);
         if sha != local.last_workspace_sha {
@@ -367,16 +490,24 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
                         (Some(sheet.content_id()), title)
                     })
                     .unwrap_or((None, String::new()));
-                let t = local.clock.tick(&dev_id);
-                local.relay = Some(RelayState {
-                    hlc: t,
-                    device_id: dev_id.clone(),
-                    device_name: local.device_name.clone(),
-                    workspace: ws,
-                    extras,
-                    active_content_id,
-                    active_title,
+                let same_as_current = local.relay.as_ref().is_some_and(|r| {
+                    r.workspace == ws
+                        && r.extras == extras
+                        && r.active_content_id == active_content_id
+                        && r.active_title == active_title
                 });
+                if !same_as_current {
+                    let t = local.clock.tick(&dev_id);
+                    local.relay = Some(RelayState {
+                        hlc: t,
+                        device_id: dev_id.clone(),
+                        device_name: local.device_name.clone(),
+                        workspace: ws,
+                        extras,
+                        active_content_id,
+                        active_title,
+                    });
+                }
             }
             local.last_workspace_sha = sha;
             state_dirty = true;
@@ -570,11 +701,18 @@ pub fn has_blob(vault_root: &Path, bref: &BlobRef) -> bool {
 
 /// Record a local workspace update into `local/p2p_sync.json` immediately (used when the user
 /// switches notes or moves the caret so the latest handoff position is always fresh).
+/// No-ops when the vault is a pristine first-launch seed or when the relay state is unchanged,
+/// avoiding unnecessary HLC ticks and preserving `<5ms` up-to-date heartbeat short-circuits.
 pub fn update_local_relay(
     store: &WriterStore,
     workspace: &sanxiu_store::library::WorkspaceState,
     extras: Option<&sanxiu_store::library::WorkspaceExtras>,
 ) -> Result<(), StoreError> {
+    if let Ok(snap) = store.writer().snapshot()
+        && state_is_pristine_seed_only(snap.state())
+    {
+        return Ok(());
+    }
     let vault = store.vault_root();
     let mut local = load_local_state(vault)?;
     let dev_id = local.device_id.clone();
@@ -587,13 +725,22 @@ pub fn update_local_relay(
             (Some(sheet.content_id()), title)
         })
         .unwrap_or((None, String::new()));
+    let extras_owned = extras.cloned();
+    if let Some(ref cur) = local.relay
+        && cur.workspace == *workspace
+        && cur.extras == extras_owned
+        && cur.active_content_id == active_content_id
+        && cur.active_title == active_title
+    {
+        return Ok(());
+    }
     let t = local.clock.tick(&dev_id);
     local.relay = Some(RelayState {
         hlc: t,
         device_id: dev_id,
         device_name: local.device_name.clone(),
         workspace: workspace.clone(),
-        extras: extras.cloned(),
+        extras: extras_owned,
         active_content_id,
         active_title,
     });
@@ -612,13 +759,13 @@ pub fn sheet_title(store: &WriterStore, id: &NoteId) -> String {
         .unwrap_or_else(|| id.0.clone())
 }
 
-/// Ensure a freshly initialized empty vault adopts the peer's `library_id` on first join.
+/// Ensure a freshly initialized empty (or pristine seed-only) vault adopts the peer's `library_id` on first join.
 pub fn is_empty_fresh_vault(store: &WriterStore) -> bool {
     store
         .writer()
         .snapshot()
         .ok()
-        .is_some_and(|s| s.state().notes.is_empty() && s.state().history.is_empty())
+        .is_some_and(|s| state_is_pristine_seed_only(s.state()))
 }
 
 /// Sync local directory fd for durability after atomic writes.

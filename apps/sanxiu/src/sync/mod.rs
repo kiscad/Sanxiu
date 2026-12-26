@@ -18,7 +18,7 @@ use std::time::{Duration, Instant};
 use sanxiu_sync::{
     ApplyResult, DEFAULT_PORT, LocalSyncState, P2pServer, PeerConfig, RelayState, ServerEvent,
     TailscalePeer, discover_tailscale_peers, generate_sync_token, load_local_state,
-    normalize_peer_addr, save_local_state, sync_with_peer, update_local_relay,
+    normalize_peer_addr, save_local_state, save_user_config, sync_with_peer, update_local_relay,
 };
 
 const AWAY_HANDOFF_SECS: u64 = 30;
@@ -27,6 +27,7 @@ const HEARTBEAT_SECS: u64 = 20;
 
 pub(crate) struct Panel {
     pub(crate) config: LocalSyncState,
+    config_version: u64,
     pub(crate) sync_lock: Arc<Mutex<()>>,
     server: Option<P2pServer>,
     events: Arc<Mutex<VecDeque<ServerEvent>>>,
@@ -36,6 +37,10 @@ pub(crate) struct Panel {
     pub(crate) last_sync_at: Option<Instant>,
     pub(crate) last_edit: Instant,
     pending_push: bool,
+    /// A peer requested a pull; unlike local edits, this is not gated by auto-sync.
+    pending_pull: bool,
+    /// Active note whose remote replacement is waiting for local edits to settle.
+    pending_reload: Option<NoteId>,
     deactivated_at: Option<Instant>,
     pub(crate) allow_handoff: bool,
     pub(crate) discovered: Vec<TailscalePeer>,
@@ -87,6 +92,8 @@ impl Panel {
                 if away >= Duration::from_secs(AWAY_HANDOFF_SECS)
                     && ws.sync.config.auto_sync
                     && ws.sync.has_enabled_peers()
+                    && ws.background_sync_ready(cx)
+                    && ws.sync.last_edit.elapsed() >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
                 {
                     ws.sync.allow_handoff = true;
                     ws.trigger_p2p_sync(false, cx);
@@ -98,6 +105,7 @@ impl Panel {
 
         Self {
             config,
+            config_version: 0,
             sync_lock: Arc::new(Mutex::new(())),
             server: None,
             events: Arc::new(Mutex::new(VecDeque::new())),
@@ -107,6 +115,8 @@ impl Panel {
             last_sync_at: None,
             last_edit: Instant::now(),
             pending_push: false,
+            pending_pull: false,
+            pending_reload: None,
             deactivated_at: None,
             allow_handoff: true,
             discovered: Vec::new(),
@@ -198,7 +208,10 @@ impl WriterWorkspace {
                 .timer(Duration::from_millis(350))
                 .await;
             let _ = this.update(cx, |s, cx| {
-                if s.sync.config.auto_sync && s.sync.has_enabled_peers() {
+                if s.sync.config.auto_sync
+                    && s.sync.has_enabled_peers()
+                    && s.background_sync_ready(cx)
+                {
                     s.trigger_p2p_sync(false, cx);
                 }
             });
@@ -206,19 +219,26 @@ impl WriterWorkspace {
             loop {
                 cx.background_executor().timer(Duration::from_secs(1)).await;
                 let ok = this.update(cx, |s, cx| {
+                    s.apply_pending_p2p_reload(cx);
                     s.drain_p2p_server_events(cx);
 
-                    if s.sync.busy || !s.sync.config.auto_sync || !s.sync.has_enabled_peers() {
+                    if s.sync.busy
+                        || !s.sync.has_enabled_peers()
+                        || (!s.sync.config.auto_sync && !s.sync.pending_pull)
+                    {
                         return;
                     }
-                    let push_due = s.sync.pending_push
-                        && s.sync.last_edit.elapsed() >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
-                        && s.saved(cx);
-                    let heartbeat_due = s
-                        .sync
-                        .last_sync_at
-                        .is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
-                    if push_due || heartbeat_due {
+                    let idle_for_sync = s.sync.last_edit.elapsed()
+                        >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
+                        && s.background_sync_ready(cx);
+                    let pull_due = s.sync.pending_pull && idle_for_sync;
+                    let push_due = s.sync.config.auto_sync && s.sync.pending_push && idle_for_sync;
+                    let heartbeat_due = s.sync.config.auto_sync
+                        && idle_for_sync
+                        && s.sync
+                            .last_sync_at
+                            .is_none_or(|t| t.elapsed() >= Duration::from_secs(HEARTBEAT_SECS));
+                    if pull_due || push_due || heartbeat_due {
                         s.sync.pending_push = false;
                         s.trigger_p2p_sync(false, cx);
                     }
@@ -291,7 +311,15 @@ impl WriterWorkspace {
             }
         }
         if trigger_pull && !self.sync.busy && self.sync.has_enabled_peers() {
-            self.trigger_p2p_sync(false, cx);
+            if self.background_sync_ready(cx)
+                && self.sync.last_edit.elapsed() >= Duration::from_secs(SAVE_DEBOUNCE_SECS)
+            {
+                self.trigger_p2p_sync(false, cx);
+            } else {
+                // Defer peer pull until the active typing burst settles. Keep
+                // this independent of local auto-push, which may be disabled.
+                self.sync.pending_pull = true;
+            }
         }
     }
 
@@ -322,11 +350,13 @@ impl WriterWorkspace {
             return;
         }
 
-        // Persist latest workspace relay before syncing so peers get fresh cursor/page position.
-        if let Some(ws) = self.current_workspace_state(cx) {
-            let extras = self.layout_snapshot(cx);
-            let _ = update_local_relay(&self.store, &ws, Some(&extras));
-        }
+        self.sync.pending_pull = false;
+
+        // Capture latest workspace relay in memory; persist it on the background thread
+        // so the UI thread never blocks on writer locks or fsync during editing.
+        let relay_snapshot = self
+            .current_workspace_state(cx)
+            .map(|ws| (ws, self.layout_snapshot(cx)));
 
         self.sync.busy = true;
         if manual {
@@ -338,11 +368,16 @@ impl WriterWorkspace {
         let store = Arc::clone(&self.store);
         let lock = Arc::clone(&self.sync.sync_lock);
         let generation = self.generation;
+        let config_version = self.sync.config_version;
         let chinese = self.ui.chinese;
 
         cx.spawn(async move |this, cx| {
             let outcome = cx
                 .background_spawn(async move {
+                    if let Some((ws, extras)) = relay_snapshot {
+                        let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        let _ = update_local_relay(&store, &ws, Some(&extras));
+                    }
                     let mut results = Vec::new();
                     let mut errors = Vec::new();
                     for peer in &peers {
@@ -363,7 +398,9 @@ impl WriterWorkspace {
                 let (results, errors, refreshed) = outcome;
                 s.sync.busy = false;
                 s.sync.last_sync_at = Some(Instant::now());
-                if let Some(cfg) = refreshed {
+                if let Some(cfg) = refreshed
+                    && s.sync.config_version == config_version
+                {
                     s.sync.config = cfg;
                 }
 
@@ -434,24 +471,15 @@ impl WriterWorkspace {
             self.rebuild_project_layouts();
             self.invalidate_quick_open();
 
-            // Hot-reload active sheet in place if it changed remotely and local has no unsaved edits.
+            // Hot-reload active sheet in place if it changed remotely. If the
+            // user resumed typing while the network request was in flight, keep
+            // the exact note ID and retry without ever flushing on the UI thread.
             if let Some(active_id) = self.active_sheet_id.clone()
                 && res.notes_changed.iter().any(|id| id == &active_id.0)
-                && self.saved(cx)
-                && !self.editor_session.read(cx).has_pending_input()
-                && let Ok(fresh) = self.store.load_sheet(&active_id)
             {
-                let old_caret = self.editor_session.read(cx).selection.head.0;
-                self.editor_session.update(cx, |sess, cx| {
-                    sess.switch_sheet(fresh);
-                    let clamped = sess
-                        .snapshot
-                        .text_string()
-                        .floor_char_boundary(old_caret.min(sess.snapshot.len_bytes()));
-                    sess.selection = Selection::caret(ByteOffset(clamped));
-                    cx.notify();
-                });
+                self.sync.pending_reload = Some(active_id);
             }
+            self.apply_pending_p2p_reload(cx);
 
             self.sync_continuous_stream(cx);
 
@@ -473,7 +501,7 @@ impl WriterWorkspace {
         // Automatic handoff ONLY on launch or return after >= 30s away (never forcibly switch while working!).
         if let Some(relay) = res.relay_update
             && self.sync.allow_handoff
-            && self.saved(cx)
+            && self.background_sync_ready(cx)
             && !self.has_child(cx)
             && self.overlay == OverlayMode::None
         {
@@ -482,6 +510,40 @@ impl WriterWorkspace {
         }
 
         cx.notify();
+    }
+
+    fn apply_pending_p2p_reload(&mut self, cx: &mut Context<Self>) {
+        let Some(id) = self.sync.pending_reload.clone() else {
+            return;
+        };
+        if self.active_sheet_id.as_ref() != Some(&id) {
+            // Opening another note already loaded its latest committed snapshot.
+            self.sync.pending_reload = None;
+            return;
+        }
+        if self.sync.busy
+            || !self.background_sync_ready(cx)
+            || self.editor_session.read(cx).has_pending_input()
+        {
+            return;
+        }
+
+        // This is a one-shot refresh. A later remote update will enqueue it again
+        // if storage cannot currently provide a readable snapshot.
+        self.sync.pending_reload = None;
+        if let Ok(fresh) = self.store.load_sheet(&id) {
+            let old_caret = self.editor_session.read(cx).selection.head.0;
+            self.editor_session.update(cx, |sess, cx| {
+                sess.switch_sheet(fresh);
+                let clamped = sess
+                    .snapshot
+                    .text_string()
+                    .floor_char_boundary(old_caret.min(sess.snapshot.len_bytes()));
+                sess.selection = Selection::caret(ByteOffset(clamped));
+                cx.notify();
+            });
+            self.sync_continuous_stream(cx);
+        }
     }
 
     fn apply_handoff_relay(&mut self, relay: RelayState, cx: &mut Context<Self>) {
@@ -546,6 +608,42 @@ impl WriterWorkspace {
         .detach();
     }
 
+    /// Persist only user-editable sync settings without clobbering causal state
+    /// (`notes`, `groups`, `tombstones`, `synced_library_id`) updated by background sync.
+    /// Never blocks the UI thread if `sync_lock` is currently held.
+    fn persist_p2p_user_config(&mut self, cx: &mut Context<Self>) -> Result<(), String> {
+        self.sync.config_version = self.sync.config_version.wrapping_add(1);
+        let version = self.sync.config_version;
+        let root = self.data_root.clone();
+        let snapshot = self.sync.config.clone();
+        if let Ok(_guard) = self.sync.sync_lock.try_lock() {
+            let merged = save_user_config(&root, &snapshot).map_err(|e| e.to_string())?;
+            self.sync.config = merged;
+            return Ok(());
+        }
+        let lock = Arc::clone(&self.sync.sync_lock);
+        let generation = self.generation;
+        cx.spawn(async move |this, cx| {
+            let saved = cx
+                .background_spawn(async move {
+                    let _guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    save_user_config(&root, &snapshot).ok()
+                })
+                .await;
+            let _ = this.update(cx, |s, cx| {
+                if s.generation == generation
+                    && s.sync.config_version == version
+                    && let Some(merged) = saved
+                {
+                    s.sync.config = merged;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
     pub(super) fn save_p2p_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self
             .sync
@@ -566,7 +664,7 @@ impl WriterWorkspace {
         if !token.is_empty() {
             self.sync.config.sync_token = token;
         }
-        if let Err(err) = save_local_state(&self.data_root, &self.sync.config) {
+        if let Err(err) = self.persist_p2p_user_config(cx) {
             self.sync.warning = true;
             self.sync.message = format!("保存同步配置失败：{err}");
         } else {
@@ -588,7 +686,7 @@ impl WriterWorkspace {
         self.sync
             .token_input
             .update(cx, |i, cx| i.set_value(tok, window, cx));
-        let _ = save_local_state(&self.data_root, &self.sync.config);
+        let _ = self.persist_p2p_user_config(cx);
         self.sync.warning = false;
         self.sync.message = self
             .ui
@@ -602,7 +700,7 @@ impl WriterWorkspace {
 
     pub(super) fn toggle_p2p_auto_sync(&mut self, cx: &mut Context<Self>) {
         self.sync.config.auto_sync = !self.sync.config.auto_sync;
-        let _ = save_local_state(&self.data_root, &self.sync.config);
+        let _ = self.persist_p2p_user_config(cx);
         cx.notify();
     }
 
@@ -646,7 +744,7 @@ impl WriterWorkspace {
             last_sync_ms: 0,
             last_peer_device_id: None,
         });
-        let _ = save_local_state(&self.data_root, &self.sync.config);
+        let _ = self.persist_p2p_user_config(cx);
         self.sync
             .peer_addr_input
             .update(cx, |i, cx| i.set_value(String::new(), window, cx));
@@ -656,13 +754,15 @@ impl WriterWorkspace {
         self.sync.warning = false;
         self.sync.message = self.ui.text("Peer added", "已添加设备").into();
         cx.notify();
-        self.trigger_p2p_sync(true, cx);
+        self.after_save(window, cx, |s, _, cx| {
+            s.trigger_p2p_sync(true, cx);
+        });
     }
 
     pub(super) fn toggle_p2p_peer(&mut self, idx: usize, cx: &mut Context<Self>) {
         if let Some(peer) = self.sync.config.peers.get_mut(idx) {
             peer.enabled = !peer.enabled;
-            let _ = save_local_state(&self.data_root, &self.sync.config);
+            let _ = self.persist_p2p_user_config(cx);
             cx.notify();
         }
     }
@@ -670,7 +770,7 @@ impl WriterWorkspace {
     pub(super) fn remove_p2p_peer(&mut self, idx: usize, cx: &mut Context<Self>) {
         if idx < self.sync.config.peers.len() {
             self.sync.config.peers.remove(idx);
-            let _ = save_local_state(&self.data_root, &self.sync.config);
+            let _ = self.persist_p2p_user_config(cx);
             cx.notify();
         }
     }

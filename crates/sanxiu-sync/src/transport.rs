@@ -8,10 +8,11 @@
 //! - Lightweight `NOTIFY` ping so peers pull changes within ~1-2 seconds
 //! - Optional `tailscale status --json` auto-discovery for one-click pairing
 use super::hlc::physical_now_ms;
-use super::merge::{diff_missing_blobs, merge_and_apply};
+use super::merge::{diff_missing_blobs, merge_and_apply_with_options};
 use super::model::{ApplyResult, BlobRef, DEFAULT_PORT, SyncManifest, TailscalePeer};
 use super::state::{
-    P2P_FORMAT_VERSION, build_manifest, load_local_state, read_blob, save_local_state, sha256_hex,
+    P2P_FORMAT_VERSION, SEED_DEMO_NOTE_ID, build_manifest, compute_summary_digest,
+    load_local_state, read_blob, save_local_state, sha256_hex, vault_is_pristine_for_adoption,
 };
 use sanxiu_store::schema::StoreError;
 use sanxiu_store::writer_queue::WriterStore;
@@ -84,8 +85,15 @@ fn ct_eq(a: &str, b: &str) -> bool {
     std::hint::black_box(diff) == 0
 }
 
-fn manifest_is_empty(m: &SyncManifest) -> bool {
-    m.notes.is_empty() && m.history.is_empty() && m.captures.is_empty()
+fn strip_pristine_seed_for_wire(manifest: &SyncManifest) -> SyncManifest {
+    let mut wire = manifest.clone();
+    if wire.notes.remove(SEED_DEMO_NOTE_ID).is_some() {
+        wire.relay = None;
+        if let Ok(digest) = compute_summary_digest(&wire) {
+            wire.summary_digest = digest;
+        }
+    }
+    wire
 }
 
 struct ConnGuard(Arc<AtomicUsize>);
@@ -290,7 +298,7 @@ pub fn sync_with_peer(
     let mut stream = connect_timeout(addr)?;
     stream.write_all(MAGIC)?;
 
-    let local_empty = manifest_is_empty(&local_manifest);
+    let local_empty = vault_is_pristine_for_adoption(store, &local_manifest);
     let hello = HelloMsg {
         format: P2P_FORMAT_VERSION,
         sync_token: local_state.sync_token.clone(),
@@ -319,12 +327,19 @@ pub fn sync_with_peer(
             ack.error
         )));
     }
+    let mut adopting_remote = false;
     if !local_manifest.library_id.is_empty()
         && !ack.library_id.is_empty()
         && local_manifest.library_id != ack.library_id
     {
-        if local_empty {
+        if local_empty && !ack.empty_vault {
             local_state.synced_library_id = Some(ack.library_id.clone());
+            adopting_remote = true;
+        } else if local_empty && ack.empty_vault {
+            if local_manifest.library_id > ack.library_id {
+                local_state.synced_library_id = Some(ack.library_id.clone());
+                adopting_remote = true;
+            }
         } else if !ack.empty_vault {
             return Err(StoreError::IntegrityFailed(
                 "library_id mismatch: refusing to merge unrelated vaults".into(),
@@ -343,12 +358,19 @@ pub fn sync_with_peer(
         });
     }
 
-    // Exchange compressed manifests.
-    write_compressed_manifest(&mut stream, &local_manifest)?;
+    // Exchange compressed manifests. When adopting a remote library from a pristine
+    // first-launch vault, omit the untouched local welcome note (`demo-m03`) on the
+    // wire so the peer never sees a spurious conflict or resurrection.
+    let wire_manifest = if adopting_remote {
+        strip_pristine_seed_for_wire(&local_manifest)
+    } else {
+        local_manifest.clone()
+    };
+    write_compressed_manifest(&mut stream, &wire_manifest)?;
     let remote_manifest = read_compressed_manifest(&mut stream)?;
 
     // Exchange needed blob lists.
-    let client_needs = diff_missing_blobs(vault, &local_manifest, &remote_manifest);
+    let client_needs = diff_missing_blobs(vault, &wire_manifest, &remote_manifest);
     write_json_frame(&mut stream, FRAME_NEED_BLOBS, &client_needs)?;
     let server_needs: Vec<BlobRef> = read_json_frame(&mut stream, FRAME_NEED_BLOBS)?;
 
@@ -366,12 +388,13 @@ pub fn sync_with_peer(
     let received_blobs = read_blob_stream(&mut stream)?;
 
     // Merge and apply atomically.
-    let mut res = merge_and_apply(
+    let mut res = merge_and_apply_with_options(
         store,
         &mut local_state,
         &local_manifest,
         &remote_manifest,
         &received_blobs,
+        adopting_remote,
     )?;
     res.blobs_sent = blobs_sent;
     update_peer_sync_stats(&mut local_state, addr, &remote_manifest.device_id);
@@ -517,13 +540,20 @@ fn handle_incoming(
                 return Err(StoreError::IntegrityFailed("unsupported p2p format".into()));
             }
 
-            let srv_empty = manifest_is_empty(&srv_manifest);
+            let srv_empty = vault_is_pristine_for_adoption(store, &srv_manifest);
+            let mut adopting_remote = false;
             if !srv_manifest.library_id.is_empty()
                 && !hello.library_id.is_empty()
                 && srv_manifest.library_id != hello.library_id
             {
-                if srv_empty {
+                if srv_empty && !hello.empty_vault {
                     srv_state.synced_library_id = Some(hello.library_id.clone());
+                    adopting_remote = true;
+                } else if srv_empty && hello.empty_vault {
+                    if srv_manifest.library_id > hello.library_id {
+                        srv_state.synced_library_id = Some(hello.library_id.clone());
+                        adopting_remote = true;
+                    }
                 } else if !hello.empty_vault {
                     let _ = write_json_frame(
                         &mut stream,
@@ -545,7 +575,10 @@ fn handle_incoming(
                 }
             }
 
-            let up_to_date = hello.summary_digest == srv_manifest.summary_digest;
+            let up_to_date = !adopting_remote
+                && srv_empty == hello.empty_vault
+                && srv_manifest.library_id == hello.library_id
+                && hello.summary_digest == srv_manifest.summary_digest;
             write_json_frame(
                 &mut stream,
                 FRAME_HELLO_ACK,
@@ -571,11 +604,16 @@ fn handle_incoming(
 
             // Exchange compressed manifests.
             let client_manifest = read_compressed_manifest(&mut stream)?;
-            write_compressed_manifest(&mut stream, &srv_manifest)?;
+            let wire_srv_manifest = if adopting_remote {
+                strip_pristine_seed_for_wire(&srv_manifest)
+            } else {
+                srv_manifest.clone()
+            };
+            write_compressed_manifest(&mut stream, &wire_srv_manifest)?;
 
             // Exchange needed blob lists.
             let client_needs: Vec<BlobRef> = read_json_frame(&mut stream, FRAME_NEED_BLOBS)?;
-            let srv_needs = diff_missing_blobs(vault, &srv_manifest, &client_manifest);
+            let srv_needs = diff_missing_blobs(vault, &wire_srv_manifest, &client_manifest);
             write_json_frame(&mut stream, FRAME_NEED_BLOBS, &srv_needs)?;
 
             // Receive blobs sent by client.
@@ -592,12 +630,13 @@ fn handle_incoming(
             write_frame(&mut stream, FRAME_BLOBS_DONE, &[])?;
 
             // Merge and apply atomically on server side.
-            let mut res = merge_and_apply(
+            let mut res = merge_and_apply_with_options(
                 store,
                 &mut srv_state,
                 &srv_manifest,
                 &client_manifest,
                 &received_blobs,
+                adopting_remote,
             )?;
             res.blobs_sent = blobs_sent;
             on_event(ServerEvent::Synced(res));

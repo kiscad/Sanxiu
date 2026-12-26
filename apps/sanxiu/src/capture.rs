@@ -210,7 +210,7 @@ impl WriterWorkspace {
                     }
                     continue;
                 };
-                if !bridge::pending() {
+                if !cx.background_spawn(async { bridge::pending() }).await {
                     continue;
                 }
                 let Some((root, store, generation)) = this

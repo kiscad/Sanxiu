@@ -1,14 +1,17 @@
 //! Integration tests for Sanxiu's Tailscale LAN P2P sync engine (Phases S1–S4).
+use std::collections::BTreeMap;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tempfile::TempDir;
 use sanxiu_core::{
-    ByteOffset, EditTransaction, FolderId, Selection, NoteId, NoteSnapshot, TextEdit,
+    ByteOffset, EditTransaction, FolderId, InlineObject, NoteId, NoteSnapshot, ObjectId,
+    ObjectKind, Selection, SubDocument, TextEdit,
 };
 use sanxiu_store::library::{LibraryRepository, WorkspaceState};
 use sanxiu_sync::{
-    P2pServer, ServerEvent, load_local_state, save_local_state, sync_with_peer, update_local_relay,
+    P2pServer, ServerEvent, build_manifest, load_local_state, save_local_state, save_user_config,
+    sync_with_peer, update_local_relay,
 };
 use sanxiu_store::preferences::{ThemeMode, WriterPreferences};
 use sanxiu_store::writer_queue::WriterStore;
@@ -122,6 +125,18 @@ fn dir_stats(root: &Path) -> (u64, usize) {
     }
     walk(root, &mut total_bytes, &mut note_files);
     (total_bytes, note_files)
+}
+
+fn note_texts(peer: &TestPeer) -> BTreeMap<String, String> {
+    let repo = LibraryRepository::read_only(peer.store.db_path());
+    repo.list_all_sheet_summaries()
+        .unwrap()
+        .into_iter()
+        .map(|summary| {
+            let text = peer.store.load_sheet(&summary.id).unwrap().text_string();
+            (summary.id.0, text)
+        })
+        .collect()
 }
 
 #[test]
@@ -384,6 +399,109 @@ fn offline_concurrent_edits_auto_merge_and_deterministic_conflict_copy() {
 }
 
 #[test]
+fn three_peer_concurrent_edits_converge_to_fixed_conflict_copies() {
+    let a = TestPeer::new("Ubuntu");
+    let b = TestPeer::new("Mac mini");
+    let c = TestPeer::new("Omarchy");
+
+    let id = a.create_note("shared base");
+    let _ = b.sync_to(&a.addr());
+    std::thread::sleep(Duration::from_millis(100));
+    let _ = c.sync_to(&b.addr());
+    std::thread::sleep(Duration::from_millis(100));
+
+    a.append_text(&id, " + Ubuntu");
+    std::thread::sleep(Duration::from_millis(5));
+    b.append_text(&id, " + Mac mini");
+    std::thread::sleep(Duration::from_millis(5));
+    c.append_text(&id, " + Omarchy");
+
+    // Introduce the three branches through different pairings, then repeatedly
+    // interleave every direction. A copy already present on a peer must never
+    // be forked again merely because it arrived through a third device.
+    let first = b.sync_to(&a.addr());
+    assert_eq!(first.conflicts_created.len(), 1);
+    std::thread::sleep(Duration::from_millis(100));
+    let second = c.sync_to(&b.addr());
+    assert_eq!(second.conflicts_created.len(), 1);
+    std::thread::sleep(Duration::from_millis(100));
+
+    for round in 0..4 {
+        let results = [
+            a.sync_to(&c.addr()),
+            b.sync_to(&a.addr()),
+            c.sync_to(&b.addr()),
+        ];
+        assert!(
+            results.iter().all(|r| r.conflicts_created.is_empty()),
+            "round {round} created another conflict: {results:?}"
+        );
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    let _ = a.sync_to(&b.addr());
+    let _ = b.sync_to(&c.addr());
+    let _ = c.sync_to(&a.addr());
+    std::thread::sleep(Duration::from_millis(150));
+
+    let a_notes = note_texts(&a);
+    let b_notes = note_texts(&b);
+    let c_notes = note_texts(&c);
+    assert_eq!(a_notes, b_notes);
+    assert_eq!(a_notes, c_notes);
+    assert_eq!(a_notes.len(), 3, "primary plus exactly two losing branches");
+
+    let prefix = format!("{}-conflict-", id.0);
+    let copies: Vec<_> = a_notes
+        .keys()
+        .filter(|note_id| note_id.starts_with(&prefix))
+        .collect();
+    assert_eq!(copies.len(), 2, "unexpected note set: {a_notes:?}");
+    for branch in [
+        "shared base + Ubuntu",
+        "shared base + Mac mini",
+        "shared base + Omarchy",
+    ] {
+        assert_eq!(
+            a_notes
+                .values()
+                .filter(|text| {
+                    let body = if text.starts_with("<!-- 冲突副本 · 来自 ") {
+                        text.split_once("-->\n")
+                            .map(|(_, body)| body)
+                            .unwrap_or(text.as_str())
+                    } else {
+                        text.as_str()
+                    };
+                    body == branch
+                })
+                .count(),
+            1,
+            "branch was lost or duplicated: {branch}; notes: {a_notes:?}"
+        );
+    }
+    for copy_id in copies {
+        assert!(
+            a_notes[copy_id].starts_with("<!-- 冲突副本 · 来自 "),
+            "copy lost its provenance banner: {copy_id}"
+        );
+    }
+
+    let stable = a_notes.clone();
+    for _ in 0..3 {
+        let results = [
+            c.sync_to(&a.addr()),
+            a.sync_to(&b.addr()),
+            b.sync_to(&c.addr()),
+        ];
+        assert!(results.iter().all(|r| r.conflicts_created.is_empty()));
+        std::thread::sleep(Duration::from_millis(80));
+    }
+    assert_eq!(note_texts(&a), stable);
+    assert_eq!(note_texts(&b), stable);
+    assert_eq!(note_texts(&c), stable);
+}
+
+#[test]
 fn edit_wins_over_delete() {
     let a = TestPeer::new("Ubuntu");
     let b = TestPeer::new("Omarchy");
@@ -541,5 +659,214 @@ fn hlc_observe_clamps_extreme_forward_clock_skew() {
         local.wall_ms <= now + 24 * 60 * 60 * 1000 + 5_000,
         "HLC wall_ms was poisoned: {}",
         local.wall_ms
+    );
+}
+
+fn seed_welcome_note(peer: &TestPeer, created_at: i64) -> NoteId {
+    let id = NoteId(sanxiu_sync::state::SEED_DEMO_NOTE_ID.into());
+    let text = sanxiu_sync::state::SEED_DEMO_NOTE_SOURCE;
+    let fn_start = text.find("(fn)").expect("demo marker");
+    let mut snap = NoteSnapshot::new(id.clone(), FolderId("inbox".into()), text);
+    snap.objects.push(InlineObject {
+        id: ObjectId("fn-demo-1".into()),
+        start: ByteOffset(fn_start),
+        end: ByteOffset(fn_start + 4),
+        kind: ObjectKind::Footnote {
+            body: SubDocument::new("合上书，先从记忆中找答案，再翻回去核对。"),
+        },
+    });
+    peer.store.create_sheet(snap, created_at).unwrap();
+    id
+}
+
+#[test]
+fn fresh_vault_with_seeded_welcome_note_joins_existing_peers_without_conflicts() {
+    // Existing two-device mesh where the user already deleted the welcome note.
+    let a = TestPeer::new("Ubuntu");
+    let b = TestPeer::new("Mac mini");
+    let real_note = a.create_note("# Real Work\nImportant thoughts");
+    let _ = b.sync_to(&a.addr());
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Brand-new third installation seeded with the untouched welcome note `demo-m03`.
+    let c = TestPeer::new("Fresh Laptop");
+    let _ = seed_welcome_note(&c, now_unix_secs() + 120);
+
+    // Pair and sync with BOTH existing devices across several rounds.
+    let r1 = c.sync_to(&a.addr());
+    assert!(
+        r1.conflicts_created.is_empty(),
+        "unexpected conflicts on first join: {:?}",
+        r1.conflicts_created
+    );
+    std::thread::sleep(Duration::from_millis(80));
+
+    let r2 = c.sync_to(&b.addr());
+    assert!(
+        r2.conflicts_created.is_empty(),
+        "unexpected conflicts syncing second peer: {:?}",
+        r2.conflicts_created
+    );
+    assert!(r2.already_up_to_date, "second peer should already be up to date");
+
+    for _ in 0..3 {
+        for r in [a.sync_to(&c.addr()), b.sync_to(&c.addr()), c.sync_to(&a.addr())] {
+            assert!(r.conflicts_created.is_empty());
+            assert!(r.already_up_to_date);
+        }
+    }
+
+    // All three peers converge to ONLY the real note; untouched `demo-m03` was dropped,
+    // never resurrected on A/B, and produced zero conflict copies.
+    let expected = BTreeMap::from([(real_note.0, "# Real Work\nImportant thoughts".to_owned())]);
+    assert_eq!(note_texts(&a), expected);
+    assert_eq!(note_texts(&b), expected);
+    assert_eq!(note_texts(&c), expected);
+}
+
+#[test]
+fn fresh_vault_with_seeded_welcome_note_joins_vault_that_kept_welcome_note_zero_conflicts() {
+    // Existing two-device mesh that still has `demo-m03` (created earlier and edited).
+    let a = TestPeer::new("Ubuntu");
+    let b = TestPeer::new("Mac mini");
+    let demo_id = seed_welcome_note(&a, 1_700_000_000);
+    a.append_text(&demo_id, "\n我的补充笔记");
+    let _ = b.sync_to(&a.addr());
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Brand-new device with untouched `demo-m03` at a much newer `created_at`.
+    let c = TestPeer::new("Fresh Laptop");
+    let _ = seed_welcome_note(&c, 1_800_000_000);
+
+    let r1 = c.sync_to(&a.addr());
+    assert!(r1.conflicts_created.is_empty());
+    std::thread::sleep(Duration::from_millis(80));
+
+    let r2 = c.sync_to(&b.addr());
+    assert!(r2.conflicts_created.is_empty());
+    assert!(r2.already_up_to_date);
+
+    for _ in 0..3 {
+        for r in [a.sync_to(&c.addr()), c.sync_to(&b.addr()), b.sync_to(&a.addr())] {
+            assert!(r.conflicts_created.is_empty());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let a_notes = note_texts(&a);
+    assert_eq!(a_notes.len(), 1, "must keep exactly one demo-m03, got: {a_notes:?}");
+    assert!(a_notes[&demo_id.0].ends_with("\n我的补充笔记"));
+    assert_eq!(note_texts(&b), a_notes);
+    assert_eq!(note_texts(&c), a_notes);
+}
+
+#[test]
+fn concurrent_conflict_with_different_created_at_never_cascades_across_three_peers() {
+    let a = TestPeer::new("Ubuntu");
+    let b = TestPeer::new("Mac mini");
+    let c = TestPeer::new("Omarchy");
+
+    // Put all three peers into the same logical library first.
+    let anchor = a.create_note("anchor");
+    let _ = b.sync_to(&a.addr());
+    std::thread::sleep(Duration::from_millis(80));
+    let _ = c.sync_to(&b.addr());
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Each peer independently creates note `demo-m03` offline with DIFFERENT `created_at`
+    // timestamps and DIFFERENT user edits (the exact condition that previously caused
+    // asymmetric conflict copies and exponential 500+ copy cascades).
+    let id_a = seed_welcome_note(&a, 1_700_001_000);
+    a.append_text(&id_a, "\nEdit from Ubuntu");
+    std::thread::sleep(Duration::from_millis(5));
+    let id_b = seed_welcome_note(&b, 1_700_002_000);
+    b.append_text(&id_b, "\nEdit from Mac mini");
+    std::thread::sleep(Duration::from_millis(5));
+    let id_c = seed_welcome_note(&c, 1_700_003_000);
+    c.append_text(&id_c, "\nEdit from Omarchy");
+
+    let first = b.sync_to(&a.addr());
+    assert_eq!(first.conflicts_created.len(), 1);
+    std::thread::sleep(Duration::from_millis(80));
+    let second = c.sync_to(&b.addr());
+    assert_eq!(second.conflicts_created.len(), 1);
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Repeatedly interleave every direction: MUST converge with ZERO cascading copies!
+    for round in 0..6 {
+        for r in [
+            a.sync_to(&c.addr()),
+            b.sync_to(&a.addr()),
+            c.sync_to(&b.addr()),
+            c.sync_to(&a.addr()),
+            a.sync_to(&b.addr()),
+            b.sync_to(&c.addr()),
+        ] {
+            assert!(
+                r.conflicts_created.is_empty(),
+                "round {round} spawned cascading conflict: {r:?}"
+            );
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
+
+    let a_notes = note_texts(&a);
+    let b_notes = note_texts(&b);
+    let c_notes = note_texts(&c);
+    assert_eq!(a_notes, b_notes);
+    assert_eq!(a_notes, c_notes);
+    assert_eq!(
+        a_notes.len(),
+        4,
+        "expected anchor + primary demo-m03 + exactly 2 conflict copies, got: {:?}",
+        a_notes.keys().collect::<Vec<_>>()
+    );
+    assert!(a_notes.contains_key(&anchor.0));
+    assert!(a.sync_to(&b.addr()).already_up_to_date);
+    assert!(b.sync_to(&c.addr()).already_up_to_date);
+    assert!(c.sync_to(&a.addr()).already_up_to_date);
+}
+
+#[test]
+fn edited_welcome_note_still_rejects_unrelated_library_id_and_relay_is_idempotent() {
+    let a = TestPeer::new("Existing");
+    let _ = a.create_note("Existing note");
+
+    // Fresh vault where the user edited `demo-m03`: no longer pristine -> MUST reject!
+    let b = TestPeer::new("ModifiedFresh");
+    let demo_id = seed_welcome_note(&b, now_unix_secs());
+    b.append_text(&demo_id, "\nMy real personal draft");
+    let err = sync_with_peer(&b.store, &a.addr(), &b.lock).unwrap_err();
+    assert!(
+        err.to_string().contains("library_id mismatch"),
+        "expected library_id mismatch rejection, got: {err}"
+    );
+
+    // `update_local_relay` is idempotent and does not churn `summary_digest` on heartbeats.
+    let ws = WorkspaceState {
+        active_group_id: FolderId("inbox".into()),
+        active_sheet_id: Some(demo_id),
+        caret_byte: 12,
+        show_library: true,
+        show_sheet_list: true,
+    };
+    update_local_relay(&b.store, &ws, None).unwrap();
+    let (_, m1) = build_manifest(&b.store).unwrap();
+    update_local_relay(&b.store, &ws, None).unwrap();
+    let (_, m2) = build_manifest(&b.store).unwrap();
+    assert_eq!(
+        m1.summary_digest, m2.summary_digest,
+        "unchanged relay must not tick HLC or change summary_digest"
+    );
+
+    // `save_user_config` preserves causal state on disk.
+    let mut ui_stale = load_local_state(b.store.vault_root()).unwrap();
+    ui_stale.notes.clear();
+    ui_stale.device_name = "Renamed Device".into();
+    let merged = save_user_config(b.store.vault_root(), &ui_stale).unwrap();
+    assert_eq!(merged.device_name, "Renamed Device");
+    assert!(
+        !merged.notes.is_empty(),
+        "save_user_config must preserve causal note state on disk"
     );
 }

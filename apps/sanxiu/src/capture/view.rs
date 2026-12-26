@@ -13,7 +13,7 @@ impl WriterWorkspace {
     pub(crate) fn capture_project_button(&self, project: String, cx: &mut Context<Self>) -> Row {
         self.cap_btn(
             "topic",
-            self.ui.text("Read-only sources  ›", "本课题的只读资料  ›"),
+            self.ui.text("Read-only sources  ›", "本项目的只读资料  ›"),
             false,
             cx,
             move |s, w, cx| {
@@ -53,18 +53,42 @@ impl WriterWorkspace {
             .border_color(t.hairline)
     }
     pub(crate) fn capture_entry(&self, cx: &mut Context<Self>) -> Row {
-        self.cap_btn(
-            "entry",
-            self.ui.text("Reading inbox", "资料收件箱"),
-            false,
-            cx,
-            |s, w, cx| {
+        let theme = self.theme();
+        let label = self.ui.text("Research inbox", "资料采集");
+        div()
+            .id("cap-entry")
+            .debug_selector(|| "cap-entry".into())
+            .role(gpui_kit::Role::TreeItem)
+            .aria_label(label)
+            .tab_index(0)
+            .focus_visible(|d| {
+                d.bg(theme.active_selection_bg)
+                    .text_color(theme.active_selection_fg)
+            })
+            .w_full()
+            .min_h(px(32.))
+            .flex_shrink_0()
+            .rounded(px(6.))
+            .px(px(8.))
+            .py(px(4.))
+            .bg(theme.bg_library)
+            .text_color(theme.fg_primary)
+            .cursor_pointer()
+            .hover(move |d| d.bg(theme.bg_button_hover))
+            .flex()
+            .items_center()
+            .gap(px(9.))
+            .child(
+                gpui_kit::svg()
+                    .path("icons/inbox.svg")
+                    .size(px(15.))
+                    .text_color(theme.fg_secondary),
+            )
+            .child(div().min_w_0().flex_1().truncate().child(label))
+            .on_click(cx.listener(|s, _, w, cx| {
                 s.focus_editor(w, cx);
                 s.after_save(w, cx, Self::open_captures);
-            },
-        )
-        .w_full()
-        .my(px(5.))
+            }))
     }
     pub(super) fn cap_btn(
         &self,
@@ -185,7 +209,7 @@ impl WriterWorkspace {
                             .ml(px(6.))
                             .text_sm()
                             .text_color(t.fg_heading)
-                            .child("资料收件箱"),
+                            .child("资料采集"),
                     )
                     .child(div().flex_1())
                     .child(self.cap_btn(
@@ -404,7 +428,7 @@ impl WriterWorkspace {
                 .projects
                 .iter()
                 .find(|x| x.0 == p.view.project)
-                .map_or("全部课题", |x| x.1.as_str());
+                .map_or("全部项目", |x| x.1.as_str());
             platforms = platforms.child(self.cap_btn(
                 "next-project",
                 format!("{}  ›", short(name, 16)),

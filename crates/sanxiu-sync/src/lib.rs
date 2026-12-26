@@ -22,7 +22,8 @@ pub use model::{
     generate_sync_token,
 };
 pub use state::{
-    build_manifest, load_local_state, save_local_state, sheet_title, update_local_relay,
+    build_manifest, load_local_state, save_local_state, save_user_config, sheet_title,
+    update_local_relay,
 };
 pub use transport::{
     P2pServer, ServerEvent, discover_tailscale_peers, normalize_peer_addr, notify_peer,

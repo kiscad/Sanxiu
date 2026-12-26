@@ -430,8 +430,8 @@ impl WriterWorkspace {
             Captures => (
                 "captures",
                 "book-open",
-                "Reading inbox",
-                "资料收件箱",
+                "Research inbox",
+                "资料采集",
                 false,
                 !self.store.is_read_only(),
             ),

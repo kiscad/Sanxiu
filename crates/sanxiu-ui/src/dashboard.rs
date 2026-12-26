@@ -190,7 +190,8 @@ pub fn render_dashboard_panel<
                 } else {
                     "icons/chevron-right.svg"
                 })
-                .size(px(14.)),
+                .size(px(14.))
+                .text_color(t.fg_secondary),
         )
         .child(div().flex_1().child(title))
         .when(count > 0, |header| {

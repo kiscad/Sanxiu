@@ -258,9 +258,120 @@ pub(super) fn resume(path: &Path) -> Result<()> {
     File::open(path)?.sync_all()?;
     Ok(())
 }
+/// Protect all paths referenced by `PREVIOUS` using only its verified manifest
+/// graph, avoiding re-reading and SHA-256 hashing every note/asset blob during
+/// automatic background GC.
+fn protect_previous_metadata(path: &Path, current: &Generation, plan: &mut Preview) -> Result<()> {
+    let backup = disk::read_json(path, "PREVIOUS", None)?;
+    let pointer = match disk::read_json(path, "CURRENT", None) {
+        Ok(cur)
+            if cur["sequence"] == backup["sequence"]
+                && cur["library_id"] == backup["library_id"]
+                && cur["previous"].is_object() =>
+        {
+            cur["previous"].clone()
+        }
+        _ => backup,
+    };
+    if current.pointer["previous"]["root"] != pointer["root"] {
+        return Err(invalid("cannot prove previous reachable graph"));
+    }
+    let root = disk::manifest(path, &pointer["root"])?;
+    let seq = super::model::number(&root["sequence"])?;
+    if pointer["format"] != 1
+        || root["format"] != 1
+        || pointer.get("required").is_some_and(|a| a != &serde_json::json!([]))
+        || root.get("required").is_some_and(|a| a != &serde_json::json!([]))
+        || pointer["sequence"] != seq
+        || pointer["library_id"] != current.format["library_id"]
+        || root["library_id"] != current.format["library_id"]
+        || seq.checked_add(1) != Some(current.seq())
+    {
+        return Err(invalid("cannot prove previous reachable graph"));
+    }
+    let local = if root["local"]["path"] == "local/state.json" {
+        disk::read_json(path, "local/state.json", Some(&root["local"]))?
+    } else {
+        disk::manifest(path, &root["local"])?
+    };
+    if string(&local["instance_id"])? != current.instance() {
+        return Err(invalid("cannot prove previous reachable graph"));
+    }
+    let mut mark = |r: &Value| -> Result<()> {
+        let name = string(&r["path"])?;
+        plan.protected
+            .entry(name.into())
+            .or_default()
+            .push("PREVIOUS".into());
+        Ok(())
+    };
+    mark(&pointer["root"])?;
+    let parts = root["parts"]
+        .as_object()
+        .ok_or_else(|| invalid("missing previous manifest parts"))?;
+    for r in parts.values() {
+        mark(r)?;
+    }
+    for r in [&root["local"], &root["report"]] {
+        mark(r)?;
+    }
+    if let Some(journal_ref) = root.get("journal") {
+        mark(journal_ref)?;
+        let journal = disk::manifest(path, journal_ref)?;
+        for r in rows(&journal["pages"])? {
+            mark(r)?;
+        }
+    }
+    for (part, r) in parts {
+        if part == "history" || part.starts_with("notes-") {
+            for row in rows(&disk::manifest(path, r)?)? {
+                mark(&row["file"])?;
+            }
+        }
+    }
+    for r in rows(&local["resources"]["files"])? {
+        mark(r)?;
+    }
+    Ok(())
+}
+
+fn scan_automatic(path: &Path, g: &Generation) -> Result<Preview> {
+    g.matches(path)?;
+    let mut plan = Preview {
+        token: String::new(),
+        candidates: BTreeMap::new(),
+        attachments: BTreeMap::new(),
+        protected: BTreeMap::new(),
+    };
+    protect(&mut plan, g, "CURRENT")?;
+    if g.seq() > 1 {
+        protect_previous_metadata(path, g, &mut plan)?;
+    }
+    for dir in [
+        "manifests",
+        "receipts",
+        "notes",
+        "history",
+        "assets",
+        "local",
+    ] {
+        if path.join(dir).try_exists()? {
+            walk(path, dir, &mut plan)?;
+        }
+    }
+    for entry in fs::read_dir(path)? {
+        let name = entry?.file_name();
+        if name.as_encoded_bytes().starts_with(b".b03-") {
+            return Err(invalid("unresolved temporary file"));
+        }
+    }
+    plan.token = digest(serde_json::to_vec(&(&plan, &g.pointer))?);
+    Ok(plan)
+}
+
 pub(super) fn automatic(path: &Path, g: &Generation) -> Result<()> {
     let _guard = disk::guard(path, true)?;
-    let plan = scan(path, g)?;
+    let plan = scan_automatic(path, g)?;
     retire(path, &plan, false, 256)
 }
 impl Writer {

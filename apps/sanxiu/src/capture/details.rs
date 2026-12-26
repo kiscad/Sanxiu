@@ -402,7 +402,7 @@ impl WriterWorkspace {
                 .items_center()
                 .gap(px(6.))
                 .text_sm()
-                .child("学习课题   ");
+                .child("学习项目   ");
             for (index, (id, name)) in p.projects.iter().enumerate() {
                 let yes = a.projects.contains(id);
                 let id = id.clone();

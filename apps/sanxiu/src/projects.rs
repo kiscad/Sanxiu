@@ -114,12 +114,12 @@ impl WriterWorkspace {
         self.project_ui.error.clear();
         let name = format!(
             "{} {}",
-            self.ui.text("Study topic", "学习课题"),
+            self.ui.text("Study project", "学习项目"),
             self.projects.len() + 1
         );
         let hint = self.ui.text(
-            "Topic name, e.g. Circuit design",
-            "课题名称，例如「电路设计」",
+            "Project name, e.g. Circuit design",
+            "项目名称，例如「电路设计」",
         );
         self.project_name_input.update(cx, |i, cx| {
             i.set_placeholder(hint, w, cx);
@@ -160,7 +160,10 @@ impl WriterWorkspace {
         }
         let name = self.project_name_input.read(cx).value().trim().to_owned();
         if name.is_empty() {
-            self.project_ui.error = self.ui.text("Enter a topic name", "请输入课题名称").into();
+            self.project_ui.error = self
+                .ui
+                .text("Enter a project name", "请输入项目名称")
+                .into();
             cx.notify();
             return;
         }
@@ -173,13 +176,13 @@ impl WriterWorkspace {
                 self.select_library_view(LibraryFilterView::Group(layout.main_group_id), cx);
                 self.status_banner = format!(
                     "{} · {name}",
-                    self.ui.text("Created study topic", "已创建学习课题")
+                    self.ui.text("Created study project", "已创建学习项目")
                 );
             }
             Err(e) => {
                 self.project_ui.error = format!(
                     "{} · {e}",
-                    self.ui.text("Could not create topic", "课题创建失败")
+                    self.ui.text("Could not create project", "项目创建失败")
                 );
                 self.status_banner = self.project_ui.error.clone();
             }
@@ -192,8 +195,8 @@ impl WriterWorkspace {
             self.status_banner = self
                 .ui
                 .text(
-                    "Finish the current edit or topic copy first",
-                    "请先完成当前编辑或课题复制",
+                    "Finish the current edit or project copy first",
+                    "请先完成当前编辑或项目复制",
                 )
                 .into();
             cx.notify();
@@ -258,7 +261,7 @@ impl WriterWorkspace {
                         }
                         s.status_banner = format!(
                             "{} · {name} · {count} {}",
-                            s.ui.text("Topic duplicated", "已复制课题"),
+                            s.ui.text("Project duplicated", "已复制项目"),
                             s.ui.text("notes", "篇")
                         );
                     }
@@ -742,28 +745,48 @@ impl WriterWorkspace {
         }
         lib_col = lib_col.child(
             div()
+                .mt(px(6.))
                 .pt(px(10.))
                 .pb(px(2.))
+                .pl(px(8.))
+                .pr(px(4.))
+                .border_t_1()
+                .border_color(theme.hairline)
+                .flex_shrink_0()
                 .flex()
                 .items_center()
                 .justify_between()
                 .text_xs()
+                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
                 .text_color(theme.fg_muted)
-                .child(self.ui.text("TOPICS", "课题"))
+                .child(self.ui.text("PROJECTS", "项目"))
                 .child(
                     div()
                         .id("btn-add-project")
+                        .group("btn-add-project")
                         .role(Role::Button)
-                        .aria_label(self.ui.text("New study topic", "新建学习课题"))
-                        .px(px(5.))
-                        .rounded(px(4.))
+                        .aria_label(self.ui.text("New study project", "新建学习项目"))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
                         .cursor_pointer()
                         .hover(move |h| h.bg(theme.bg_button_hover))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(|s, _, w, cx| s.open_new_project_dialog(w, cx)),
                         )
-                        .child("+"),
+                        .child(
+                            gpui_kit::svg()
+                                .path("icons/plus.svg")
+                                .size(px(14.))
+                                .text_color(theme.fg_secondary)
+                                .group_hover("btn-add-project", move |s| {
+                                    s.text_color(theme.fg_primary)
+                                }),
+                        ),
                 ),
         );
         for p in &self.projects {
@@ -772,6 +795,7 @@ impl WriterWorkspace {
                 .map(|l| l.main_group_id.clone())
                 .or_else(|| children.get(&p.id)?.first().map(|g| g.id.clone()));
             let rows = project_rows(&p.id, &children, &self.collapsed_groups);
+            let has_children = !rows.is_empty();
             let visible = self.expanded_projects.contains(&p.id)
                 || (!self.collapsed_groups.contains(&p.id)
                     && rows.iter().any(|(g, _, _)| g.id == self.active_group_id));
@@ -785,21 +809,25 @@ impl WriterWorkspace {
             let copying = self.project_ui.copying.as_ref() == Some(&pid);
             let mut root = div()
                 .id(id(format!("proj-{}", p.id.0)))
-                .role(Role::Button)
+                .role(Role::TreeItem)
                 .aria_label(p.name.clone())
-                .aria_expanded(visible)
+                .when(has_children, |row| row.aria_expanded(visible))
                 .aria_selected(active);
             if let Some(gid) = &main {
                 root = self.group_drop(root, gid.clone(), cx);
             }
             root = root
-                .px(px(4.))
+                .pl(px(4.))
+                .pr(px(4.))
                 .py(px(3.))
+                .min_h(px(32.))
+                .flex_shrink_0()
                 .flex()
-                .gap(px(5.))
+                .gap(px(6.))
                 .items_center()
                 .rounded(px(6.))
                 .bg(bg(active))
+                .when(!active, |row| row.hover(|h| h.bg(theme.bg_button_hover)))
                 .text_color(fg(active))
                 .cursor_pointer()
                 .on_mouse_down(
@@ -815,17 +843,19 @@ impl WriterWorkspace {
                         }
                         cx.notify();
                     }),
-                )
-                .child(
+                );
+            let root_focused = active && focused;
+            if has_children {
+                root = root.child(
                     Self::disclosure_toggle(
                         format!("proj-exp-{}", p.id.0),
                         visible,
                         format!(
                             "{} · {}",
-                            self.ui.text("Expand or collapse topic", "展开或收起课题"),
+                            self.ui.text("Expand or collapse project", "展开或收起项目"),
                             p.name
                         ),
-                        false,
+                        root_focused,
                         theme,
                     )
                     .on_mouse_down(
@@ -842,23 +872,75 @@ impl WriterWorkspace {
                             cx.notify();
                         }),
                     ),
+                );
+            } else {
+                root = root.child(Self::disclosure_spacer());
+            }
+            let label_debug = format!("proj-label-{}", p.id.0);
+            let copy_group: gpui_kit::SharedString = format!("proj-copy-{}", p.id.0).into();
+            let copy_icon_color = if root_focused {
+                theme.active_selection_fg.opacity(0.85)
+            } else {
+                theme.fg_muted
+            };
+            let copy_icon_hover = if root_focused {
+                theme.active_selection_fg
+            } else {
+                theme.fg_primary
+            };
+            root = root
+                .child(
+                    gpui_kit::svg()
+                        .path(if visible && has_children {
+                            "icons/folder-open.svg"
+                        } else {
+                            "icons/folder.svg"
+                        })
+                        .size(px(16.))
+                        .text_color(if root_focused {
+                            theme.active_selection_fg
+                        } else {
+                            theme.fg_secondary
+                        }),
                 )
-                .child(div().min_w_0().flex_1().truncate().child(p.name.clone()))
-                .child(div().text_xs().child(p.sheet_count.to_string()))
+                .child(
+                    div()
+                        .debug_selector(move || label_debug.clone())
+                        .min_w_0()
+                        .flex_1()
+                        .truncate()
+                        .child(p.name.clone()),
+                )
+                .child(
+                    div()
+                        .text_xs()
+                        .text_color(if root_focused {
+                            theme.active_selection_fg.opacity(0.85)
+                        } else {
+                            theme.fg_muted
+                        })
+                        .child(p.sheet_count.to_string()),
+                )
                 .child(
                     div()
                         .id(id(format!("proj-copy-{}", p.id.0)))
+                        .group(copy_group.clone())
                         .role(Role::Button)
                         .aria_label(format!(
                             "{} {}",
-                            self.ui.text("Duplicate topic", "复制课题"),
+                            self.ui.text("Duplicate project", "复制项目"),
                             p.name
                         ))
-                        .px(px(4.))
-                        .py(px(2.))
-                        .rounded(px(4.))
+                        .w(px(22.))
+                        .h(px(22.))
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
                         .text_xs()
-                        .hover(move |h| h.bg(theme.bg_button_hover).text_color(theme.fg_primary))
+                        .text_color(copy_icon_color)
+                        .hover(move |h| h.bg(theme.bg_button_hover).text_color(copy_icon_hover))
                         .on_mouse_down(
                             MouseButton::Left,
                             cx.listener(move |s, _, w, cx| {
@@ -867,10 +949,15 @@ impl WriterWorkspace {
                                 s.after_save(w, cx, move |s, _, cx| s.copy_project(pid, cx));
                             }),
                         )
-                        .child(if copying {
-                            "…"
-                        } else {
-                            self.ui.text("Copy", "复制")
+                        .when(copying, |button| button.child("…"))
+                        .when(!copying, |button| {
+                            button.child(
+                                gpui_kit::svg()
+                                    .path("icons/copy.svg")
+                                    .size(px(13.))
+                                    .text_color(copy_icon_color)
+                                    .group_hover(copy_group, move |s| s.text_color(copy_icon_hover)),
+                            )
                         }),
                 );
             lib_col = lib_col.child(root);
@@ -880,23 +967,33 @@ impl WriterWorkspace {
             if layout.is_none() {
                 lib_col = lib_col.child(
                     div()
-                        .pl(px(16.))
+                        .pl(px(26.))
                         .text_xs()
                         .text_color(theme.warning)
-                        .child(self.ui.text("Incomplete topic layout", "课题结构不完整")),
+                        .child(self.ui.text("Incomplete project layout", "项目结构不完整")),
                 );
             }
             for (g, level, nested) in rows {
                 let gid = g.id.clone();
-                let indent = px(13. + 11. * level.min(8) as f32);
+                let indent = px(4. + 22. * level.min(8) as f32);
                 let active = self.library_view == LibraryFilterView::Group(gid.clone());
                 let collapsed = self.collapsed_groups.contains(&gid);
                 if self.renaming_group.as_ref() == Some(&gid) {
                     lib_col = lib_col.child(
                         div()
                             .pl(indent)
+                            .pr(px(4.))
+                            .py(px(2.))
                             .flex()
                             .items_center()
+                            .gap(px(6.))
+                            .child(Self::disclosure_spacer())
+                            .child(
+                                gpui_kit::svg()
+                                    .path("icons/folder.svg")
+                                    .size(px(16.))
+                                    .text_color(theme.fg_secondary),
+                            )
                             .child(
                                 div().min_w_0().flex_1().child(
                                     Input::new(&self.rename_input)
@@ -937,19 +1034,21 @@ impl WriterWorkspace {
                         gid.clone(),
                         cx,
                     )
-                    .role(Role::Button)
+                    .role(Role::TreeItem)
                     .aria_label(label.to_owned())
                     .aria_selected(active)
                     .aria_level(level + 1)
                     .pl(indent)
-                    .pr(px(7.))
+                    .pr(px(4.))
                     .py(px(4.))
+                    .min_h(px(32.))
+                    .flex_shrink_0()
                     .rounded(px(6.))
                     .flex()
                     .items_center()
-                    .gap(px(4.))
-                    .text_xs()
+                    .gap(px(6.))
                     .bg(bg(active))
+                    .when(!active, |row| row.hover(|h| h.bg(theme.bg_button_hover)))
                     .text_color(fg(active))
                     .cursor_pointer()
                     .on_mouse_down(
@@ -1005,27 +1104,78 @@ impl WriterWorkspace {
                             }),
                         ),
                     );
+                } else {
+                    row = row.child(Self::disclosure_spacer());
                 }
+                let label_debug = format!("proj-group-label-{}", g.id.0);
+                let row_focused = active && focused;
                 row = row
-                    .child(div().min_w_0().flex_1().truncate().child(label.to_owned()))
-                    .child(g.sheet_count.to_string());
+                    .child(
+                        gpui_kit::svg()
+                            .path(if nested && !collapsed {
+                                "icons/folder-open.svg"
+                            } else {
+                                "icons/folder.svg"
+                            })
+                            .size(px(16.))
+                            .text_color(if row_focused {
+                                theme.active_selection_fg
+                            } else {
+                                theme.fg_secondary
+                            }),
+                    )
+                    .child(
+                        div()
+                            .debug_selector(move || label_debug.clone())
+                            .min_w_0()
+                            .flex_1()
+                            .truncate()
+                            .child(label.to_owned()),
+                    )
+                    .child(
+                        div()
+                            .text_xs()
+                            .text_color(if row_focused {
+                                theme.active_selection_fg.opacity(0.85)
+                            } else {
+                                theme.fg_muted
+                            })
+                            .child(g.sheet_count.to_string()),
+                    );
                 // Core project groups have fixed roles. Offer subgroup creation
                 // without exposing the ordinary group deletion command.
                 if core_group {
+                    let add_group: gpui_kit::SharedString = format!("proj-add-{}", g.id.0).into();
+                    let add_icon_color = if row_focused {
+                        theme.active_selection_fg.opacity(0.85)
+                    } else {
+                        theme.fg_muted
+                    };
+                    let add_icon_hover = if row_focused {
+                        theme.active_selection_fg
+                    } else {
+                        theme.fg_primary
+                    };
                     row = row.child(
                         div()
                             .id(id(format!("proj-add-{}", g.id.0)))
+                            .group(add_group.clone())
                             .role(Role::Button)
                             .aria_label(format!(
                                 "{} · {}",
                                 self.ui.text("New subgroup", "新建子组"),
                                 label
                             ))
-                            .px(px(4.))
-                            .rounded(px(4.))
+                            .w(px(22.))
+                            .h(px(22.))
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(5.))
                             .cursor_pointer()
                             .hover(move |h| {
-                                h.bg(theme.bg_button_hover).text_color(theme.fg_primary)
+                                h.bg(theme.bg_button_hover).text_color(add_icon_hover)
                             })
                             .on_mouse_down(
                                 MouseButton::Left,
@@ -1037,7 +1187,13 @@ impl WriterWorkspace {
                                     });
                                 }),
                             )
-                            .child("+"),
+                            .child(
+                                gpui_kit::svg()
+                                    .path("icons/plus.svg")
+                                    .size(px(13.))
+                                    .text_color(add_icon_color)
+                                    .group_hover(add_group, move |s| s.text_color(add_icon_hover)),
+                            ),
                     );
                 }
                 lib_col = lib_col.child(row);
@@ -1106,7 +1262,7 @@ impl WriterWorkspace {
                 .flex_shrink_0()
         };
         let title = if new {
-            tr("New study topic", "新建学习课题")
+            tr("New study project", "新建学习项目")
         } else {
             tr("Import Markdown copies", "导入 Markdown 副本")
         };
@@ -1161,7 +1317,7 @@ impl WriterWorkspace {
         if new {
             panel = panel
                 .child(
-                    Input::new(&self.project_name_input).aria_label(tr("Topic name", "课题名称")),
+                    Input::new(&self.project_name_input).aria_label(tr("Project name", "项目名称")),
                 )
                 .child(div().text_color(t.fg_secondary).child(tr(
                     "Creates three groups · Sources, Notes and Practice",
@@ -1196,7 +1352,7 @@ impl WriterWorkspace {
                     .child(
                         chip(
                             "btn-proj-create",
-                            tr("Create topic  ↵", "创建课题  ↵"),
+                            tr("Create project  ↵", "创建项目  ↵"),
                             true,
                         )
                         .on_mouse_down(
@@ -1598,11 +1754,11 @@ mod tests {
             assert_eq!(s.overlay, OverlayMode::None);
             assert!(s.editor_session.read(c).focus_handle.is_focused(w));
             assert_eq!(s.projects.len(), 1);
-            let topic = &s.projects[0].id;
+            let project = &s.projects[0].id;
             let groups: Vec<_> = s
                 .groups
                 .iter()
-                .filter(|g| g.parent_id.as_ref() == Some(topic))
+                .filter(|g| g.parent_id.as_ref() == Some(project))
                 .collect();
             assert_eq!(
                 groups.iter().map(|g| g.name.as_str()).collect::<Vec<_>>(),

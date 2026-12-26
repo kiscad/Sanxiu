@@ -25,8 +25,8 @@ impl WriterWorkspace {
             ),
             (
                 &self.project_name_input,
-                "Topic name, e.g. Circuit design",
-                "课题名称…",
+                "Project name, e.g. Circuit design",
+                "项目名称…",
             ),
             (
                 &self.external_folder_input,
@@ -216,6 +216,63 @@ impl WriterWorkspace {
                                     div()
                                         .text_color(muted)
                                         .min_w_0().child(format!("{} · {}",self.ui.text("Config file","设置文件"), prefs_file.display())),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .flex()
+                                .items_center()
+                                .justify_between()
+                                .flex_wrap()
+                                .gap(px(8.))
+                                .pt(px(6.0))
+                                .border_t_1()
+                                .border_color(hairline)
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(3.))
+                                        .child(
+                                            div()
+                                                .font_weight(gpui_kit::FontWeight::SEMIBOLD)
+                                                .child(self.ui.text("External Folders", "外部文件夹")),
+                                        )
+                                        .child(
+                                            div().text_color(muted).child(self.ui.text(
+                                                "Import read-only Markdown copies from a folder outside this vault.",
+                                                "从文库外的文件夹导入只读 Markdown 副本。",
+                                            )),
+                                        )
+                                        .when_some(self.external_mount_path.as_ref(), |el, path| {
+                                            el.child(div().text_color(muted).truncate().child(format!(
+                                                "{} · {}",
+                                                self.ui.text("Mounted", "已挂载"),
+                                                path.display()
+                                            )))
+                                        }),
+                                )
+                                .child(
+                                    div()
+                                        .id("btn-prefs-external-folder")
+                                        .debug_selector(|| "btn-prefs-external-folder".into())
+                                        .role(gpui_kit::Role::Button)
+                                        .aria_label(self.ui.text("Manage external folders", "管理外部文件夹"))
+                                        .px(px(10.0))
+                                        .py(px(4.0))
+                                        .rounded(px(5.0))
+                                        .bg(btn_bg)
+                                        .text_color(fg)
+                                        .flex_shrink_0()
+                                        .cursor_pointer()
+                                        .hover(|h| h.bg(theme.bg_button_hover))
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            cx.stop_propagation();
+                                            this.open_external_folder_dialog(window, cx);
+                                        }))
+                                        .child(self.ui.text("Manage", "管理")),
                                 ),
                         )
                         .child(

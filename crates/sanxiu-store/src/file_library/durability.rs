@@ -404,6 +404,57 @@ fn collection_stops_on_unknowns_and_restores_interrupted_move() {
 }
 
 #[test]
+fn automatic_collection_preserves_the_previous_notes_and_resources() {
+    let tmp = tempfile::tempdir().unwrap();
+    let path = tmp.path().join("library");
+    let w = Writer::create(&path).unwrap();
+    let session = w.begin().unwrap();
+
+    // Avoid acknowledgements here: an ordinary edit may collect at publish 64,
+    // while a maintenance publish is allowed to collect as early as publish 32.
+    for op in [create("a"), create("b"), Attach { id: "b".into() }] {
+        let mut req = request(&w, session, op);
+        if matches!(
+            req.action,
+            Action::Structure {
+                op: Attach { .. },
+                ..
+            }
+        ) {
+            req.assets.push(asset());
+        }
+        w.commit(&[req]).unwrap();
+    }
+    w.commit(&[request(
+        &w,
+        session,
+        Trash {
+            ids: vec!["b".into()],
+        },
+    )])
+    .unwrap();
+    for index in 0..58 {
+        w.commit(&[request(&w, session, create(&format!("filler-{index}")))])
+            .unwrap();
+    }
+
+    let previous_seq = w.snapshot().unwrap().seq();
+    let previous_logical = w.snapshot().unwrap().logical().to_owned();
+    let reclaimed = w.preview().unwrap().candidates.into_keys().next().unwrap();
+    assert_eq!(w.purge_trashed(&["b".into()]).unwrap(), 1);
+    assert!(!path.join(&reclaimed).exists(), "automatic GC did not run");
+
+    let previous = Snapshot::previous(&path).unwrap();
+    assert_eq!(previous.seq(), previous_seq);
+    assert_eq!(previous.logical(), previous_logical);
+    assert_ne!(previous.state().notes["b"]["deleted"], 0);
+    assert_eq!(load(previous.state(), "b").unwrap().text_string(), "正文b");
+    assert!(model::own(previous.state(), "b").any(|r| r["sha256"] == asset().hash()));
+    assert_eq!(previous.asset(&asset().hash()).unwrap(), b"safe");
+    assert!(w.snapshot().unwrap().load("b").is_err());
+}
+
+#[test]
 fn edit_preimages_batches_and_delivery_are_independent() {
     let tmp = tempfile::tempdir().unwrap();
     let path = tmp.path().join("library");

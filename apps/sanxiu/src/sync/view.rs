@@ -96,9 +96,11 @@ impl WriterWorkspace {
                                 .text_xs()
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .cursor_pointer()
-                                .on_click(cx.listener(|this, _, _, cx| {
+                                .on_click(cx.listener(|this, _, w, cx| {
                                     cx.stop_propagation();
-                                    this.trigger_p2p_sync(true, cx);
+                                    this.after_save(w, cx, |s, _, cx| {
+                                        s.trigger_p2p_sync(true, cx);
+                                    });
                                 }))
                                 .child(if s.busy {
                                     self.ui.text("Syncing…", "同步中…")
