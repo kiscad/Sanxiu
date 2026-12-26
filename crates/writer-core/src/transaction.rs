@@ -274,6 +274,7 @@ pub fn apply_transaction(
 
         let mut relocated = obj.clone();
         for edit in sorted_edits.iter().rev() {
+            let zero_len = relocated.start == relocated.end;
             relocated.start = relocate_offset(
                 relocated.start,
                 AnchorBias::Right,
@@ -283,11 +284,18 @@ pub fn apply_transaction(
             );
             relocated.end = relocate_offset(
                 relocated.end,
-                AnchorBias::Left,
+                if zero_len {
+                    AnchorBias::Right
+                } else {
+                    AnchorBias::Left
+                },
                 edit.start,
                 edit.end,
                 edit.replacement.len(),
             );
+            if relocated.end < relocated.start {
+                relocated.end = relocated.start;
+            }
         }
         next_objects.push(relocated);
     }
@@ -401,6 +409,26 @@ pub fn apply_transaction(
         rope: next_rope,
         objects: next_objects,
     };
+
+    // Reverse inverse object ops so multi-op mutations on the same object undo
+    // in exact reverse order, and drop redundant updates for objects that are
+    // being removed (inserted and updated in the same forward transaction).
+    inverse_object_ops.reverse();
+    let removed_in_inverse: Vec<ObjectId> = inverse_object_ops
+        .iter()
+        .filter_map(|op| match op {
+            ObjectOp::Remove(id) => Some(id.clone()),
+            _ => None,
+        })
+        .collect();
+    if !removed_in_inverse.is_empty() {
+        inverse_object_ops.retain(|op| match op {
+            ObjectOp::UpdateFootnoteBody { id, .. } | ObjectOp::UpdateKind { id, .. } => {
+                !removed_in_inverse.contains(id)
+            }
+            _ => true,
+        });
+    }
 
     let entry = HistoryEntry {
         forward: tx.clone(),
@@ -554,7 +582,7 @@ pub fn split_sheet(
     let right = SheetSnapshot {
         id: SheetId::generate(),
         created_at: None,
-        bound_assets: Default::default(),
+        bound_assets: sheet.bound_assets.clone(),
         group_id: sheet.group_id.clone(),
         rev: Revision(0),
         markup: sheet.markup.clone(),
@@ -605,10 +633,13 @@ pub fn merge_sheets(
         objects.push(shifted);
     }
 
+    let mut bound_assets = (*left.bound_assets).clone();
+    bound_assets.extend(right.bound_assets.iter().cloned());
+
     let merged = SheetSnapshot {
         id: left.id.clone(),
         created_at: left.created_at,
-        bound_assets: left.bound_assets.clone(),
+        bound_assets: std::sync::Arc::new(bound_assets),
         group_id: left.group_id.clone(),
         rev: left.rev.next(),
         markup: left.markup.clone(),
@@ -842,5 +873,81 @@ mod origin_tests {
             history.redo(&undone).unwrap().unwrap().0.text_string(),
             "from Abax(fn)"
         );
+    }
+
+    #[test]
+    fn multi_op_insert_and_update_same_object_undoes_cleanly() {
+        let base = SheetSnapshot::new(SheetId("id".into()), GroupId("g".into()), "hello (fn)");
+        let obj_id = ObjectId("fn1".into());
+        let tx = EditTransaction {
+            id: TransactionId::generate(),
+            base_rev: base.rev,
+            base_content: Some(base.content_id()),
+            edits: vec![],
+            object_ops: vec![
+                ObjectOp::Insert(InlineObject {
+                    id: obj_id.clone(),
+                    start: ByteOffset(6),
+                    end: ByteOffset(10),
+                    kind: ObjectKind::Footnote {
+                        body: SubDocument::new("v1"),
+                    },
+                }),
+                ObjectOp::UpdateFootnoteBody {
+                    id: obj_id.clone(),
+                    body: SubDocument::new("v2"),
+                },
+            ],
+            selection_before: Selection::caret(ByteOffset(6)),
+            selection_after: Selection::caret(ByteOffset(10)),
+            mergeable: false,
+            label: "insert+update".into(),
+        };
+        let (applied, entry) = apply_transaction(&base, &tx).unwrap();
+        assert_eq!(applied.objects.len(), 1);
+        let mut history = HistoryStack::new();
+        history.push(entry);
+        let (undone, _, _) = history.undo(&applied).unwrap().unwrap();
+        assert!(undone.objects.is_empty());
+    }
+
+    #[test]
+    fn zero_length_object_does_not_invert_on_insert_at_offset() {
+        let mut base = SheetSnapshot::new(SheetId("id".into()), GroupId("g".into()), "ab");
+        base.objects.push(InlineObject {
+            id: ObjectId("z".into()),
+            start: ByteOffset(1),
+            end: ByteOffset(1),
+            kind: ObjectKind::Footnote {
+                body: SubDocument::new("c"),
+            },
+        });
+        let tx = EditTransaction::simple_text(
+            &base,
+            TextEdit::insert(ByteOffset(1), "XYZ"),
+            Selection::caret(ByteOffset(1)),
+            Selection::caret(ByteOffset(4)),
+            false,
+            "insert",
+        );
+        let (next, _) = apply_transaction(&base, &tx).unwrap();
+        assert!(next.objects[0].start <= next.objects[0].end);
+        assert_eq!(next.objects[0].start, ByteOffset(4));
+        assert_eq!(next.objects[0].end, ByteOffset(4));
+    }
+
+    #[test]
+    fn split_and_merge_preserve_bound_assets() {
+        let mut base = SheetSnapshot::new(SheetId("s1".into()), GroupId("g".into()), "left\nright");
+        std::sync::Arc::make_mut(&mut base.bound_assets).insert("a".repeat(64));
+        let split = split_sheet(&base, ByteOffset(5), false).unwrap();
+        assert!(split.left.bound_assets.contains(&"a".repeat(64)));
+        assert!(split.right.bound_assets.contains(&"a".repeat(64)));
+
+        let mut right = split.right;
+        std::sync::Arc::make_mut(&mut right.bound_assets).insert("b".repeat(64));
+        let merged = merge_sheets(&split.left, &right, "\n").unwrap();
+        assert!(merged.merged.bound_assets.contains(&"a".repeat(64)));
+        assert!(merged.merged.bound_assets.contains(&"b".repeat(64)));
     }
 }

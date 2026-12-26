@@ -470,3 +470,76 @@ fn disk_usage_stays_bounded_after_100_sync_rounds() {
         b.store.load_sheet(&id).unwrap().text_string()
     );
 }
+
+#[test]
+fn rejects_unrelated_non_empty_vaults_with_mismatched_library_id() {
+    let a = TestPeer::new("VaultA");
+    let b = TestPeer::new("VaultB");
+    a.create_note("# Only in A");
+    b.create_note("# Only in B");
+
+    let err = writer_store::p2p::sync_with_peer(&a.store, &b.addr(), &a.lock).unwrap_err();
+    let msg = format!("{err}");
+    assert!(
+        msg.contains("library_id mismatch"),
+        "expected library_id mismatch error, got: {msg}"
+    );
+}
+
+#[test]
+fn concurrent_offline_group_creation_converges_without_order_key_collision() {
+    let a = TestPeer::new("PeerA");
+    let b = TestPeer::new("PeerB");
+
+    // Join B into A's library first so both share library_id.
+    a.create_note("# Seed");
+    let _ = b.sync_to(&a.addr());
+    std::thread::sleep(Duration::from_millis(80));
+
+    // Both peers create new top-level groups offline with potentially colliding order keys.
+    let repo_a = writer_store::library::LibraryRepository::new(a.store.db_path());
+    let repo_b = writer_store::library::LibraryRepository::new(b.store.db_path());
+    let ga = repo_a
+        .create_group(GroupId(uuid::Uuid::new_v4().to_string()), "GroupFromA", None)
+        .unwrap();
+    let gb = repo_b
+        .create_group(GroupId(uuid::Uuid::new_v4().to_string()), "GroupFromB", None)
+        .unwrap();
+
+    let _ = b.sync_to(&a.addr());
+    std::thread::sleep(Duration::from_millis(120));
+
+    let groups_a: Vec<String> = repo_a
+        .list_groups()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.id.0)
+        .collect();
+    let groups_b: Vec<String> = repo_b
+        .list_groups()
+        .unwrap()
+        .into_iter()
+        .map(|g| g.id.0)
+        .collect();
+    assert!(groups_a.contains(&ga.id.0) && groups_a.contains(&gb.id.0));
+    assert!(groups_b.contains(&ga.id.0) && groups_b.contains(&gb.id.0));
+}
+
+#[test]
+fn hlc_observe_clamps_extreme_forward_clock_skew() {
+    use writer_store::p2p::hlc::{Hlc, physical_now_ms};
+    let mut local = Hlc::zero();
+    let now = physical_now_ms();
+    let malicious_remote = Hlc {
+        wall_ms: now + 365 * 24 * 60 * 60 * 1000, // +1 year in future
+        counter: 99,
+        device_id: "dev-skew".into(),
+    };
+    local.observe(&malicious_remote, "dev-a");
+    // Clamped to at most ~24h ahead of physical_now_ms()
+    assert!(
+        local.wall_ms <= now + 24 * 60 * 60 * 1000 + 5_000,
+        "HLC wall_ms was poisoned: {}",
+        local.wall_ms
+    );
+}

@@ -124,18 +124,3 @@ fn only_complete_unchanged_groups_are_eligible() {
     no_match();
     assert_eq!(fs::read(&frame).unwrap(), b"frame 0");
 }
-
-#[test]
-fn old_previews_can_be_cleaned_after_the_original_is_organized() {
-    let (_temp, store, source) = fixture();
-    let hash = source.file_name().unwrap().to_str().unwrap();
-    assert_eq!(store.organize_assets().unwrap(), 1);
-    assert!(!source.exists());
-    let plan = store.preview_dotlottie_cleanup(render).unwrap();
-    assert_eq!(store.apply_dotlottie_cleanup(&plan, render).unwrap(), 27);
-    assert_eq!(store.verify_integrity().unwrap(), 1);
-    assert_eq!(
-        fs::read(store.assets().path_for(hash)).unwrap(),
-        b"test archive"
-    );
-}

@@ -4,19 +4,16 @@ use writer_core::{
     Selection, SheetId, SheetSnapshot, SubDocument, TextEdit, find_in_sheet, rank_quick_open,
 };
 use writer_store::{
-    backup::BackupManager,
     library::{LibraryRepository, WorkspaceState},
     writer_queue::WriterStore,
 };
 
 /// M03 End-to-End Writing Loop:
 /// Create group & sheet -> write Chinese + footnote -> split (auto-glued) -> trash & restore ->
-/// restart store -> verify workspace state & caret -> search body/footnote -> quick-open -> backup & restore.
+/// restart store -> verify workspace state & caret -> search body/footnote -> quick-open.
 #[test]
-fn m03_full_writing_loop_restart_search_trash_and_backup() {
+fn m03_full_writing_loop_restart_search_trash() {
     let lib_dir = TempDir::new().unwrap();
-    let backup_dir = TempDir::new().unwrap();
-    let restore_dir = TempDir::new().unwrap();
 
     let sheet_id = SheetId("m03-draft".into());
     let right_id: SheetId;
@@ -81,10 +78,6 @@ fn m03_full_writing_loop_restart_search_trash_and_backup() {
             show_sheet_list: true,
         })
         .unwrap();
-
-        // Take verified online backup
-        let backups = BackupManager::new(backup_dir.path()).unwrap();
-        backups.create_backup(&store, 1_700_000_050, true).unwrap();
     }
 
     // Simulate application restart
@@ -103,15 +96,4 @@ fn m03_full_writing_loop_restart_search_trash_and_backup() {
     let all_active = repo.load_all_active_sheets().unwrap();
     let ranked = rank_quick_open(&all_active, "潮汐");
     assert_eq!(ranked[0].sheet_id, sheet_id);
-
-    // Verify independent restore from backup into empty directory
-    let backups = BackupManager::new(backup_dir.path()).unwrap();
-    let bk_id = backups.list_backups().unwrap()[0].id.clone();
-    let isolated = backups
-        .restore_full_library(&bk_id, restore_dir.path())
-        .unwrap();
-    assert_eq!(
-        isolated.load_sheet(&sheet_id).unwrap().text_string(),
-        "# 潮汐\n雨"
-    );
 }

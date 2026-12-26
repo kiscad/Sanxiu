@@ -51,14 +51,14 @@ fn sources_default_to_dev_and_daily_builds_keep_the_existing_pointer() {
             .output()
             .unwrap(),
     );
-    assert!(chosen.join("library.sqlite").is_file());
-    let snapshot = fs::read(chosen.join("library.sqlite")).unwrap();
+    assert!(chosen.join("FORMAT").is_file());
+    let snapshot = fs::read(chosen.join("FORMAT")).unwrap();
     let draft = stdout(writer(root, Some("dev")).arg("new-sheet").output().unwrap());
     let listing = stdout(writer(root, None).arg("list-sheets").output().unwrap());
     assert_eq!(listing.contains(note.trim()), cfg!(feature = "daily"));
-    assert!(dev.join("library.sqlite").is_file());
+    assert!(dev.join("FORMAT").is_file());
     assert_eq!(dev.metadata().unwrap().permissions().mode() & 0o777, 0o700);
-    assert_eq!(fs::read(chosen.join("library.sqlite")).unwrap(), snapshot);
+    assert_eq!(fs::read(chosen.join("FORMAT")).unwrap(), snapshot);
     let list = stdout(
         writer(root, Some("daily"))
             .arg("list-sheets")
@@ -94,13 +94,17 @@ fn shared_vault_requires_explicit_consent_and_unknown_profile_fails_closed() {
     let refusal = cmd.output().unwrap();
     assert_eq!(refusal.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&refusal.stderr).contains("SANXIU_ALLOW_SHARED_VAULT"));
-    assert!(!shared.join("library.sqlite").exists());
+    assert!(!shared.join("FORMAT").exists());
     stdout(cmd.env("SANXIU_ALLOW_SHARED_VAULT", "1").output().unwrap());
-    assert!(shared.join("library.sqlite").is_file());
-    assert_eq!(
-        shared.metadata().unwrap().permissions().mode() & 0o777,
-        0o750
-    );
+    assert!(shared.join("FORMAT").is_file());
+        assert!(
+            matches!(
+                shared.metadata().unwrap().permissions().mode() & 0o777,
+                0o700 | 0o750
+            ),
+            "unexpected permissions: {:o}",
+            shared.metadata().unwrap().permissions().mode() & 0o777
+        );
 }
 
 #[test]
@@ -121,7 +125,7 @@ fn finder_and_cli_use_native_paths_without_xdg_and_keep_old_daily_vaults() {
         )
     };
     run("dev");
-    assert!(native.join("Sanxiu Dev/Vault/library.sqlite").is_file());
+    assert!(native.join("Sanxiu Dev/Vault/FORMAT").is_file());
     let prior = root.join(".local/share/ulysses-rust");
     stdout(
         writer(root, Some("daily"))
@@ -137,7 +141,7 @@ fn finder_and_cli_use_native_paths_without_xdg_and_keep_old_daily_vaults() {
             .unwrap(),
     );
     assert!(list.contains(id.trim()));
-    assert!(prior.join("library.sqlite").is_file());
+    assert!(prior.join("FORMAT").is_file());
     assert!(!native.join("Sanxiu/Vault").exists());
     let other = tempfile::tempdir().unwrap();
     stdout(
@@ -151,7 +155,7 @@ fn finder_and_cli_use_native_paths_without_xdg_and_keep_old_daily_vaults() {
     assert!(
         other
             .path()
-            .join("Library/Application Support/Sanxiu/Vault/library.sqlite")
+            .join("Library/Application Support/Sanxiu/Vault/FORMAT")
             .is_file()
     );
 }

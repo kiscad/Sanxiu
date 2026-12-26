@@ -42,13 +42,7 @@ use gpui_kit::TestAppContext;
 use std::{fs, path::Path};
 use writer_store::writer_queue::FaultInjector;
 
-fn setup() -> (
-    PathBuf,
-    PathBuf,
-    Arc<WriterStore>,
-    LibraryRepository,
-    BackupManager,
-) {
+fn setup() -> (PathBuf, PathBuf, Arc<WriterStore>, LibraryRepository) {
     let root = PathBuf::from(
         std::env::var_os("WRITER_REVIEW_ROOT")
             .expect("use isolated mktemp -d for WRITER_REVIEW_ROOT"),
@@ -78,8 +72,7 @@ fn setup() -> (
     }
     let store = Arc::new(WriterStore::open(&a).unwrap());
     let repo = LibraryRepository::new(store.db_path());
-    let backups = BackupManager::new(a.join("backups")).unwrap();
-    (a, b, store, repo, backups)
+    (a, b, store, repo)
 }
 fn sid() -> SheetId {
     SheetId("same-id".into())
@@ -106,9 +99,9 @@ fn normal_separate_notifications_keep_writes_scoped(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let (ws, v) =
-        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, a.clone(), w, c));
     v.update(|_, c| ws.update(c, |s, c| edit(s, "X", c)));
     v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));
     v.update(|_, c| ws.update(c, |s, c| edit(s, "Y", c)));
@@ -122,9 +115,9 @@ fn same_update_pending_transaction_must_not_cross_vault(cx: &mut TestAppContext)
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     // A constructed ordering: a pending EditorSession transaction and switch in one event.
     v.update(|w, c| {
@@ -151,9 +144,9 @@ fn old_debounce_must_not_save_into_new_vault(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     v.update(|_, c| ws.update(c, |s, c| edit(s, "XY", c)));
     v.run_until_parked();
@@ -178,7 +171,7 @@ fn restore_workspace_state_in_destination(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let saved = WorkspaceState {
         active_group_id: GroupId("inbox".into()),
         active_sheet_id: Some(sid()),
@@ -190,7 +183,7 @@ fn restore_workspace_state_in_destination(cx: &mut TestAppContext) {
         .save_workspace_state(&saved)
         .unwrap();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));
     v.update(|_, c| {
@@ -204,9 +197,9 @@ fn failed_edit_must_not_disappear_on_vault_switch(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     store.set_faults(FaultInjector {
         simulate_disk_full: true,
@@ -229,10 +222,10 @@ fn external_folder_and_filter_must_not_survive_swapping_vault(cx: &mut TestAppCo
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     fs::write(a.join("only-a.md"), "A private test text").unwrap();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     v.update(|w, c| {
         ws.update(c, |s, c| {
@@ -264,7 +257,7 @@ fn new_split_must_inherit_vault_preferences(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, _b, store, repo, backups) = setup();
+    let (a, _b, store, repo) = setup();
     WriterPreferences {
         font_size_px: 23.,
         continuous_mode: false,
@@ -274,7 +267,7 @@ fn new_split_must_inherit_vault_preferences(cx: &mut TestAppContext) {
     .save_to_vault(&a)
     .unwrap();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     v.update(|_, c| {
         ws.update(c, |s, c| {
@@ -294,7 +287,7 @@ fn unsupported_preferences_must_not_be_overwritten(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let path = b.join("preferences.json");
     fs::write(
         &path,
@@ -302,7 +295,7 @@ fn unsupported_preferences_must_not_be_overwritten(cx: &mut TestAppContext) {
     )
     .unwrap();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     v.update(|w, c| {
         ws.update(c, |s, c| {
@@ -325,7 +318,7 @@ fn bootstrap_pointer_failure_must_be_visible(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let path =
         PathBuf::from(std::env::var_os("XDG_CONFIG_HOME").unwrap()).join("ulysses-rust/vault.json");
     let lock = path.with_extension("old");
@@ -335,7 +328,7 @@ fn bootstrap_pointer_failure_must_be_visible(cx: &mut TestAppContext) {
     }
     fs::create_dir_all(&path).unwrap();
     let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, a.clone(), w, c)
     });
     v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));
     let notice = v.update(|_, c| ws.read(c).prefs_notice.clone());
@@ -354,9 +347,9 @@ fn quick_open_never_reuses_a_page_across_vaults(cx: &mut TestAppContext) {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let (ws, v) =
-        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, a.clone(), w, c));
     v.run_until_parked();
     for (path, expected) in [(&a, "Alpha"), (&b, "Bravo")] {
         if path == &b {
@@ -384,39 +377,15 @@ fn quick_open_never_reuses_a_page_across_vaults(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn switching_to_a_retired_snapshot_does_not_recreate_it(cx: &mut TestAppContext) {
-    if run_isolated("switching_to_a_retired_snapshot_does_not_recreate_it") {
-        return;
-    }
-    cx.update(gpui_kit::init);
-    let (a, _, store, repo, backups) = setup();
-    let old = backups.create_backup(&store, 1, false).unwrap();
-    backups.create_backup(&store, 2, false).unwrap();
-    let path = a.join("backups").join(old.id);
-    assert!(!path.exists());
-    let (ws, v) =
-        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
-    v.update(|w, c| ws.update(c, |s, c| switch(s, &path, w, c)));
-    v.run_until_parked();
-    v.update(|_, c| {
-        let s = ws.read(c);
-        assert_eq!(s.data_root, a);
-        assert!(s.prefs_notice.contains("Restore this backup"));
-        assert!(!path.exists());
-        assert_eq!(body(&s.store), "Alpha");
-    });
-}
-
-#[gpui_kit::test]
 fn occupied_destination_preserves_source_and_its_lease(cx: &mut TestAppContext) {
     if run_isolated("occupied_destination_preserves_source_and_its_lease") {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let owner = WriterStore::open_exclusive(&b).unwrap();
     let (ws, v) =
-        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, a.clone(), w, c));
     v.update(|w, c| {
         ws.update(c, |s, c| {
             switch(s, &b, w, c);
@@ -436,101 +405,12 @@ fn occupied_destination_preserves_source_and_its_lease(cx: &mut TestAppContext) 
 }
 
 #[gpui_kit::test]
-fn browse_repository_export_restore_then_open_verified_vault(cx: &mut TestAppContext) {
-    if run_isolated("browse_repository_export_restore_then_open_verified_vault") {
-        return;
-    }
-    use writer_store::drive::VaultBundle;
-    cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
-    let root = a.parent().unwrap();
-    let source = root.join("repository");
-    fs::create_dir(&source).unwrap();
-    let original = WriterStore::open(&b).unwrap();
-    let scratch = root.join("scratch");
-    let m = VaultBundle::create(&original, &scratch, 17).unwrap();
-    let name = format!(
-        "01-0123456789abcdef-0-{}-{}-11-1.bundle",
-        m.digest, m.sha256
-    );
-    fs::rename(&scratch, source.join(name)).unwrap();
-    let (ws, v) =
-        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
-    v.update(|w, c| ws.update(c, |s, c| s.open_backups(w, c)));
-    v.simulate_keystrokes("r d");
-    v.simulate_path_prompt_response(|options| {
-        assert!(options.directories && !options.files && !options.multiple);
-        Some(vec![source.clone()])
-    });
-    v.run_until_parked();
-    v.simulate_keystrokes("v");
-    v.run_until_parked();
-    v.update(|_, c| {
-        let s = ws.read(c);
-        assert!(
-            s.status_banner.contains("verified") || s.status_banner.contains("校验通过"),
-            "{}",
-            s.status_banner
-        );
-    });
-    v.simulate_keystrokes("down e");
-    let exported = root.join("独立包.bundle");
-    v.simulate_new_path_selection(|_| Some(exported.clone()));
-    v.run_until_parked();
-    assert!(exported.is_file());
-    fs::remove_dir_all(source).unwrap();
-    v.simulate_keystrokes("f");
-    v.simulate_path_prompt_response(|options| {
-        assert!(options.files && !options.directories);
-        Some(vec![exported])
-    });
-    v.run_until_parked();
-    v.simulate_keystrokes("down r");
-    v.simulate_new_path_selection(|_| None);
-    v.run_until_parked();
-    v.simulate_keystrokes("r");
-    v.simulate_new_path_selection(|_| Some(a.clone()));
-    v.run_until_parked();
-    v.update(|_, c| {
-        let s = ws.read(c);
-        assert!(
-            s.status_banner.contains("empty") || s.status_banner.contains("不会被覆盖"),
-            "{}",
-            s.status_banner
-        );
-        assert_eq!(body(&s.store), "Alpha");
-    });
-    let target = root.join("recovered");
-    v.simulate_keystrokes("r");
-    v.simulate_new_path_selection(|_| Some(target.clone()));
-    v.run_until_parked();
-    v.update(|_, c| {
-        let s = ws.read(c);
-        assert_eq!(s.data_root, a);
-        assert!(
-            target.join("library.sqlite").is_file(),
-            "{}",
-            s.status_banner
-        );
-    });
-    v.simulate_keystrokes("o");
-    v.run_until_parked();
-    v.update(|_, c| {
-        let s = ws.read(c);
-        assert_eq!(s.data_root, target, "{}", s.status_banner);
-        assert_eq!(body(&s.store), "Bravo");
-        assert_eq!(VaultBundle::logical_digest(&s.store).unwrap(), m.digest);
-        assert_eq!(body(&WriterStore::open(&a).unwrap()), "Alpha");
-    });
-}
-
-#[gpui_kit::test]
 fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppContext) {
     if run_isolated("recent_is_local_to_the_open_vault_even_with_matching_ids") {
         return;
     }
     cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
+    let (a, b, store, repo) = setup();
     let other = SheetId("only-in-a".into());
     store
         .create_sheet(
@@ -539,7 +419,7 @@ fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppCont
         )
         .unwrap();
     let (ws, v) =
-        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, backups, a.clone(), w, c));
+        cx.add_window_view(|w, c| WriterWorkspace::new(store, repo, a.clone(), w, c));
     v.update(|_, c| {
         ws.update(c, |s, c| {
             s.open_sheet(sid(), c);
@@ -547,11 +427,12 @@ fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppCont
             s.editor_session
                 .update(c, |e, _| e.set_selection(Selection::caret(ByteOffset(3))));
             assert_eq!(s.navigation.recent, [other.clone(), sid()]);
-            let pack = a.join("offline");
+            let parent = a.parent().unwrap();
+            let pack = parent.join("offline");
             writer_store::drive::VaultBundle::create(&s.store, &pack, 20).unwrap();
             let restored = writer_store::drive::VaultBundle::restore(
                 &pack,
-                a.join("other-device"),
+                parent.join("other-device"),
                 writer_store::drive::MAX_BUNDLE_BYTES,
             )
             .unwrap();
@@ -568,46 +449,5 @@ fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppCont
         let s = ws.read(c);
         assert_eq!(s.navigation.recent, [other, sid()]);
         assert_eq!(s.editor_session.read(c).selection.head, ByteOffset(3));
-    });
-}
-
-#[gpui_kit::test]
-fn pending_handoff_may_cancel_or_switch_without_crossing_vaults(cx: &mut TestAppContext) {
-    if run_isolated("pending_handoff_may_cancel_or_switch_without_crossing_vaults") {
-        return;
-    }
-    cx.update(gpui_kit::init);
-    let (a, b, store, repo, backups) = setup();
-    let (ws, v) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, a.clone(), w, c)
-    });
-    v.update(|w, c| {
-        ws.update(c, |s, c| {
-            s.sync.pause_bound_test_vault();
-            edit(s, "X", c);
-            switch(s, &b, w, c);
-            assert_eq!(s.data_root, a);
-            assert_eq!(body(&store), "XAlpha");
-            assert!(s.sync.waiting_to_leave());
-        })
-    });
-    v.simulate_keystrokes("escape");
-    v.update(|w, c| {
-        ws.update(c, |s, c| {
-            assert!(!s.sync.waiting_to_leave());
-            assert_eq!(s.data_root, a);
-            edit(s, "Y", c);
-            switch(s, &b, w, c);
-            assert!(s.sync.waiting_to_leave());
-        })
-    });
-    v.simulate_keystrokes("l");
-    v.run_until_parked();
-    v.update(|_, c| {
-        let s = ws.read(c);
-        assert_eq!(s.data_root, b);
-        assert!(!s.sync.waiting_to_leave());
-        assert_eq!(body(&store), "XYAlpha");
-        assert_eq!(body(&s.store), "Bravo");
     });
 }

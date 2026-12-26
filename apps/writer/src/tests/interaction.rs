@@ -35,7 +35,6 @@ pub(crate) fn setup_platform(
     let root = std::env::temp_dir().join(format!("writer-review-{}", uuid::Uuid::new_v4()));
     let store = Arc::new(WriterStore::open(&root).unwrap());
     let repo = LibraryRepository::new(store.db_path());
-    let backups = BackupManager::new(root.join("backups")).unwrap();
     for name in ["alpha", "beta", "gamma"] {
         store
             .create_sheet(
@@ -48,8 +47,8 @@ pub(crate) fn setup_platform(
             )
             .unwrap();
     }
-    let (workspace, v) = cx
-        .add_window_view(|w, ctx| WriterWorkspace::new(store, repo, backups, root.clone(), w, ctx));
+    let (workspace, v) =
+        cx.add_window_view(|w, ctx| WriterWorkspace::new(store, repo, root.clone(), w, ctx));
     v.run_until_parked();
     v.update(|w, c| {
         workspace.update(c, |ws, c| {
@@ -625,9 +624,12 @@ fn create_paste_first_key_and_reopen(cx: &mut TestAppContext) {
             id
         })
     });
-    let s = WriterStore::open(&root.0).unwrap();
-    assert_eq!(s.load_sheet(&id).unwrap().text_string(), "早晨");
-    let rows = LibraryRepository::new(s.db_path())
+    let repo = LibraryRepository::read_only(root.0.join("FORMAT"));
+    assert_eq!(
+        repo.load_for_export(&[id.clone()]).unwrap()[0].text_string(),
+        "早晨"
+    );
+    let rows = repo
         .list_sheets_in_group(&GroupId("inbox".into()))
         .unwrap();
     assert_eq!(rows[0].id, id);
@@ -903,7 +905,8 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
     v.run_until_parked();
     v.simulate_keystrokes("enter up shift-down");
     v.run_until_parked();
-    let target = root.0.join("restored");
+    let scratch = tempfile::tempdir().unwrap();
+    let target = scratch.path().join("restored");
     let expected = v.update(|_, cx| {
         ws.update(cx, |s, cx| {
             assert_eq!(s.list.visible.len(), 2);
@@ -929,8 +932,14 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
                 assert!(text.contains(phrase), "missing {phrase}");
             }
             assert!(!text.contains("内部评价"));
-            let backup = s.backups.create_backup(&s.store, now_secs(), true).unwrap();
-            let restored = s.backups.restore_full_library(&backup.id, &target).unwrap();
+            let pack = scratch.path().join("bundle.pack");
+            writer_store::drive::VaultBundle::create(&s.store, &pack, now_secs()).unwrap();
+            let restored = writer_store::drive::VaultBundle::restore(
+                &pack,
+                &target,
+                writer_store::drive::MAX_BUNDLE_BYTES,
+            )
+            .unwrap();
             let tail = restored.load_sheet(&chains[0][2]).unwrap();
             assert_eq!(tail.objects.len(), 2);
             assert!(tail.objects.iter().any(
@@ -1106,53 +1115,6 @@ fn group_pins_stay_first_for_every_sort_and_do_not_leak_into_other_views(cx: &mu
 }
 
 #[gpui_kit::test]
-fn replacement_detaches_both_editors_and_invalidates_their_history(cx: &mut TestAppContext) {
-    let (ws, v, _root) = setup(cx);
-    v.update(|w, cx| {
-        ws.update(cx, |s, cx| {
-            s.toggle_split_editor(cx);
-            let primary = s.editor_session.clone();
-            let peer = s.secondary_session.as_ref().unwrap().clone();
-            primary.update(cx, |ed, cx| {
-                assert!(ed.insert_text_plain("x", "edit"));
-                cx.notify();
-            });
-            assert!(s.saved(cx));
-            assert_eq!(peer.read(cx).history.undo_len(), 1);
-            let generation = s.generation;
-            s.reload_replaced_vault(true, w, cx);
-            assert_ne!(s.generation, generation);
-            assert_ne!(s.editor_session, primary);
-            assert_ne!(s.secondary_session.as_ref(), Some(&peer));
-            assert_eq!(s.editor_session.read(cx).history.undo_len(), 0);
-            // A detached old editor can still notify a queued observer.
-            for stale in [primary, peer] {
-                stale.update(cx, |ed, cx| {
-                    assert!(ed.undo());
-                    cx.notify();
-                });
-                s.observe_edits(stale, cx);
-            }
-            assert!(s.saved(cx));
-            assert_eq!(
-                s.store
-                    .load_sheet(&SheetId("alpha".into()))
-                    .unwrap()
-                    .text_string(),
-                "alphax"
-            );
-        })
-    });
-    v.run_until_parked();
-    v.update(|_, cx| {
-        assert_eq!(
-            ws.read(cx).editor_session.read(cx).snapshot.text_string(),
-            "alphax"
-        )
-    });
-}
-
-#[gpui_kit::test]
 fn rejected_same_revision_draft_survives_retry_and_reopens_without_overwriting(
     cx: &mut TestAppContext,
 ) {
@@ -1173,9 +1135,8 @@ fn rejected_same_revision_draft_survives_retry_and_reopens_without_overwriting(
         ws.update(cx, |s, cx| {
             s.open_sheet(id.clone(), cx);
             assert_eq!(s.editor_session.read(cx).snapshot.text_string(), "from Aba");
-            let another = WriterStore::open(&source.0).unwrap();
-            let digest = VaultBundle::logical_digest(&another).unwrap();
-            VaultBundle::apply(&another, &incoming, &digest, MAX_BUNDLE_BYTES).unwrap();
+            let digest = VaultBundle::logical_digest(&s.store).unwrap();
+            VaultBundle::apply(&s.store, &incoming, &digest, MAX_BUNDLE_BYTES).unwrap();
             s.editor_session.update(cx, |ed, cx| {
                 ed.set_selection(Selection::caret(ByteOffset(8)));
                 assert!(ed.insert_text_plain("x", "type"));

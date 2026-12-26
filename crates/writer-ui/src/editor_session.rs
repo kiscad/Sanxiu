@@ -581,8 +581,8 @@ impl EditorSession {
         };
         let src = self.snapshot.text_string();
         let slash_start = menu.trigger_byte.0;
-        let slash_end = slash_start + 1;
-        if slash_end > src.len() || &src[slash_start..slash_end] != "/" {
+        let slash_end = slash_start.saturating_add(1);
+        if src.get(slash_start..slash_end) != Some("/") {
             return false;
         }
         let s = ByteOffset(slash_start);
@@ -1467,7 +1467,7 @@ impl EditorSession {
     /// Select the entire paragraph containing `offset` (triple-click).
     pub fn select_paragraph_at(&mut self, offset: ByteOffset) {
         let src = self.snapshot.text_string();
-        let pos = offset.0.min(src.len());
+        let pos = src.floor_char_boundary(offset.0.min(src.len()));
         let start = src[..pos].rfind('\n').map_or(0, |i| i + 1);
         let end = src[pos..].find('\n').map_or(src.len(), |r| pos + r);
         self.selection = Selection::range(ByteOffset(start), ByteOffset(end));

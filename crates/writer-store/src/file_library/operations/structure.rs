@@ -397,15 +397,40 @@ pub(super) fn unglue_chain(state: &mut State, chain_id: &str) -> Result<()> {
 }
 
 pub(super) fn rename_keyword(state: &mut State, old_name: &str, new_name: &str) -> Result<()> {
+    let old_trimmed = old_name.trim();
     let new_trimmed = new_name.trim();
     if new_trimmed.is_empty() {
         return Err(invalid("empty keyword name"));
     }
+    let old_key = old_trimmed.to_lowercase();
+    let new_key = new_trimmed.to_lowercase();
     let kws = table(&mut state.relations, "keywords")?;
-    for kw in kws.iter_mut() {
-        if kw["name"].as_str() == Some(old_name) {
-            kw["name"] = json!(new_trimmed);
+    let target_indices: Vec<usize> = kws
+        .iter()
+        .enumerate()
+        .filter(|(_, kw)| {
+            kw["name"].as_str() == Some(old_name)
+                || kw["match_key"].as_str() == Some(old_key.as_str())
+        })
+        .map(|(i, _)| i)
+        .collect();
+    if target_indices.is_empty() {
+        return Ok(());
+    }
+    for &idx in &target_indices {
+        let scope = text(&kws[idx], "scope_id")?;
+        let id = text(&kws[idx], "id")?;
+        if kws.iter().any(|other| {
+            other["id"].as_str() != Some(id)
+                && other["scope_id"].as_str() == Some(scope)
+                && other["match_key"].as_str() == Some(new_key.as_str())
+        }) {
+            return Err(invalid("duplicate keyword"));
         }
+    }
+    for idx in target_indices {
+        kws[idx]["name"] = json!(new_trimmed);
+        kws[idx]["match_key"] = json!(new_key);
     }
     Ok(())
 }

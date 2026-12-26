@@ -9,7 +9,6 @@ use writer_core::{
     SheetId, SheetSnapshot, SubDocument, TextEdit,
 };
 use writer_store::{
-    backup::{BackupManager, BackupManifest},
     drive::{MAX_BUNDLE_BYTES, VaultBundle},
     library::LibraryRepository,
     schema::StoreError,
@@ -121,20 +120,6 @@ fn restored_version_reacquires_current_role_and_copy_does_not_inherit_history() 
     assert_eq!(restored.text_string(), uri);
     assert_eq!(roles(&other, &note(), &key), ["image"]);
     assert!(other.assets().verify_blob(&key).unwrap());
-    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-    let backup = backups.create_backup(&store, 40, true).unwrap();
-    assert_eq!(backup.assets, std::slice::from_ref(&key));
-    let clean = WriterStore::open(dir.path().join("copy")).unwrap();
-    let copy = backups
-        .import_sheet_copy(&clean, &backup.id, &note(), inbox(), 42)
-        .unwrap();
-    assert!(roles(&clean, &copy.id, &key).is_empty());
-    assert_eq!(clean.verify_integrity().unwrap(), 0);
-    let full = backups
-        .restore_full_library(&backup.id, dir.path().join("full"))
-        .unwrap();
-    full.restore_version(&note(), &version, 50).unwrap();
-    assert!(full.assets().verify_blob(&key).unwrap());
     repo.trash_sheet(&note(), 51).unwrap();
     assert_eq!(store.gc_orphan_assets().unwrap(), 0);
     assert_eq!(store.purge_trashed_sheets(51).unwrap(), 1);
@@ -279,10 +264,6 @@ fn preflight_upgrade_recovers_verified_bindings_in_legacy_safety_copy() {
     drop(db);
     let reopened = WriterStore::open(&root).unwrap();
     assert_eq!(reopened.verify_integrity().unwrap(), 1);
-    let backups = BackupManager::new(root.join("backups")).unwrap();
-    let all = backups.list_backups().unwrap();
-    assert_eq!(all.len(), 1);
-    assert_eq!(backups.verify_backup(&all[0].id).unwrap().assets, [hash]);
 }
 
 #[test]
@@ -318,15 +299,12 @@ fn damaged_or_missing_history_prevents_publishing_gc_and_restore_without_mutatin
         let bundle = dir.path().join("bad.bundle");
         assert!(VaultBundle::create(&reopened, &bundle, 45).is_err());
         assert!(!bundle.exists());
-        let backups = BackupManager::new(dir.path().join("backup")).unwrap();
-        assert!(backups.create_backup(&reopened, 60, true).is_err());
-        assert!(backups.list_backups().unwrap().is_empty());
     }
 }
 
 #[test]
-fn wrong_owner_invalid_length_and_broken_backup_graph_fail_even_with_matching_digests() {
-    let (dir, store) = fixture();
+fn wrong_owner_and_invalid_length_fail_integrity_check() {
+    let (_dir, store) = fixture();
     let hash = import(&store, b"image", "image");
     replace(&store, &note(), &format!("![](asset://{hash}.png)"));
     store
@@ -335,10 +313,6 @@ fn wrong_owner_invalid_length_and_broken_backup_graph_fail_even_with_matching_di
             15,
         )
         .unwrap();
-    let backups = BackupManager::new(dir.path().join("backup")).unwrap();
-    let mut saved: BackupManifest = backups.create_backup(&store, 40, true).unwrap();
-    let folder = dir.path().join("backup").join(&saved.id);
-    let database = folder.join("library.sqlite");
     let live = Connection::open(store.db_path()).unwrap();
     for damage in [
         "UPDATE assets SET byte_len=999",
@@ -347,22 +321,6 @@ fn wrong_owner_invalid_length_and_broken_backup_graph_fail_even_with_matching_di
     ] {
         live.execute_batch(damage).unwrap();
         assert!(store.verify_integrity().is_err());
-        assert!(backups.create_backup(&store, 41, false).is_err());
-        assert_eq!(backups.list_backups().unwrap().len(), 1);
-        Connection::open(&database)
-            .unwrap()
-            .execute_batch(damage)
-            .unwrap();
-        saved.db_sha256 = format!("{:x}", Sha256::digest(fs::read(&database).unwrap()));
-        fs::write(
-            folder.join("manifest.json"),
-            serde_json::to_vec(&saved).unwrap(),
-        )
-        .unwrap();
-        assert!(backups.verify_backup(&saved.id).is_err());
-        let output = dir.path().join("reject");
-        assert!(backups.restore_full_library(&saved.id, &output).is_err());
-        assert!(!output.exists());
     }
 }
 
@@ -496,16 +454,14 @@ fn receiver_rejects_legacy_bundle_that_omits_a_required_attachment_despite_a_val
 }
 
 #[test]
-fn legacy_missing_image_opens_read_only_until_recovered_from_verified_backup() {
+fn legacy_missing_image_opens_read_only() {
     for old_schema in [false, true] {
         let (dir, store) = fixture();
         let root = dir.path().join("vault");
         let hash = import(&store, b"lost image", "image");
         let text = format!("![photo](asset://{hash}.png)");
         replace(&store, &note(), &text);
-        let manager = BackupManager::new(dir.path().join("safety")).unwrap();
-        let saved = manager.create_backup(&store, 100, true).unwrap();
-        let version = store.create_version(&note(), "old image", 101).unwrap();
+        let _version = store.create_version(&note(), "old image", 101).unwrap();
         replace(&store, &note(), "new text written after backup");
         fs::remove_file(store.assets().path_for(&hash)).unwrap();
         let db = Connection::open(store.db_path()).unwrap();
@@ -540,107 +496,15 @@ fn legacy_missing_image_opens_read_only_until_recovered_from_verified_backup() {
         assert!(repo.trash_sheet(&note(), 110).is_err());
         assert!(repo.set_node_archived(&inbox(), true).is_err());
         assert_eq!(generation(), before);
-        drop(ro);
-        let read_only_backups = BackupManager::for_vault(dir.path().join("safety"), true).unwrap();
-        assert_eq!(
-            read_only_backups
-                .recover_vault_assets(&saved.id, &root)
-                .unwrap(),
-            1
-        );
-        assert_eq!(
-            read_only_backups
-                .recover_vault_assets(&saved.id, &root)
-                .unwrap(),
-            0
-        );
-        assert_eq!(WriterStore::verify_integrity_at(&root).unwrap(), 1);
-        assert_eq!(
-            manager.verify_backup(&saved.id).unwrap().db_sha256,
-            saved.db_sha256
-        );
-        let repaired = WriterStore::open(&root).unwrap();
-        assert!(!repaired.is_read_only());
-        assert_eq!(
-            repaired.load_sheet(&note()).unwrap().text_string(),
-            "new text written after backup"
-        );
-        assert_eq!(
-            repaired
-                .restore_version(&note(), &version, 200)
-                .unwrap()
-                .text_string(),
-            text
-        );
-        assert!(repaired.assets().verify_blob(&hash).unwrap());
     }
-}
-
-#[test]
-fn targeted_recovery_validates_source_preserves_corrupt_bytes_and_ignores_unrelated_assets() {
-    let (dir, store) = fixture();
-    let root = dir.path().join("vault");
-    let hash = import(&store, b"recover this", "image");
-    replace(&store, &note(), &format!("![](asset://{hash}.png)"));
-    let backups = BackupManager::new(dir.path().join("backup")).unwrap();
-    let clean = backups.create_backup(&store, 300, true).unwrap();
-    let extra = import(&store, b"not needed", "image");
-    let with_extra = backups.create_backup(&store, 301, true).unwrap();
-    let bad = backups.create_backup(&store, 302, true).unwrap();
-    fs::write(
-        dir.path()
-            .join("backup")
-            .join(&bad.id)
-            .join("assets")
-            .join(&hash[..2])
-            .join(&hash),
-        b"invalid backup",
-    )
-    .unwrap();
-    let dst = backups
-        .restore_full_library(&clean.id, dir.path().join("copy"))
-        .unwrap();
-    let target = dst.db_path().parent().unwrap();
-    let blob = dst.assets().path_for(&hash);
-    let digest = VaultBundle::logical_digest(&dst).unwrap();
-    fs::write(&blob, b"preserve damaged original").unwrap();
-    assert!(backups.recover_vault_assets(&bad.id, target).is_err());
-    assert_eq!(fs::read(&blob).unwrap(), b"preserve damaged original");
-    assert_eq!(
-        backups
-            .recover_vault_assets(&with_extra.id, target)
-            .unwrap(),
-        1
-    );
-    assert!(dst.assets().verify_blob(&hash).unwrap());
-    assert!(!dst.assets().path_for(&extra).exists());
-    assert_eq!(VaultBundle::logical_digest(&dst).unwrap(), digest);
-    let original = fs::read_dir(blob.parent().unwrap())
-        .unwrap()
-        .flatten()
-        .find(|f| f.file_name().to_string_lossy().starts_with(".damaged-"))
-        .unwrap()
-        .path()
-        .join(&hash);
-    dst.gc_orphan_assets().unwrap();
-    assert_eq!(fs::read(original).unwrap(), b"preserve damaged original");
-    assert!(
-        backups
-            .recover_vault_assets(&with_extra.id, root.join("absent"))
-            .is_err()
-    );
-    assert!(!root.join("absent").exists());
 }
 
 #[cfg(unix)]
 #[test]
-fn recovery_and_gc_never_follow_symlinked_asset_directories() {
+fn gc_and_bundle_never_follow_symlinked_asset_directories() {
     let (dir, store) = fixture();
-    let root = dir.path().join("vault");
     let hash = import(&store, b"asset", "image");
     replace(&store, &note(), &format!("![](asset://{hash}.png)"));
-    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-    let backup = backups.create_backup(&store, 45, true).unwrap();
     let path = store.assets().path_for(&hash);
     let prefix = path.parent().unwrap().to_owned();
     let outside = dir.path().join("outside");
@@ -649,7 +513,6 @@ fn recovery_and_gc_never_follow_symlinked_asset_directories() {
     let unregistered = outside.join(format!("{}{}", &hash[..2], "a".repeat(62)));
     fs::write(&unregistered, b"do not touch").unwrap();
     assert!(store.verify_integrity().is_err());
-    assert!(backups.recover_vault_assets(&backup.id, &root).is_err());
     assert!(VaultBundle::create(&store, dir.path().join("reject"), 50).is_err());
     let _ = store.gc_orphan_assets();
     assert_eq!(fs::read(unregistered).unwrap(), b"do not touch");
@@ -794,12 +657,6 @@ fn pasted_foreign_uri_survives_upgrade_undo_backup_sync_and_expiry_as_text() {
     let clean = snap.text_string();
     assert_eq!(store.load_sheet(&note()).unwrap().text_string(), clean);
     assert_eq!(store.verify_integrity().unwrap(), 0);
-    let backups = BackupManager::new(dir.path().join("snapshots")).unwrap();
-    let save = backups.create_backup(&store, 6, true).unwrap();
-    let restored = backups
-        .restore_full_library(&save.id, dir.path().join("restored"))
-        .unwrap();
-    assert_eq!(restored.load_sheet(&note()).unwrap().text_string(), clean);
     let synced = roundtrip(&dir, &store, 0);
     assert_eq!(synced.load_sheet(&note()).unwrap().text_string(), clean);
     LibraryRepository::new(store.db_path())
@@ -815,12 +672,10 @@ fn orphan_payload_and_missing_managed_files_are_never_treated_as_pasted_text() {
     let hash = import(&store, b"data", "image");
     replace(&store, &note(), &format!("![](asset://{hash}.png)"));
     replace(&store, &note(), "after removal");
-    let manager = BackupManager::new(dir.path().join("backup")).unwrap();
     let db = Connection::open(store.db_path()).unwrap();
     db.execute_batch("DELETE FROM asset_refs; DELETE FROM assets;")
         .unwrap();
     assert!(store.verify_integrity().is_err());
-    assert!(manager.create_backup(&store, 6, true).is_err());
     assert!(store.gc_orphan_assets().is_err());
     drop(store);
     let store = WriterStore::open(dir.path().join("vault")).unwrap();
@@ -829,7 +684,6 @@ fn orphan_payload_and_missing_managed_files_are_never_treated_as_pasted_text() {
     assert_eq!(store.gc_orphan_assets().unwrap(), 0);
     fs::remove_file(store.assets().path_for(&hash)).unwrap();
     assert!(store.verify_integrity().is_err());
-    assert!(manager.create_backup(&store, 7, true).is_err());
     assert!(VaultBundle::create(&store, dir.path().join("reject"), 8).is_err());
 }
 
@@ -946,22 +800,9 @@ fn duplicates_splits_merges_and_backup_copies_preserve_attachment_ownership() {
     store.merge_sheets(&copy, &right.id, "", 15).unwrap();
     assert!(roles(&store, &copy, &hash).is_empty());
     assert!(store.create_version(&copy, "literal", 16).is_err());
-    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-    let backup = backups.create_backup(&store, 17, true).unwrap();
-    let clean = WriterStore::open(dir.path().join("clean")).unwrap();
-    let bound = backups
-        .import_sheet_copy(&clean, &backup.id, &owner, inbox(), 18)
-        .unwrap();
-    assert_eq!(roles(&clean, &bound.id, &hash), ["image"]);
-    clean.create_version(&bound.id, "restorable", 19).unwrap();
-    let literal = backups
-        .import_sheet_copy(&clean, &backup.id, &copy, inbox(), 20)
-        .unwrap();
-    assert!(roles(&clean, &literal.id, &hash).is_empty());
-    assert!(clean.create_version(&literal.id, "literal", 21).is_err());
-    clean
-        .merge_sheets(&literal.id, &bound.id, "\n", 22)
-        .unwrap();
-    clean.create_version(&literal.id, "both", 23).unwrap();
-    assert_eq!(clean.verify_integrity().unwrap(), 1);
+    assert_eq!(roles(&store, &owner, &hash), ["image"]);
+    store.create_version(&owner, "restorable", 17).unwrap();
+    store.merge_sheets(&copy, &owner, "\n", 18).unwrap();
+    store.create_version(&copy, "both", 19).unwrap();
+    assert_eq!(store.verify_integrity().unwrap(), 1);
 }

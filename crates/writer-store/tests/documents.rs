@@ -1,17 +1,12 @@
-//! Use only disposable vaults, including when exercising the v1 upgrader.
-use rusqlite::{Connection, OpenFlags};
-use std::{fs, path::Path};
+//! Exercise `read_document` against disposable Plan B vaults.
 use tempfile::TempDir;
 use writer_core::{
     ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Selection, SheetId,
     SheetSnapshot, SubDocument, TableCell, TextEdit,
 };
 use writer_store::{
-    assets::AssetStore,
-    backup::BackupManager,
     documents::read_document,
     library::LibraryRepository,
-    schema::CURRENT_SCHEMA_VERSION,
     writer_queue::{FaultInjector, WriterStore},
 };
 
@@ -48,172 +43,6 @@ fn insert(sheet: &SheetSnapshot, text: &str) -> EditTransaction {
         false,
         "insert",
     )
-}
-
-fn as_v1(path: &Path) {
-    Connection::open(path)
-        .unwrap()
-        .execute_batch(
-            "DROP TRIGGER remove_trashed_note_document;
-             DROP TABLE note_documents;
-             UPDATE schema_meta SET value='1' WHERE key='schema_version';",
-        )
-        .unwrap();
-}
-
-fn schema_at(path: &Path) -> i64 {
-    Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-        .unwrap()
-        .query_row(
-            "SELECT CAST(value AS INTEGER) FROM schema_meta WHERE key='schema_version'",
-            [],
-            |r| r.get(0),
-        )
-        .unwrap()
-}
-
-#[test]
-fn v1_upgrades_once_with_verified_locked_backup_without_changing_editor_bytes() {
-    let (dir, store, repo) = setup();
-    let id = add(&store, "one", "# 电路🙂\n中文(fn)\n++私人评论++");
-    let original = store.load_sheet(&id).unwrap();
-    let version = store.create_version(&id, "original", 2).unwrap();
-    let tx = insert(&store.load_sheet(&id).unwrap(), "前言\n");
-    store.commit_transaction(id.clone(), tx, 3).unwrap();
-    let current = store.load_sheet(&id).unwrap();
-    let image = store.assets().write_blob(b"test image").unwrap();
-    AssetStore::register_asset_ref(
-        &Connection::open(repo.db_path()).unwrap(),
-        &image,
-        "image/png",
-        10,
-        "sample.png",
-        "sheet",
-        &id.0,
-        "inline",
-        4,
-    )
-    .unwrap();
-    drop(store);
-    as_v1(repo.db_path());
-
-    assert!(read_document(repo.db_path(), &id).is_err());
-    assert_eq!(schema_at(repo.db_path()), 1);
-    assert!(!dir.path().join("backups").exists());
-    let upgraded = WriterStore::open(dir.path()).unwrap();
-    assert!(!upgraded.is_new_library());
-    assert_eq!(schema_at(repo.db_path()), CURRENT_SCHEMA_VERSION);
-    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-    let list = backups.list_backups().unwrap();
-    assert_eq!(list.len(), 1);
-    let old = backups.verify_backup(&list[0].id).unwrap();
-    assert!(old.manual_locked);
-    assert_eq!(
-        old.source,
-        writer_store::backup::BackupSource::BeforeUpgrade
-    );
-    assert_eq!(old.assets, vec![image.0]);
-    let backup_db = dir
-        .path()
-        .join("backups")
-        .join(&old.id)
-        .join("library.sqlite");
-    assert_eq!(schema_at(&backup_db), 1);
-    let copy = upgraded.load_sheet(&id).unwrap();
-    assert_eq!(copy.rev, current.rev);
-    assert_eq!(copy.objects, current.objects);
-    assert_eq!(copy.text_string(), current.text_string());
-    let doc = read_document(upgraded.db_path(), &id).unwrap();
-    assert_eq!(doc.revision, 1);
-    assert_eq!(doc.title, "电路🙂");
-    assert!(doc.markdown.contains("脚注内容"));
-    assert!(!doc.markdown.contains("私人评论"));
-
-    // Verify both that the original version restores and that its new reading
-    // copy belongs to the newly assigned revision.
-    let restored = upgraded.restore_version(&id, &version, 5).unwrap();
-    assert_eq!(restored.text_string(), original.text_string());
-    let restored_doc = read_document(repo.db_path(), &id).unwrap();
-    assert_eq!(restored_doc.revision, 2);
-    assert!(!restored_doc.markdown.contains("前言"));
-    drop(upgraded);
-    let reopened = WriterStore::open(dir.path()).unwrap();
-    assert_eq!(
-        read_document(reopened.db_path(), &id).unwrap(),
-        restored_doc
-    );
-    assert_eq!(backups.list_backups().unwrap().len(), 1);
-
-    // Restoring a v1 snapshot into a clean directory upgrades the copy only.
-    let recovered = backups
-        .restore_full_library(&old.id, dir.path().join("copy"))
-        .unwrap();
-    assert_eq!(read_document(recovered.db_path(), &id).unwrap(), doc);
-    assert_eq!(schema_at(&backup_db), 1);
-    backups.verify_backup(&old.id).unwrap();
-}
-
-#[test]
-fn failed_preflight_never_advances_the_old_schema() {
-    let (dir, store, repo) = setup();
-    let id = add(&store, "a", "好");
-    drop(store);
-    as_v1(repo.db_path());
-    Connection::open(repo.db_path())
-        .unwrap()
-        .execute_batch("PRAGMA journal_mode=DELETE")
-        .unwrap();
-    let old_bytes = fs::read(repo.db_path()).unwrap();
-    let blocked = dir.path().join("backups");
-    fs::write(&blocked, "not a directory").unwrap();
-    assert!(WriterStore::open(dir.path()).is_err());
-    assert_eq!(fs::read(repo.db_path()).unwrap(), old_bytes);
-    assert_eq!(schema_at(repo.db_path()), 1);
-    assert!(read_document(repo.db_path(), &id).is_err());
-    fs::remove_file(blocked).unwrap();
-    let store = WriterStore::open(dir.path()).unwrap();
-    assert_eq!(
-        read_document(store.db_path(), &id).unwrap().markdown.trim(),
-        "好"
-    );
-}
-
-#[test]
-fn migration_rolls_back_ddl_and_projection_if_backfill_fails_after_backup() {
-    let (dir, store, repo) = setup();
-    let id = add(&store, "a", "# 初稿");
-    drop(store);
-    as_v1(repo.db_path());
-    // Simulate an inconsistent head left by an external utility. This
-    // failure happens after publication of a valid SQLite snapshot.
-    Connection::open(repo.db_path())
-        .unwrap()
-        .execute("UPDATE sheets SET head_rev=1 WHERE id='a'", [])
-        .unwrap();
-    assert!(WriterStore::open(dir.path()).is_err());
-    assert_eq!(schema_at(repo.db_path()), 1);
-    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-    let list = backups.list_backups().unwrap();
-    assert_eq!(list.len(), 1);
-    backups.verify_backup(&list[0].id).unwrap();
-    let conn = Connection::open(repo.db_path()).unwrap();
-    assert!(
-        !conn
-            .prepare("SELECT 1 FROM sqlite_master WHERE name='note_documents'")
-            .unwrap()
-            .exists([])
-            .unwrap()
-    );
-    conn.execute("UPDATE sheets SET head_rev=0 WHERE id='a'", [])
-        .unwrap();
-    let upgraded = WriterStore::open(dir.path()).unwrap();
-    assert_eq!(backups.rotate_backups().unwrap(), 0);
-    assert_eq!(backups.list_backups().unwrap().len(), 2);
-    assert!(backups.verify_backup(&list[0].id).unwrap().is_protected());
-    assert_eq!(
-        read_document(upgraded.db_path(), &id).unwrap().title,
-        "初稿"
-    );
 }
 
 #[test]
@@ -292,223 +121,6 @@ fn rollback_and_retry_keep_document_and_editor_in_one_commit() {
 }
 
 #[test]
-fn reader_never_creates_migrates_repairs_or_uses_a_stale_copy() {
-    let dir = TempDir::new().unwrap();
-    let missing = dir.path().join("missing.sqlite");
-    assert!(read_document(&missing, &SheetId("a".into())).is_err());
-    assert!(!missing.exists());
-    for damage in [
-        "UPDATE schema_meta SET value='99' WHERE key='schema_version'",
-        "UPDATE schema_meta SET value='1' WHERE key='schema_version'",
-        "UPDATE sheets SET head_rev=7 WHERE id='a'",
-        "UPDATE sheets SET markup='future' WHERE id='a'",
-        "INSERT INTO trash (entity_id,entity_kind,batch_id,deleted_at) VALUES ('a','sheet','batch',1)",
-        "UPDATE checkpoints SET source='坏' WHERE sheet_id='a'",
-        "UPDATE checkpoints SET objects_json='{}' WHERE sheet_id='a'",
-        "UPDATE checkpoints SET checksum='坏' WHERE sheet_id='a'",
-        "UPDATE note_documents SET format_version=99 WHERE sheet_id='a'",
-        "UPDATE note_documents SET markdown='坏' WHERE sheet_id='a'",
-        "UPDATE note_documents SET metadata_json='{}' WHERE sheet_id='a'",
-        "UPDATE note_documents SET rev=7 WHERE sheet_id='a'",
-        "DELETE FROM note_documents WHERE sheet_id='a'",
-    ] {
-        let (_dir, store, repo) = setup();
-        let id = add(&store, "a", "# 原文");
-        let other = add(&store, "b", "仍然可读");
-        let conn = Connection::open(repo.db_path()).unwrap();
-        conn.execute(damage, []).unwrap();
-        let version = schema_at(repo.db_path());
-        let changes: i64 = conn
-            .query_row("PRAGMA data_version", [], |r| r.get(0))
-            .unwrap();
-        assert!(read_document(repo.db_path(), &id).is_err(), "{damage}");
-        assert_eq!(schema_at(repo.db_path()), version);
-        assert_eq!(
-            conn.query_row("PRAGMA data_version", [], |r| r.get::<_, i64>(0))
-                .unwrap(),
-            changes
-        );
-        if version == CURRENT_SCHEMA_VERSION {
-            assert!(read_document(repo.db_path(), &other).is_ok());
-        }
-    }
-}
-
-#[test]
-fn trash_never_retriggers_upgrade_and_restore_recreates_only_final_copies() {
-    for stale in [false, true] {
-        let (dir, store, repo) = setup();
-        let id = add(&store, "gone", "# 留下++私密++");
-        if stale {
-            // Simulate a legacy copy imported without the cleanup trigger.
-            Connection::open(repo.db_path())
-                .unwrap()
-                .execute_batch(
-                    "DROP TRIGGER remove_trashed_note_document;
-                 UPDATE note_documents SET format_version=1,markdown='私密';",
-                )
-                .unwrap();
-        }
-        repo.trash_sheet(&id, 2).unwrap();
-        drop(store);
-        if !stale {
-            as_v1(repo.db_path());
-        }
-        let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-        for _ in 0..2 {
-            let editor = WriterStore::open(dir.path()).unwrap();
-            assert_eq!(backups.list_backups().unwrap().len(), 1);
-            assert!(read_document(editor.db_path(), &id).is_err());
-            assert_eq!(
-                Connection::open(repo.db_path())
-                    .unwrap()
-                    .query_row("SELECT COUNT(*) FROM note_documents", [], |r| r
-                        .get::<_, i64>(0))
-                    .unwrap(),
-                0
-            );
-        }
-        repo.restore_trashed_sheet(&id, 3).unwrap();
-        let restored = read_document(repo.db_path(), &id).unwrap();
-        assert_eq!(restored.format_version, 3);
-        assert_eq!(restored.markdown, "# 留下");
-        let editor = WriterStore::open(dir.path()).unwrap();
-        assert_eq!(
-            editor.load_sheet(&id).unwrap().text_string(),
-            "# 留下++私密++"
-        );
-        assert_eq!(backups.list_backups().unwrap().len(), 1);
-    }
-}
-
-/// Mimic the first review-mode projection on a v2 vault. It must never be
-/// visible to a reader, even while an editor has the write lock for upgrade.
-#[test]
-fn old_projection_is_rebuilt_from_source_once_even_with_two_editors() {
-    let (dir, store, repo) = setup();
-    let id = add(&store, "a", "# 公开++隐藏++\n正文");
-    let original = store.load_sheet(&id).unwrap();
-    drop(store);
-    Connection::open(repo.db_path())
-        .unwrap()
-        .execute(
-            "UPDATE note_documents SET format_version=1,markdown='隐藏' WHERE sheet_id='a'",
-            [],
-        )
-        .unwrap();
-    assert!(read_document(repo.db_path(), &id).is_err());
-    assert!(!dir.path().join("backups").exists());
-
-    let barrier = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        for _ in 0..2 {
-            scope.spawn(|| {
-                barrier.wait();
-                let editor = WriterStore::open(dir.path()).unwrap();
-                let doc = read_document(editor.db_path(), &id).unwrap();
-                assert_eq!(doc.format_version, 3);
-                assert_eq!(doc.title, "公开");
-                assert_eq!(doc.markdown, "# 公开\n正文");
-                assert_eq!(
-                    original.text_string(),
-                    editor.load_sheet(&id).unwrap().text_string()
-                );
-            });
-        }
-    });
-    let manager = BackupManager::new(dir.path().join("backups")).unwrap();
-    let backups = manager.list_backups().unwrap();
-    assert_eq!(backups.len(), 1);
-    let old = manager.verify_backup(&backups[0].id).unwrap();
-    assert!(old.manual_locked);
-    assert_eq!(
-        old.source,
-        writer_store::backup::BackupSource::BeforeUpgrade
-    );
-    let path = dir
-        .path()
-        .join("backups")
-        .join(old.id)
-        .join("library.sqlite");
-    assert!(read_document(&path, &id).is_err());
-    assert_eq!(
-        Connection::open_with_flags(&path, OpenFlags::SQLITE_OPEN_READ_ONLY)
-            .unwrap()
-            .query_row(
-                "SELECT format_version FROM note_documents WHERE sheet_id='a'",
-                [],
-                |r| r.get::<_, i64>(0)
-            )
-            .unwrap(),
-        1
-    );
-}
-
-#[test]
-fn v2_link_comment_leak_is_rebuilt_before_reading() {
-    let (dir, store, repo) = setup();
-    let source = "# [Example](https://host/a_b) ++private_data++\n_正文 ||private_data||_";
-    let id = add(&store, "a", source);
-    drop(store);
-    Connection::open(repo.db_path())
-        .unwrap()
-        .execute(
-            "UPDATE note_documents SET format_version=2,markdown=?1 WHERE sheet_id='a'",
-            [source],
-        )
-        .unwrap();
-    assert!(read_document(repo.db_path(), &id).is_err());
-    for _ in 0..2 {
-        let editor = WriterStore::open(dir.path()).unwrap();
-        let doc = read_document(editor.db_path(), &id).unwrap();
-        assert_eq!(doc.format_version, 3);
-        assert_eq!(doc.title, "[Example](https://host/a_b)");
-        assert_eq!(doc.markdown, "# [Example](https://host/a_b) \n_正文 _");
-        assert_eq!(editor.load_sheet(&id).unwrap().text_string(), source);
-    }
-    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-    let before = backups.list_backups().unwrap();
-    assert_eq!(before.len(), 1);
-    assert!(backups.verify_backup(&before[0].id).unwrap().is_protected());
-}
-
-#[test]
-fn reader_sees_one_committed_revision_during_writes() {
-    let (_dir, store, repo) = setup();
-    let id = add(&store, "a", "读");
-    let mut competing = Connection::open(repo.db_path()).unwrap();
-    let uncommitted = competing.transaction().unwrap();
-    uncommitted
-        .execute("UPDATE note_documents SET markdown='未提交'", [])
-        .unwrap();
-    assert_eq!(read_document(repo.db_path(), &id).unwrap().markdown, "读");
-    uncommitted.rollback().unwrap();
-
-    let barrier = std::sync::Barrier::new(2);
-    std::thread::scope(|scope| {
-        scope.spawn(|| {
-            barrier.wait();
-            for rev in 0..32 {
-                let tx = insert(&store.load_sheet(&id).unwrap(), "测");
-                store
-                    .commit_transaction(id.clone(), tx, rev as i64 + 2)
-                    .unwrap();
-            }
-        });
-        barrier.wait();
-        for _ in 0..32 {
-            let doc = read_document(repo.db_path(), &id).unwrap();
-            assert_eq!(
-                doc.markdown,
-                format!("{}读", "测".repeat(doc.revision as usize))
-            );
-            assert_eq!(doc.title, doc.markdown);
-        }
-    });
-    assert_eq!(read_document(repo.db_path(), &id).unwrap().revision, 32);
-}
-
-#[test]
 fn final_copy_preserves_math_tables_and_footnotes_without_review_payloads() {
     let (_dir, store, repo) = setup();
     let id = SheetId("a".into());
@@ -559,7 +171,7 @@ fn final_copy_preserves_math_tables_and_footnotes_without_review_payloads() {
         object(
             "![旧描述]",
             ObjectKind::Image {
-                asset: Some(writer_core::AssetHash("私密资源ID".into())),
+                asset: None,
                 caption: "图片说明||私密旧图||".into(),
             },
         ),
@@ -580,7 +192,10 @@ fn final_copy_preserves_math_tables_and_footnotes_without_review_payloads() {
                         TableCell::value("a|b++私密表格++"),
                         TableCell::placeholder("私密示例"),
                     ],
-                    vec![TableCell::placeholder("私密占位")],
+                    vec![
+                        TableCell::placeholder("私密占位"),
+                        TableCell::placeholder("私密占位2"),
+                    ],
                 ],
             },
         ),

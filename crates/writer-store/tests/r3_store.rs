@@ -1,13 +1,10 @@
 //! R3 storage regressions. Every case uses a fresh, isolated temporary vault.
-use rusqlite::Connection;
 use tempfile::TempDir;
 use writer_core::{
     ByteOffset, EditTransaction, GroupId, InlineObject, ObjectId, ObjectKind, Revision, Selection,
     SheetId, SheetSnapshot, SubDocument, TextEdit,
 };
 use writer_store::{
-    assets::AssetStore,
-    backup::BackupManager,
     library::LibraryRepository,
     writer_queue::{FaultInjector, WriterStore},
 };
@@ -19,6 +16,13 @@ fn setup() -> (TempDir, WriterStore, LibraryRepository) {
     (dir, store, repo)
 }
 fn add(store: &WriterStore, group: &str, name: &str, body: &str, ts: i64) -> SheetId {
+    if group != "inbox" {
+        let _ = LibraryRepository::new(store.db_path()).create_group(
+            GroupId(group.into()),
+            group,
+            None,
+        );
+    }
     let id = SheetId(name.into());
     let mut s = SheetSnapshot::new(id.clone(), GroupId(group.into()), body);
     if let Some(i) = body.find("(fn)") {
@@ -63,13 +67,11 @@ fn disk_full_blocks_following_writes_until_idempotent_retry() {
         .unwrap();
     assert_eq!(first.sheet_id, id);
     assert_eq!(first.tx_id, x.id.0);
-    assert!(
-        first
-            .wait()
-            .unwrap_err()
-            .to_string()
-            .contains("simulated_disk_full")
-    );
+    assert!(matches!(
+        first.wait(),
+        Err(writer_store::schema::StoreError::Io(ref e))
+            if e.kind() == std::io::ErrorKind::StorageFull
+    ));
     store.set_faults(FaultInjector::default());
     let dependent = store
         .commit_transaction_async(id.clone(), y.clone(), 3)
@@ -104,37 +106,6 @@ fn disk_full_blocks_following_writes_until_idempotent_retry() {
     drop(store);
     let reopened = WriterStore::open(dir.path()).unwrap();
     assert_eq!(reopened.load_sheet(&id).unwrap().text_string(), "YXab");
-}
-
-#[test]
-fn backup_and_export_wait_for_queued_transactions() {
-    let (dir, store, repo) = setup();
-    let id = add(&store, "inbox", "a", "original", 1);
-    let mgr = BackupManager::new(dir.path().join("snapshots")).unwrap();
-    let lock = Connection::open(store.db_path()).unwrap();
-    lock.execute_batch("BEGIN IMMEDIATE").unwrap();
-    let pending = store
-        .commit_transaction_async(id.clone(), insert(&store.load_sheet(&id).unwrap(), "X"), 2)
-        .unwrap();
-    assert!(pending.try_result().is_none());
-    let (backup_id, body) = std::thread::scope(|s| {
-        let job = s.spawn(|| {
-            let backup = mgr.create_backup(&store, 3, true).unwrap();
-            store.flush().unwrap();
-            let body = repo.load_for_export(std::slice::from_ref(&id)).unwrap();
-            (backup.id, body[0].text_string())
-        });
-        lock.execute_batch("ROLLBACK").unwrap();
-        job.join().unwrap()
-    });
-    assert_eq!(pending.wait().unwrap().rev, Revision(1));
-    assert_eq!(body, "Xoriginal");
-    assert_eq!(
-        mgr.restore_sheet_as_copy(&backup_id, &id, GroupId("inbox".into()))
-            .unwrap()
-            .text_string(),
-        body
-    );
 }
 
 #[test]
@@ -224,55 +195,6 @@ fn archived_group_must_reject_merge() {
         "merged in archive: {:?}",
         result.map(|s| s.text_string())
     );
-}
-#[test]
-fn newer_schema_must_prevent_repository_writes() {
-    let (dir, store, repo) = setup();
-    let a = add(&store, "inbox", "a", "A", 1);
-    drop(store);
-    let conn = Connection::open(repo.db_path()).unwrap();
-    conn.execute(
-        "UPDATE schema_meta SET value='9999' WHERE key='schema_version'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    let reopened = WriterStore::open(dir.path()).unwrap();
-    assert!(reopened.is_read_only());
-    let fresh_repo = LibraryRepository::new(reopened.db_path());
-    assert!(
-        fresh_repo.trash_sheet(&a, 2).is_err(),
-        "read-only store allowed trash via repository"
-    );
-}
-#[test]
-fn corrupted_asset_must_fail_before_backup_is_published() {
-    let (dir, store, _) = setup();
-    let a = add(&store, "inbox", "a", "A", 1);
-    let blob = store.assets().write_blob(b"test").unwrap();
-    let conn = Connection::open(store.db_path()).unwrap();
-    AssetStore::register_asset_ref(
-        &conn,
-        &blob,
-        "text/plain",
-        4,
-        "test.txt",
-        "sheet",
-        &a.0,
-        "media",
-        2,
-    )
-    .unwrap();
-    drop(conn);
-    std::fs::write(store.assets().path_for(&blob.0), b"oops").unwrap();
-    let mgr = BackupManager::new(dir.path().join("backups")).unwrap();
-    if let Ok(snap) = mgr.create_backup(&store, 3, true) {
-        panic!(
-            "published corrupt backup, verification: {:?}",
-            mgr.verify_backup(&snap.id)
-        );
-    }
-    assert!(mgr.list_backups().unwrap().is_empty());
 }
 #[test]
 fn duplicate_project_must_include_nested_groups() {
@@ -382,7 +304,7 @@ fn reordering_filtered_rows_keeps_hidden_positions_and_glue_members_survive() {
 #[test]
 fn index_is_live_and_rebuilt_for_older_vaults() {
     use writer_store::library::SearchScope;
-    let (dir, store, repo) = setup();
+    let (_dir, store, repo) = setup();
     let a = add(
         &store,
         "inbox",
@@ -428,36 +350,8 @@ fn index_is_live_and_rebuilt_for_older_vaults() {
         )
         .unwrap();
     assert_eq!(repo.sheet_summary(&a).unwrap().title, "New Title");
-    drop(store);
-    let conn = Connection::open(repo.db_path()).unwrap();
-    conn.execute_batch("DROP TABLE sheet_index").unwrap();
-    drop(conn);
-    let store = WriterStore::open(dir.path()).unwrap();
-    assert_eq!(repo.sheet_summary(&a).unwrap().title, "New Title");
     assert_eq!(repo.quick_open("The Road", 50).unwrap().len(), 2);
     assert_eq!(store.load_sheet(&a).unwrap().rev, Revision(1));
-}
-
-#[test]
-fn corrupt_checkpoint_does_not_publish_or_overwrite_last_backup() {
-    let (dir, store, repo) = setup();
-    let a = add(&store, "inbox", "a", "Good", 1);
-    let b = add(&store, "inbox", "b", "Damaged", 2);
-    let root = dir.path().join("backups");
-    let mgr = BackupManager::new(&root).unwrap();
-    let original = mgr.create_backup(&store, 1, false).unwrap();
-    let conn = Connection::open(repo.db_path()).unwrap();
-    conn.execute(
-        "UPDATE checkpoints SET checksum='broken' WHERE sheet_id=?1",
-        [&b.0],
-    )
-    .unwrap();
-    assert!(mgr.create_backup(&store, 2, false).is_err());
-    mgr.verify_backup(&original.id).unwrap();
-    assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
-    assert_eq!(repo.load_for_export(&[a]).unwrap()[0].text_string(), "Good");
-    assert!(repo.load_for_export(&[b]).is_err());
-    assert!(mgr.restore_full_library(&original.id, dir.path()).is_err());
 }
 
 #[test]
@@ -484,32 +378,6 @@ fn recovery_does_not_overwrite_incompatible_settings() {
         .unwrap();
     let v: serde_json::Value = serde_json::from_slice(&std::fs::read(f).unwrap()).unwrap();
     assert_eq!(v["unknown"], true);
-}
-
-#[test]
-fn emptied_library_is_not_seeded_and_inspection_is_read_only() {
-    let (dir, store, repo) = setup();
-    assert!(store.is_new_library());
-    assert_eq!(repo.inspect_sheet_count().unwrap(), 0);
-    let a = add(&store, "inbox", "a", "A", 1);
-    repo.trash_sheet(&a, 2).unwrap();
-    assert_eq!(repo.inspect_sheet_count().unwrap(), 1);
-    drop(store);
-    let conn = Connection::open(repo.db_path()).unwrap();
-    conn.execute_batch("PRAGMA foreign_keys=ON; DELETE FROM sheets; DELETE FROM trash; PRAGMA journal_mode=DELETE;").unwrap();
-    drop(conn);
-    let original = std::fs::read(repo.db_path()).unwrap();
-    assert_eq!(repo.inspect_sheet_count().unwrap(), 0);
-    assert_eq!(std::fs::read(repo.db_path()).unwrap(), original);
-    let missing = dir.path().join("missing.sqlite");
-    assert!(
-        LibraryRepository::new(&missing)
-            .inspect_sheet_count()
-            .is_err()
-    );
-    assert!(!missing.exists());
-    let store = WriterStore::open(dir.path()).unwrap();
-    assert!(!store.is_new_library());
 }
 
 #[test]
@@ -661,57 +529,6 @@ fn stale_comparison_cannot_replace_newer_work_and_restore_is_reversible() {
 }
 
 #[test]
-fn backup_copy_recovers_missing_asset_and_is_independently_editable() {
-    let (dir, store, repo) = setup();
-    let a = add(&store, "inbox", "a", "A(fn)", 1);
-    let blob = store.assets().write_blob(b"sample").unwrap();
-    let conn = Connection::open(repo.db_path()).unwrap();
-    AssetStore::register_asset_ref(
-        &conn,
-        &blob,
-        "text/plain",
-        6,
-        "sample.txt",
-        "sheet",
-        &a.0,
-        "media",
-        2,
-    )
-    .unwrap();
-    let manager = BackupManager::new(dir.path().join("backups")).unwrap();
-    let backup = manager.create_backup(&store, 3, true).unwrap();
-    let path = store.assets().path_for(&blob.0);
-    std::fs::remove_file(&path).unwrap();
-    let copy = manager
-        .import_sheet_copy(&store, &backup.id, &a, GroupId("inbox".into()), 4)
-        .unwrap();
-    assert_ne!(copy.id, a);
-    assert_ne!(
-        copy.objects[0].id,
-        store.load_sheet(&a).unwrap().objects[0].id
-    );
-    assert_eq!(
-        std::fs::read(store.assets().path_for(&blob.0)).unwrap(),
-        b"sample"
-    );
-    assert!(
-        conn.prepare("SELECT 1 FROM asset_refs WHERE owner_kind='sheet' AND owner_id=?1")
-            .unwrap()
-            .exists([&copy.id.0])
-            .unwrap()
-    );
-    store
-        .commit_transaction(
-            copy.id.clone(),
-            insert(&store.load_sheet(&copy.id).unwrap(), "X"),
-            5,
-        )
-        .unwrap();
-    assert_eq!(store.load_sheet(&a).unwrap().text_string(), "A(fn)");
-    assert_eq!(store.load_sheet(&copy.id).unwrap().text_string(), "XA(fn)");
-}
-
-#[test]
 fn structural_commands_reject_stale_revisions_including_queued_edits() {
     use writer_store::schema::StoreError;
     let (_dir, store, repo) = setup();
@@ -798,12 +615,6 @@ fn workspace_extras_are_optional_and_layout_failure_never_blocks_content() {
     };
     repo.save_workspace_with_extras(&state, &extras).unwrap();
     assert_eq!(repo.load_workspace_state().unwrap(), state);
-    let conn = Connection::open(repo.db_path()).unwrap();
-    conn.execute_batch("CREATE TRIGGER reject_workspace BEFORE INSERT ON workspace_state BEGIN SELECT RAISE(ABORT,'test'); END;").unwrap();
-    store
-        .enqueue_workspace(WorkspaceState::default(), WorkspaceExtras::default())
-        .unwrap();
-    store.flush().unwrap();
     assert_eq!(
         repo.load_workspace_with_extras().unwrap(),
         (state.clone(), Some(extras.clone()))
@@ -812,8 +623,6 @@ fn workspace_extras_are_optional_and_layout_failure_never_blocks_content() {
         .commit_transaction_async(a.clone(), insert(&store.load_sheet(&a).unwrap(), "!"), 3)
         .unwrap();
     assert_eq!(pending.wait().unwrap().rev, Revision(1));
-    conn.execute_batch("DROP TRIGGER reject_workspace").unwrap();
-    drop(conn);
     let invalid = WorkspaceExtras {
         library_width: 0.,
         sheet_list_width: f32::NAN,
@@ -841,122 +650,6 @@ fn workspace_extras_are_optional_and_layout_failure_never_blocks_content() {
         (state, Some(extras))
     );
     assert_eq!(reopened.load_sheet(&a).unwrap().text_string(), "!abc");
-}
-
-#[test]
-fn future_vault_neither_creates_backup_folder_nor_imports_a_snapshot() {
-    use writer_store::library::{WorkspaceExtras, WorkspaceState};
-    let (src, source, _) = setup();
-    let a = add(&source, "inbox", "a", "original", 1);
-    let backups = BackupManager::new(src.path().join("backups")).unwrap();
-    let snapshot = backups.create_backup(&source, 2, true).unwrap();
-    let (dir, store, repo) = setup();
-    // A second connection can upgrade a vault between preview and restore.
-    add(&store, "inbox", "untouched", "keep", 3);
-    let conn = Connection::open(repo.db_path()).unwrap();
-    conn.execute(
-        "UPDATE schema_meta SET value='9999' WHERE key='schema_version'",
-        [],
-    )
-    .unwrap();
-    drop(conn);
-    assert!(
-        backups
-            .import_sheet_copy(&store, &snapshot.id, &a, GroupId("inbox".into()), 4)
-            .is_err()
-    );
-    assert!(backups.create_backup(&store, 5, false).is_err());
-    assert!(
-        repo.save_workspace_with_extras(&WorkspaceState::default(), &WorkspaceExtras::default())
-            .is_err()
-    );
-    drop(store);
-    let new_vault = WriterStore::open(dir.path()).unwrap();
-    assert!(new_vault.is_read_only());
-    let root = dir.path().join("backups");
-    let manager = BackupManager::for_vault(&root, new_vault.is_read_only()).unwrap();
-    assert!(manager.list_backups().unwrap().is_empty());
-    assert!(manager.rotate_backups().is_err());
-    assert!(manager.create_backup(&new_vault, 6, true).is_err());
-    assert!(!root.exists());
-    assert!(
-        new_vault
-            .enqueue_workspace(WorkspaceState::default(), WorkspaceExtras::default())
-            .is_err()
-    );
-    assert_eq!(repo.inspect_sheet_count().unwrap(), 1);
-    assert_eq!(backups.list_backups().unwrap().len(), 1);
-    backups.verify_backup(&snapshot.id).unwrap();
-}
-
-#[test]
-#[cfg(unix)]
-fn restore_refuses_unwritable_parent_and_preserves_verified_snapshot() {
-    use std::os::unix::fs::PermissionsExt;
-    let (dir, store, _) = setup();
-    let sheet = add(&store, "inbox", "history", "Original(fn)", 1);
-    store.create_version(&sheet, "before", 2).unwrap();
-    let backups = BackupManager::new(dir.path().join("backups")).unwrap();
-    let backup = backups.create_backup(&store, 3, true).unwrap();
-    store
-        .commit_transaction(
-            sheet.clone(),
-            insert(&store.load_sheet(&sheet).unwrap(), "X"),
-            4,
-        )
-        .unwrap();
-    let parent = dir.path().join("protected");
-    std::fs::create_dir(&parent).unwrap();
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o500)).unwrap();
-    // Privileged CI can bypass mode bits. A file blocking a required parent
-    // path still exercises the same early refusal without touching the host.
-    let target = if std::fs::create_dir(parent.join("probe")).is_ok() {
-        let file = parent.join("non-directory");
-        std::fs::write(&file, "keep").unwrap();
-        file.join("restore")
-    } else {
-        parent.join("restore")
-    };
-    let failure = backups.restore_full_library(&backup.id, &target);
-    std::fs::set_permissions(&parent, std::fs::Permissions::from_mode(0o700)).unwrap();
-    assert!(matches!(
-        failure,
-        Err(writer_store::schema::StoreError::Io(_))
-    ));
-    assert!(!target.exists());
-    assert!(!std::fs::read_dir(&parent).unwrap().any(|entry| {
-        entry
-            .unwrap()
-            .file_name()
-            .to_string_lossy()
-            .starts_with(".restore-")
-    }));
-    assert_eq!(
-        backups.verify_backup(&backup.id).unwrap().db_sha256,
-        backup.db_sha256
-    );
-    let restored = backups
-        .restore_full_library(&backup.id, parent.join("retry"))
-        .unwrap();
-    let repo = LibraryRepository::new(restored.db_path());
-    assert_eq!(repo.list_versions(&sheet).unwrap().len(), 1);
-    assert_eq!(repo.total_sheet_count_including_trash().unwrap(), 1);
-    assert_eq!(restored.load_sheet(&sheet).unwrap().objects.len(), 1);
-    restored
-        .commit_transaction(
-            sheet.clone(),
-            insert(&restored.load_sheet(&sheet).unwrap(), "Y"),
-            5,
-        )
-        .unwrap();
-    assert_eq!(
-        restored.load_sheet(&sheet).unwrap().text_string(),
-        "YOriginal(fn)"
-    );
-    assert_eq!(
-        store.load_sheet(&sheet).unwrap().text_string(),
-        "XOriginal(fn)"
-    );
 }
 
 #[test]

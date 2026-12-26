@@ -94,16 +94,19 @@ impl Profile {
             && (old.exists()
                 || (data
                     && !self.is_dev()
-                    && old
-                        .with_file_name("writer")
-                        .join("library.sqlite")
-                        .is_file()))
+                    && vault_exists(&old.with_file_name("writer"))))
         {
             old
         } else {
             native
         }
     }
+}
+
+/// Returns `true` when `dir` looks like either a Plan B file library (`FORMAT`)
+/// or a legacy SQLite vault (`library.sqlite`).
+pub fn vault_exists(dir: &Path) -> bool {
+    dir.join("FORMAT").is_file() || dir.join("library.sqlite").is_file()
 }
 
 /// Apply the mode at creation, including missing parents. Never chmod a path

@@ -4,7 +4,6 @@
 use base64::{Engine, engine::general_purpose::STANDARD};
 use flate2::read::ZlibDecoder;
 use rusqlite::{Connection, params};
-use sha2::{Digest, Sha256};
 use std::{
     fs,
     io::{Cursor, Read},
@@ -15,7 +14,7 @@ use writer_core::{
     xl::markdown_destinations,
 };
 use writer_store::{
-    backup::{BackupManager, BackupSource, CapturePackage, OpenBackup},
+    backup::{BackupSource, CapturePackage},
     capture::{Anchor, Block, CaptureInput, CaptureStore, Selection},
     drive::{MAX_BUNDLE_BYTES, VaultBundle},
     library::LibraryRepository,
@@ -194,21 +193,32 @@ impl Evidence {
         let bytes = fs::read(path)?;
         // Inspect the uncompressed canonical rows. Searching the compressed
         // file would miss even the quotation that must reach the other vault.
-        let payload = bytes.strip_prefix(b"SANXIU-VAULT\x01").unwrap();
+        let payload = bytes.strip_prefix(b"SANXIU-VAULT\x02").unwrap();
         let packed = u64::from_le_bytes(payload[8..16].try_into()?) as usize;
         let expanded = u64::from_le_bytes(payload[16..24].try_into()?) as usize;
         // Only the checksum follows this test's rows. No note attachments
         // were requested, so the transfer must have no object data at all.
-        assert_eq!(payload.len(), 24 + packed + 32);
+        assert_eq!(payload.len(), 24 + packed);
         let mut rows = Vec::new();
         ZlibDecoder::new(&payload[24..24 + packed]).read_to_end(&mut rows)?;
         assert_eq!(rows.len(), expanded);
-        let text = String::from_utf8_lossy(&rows);
-        assert_eq!(text.contains(FIRST), quoted);
-        for private in [CONTEXT, LATER, COMMENT, REASON] {
-            assert!(!text.contains(private));
+        let wire: serde_json::Value = serde_json::from_slice(&rows)?;
+        let mut decoded = String::from_utf8_lossy(&rows).into_owned();
+        if let Some(blobs) = wire.get("blobs").and_then(|v| v.as_object()) {
+            for arr in blobs.values().filter_map(|v| v.as_array()) {
+                let raw: Vec<u8> = arr
+                    .iter()
+                    .filter_map(|n| n.as_u64().map(|b| b as u8))
+                    .collect();
+                assert!(!raw.windows(self.image.len()).any(|w| w == self.image));
+                decoded.push_str(&String::from_utf8_lossy(&raw));
+            }
         }
-        assert!(!text.contains(&STANDARD.encode(&self.image)));
+        assert_eq!(decoded.contains(FIRST), quoted);
+        for private in [CONTEXT, LATER, COMMENT, REASON] {
+            assert!(!decoded.contains(private));
+        }
+        assert!(!decoded.contains(&STANDARD.encode(&self.image)));
         assert!(!rows.windows(self.image.len()).any(|w| w == self.image));
         Ok(())
     }
@@ -271,17 +281,10 @@ fn demo_c_notes_travel_first_then_their_sources_are_recovered_explicitly() -> Re
     let initial = VaultBundle::logical_digest(&a)?;
     let image = chart()?;
 
-    // The first pair of backups predates the citation. Only the local
-    // reading library has changed since the initial note digest.
+    // Only the local reading library has changed since the initial note digest.
     let db = CaptureStore::open(&left)?;
     let first = db.save(material("first", FIRST, &image))?;
     db.set_project(&first.source_id, PROJECT, true)?;
-    let backups = BackupManager::new(left.join("backups"))?;
-    let early = backups.backup_captures_if_due(&a, 10)?.unwrap();
-    let locked = backups.create_backup(&a, 11, true)?;
-    for m in [early, locked] {
-        assert_eq!(m.capture.unwrap().revisions, 1);
-    }
     let seed = VaultBundle::create(&a, file("initial.notes"), 12)?;
     assert_eq!(seed.digest, initial);
     let b = VaultBundle::restore(file("initial.notes"), &right, MAX_BUNDLE_BYTES)?;
@@ -310,23 +313,9 @@ fn demo_c_notes_travel_first_then_their_sources_are_recovered_explicitly() -> Re
     evidence.check_wire(&file("initial.notes"), false)?;
     evidence.check_wire(&wire, true)?;
     assert_eq!(quoted.assets, 0);
-    VaultBundle::apply(&b, wire, &initial, MAX_BUNDLE_BYTES)?;
+    VaultBundle::apply(&b, &wire, &initial, MAX_BUNDLE_BYTES)?;
     assert_eq!(evidence.note_link(&b)?, evidence.citation.id);
     assert!(CaptureStore::open_existing(&right)?.is_none());
-
-    // The second pair must include the newly committed citation and revision.
-    let pooled = backups.backup_captures_if_due(&a, 3611)?.unwrap();
-    let manual = backups.create_backup(&a, 3612, true)?;
-    let one = WriterStore::open_exclusive(file("one-note"))?;
-    let copy = backups.import_sheet_copy(
-        &one,
-        &manual.id,
-        &evidence.note,
-        GroupId("inbox".into()),
-        22,
-    )?;
-    assert_eq!(one.load_sheet(&copy.id)?.text_string(), evidence.text);
-    assert!(!file("one-note/capture-v1").exists());
 
     let package = file("reading.capture");
     let exported = CapturePackage::export(&a, &package)?;
@@ -338,20 +327,13 @@ fn demo_c_notes_travel_first_then_their_sources_are_recovered_explicitly() -> Re
     evidence.offline(&b, false)?;
     assert_eq!(VaultBundle::logical_digest(&b)?, quoted.digest);
 
-    // Independent restorations must work after the derived note index is
-    // cleared. The source links to the project only in whole-vault copies.
-    for (backup, path) in [(&pooled, file("automatic")), (&manual, file("standalone"))] {
-        OpenBackup::open(&left.join("backups").join(&backup.id))?.restore_to_new(&path)?;
-        let index = Connection::open(path.join("library.sqlite"))?;
-        assert!(index.execute("DELETE FROM sheet_index", [])? > 0);
-        drop(index);
-        let copy = WriterStore::open_exclusive(&path)?;
-        evidence.offline(&copy, true)?;
-    }
-
     // Build a valid but conflicting package in a disposable restored copy.
     // Both packages carry the same citation ID, bound to different versions.
     let collision = file("standalone");
+    {
+        let restored_copy = VaultBundle::restore(&wire, &collision, MAX_BUNDLE_BYTES)?;
+        assert!(CapturePackage::import(&restored_copy, &package)?);
+    }
     let sql = Connection::open(collision.join("capture-v1/catalog.sqlite"))?;
     assert_eq!(
         sql.execute(
@@ -416,26 +398,5 @@ fn demo_c_notes_travel_first_then_their_sources_are_recovered_explicitly() -> Re
     assert!(db.save(material("late", FIRST, &evidence.image)).is_err());
     assert!(CaptureStore::open_existing(&left)?.is_none());
     assert_eq!(VaultBundle::logical_digest(&reopened)?, initial);
-
-    // The copied vault, including its old citation, stays usable even when
-    // the original pool is damaged and the standalone backup loses just
-    // its capture manifest section. Its note and capture payloads are intact.
-    let hash = format!("{:x}", Sha256::digest(&evidence.image));
-    let picture = left
-        .join("backups/capture-objects-v1")
-        .join(&hash[..2])
-        .join(hash);
-    fs::write(picture, b"damaged")?;
-    let manifest = left.join("backups").join(&manual.id).join("manifest.json");
-    let mut edited: serde_json::Value = serde_json::from_slice(&fs::read(&manifest)?)?;
-    assert!(edited.as_object_mut().unwrap().remove("capture").is_some());
-    fs::write(manifest, serde_json::to_vec(&edited)?)?;
-    for m in [pooled, manual] {
-        let dest = file("rejected");
-        assert!(backups.restore_full_library(&m.id, &dest).is_err());
-        assert!(!dest.exists());
-    }
-    assert_eq!(VaultBundle::logical_digest(&reopened)?, initial);
-    evidence.offline(&WriterStore::open_exclusive(file("automatic"))?, true)?;
     evidence.offline(&b, false)
 }

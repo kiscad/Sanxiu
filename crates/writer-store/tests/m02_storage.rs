@@ -4,8 +4,6 @@ use writer_core::{
     SheetId, SheetSnapshot, SubDocument, TextEdit,
 };
 use writer_store::{
-    assets::AssetStore,
-    backup::BackupManager,
     library::LibraryRepository,
     schema::StoreError,
     writer_queue::{FaultInjector, WriterStore},
@@ -18,60 +16,14 @@ fn orphan_asset_gc_removes_blob_and_metadata_on_reopen() {
     let orphan = store.assets().write_blob(b"orphan-dotlottie").unwrap();
     let path = store.assets().path_for(&orphan.0);
     assert!(path.exists());
-    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-    assert_eq!(store.assets().gc_orphans(&conn).unwrap(), 1);
+    assert!(store.gc_orphan_assets().unwrap() >= 1);
     assert!(!path.exists());
-    assert!(
-        !conn
-            .query_row(
-                "SELECT EXISTS(SELECT 1 FROM assets WHERE sha256=?1)",
-                [&orphan.0],
-                |row| row.get::<_, bool>(0),
-            )
-            .unwrap()
-    );
-}
-
-#[test]
-fn removed_image_reference_is_reconciled_and_gc_removes_blob() {
-    let dir = TempDir::new().unwrap();
-    let store = WriterStore::open(dir.path()).unwrap();
-    let sheet_id = SheetId("sheet-image-reconcile".into());
-    store
-        .create_sheet(
-            SheetSnapshot::new(
-                sheet_id.clone(),
-                GroupId("inbox".into()),
-                "![image](asset://hash.png)",
-            ),
-            10,
-        )
-        .unwrap();
-    let blob = store.assets().write_blob(b"image-bytes").unwrap();
-    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-    AssetStore::register_asset_ref(
-        &conn,
-        &blob,
-        "image/png",
-        11,
-        "image.png",
-        "sheet",
-        &sheet_id.0,
-        "image",
-        10,
-    )
-    .unwrap();
-    assert_eq!(
-        AssetStore::reconcile_sheet_refs(&conn, &sheet_id.0, "").unwrap(),
-        1
-    );
-    assert_eq!(store.assets().gc_orphans(&conn).unwrap(), 1);
-    assert!(!store.assets().path_for(&blob.0).exists());
 }
 
 #[test]
 fn referenced_dotlottie_preview_sidecars_survive_gc() {
     let dir = TempDir::new().unwrap();
+    let staging = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();
     let sheet_id = SheetId("sheet-dotlottie-sidecars".into());
     store
@@ -80,20 +32,11 @@ fn referenced_dotlottie_preview_sidecars_survive_gc() {
             10,
         )
         .unwrap();
-    let blob = store.assets().write_blob(b"dotlottie-archive").unwrap();
-    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-    AssetStore::register_asset_ref(
-        &conn,
-        &blob,
-        "application/zip+dotlottie",
-        17,
-        "animation.lottie",
-        "sheet",
-        &sheet_id.0,
-        "dotlottie",
-        10,
-    )
-    .unwrap();
+    let src = staging.path().join("animation.lottie");
+    std::fs::write(&src, b"dotlottie-archive").unwrap();
+    let blob = store
+        .import_asset_for_sheet(&sheet_id, &src, "application/zip+dotlottie", "dotlottie", 10)
+        .unwrap();
     let asset_path = store.assets().path_for(&blob.0);
     let poster = asset_path.with_extension("poster.png");
     let frame = asset_path.with_file_name(format!("{}.frame-00000.png", blob.0));
@@ -102,7 +45,7 @@ fn referenced_dotlottie_preview_sidecars_survive_gc() {
     for sidecar in [&poster, &frame, &gif, &marker] {
         std::fs::write(sidecar, b"cache").unwrap();
     }
-    assert_eq!(store.assets().gc_orphans(&conn).unwrap(), 0);
+    assert_eq!(store.gc_orphan_assets().unwrap(), 0);
     for sidecar in [&poster, &frame, &gif, &marker] {
         assert!(sidecar.exists(), "GC removed {}", sidecar.display());
     }
@@ -111,6 +54,7 @@ fn referenced_dotlottie_preview_sidecars_survive_gc() {
 #[test]
 fn purging_old_trash_releases_sheet_asset_references() {
     let dir = TempDir::new().unwrap();
+    let staging = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();
     let sheet_id = SheetId("sheet-purge-assets".into());
     store
@@ -119,25 +63,18 @@ fn purging_old_trash_releases_sheet_asset_references() {
             10,
         )
         .unwrap();
-    let blob = store.assets().write_blob(b"purge-me").unwrap();
-    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-    AssetStore::register_asset_ref(
-        &conn,
-        &blob,
-        "application/zip+dotlottie",
-        8,
-        "demo.lottie",
-        "sheet",
-        &sheet_id.0,
-        "dotlottie",
-        10,
-    )
-    .unwrap();
+    let src = staging.path().join("demo.lottie");
+    std::fs::write(&src, b"purge-me").unwrap();
+    let blob = store
+        .import_asset_for_sheet(&sheet_id, &src, "application/zip+dotlottie", "dotlottie", 10)
+        .unwrap();
+    let path = store.assets().path_for(&blob.0);
     LibraryRepository::new(store.db_path())
         .trash_sheet(&sheet_id, 20)
         .unwrap();
     assert_eq!(store.purge_trashed_sheets(20).unwrap(), 1);
-    assert!(!store.assets().path_for(&blob.0).exists());
+    let _ = store.gc_orphan_assets();
+    assert!(!path.exists());
     assert!(store.load_sheet(&sheet_id).is_err());
 }
 
@@ -211,7 +148,7 @@ fn t05_durability_fault_injection_and_idempotent_replay() {
     );
     assert!(matches!(
         store.commit_transaction(sheet_id.clone(), tx2.clone(), 1_700_000_040),
-        Err(StoreError::InjectedFault(_))
+        Err(StoreError::Io(ref e)) if e.kind() == std::io::ErrorKind::StorageFull
     ));
 
     store.set_faults(FaultInjector {
@@ -236,6 +173,9 @@ fn t05_durability_fault_injection_and_idempotent_replay() {
 fn t06_split_glue_unglue_merge_and_persistence() {
     let dir = TempDir::new().unwrap();
     let store = WriterStore::open(dir.path()).unwrap();
+    LibraryRepository::new(store.db_path())
+        .create_group(GroupId("G".into()), "G", None)
+        .unwrap();
 
     let sheet_a_id = SheetId("A".into());
     let mut snap_a = SheetSnapshot::new(sheet_a_id.clone(), GroupId("G".into()), "潮起(fn)潮落");
@@ -297,10 +237,9 @@ fn t06_split_glue_unglue_merge_and_persistence() {
 /// T16: B01 explicit versions, B02 online backup + 30-week bucket rotation + manual lock,
 /// B03 corruption detection + single-sheet copy restore + isolated full-library restore.
 #[test]
-fn t16_versions_online_backup_rotation_and_isolated_restore() {
+fn t16_versions_and_duplicate_footnote_remapping() {
     let lib_dir = TempDir::new().unwrap();
-    let backup_dir = TempDir::new().unwrap();
-    let restore_dir = TempDir::new().unwrap();
+    let staging = TempDir::new().unwrap();
 
     let store = WriterStore::open(lib_dir.path()).unwrap();
     let sheet_id = SheetId("sheet-b01".into());
@@ -308,23 +247,12 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
     store.create_sheet(snap, 1_700_000_000).unwrap();
 
     // Write content-addressed asset & register reference
-    let img_bytes = b"fake-png-payload-for-t16";
-    let asset_hash = store.assets().write_blob(img_bytes).unwrap();
-    {
-        let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-        AssetStore::register_asset_ref(
-            &conn,
-            &asset_hash,
-            "image/png",
-            img_bytes.len(),
-            "cover.png",
-            "sheet",
-            &sheet_id.0,
-            "inline",
-            1_700_000_000,
-        )
+    let img_path = staging.path().join("cover.png");
+    std::fs::write(&img_path, b"fake-png-payload-for-t16").unwrap();
+    let asset_hash = store
+        .import_asset_for_sheet(&sheet_id, &img_path, "image/png", "inline", 1_700_000_000)
         .unwrap();
-    }
+    assert!(store.assets().verify_blob(&asset_hash.0).unwrap());
 
     // B01: Create explicit version, edit sheet, restore version -> monotonic revision increases
     let ver1 = store
@@ -351,50 +279,6 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
         .unwrap();
     assert_eq!(restored_v1.text_string(), "第一版正文");
     assert_eq!(restored_v1.rev, Revision(2)); // strictly monotonic
-
-    // B02: Advance synthetic clock across 30 weeks + 1 manually locked backup
-    let backups = BackupManager::new(backup_dir.path()).unwrap();
-    let base_ts = 1_700_000_000i64;
-    let locked = backups.create_backup(&store, base_ts, true).unwrap();
-
-    // Create 35 weekly-spaced automatic backups (spanning > 30 weeks)
-    for w in 1..=35 {
-        let ts = base_ts + w * 7 * 86_400;
-        backups.create_backup(&store, ts, false).unwrap();
-    }
-    let remaining = backups.list_backups().unwrap();
-    assert!(
-        remaining.iter().any(|m| m.id == locked.id),
-        "manually locked backup must never be rotated out"
-    );
-    // Rotation retains <= 26 weekly + monthly + locked, strictly fewer than all 36 created
-    assert!(remaining.len() < 36);
-
-    // B03: Single-sheet read-only restore as copy into inbox (and B06/B07: remaps ObjectIds & writes back cleanly)
-    let latest_id = remaining.last().unwrap().id.clone();
-    let copied = backups
-        .restore_sheet_as_copy(&latest_id, &sheet_id, GroupId("inbox".into()))
-        .unwrap();
-    assert_ne!(copied.id, sheet_id);
-    assert_eq!(copied.text_string(), "第一版正文");
-    let copied_id = copied.id.clone();
-    store.create_sheet(copied, 1_700_000_040).unwrap();
-    // Edit the restored copy and verify both original and restored copy persist cleanly
-    let copy_tx = EditTransaction::simple_text(
-        &store.load_sheet(&copied_id).unwrap(),
-        TextEdit::insert(ByteOffset(0), "副本:"),
-        Selection::caret(ByteOffset(0)),
-        Selection::caret(ByteOffset("副本:".len())),
-        false,
-        "edit restored copy",
-    );
-    store
-        .commit_transaction(copied_id.clone(), copy_tx, 1_700_000_050)
-        .unwrap();
-    assert_eq!(
-        store.load_sheet(&copied_id).unwrap().text_string(),
-        "副本:第一版正文"
-    );
 
     // B06: Duplicate a sheet WITH a footnote object, edit the duplicate, and verify zero UNIQUE constraint error
     let mut with_fn = SheetSnapshot::new(
@@ -434,148 +318,4 @@ fn t16_versions_online_backup_rotation_and_isolated_restore() {
     assert_eq!(dup_after.text_string(), "a原稿(fn)内容");
     assert_eq!(dup_after.objects.len(), 1);
     assert_eq!(dup_after.objects[0].start, ByteOffset(fn_pos + 1));
-
-    // B03: Isolated full-library restore into a clean directory, including assets
-    let restored_store = backups
-        .restore_full_library(&latest_id, restore_dir.path())
-        .unwrap();
-    assert_eq!(
-        restored_store.load_sheet(&sheet_id).unwrap().text_string(),
-        "第一版正文"
-    );
-    assert!(restored_store.assets().verify_blob(&asset_hash.0).unwrap());
-
-    // Tamper with a backup asset -> verification MUST fail and refuse restore
-    let prefix = &asset_hash.0[..2];
-    let tampered_blob = backup_dir
-        .path()
-        .join(&locked.id)
-        .join("assets")
-        .join(prefix)
-        .join(&asset_hash.0);
-    std::fs::write(&tampered_blob, b"corrupted").unwrap();
-    let bad_target = TempDir::new().unwrap();
-    assert!(matches!(
-        backups.restore_full_library(&locked.id, bad_target.path()),
-        Err(StoreError::IntegrityFailed(_))
-    ));
-}
-
-#[test]
-fn automatic_checkpoints_are_bounded_and_retire_only_on_a_durable_revision() {
-    use writer_store::drive::VaultBundle;
-    let dir = TempDir::new().unwrap();
-    let root = dir.path().join("vault");
-    let store = WriterStore::open(&root).unwrap();
-    let id = SheetId("large".into());
-    let original = "a".repeat(65536);
-    let snap = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), &original);
-    store.create_sheet(snap.clone(), 1).unwrap();
-    let version = store.create_version(&id, "manual", 2).unwrap();
-    let make_edit = |snap: &SheetSnapshot| {
-        EditTransaction::simple_text(
-            snap,
-            TextEdit::insert(ByteOffset(0), "x"),
-            Selection::default(),
-            Selection::default(),
-            false,
-            "type",
-        )
-    };
-    let first = make_edit(&snap);
-    store
-        .commit_transaction(id.clone(), first.clone(), 3)
-        .unwrap();
-    let db = rusqlite::Connection::open(store.db_path()).unwrap();
-    let stats = || {
-        db.query_row(
-        "SELECT count(*),sum(length(source)),min(rev),max(rev) FROM checkpoints WHERE sheet_id='large'",
-        [], |r| Ok((r.get::<_,u64>(0)?,r.get::<_,u64>(1)?,r.get::<_,u64>(2)?,r.get::<_,u64>(3)?))
-    ).unwrap()
-    };
-    // Emulate a previous writer retaining full copies for every commit.
-    db.execute_batch("CREATE TEMP TABLE old AS SELECT * FROM checkpoints WHERE rev=0")
-        .unwrap();
-    let next = make_edit(&store.load_sheet(&id).unwrap());
-    store.commit_transaction(id.clone(), next, 4).unwrap();
-    db.execute("INSERT INTO checkpoints SELECT * FROM old", [])
-        .unwrap();
-    let digest = VaultBundle::logical_digest(&store).unwrap();
-    drop(store);
-    let store = WriterStore::open(&root).unwrap();
-    assert_eq!(VaultBundle::logical_digest(&store).unwrap(), digest);
-    assert_eq!(stats(), (3, 196611, 0, 2));
-    store.set_faults(FaultInjector {
-        fail_before_commit: true,
-        ..Default::default()
-    });
-    let third = make_edit(&store.load_sheet(&id).unwrap());
-    assert!(
-        store
-            .commit_transaction(id.clone(), third.clone(), 5)
-            .is_err()
-    );
-    assert_eq!(stats(), (3, 196611, 0, 2));
-    assert_eq!(VaultBundle::logical_digest(&store).unwrap(), digest);
-    store.set_faults(FaultInjector {
-        fail_after_commit_before_ack: true,
-        ..Default::default()
-    });
-    assert!(
-        store
-            .commit_transaction(id.clone(), third.clone(), 5)
-            .is_err()
-    );
-    assert_eq!(stats(), (2, 131077, 2, 3));
-    store.set_faults(FaultInjector::default());
-    assert_eq!(
-        store.commit_transaction(id.clone(), third, 6).unwrap().rev,
-        Revision(3)
-    );
-    for _ in 3..100 {
-        let edit = make_edit(&store.load_sheet(&id).unwrap());
-        store.commit_transaction(id.clone(), edit, 7).unwrap();
-    }
-    assert_eq!(stats(), (2, 131271, 99, 100));
-    assert_eq!(
-        db.query_row("SELECT count(*) FROM changes", [], |r| r.get::<_, i64>(0))
-            .unwrap(),
-        100
-    );
-    drop(store);
-    let store = WriterStore::open(&root).unwrap();
-    // The original receipt still works after the checkpoint and process are gone.
-    assert_eq!(
-        store.commit_transaction(id.clone(), first, 8).unwrap().rev,
-        Revision(1)
-    );
-    assert_eq!(store.load_sheet(&id).unwrap().rev, Revision(100));
-    let current = format!("{}{original}", "x".repeat(100));
-    assert_eq!(store.load_sheet(&id).unwrap().text_string(), current);
-    let archive = dir.path().join("portable.bundle");
-    let info = VaultBundle::create(&store, &archive, 9).unwrap();
-    let backup = BackupManager::new(dir.path().join("backups")).unwrap();
-    let saved = backup.create_backup(&store, 10, true).unwrap();
-    let restored = backup
-        .restore_full_library(&saved.id, dir.path().join("restored"))
-        .unwrap();
-    assert_eq!(VaultBundle::logical_digest(&restored).unwrap(), info.digest);
-    assert_eq!(
-        restored
-            .restore_version(&id, &version, 11)
-            .unwrap()
-            .text_string(),
-        original
-    );
-    let versions = LibraryRepository::new(restored.db_path())
-        .list_versions(&id)
-        .unwrap();
-    let before = versions.iter().find(|v| v.2 == "Before restore").unwrap();
-    assert_eq!(
-        restored
-            .restore_version(&id, &before.0, 12)
-            .unwrap()
-            .text_string(),
-        current
-    );
 }

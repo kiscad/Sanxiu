@@ -18,12 +18,14 @@ if [ "$ARCH" != "x86_64" ]; then
   exit 1
 fi
 
-for cmd in curl tar sha256sum python3; do
+for cmd in curl tar sha256sum python3 openssl; do
   if ! command -v "$cmd" >/dev/null 2>&1; then
     echo "Error: required command not found: $cmd" >&2
     exit 1
   fi
 done
+
+RELEASE_PUBLIC_KEY_HEX="8b3f35af6b4a6c3bf2f728e3e55b91b935e904c7f6fb539a414b2d9b9e70ecd2"
 
 if [ "$VERSION" = "latest" ]; then
   MANIFEST_URL="https://github.com/${REPO}/releases/latest/download/latest.json"
@@ -31,12 +33,38 @@ else
   TAG="${VERSION#v}"
   MANIFEST_URL="https://github.com/${REPO}/releases/download/v${TAG}/latest.json"
 fi
+SIG_URL="${MANIFEST_URL}.sig"
 
 TMP="$(mktemp -d "${TMPDIR:-/tmp}/sanxiu-install.XXXXXX")"
 trap 'rm -rf "$TMP"' EXIT
 
 echo "Fetching release metadata from ${MANIFEST_URL}..."
 curl -fsSL "$MANIFEST_URL" -o "$TMP/latest.json"
+curl -fsSL "$SIG_URL" -o "$TMP/latest.json.sig"
+
+python3 - "$RELEASE_PUBLIC_KEY_HEX" "$TMP/latest.json.sig" "$TMP/pubkey.der" "$TMP/latest.sig.bin" <<'PY'
+import base64, sys
+pub_hex, sig_b64_path, pub_der_path, sig_bin_path = sys.argv[1:5]
+pub_raw = bytes.fromhex(pub_hex)
+if len(pub_raw) != 32:
+    raise SystemExit("Invalid embedded Ed25519 public key length")
+# Ed25519 SubjectPublicKeyInfo DER = 12-byte ASN.1 header + 32-byte raw public key
+spki_der = bytes.fromhex("302a300506032b6570032100") + pub_raw
+with open(pub_der_path, "wb") as f:
+    f.write(spki_der)
+with open(sig_b64_path, "r", encoding="utf-8") as f:
+    sig_raw = base64.b64decode(f.read().strip(), validate=True)
+if len(sig_raw) != 64:
+    raise SystemExit(f"Invalid Ed25519 signature length: {len(sig_raw)}")
+with open(sig_bin_path, "wb") as f:
+    f.write(sig_raw)
+PY
+
+if ! openssl pkeyutl -verify -pubin -inkey "$TMP/pubkey.der" -keyform DER \
+  -rawin -in "$TMP/latest.json" -sigfile "$TMP/latest.sig.bin" >/dev/null 2>&1; then
+  echo "Error: Ed25519 signature verification failed for latest.json!" >&2
+  exit 1
+fi
 
 read -r REL_VERSION ASSET_URL ASSET_SHA256 < <(
   python3 - "$TMP/latest.json" <<'PY'

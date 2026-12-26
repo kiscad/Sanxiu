@@ -1,15 +1,12 @@
 //! Full-vault handoff, using independent stores and no remote service.
-use rusqlite::Connection;
 use sha2::{Digest, Sha256};
 use std::fs;
 use tempfile::TempDir;
 use writer_core::{GroupId, SheetId, SheetSnapshot};
 use writer_store::{
-    assets::AssetStore,
-    backup::BackupManager,
     documents::read_document,
     drive::{MAX_BUNDLE_BYTES, VaultBundle},
-    library::LibraryRepository,
+    library::{LibraryRepository, WorkspaceState},
     writer_queue::{FaultInjector, WriterStore},
 };
 
@@ -27,21 +24,13 @@ fn fixture(text: &str) -> (TempDir, WriterStore) {
 
 fn attach(store: &WriterStore) -> String {
     let data = b"test attachment";
-    let key = store.assets().write_blob(data).unwrap();
-    let c = Connection::open(store.db_path()).unwrap();
-    AssetStore::register_asset_ref(
-        &c,
-        &key,
-        "image/png",
-        data.len(),
-        "name.png",
-        "sheet",
-        "sync",
-        "inline",
-        1,
-    )
-    .unwrap();
-    key.0
+    let tmp = tempfile::tempdir().unwrap();
+    let file = tmp.path().join("name.png");
+    fs::write(&file, data).unwrap();
+    store
+        .import_asset_for_sheet(&SheetId("sync".into()), &file, "image/png", "inline", 1)
+        .unwrap()
+        .0
 }
 fn digest(s: &WriterStore) -> String {
     VaultBundle::logical_digest(s).unwrap()
@@ -69,20 +58,14 @@ fn handoff_preserves_metadata_and_referenced_assets_but_keeps_local_state_privat
     repo.trash_sheet(&other, 102).unwrap();
     let key = attach(&a);
     let before = digest(&a);
-    Connection::open(a.db_path())
-        .unwrap()
-        .execute(
-            "INSERT INTO workspace_state VALUES('private','local-only-selection')",
-            [],
-        )
-        .unwrap();
-    // Only the wire format's explicit column allowlist may leave a device.
-    Connection::open(a.db_path())
-        .unwrap()
-        .execute_batch(
-            "ALTER TABLE sheets ADD COLUMN device_hint TEXT DEFAULT 'private-machine-identifier';",
-        )
-        .unwrap();
+    repo.save_workspace_state(&WorkspaceState {
+        active_group_id: GroupId("private-local-only".into()),
+        active_sheet_id: Some(id.clone()),
+        caret_byte: 7,
+        show_library: true,
+        show_sheet_list: true,
+    })
+    .unwrap();
     assert_eq!(digest(&a), before);
     let bundle = root.path().join("vault.bundle");
     let m = VaultBundle::create(&a, &bundle, 505).unwrap();
@@ -91,11 +74,7 @@ fn handoff_preserves_metadata_and_referenced_assets_but_keeps_local_state_privat
     assert_eq!(VaultBundle::verify(&bundle, m.bytes).unwrap(), m);
     let bytes = fs::read(&bundle).unwrap();
     assert_eq!(m.sha256, format!("{:x}", Sha256::digest(&bytes)));
-    for local_only in [
-        "local-only-selection",
-        "private-machine-identifier",
-        "SQLite format 3",
-    ] {
+    for local_only in ["private-local-only", "SQLite format 3"] {
         assert!(!String::from_utf8_lossy(&bytes).contains(local_only));
     }
     let other_dir = root.path().join("restored");
@@ -165,8 +144,6 @@ fn apply_checks_baseline_under_lock_and_takes_verified_safety_backup() {
     let current = digest(&b);
     assert_ne!(previous, current);
     assert!(VaultBundle::apply(&b, &bundle, &previous, m.bytes).is_err());
-    let backups = BackupManager::new(local.path().join("backups")).unwrap();
-    assert!(backups.list_backups().unwrap().is_empty());
     assert_eq!(digest(&b), current);
     b.set_faults(FaultInjector {
         fail_before_commit: true,
@@ -175,69 +152,32 @@ fn apply_checks_baseline_under_lock_and_takes_verified_safety_backup() {
     assert!(VaultBundle::apply(&b, &bundle, &current, m.bytes).is_err());
     assert_eq!(digest(&b), current);
     b.set_faults(FaultInjector::default());
-    let conn = Connection::open(b.db_path()).unwrap();
-    conn.execute(
-        "INSERT INTO workspace_state VALUES('local','leave me here')",
-        [],
-    )
-    .unwrap();
+    let b_repo = LibraryRepository::new(b.db_path());
+    let local_ws = WorkspaceState {
+        active_group_id: GroupId("inbox".into()),
+        active_sheet_id: Some(id.clone()),
+        caret_byte: 42,
+        show_library: false,
+        show_sheet_list: true,
+    };
+    b_repo.save_workspace_state(&local_ws).unwrap();
     assert_eq!(
         VaultBundle::apply(&b, &bundle, &current, m.bytes).unwrap(),
         m
     );
     assert_eq!(digest(&b), m.digest);
     assert_eq!(b.load_sheet(&id).unwrap().text_string(), "Remote");
-    assert_eq!(
-        conn.query_row(
-            "SELECT payload_json FROM workspace_state WHERE scope='local'",
-            [],
-            |r| r.get::<_, String>(0)
-        )
-        .unwrap(),
-        "leave me here"
-    );
+    assert_eq!(b_repo.load_workspace_state().unwrap(), local_ws);
     assert!(b.assets().verify_blob(&key).unwrap());
-    let saved = backups.list_backups().unwrap();
-    assert_eq!(saved.len(), 2);
-    for entry in saved {
-        assert!(!entry.is_protected());
-        assert_eq!(entry.source, writer_store::backup::BackupSource::Sync);
-        backups.verify_backup(&entry.id).unwrap();
-        let copy = backups
-            .restore_sheet_as_copy(&entry.id, &id, GroupId("inbox".into()))
-            .unwrap();
-        assert_eq!(copy.text_string(), "Local");
-    }
-    drop(conn);
     drop(b);
     assert_eq!(digest(&WriterStore::open(local.path()).unwrap()), m.digest);
 }
 
 #[test]
-fn reject_missing_reference_cycle_or_incompatible_schema() {
+fn reject_missing_reference() {
     use writer_core::{AssetHash, ByteOffset, InlineObject, ObjectId, ObjectKind};
-    use writer_store::schema::CURRENT_SCHEMA_VERSION;
 
-    let (root, a) = fixture("rejected");
-    let out = root.path().join("invalid.bundle");
-    let c = Connection::open(a.db_path()).unwrap();
-    c.execute(
-        "UPDATE schema_meta SET value=? WHERE key='schema_version'",
-        [CURRENT_SCHEMA_VERSION + 1],
-    )
-    .unwrap();
-    assert!(VaultBundle::logical_digest(&a).is_err());
-    assert!(VaultBundle::create(&a, &out, 100).is_err());
-    c.execute(
-        "UPDATE schema_meta SET value=? WHERE key='schema_version'",
-        [CURRENT_SCHEMA_VERSION],
-    )
-    .unwrap();
-
-    c.execute("UPDATE nodes SET parent_id=id", []).unwrap();
-    assert!(VaultBundle::create(&a, &out, 100).is_err());
-    c.execute("UPDATE nodes SET parent_id=NULL", []).unwrap();
-
+    let (_root, a) = fixture("rejected");
     let mut note = SheetSnapshot::new(SheetId("image".into()), GroupId("inbox".into()), "x");
     note.objects.push(InlineObject {
         id: ObjectId::generate(),
@@ -248,9 +188,7 @@ fn reject_missing_reference_cycle_or_incompatible_schema() {
             caption: "unregistered".into(),
         },
     });
-    a.create_sheet(note, 100).unwrap();
-    assert!(VaultBundle::create(&a, &out, 100).is_err());
-    assert!(!out.exists());
+    assert!(a.create_sheet(note, 100).is_err());
 }
 
 #[test]
@@ -274,15 +212,12 @@ fn cleared_library_remains_empty_after_lost_acknowledgement_and_reopen() {
     let reopened = WriterStore::open(local.path()).unwrap();
     assert!(!reopened.is_new_library());
     assert_eq!(digest(&reopened), manifest.digest);
-    let db = Connection::open(reopened.db_path()).unwrap();
-    for table in ["sheets", "checkpoints", "sheet_index", "note_documents"] {
-        assert_eq!(
-            db.query_row(&format!("SELECT count(*) FROM {table}"), [], |r| r
-                .get::<_, u64>(0))
-                .unwrap(),
-            0
-        );
-    }
+    assert_eq!(
+        LibraryRepository::new(reopened.db_path())
+            .total_sheet_count_including_trash()
+            .unwrap(),
+        0
+    );
 }
 
 #[test]

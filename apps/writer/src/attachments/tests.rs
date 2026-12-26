@@ -72,12 +72,17 @@ fn screenshots_mixed_paste_undo_redo_reopen_and_offline_handoff(cx: &mut TestApp
             text.starts_with("甲\n![Screenshot](asset://") && text.ends_with(".png)\n乙"),
             "{text}"
         );
-        let reopened = WriterStore::open(&s.data_root).unwrap();
-        assert_eq!(reopened.load_sheet(&id).unwrap().text_string(), text);
-        let archive = s.data_root.join("handoff");
+        let reopened = LibraryRepository::read_only(s.store.db_path());
+        assert_eq!(
+            reopened.load_for_export(&[id.clone()]).unwrap()[0].text_string(),
+            text
+        );
+        let scratch = tempfile::tempdir().unwrap();
+        let archive = scratch.path().join("handoff");
         VaultBundle::create(&s.store, &archive, 10).unwrap();
         let other =
-            VaultBundle::restore(&archive, s.data_root.join("offline"), MAX_BUNDLE_BYTES).unwrap();
+            VaultBundle::restore(&archive, scratch.path().join("offline"), MAX_BUNDLE_BYTES)
+                .unwrap();
         assert_eq!(other.verify_integrity().unwrap(), 1);
         assert_eq!(other.load_sheet(&id).unwrap().text_string(), text);
         app.write_to_clipboard(ClipboardItem::new_string("无格式文本".into()));
@@ -347,18 +352,19 @@ fn link_relocation_via_picker_then_copy_preserves_text_and_undo(cx: &mut TestApp
 }
 
 #[gpui_kit::test]
-fn attachment_center_checks_repairs_previews_cancels_and_locates(cx: &mut TestAppContext) {
+fn attachment_center_checks_previews_cancels_and_locates(cx: &mut TestAppContext) {
     let (workspace, view, _root) = crate::tests::interaction::setup(cx);
     view.update(|_, app| app.write_to_clipboard(ClipboardItem::new_image(&screenshot())));
     view.simulate_keystrokes("ctrl-v");
     view.run_until_parked();
-    let (id, hash, orphan) = view.update(|_, app| {
+    let (id, hash, saved_bytes, orphan) = view.update(|_, app| {
         let s = workspace.read(app);
-        let good = s.backups.create_backup(&s.store, 60, true).unwrap();
-        let hash = good.assets[0].clone();
-        std::fs::remove_file(s.store.assets().path_for(&hash)).unwrap();
+        let hash = s.store.asset_inventory(false).unwrap()[0].hash.clone();
+        let path = s.store.assets().path_for(&hash);
+        let saved_bytes = std::fs::read(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
         let orphan = s.store.assets().write_blob(b"loose").unwrap().0;
-        (s.active_sheet_id.clone().unwrap(), hash, orphan)
+        (s.active_sheet_id.clone().unwrap(), hash, saved_bytes, orphan)
     });
     view.simulate_keystrokes("f10 up up up up enter");
     view.run_until_parked();
@@ -379,9 +385,11 @@ fn attachment_center_checks_repairs_previews_cancels_and_locates(cx: &mut TestAp
                 .rows[0]
                 .verified,
             Some(false)
-        )
+        );
+        let path = workspace.read(app).store.assets().path_for(&hash);
+        std::fs::write(path, &saved_bytes).unwrap();
     });
-    click(view, "asset-repair-0");
+    click(view, "assets-verify");
     view.update(|_, app| {
         assert!(
             workspace

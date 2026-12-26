@@ -1,6 +1,6 @@
 //! Exercise the installed CLI contract through the real binary. Each invocation
 //! gets a disposable user profile. Never mutate the test runner's environment.
-use rusqlite::{Connection, OpenFlags};
+use rusqlite::Connection;
 use std::{
     fs,
     io::Write,
@@ -9,7 +9,7 @@ use std::{
 };
 use tempfile::TempDir;
 use writer_core::{GroupId, SheetId, SheetSnapshot};
-use writer_store::writer_queue::WriterStore;
+use writer_store::{library::LibraryRepository, writer_queue::WriterStore};
 
 const USER_DIRS: [(&str, &str); 6] = [
     ("HOME", "home"),
@@ -75,19 +75,27 @@ impl Profile {
     }
 
     fn corrupt(&self, id: &str) {
-        let db = Connection::open_with_flags(
-            self.current.join("library.sqlite"),
-            OpenFlags::SQLITE_OPEN_READ_WRITE,
-        )
-        .unwrap();
-        assert_eq!(
-            db.execute(
-                "UPDATE checkpoints SET checksum='BROKEN' WHERE sheet_id=?1",
-                [id],
-            )
-            .unwrap(),
-            1,
-        );
+        let notes = self.current.join("notes");
+        let mut found = false;
+        for bucket in fs::read_dir(&notes).unwrap() {
+            let bucket = bucket.unwrap().path();
+            if !bucket.is_dir() {
+                continue;
+            }
+            for entry in fs::read_dir(&bucket).unwrap() {
+                let path = entry.unwrap().path();
+                let Ok(bytes) = fs::read(&path) else {
+                    continue;
+                };
+                if let Ok(doc) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                    && doc.get("id").and_then(|v| v.as_str()) == Some(id)
+                {
+                    fs::write(&path, b"BROKEN").unwrap();
+                    found = true;
+                }
+            }
+        }
+        assert!(found, "note {id} not found under {}", notes.display());
     }
 }
 
@@ -133,6 +141,9 @@ fn help_identifies_sanxiu_and_preserves_writer_commands() {
 fn new_sheet_prepends_only_in_its_destination_group() {
     let profile = Profile::new();
     seed(&profile.current, "旧稿", 2);
+    LibraryRepository::new(profile.current.join("FORMAT"))
+        .create_group(GroupId("outline".into()), "Outline", None)
+        .unwrap();
     let older = profile.create(b"older");
     let newer = profile.create(b"newer");
     for body in [b"one", b"two"] {
@@ -181,7 +192,7 @@ fn ambiguous_vaults_refuse_both_read_and_write_without_touching_either() {
     seed(&profile.legacy, "旧稿", 12);
     seed(&profile.current, "新稿", 1);
     let paths = [&profile.legacy, &profile.current];
-    let before = paths.map(|dir| fs::read(dir.join("library.sqlite")).unwrap());
+    let before = paths.map(|dir| fs::read(dir.join("FORMAT")).unwrap());
     for cmd in ["list-sheets", "new-sheet"] {
         failure(
             profile.run(None, &[cmd], b""),
@@ -190,8 +201,7 @@ fn ambiguous_vaults_refuse_both_read_and_write_without_touching_either() {
         );
     }
     for (path, bytes) in paths.into_iter().zip(before) {
-        assert_eq!(fs::read(path.join("library.sqlite")).unwrap(), bytes);
-        assert!(!path.join("library.sqlite-wal").exists());
+        assert_eq!(fs::read(path.join("FORMAT")).unwrap(), bytes);
     }
     assert!(!profile.pointer.exists());
 }
@@ -228,11 +238,11 @@ fn export_ignores_unrelated_damage_but_rejects_a_corrupt_target() {
     assert_eq!(before, b"GOOD\n\n");
     profile.corrupt(&aux);
     assert_eq!(success(profile.export(&good)), before);
-    failure(
-        profile.export(&aux),
-        1,
-        &["Export failed", "checksum mismatch", &aux],
-    );
+        failure(
+            profile.export(&aux),
+            1,
+            &["Export failed", "integrity verification failed"],
+        );
 }
 
 #[test]
@@ -272,7 +282,7 @@ fn export_corrupt_glued_dependency_never_writes_partial_success() {
     failure(
         profile.export(&head),
         1,
-        &["Export failed", "checksum mismatch", &tail],
+        &["Export failed", "integrity verification failed"],
     );
 }
 
@@ -296,7 +306,7 @@ fn read_note_is_read_only_and_returns_exactly_one_saved_document() {
     assert!(!profile.current.exists());
     let id = profile.create("# 记忆\n写下**自己的答案**。++私人评论++".as_bytes());
     profile.create(b"another note");
-    let db = profile.current.join("library.sqlite");
+    let db = profile.current.join("FORMAT");
     let before = fs::read(&db).unwrap();
     let md = String::from_utf8(success(profile.run(None, &["read-note", &id], b""))).unwrap();
     let raw = success(profile.run(None, &["read-note", &id, "--json"], b""));
@@ -312,7 +322,11 @@ fn read_note_is_read_only_and_returns_exactly_one_saved_document() {
     );
     assert_eq!(fs::read(&db).unwrap(), before);
     profile.corrupt(&id);
-    failure(profile.run(None, &["read-note", &id], b""), 1, &["corrupt"]);
+    failure(
+        profile.run(None, &["read-note", &id], b""),
+        1,
+        &["integrity verification failed"],
+    );
 }
 
 #[test]
@@ -452,7 +466,7 @@ fn doctor_never_runs_helpers_or_prints_private_values() {
     }
     assert!(!flag.exists());
     assert!(!dir.join("vault").exists());
-    assert_eq!(fs::read_dir(&dir).unwrap().count(), 4);
+    assert_eq!(fs::read_dir(&dir).unwrap().count(), 3);
 }
 
 #[test]

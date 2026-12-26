@@ -13,12 +13,12 @@ use crate::file_library::{
     index::IndexUpdater,
 };
 use crate::schema::StoreError;
-use crate::writer_queue::{WriterStore, remap_objects};
+use crate::writer_queue::WriterStore;
 use serde_json::{Map, Value, json};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::sync::Arc;
-use writer_core::InlineObject;
+use writer_core::{InlineObject, ObjectId, ObjectKind};
 
 /// Compute the exact minimal list of blobs we need from `remote` before merging.
 pub fn diff_missing_blobs(
@@ -385,10 +385,29 @@ pub fn merge_and_apply(
         let remote_trash = remote.trash.clone();
 
         store.writer().apply_p2p_state(|state, versions| {
-            // 1a. Update directory nodes.
+            // 1a. Update directory nodes, guaranteeing unique positive `order_key` values even
+            // when two peers concurrently created new groups offline.
+            let mut used_group_keys: BTreeSet<i64> = BTreeSet::new();
+            let mut next_group_key = merged_groups
+                .values()
+                .map(|g| g.order_key)
+                .max()
+                .unwrap_or(0)
+                .max(0)
+                + 1;
             let mut nodes_vec: Vec<Value> = merged_groups
                 .values()
                 .map(|g| {
+                    let order_key = if g.order_key > 0 && used_group_keys.insert(g.order_key) {
+                        g.order_key
+                    } else {
+                        while !used_group_keys.insert(next_group_key) {
+                            next_group_key += 1;
+                        }
+                        let k = next_group_key;
+                        next_group_key += 1;
+                        k
+                    };
                     json!({
                         "id": g.id,
                         "space_id": g.space_id,
@@ -399,7 +418,7 @@ pub fn merge_and_apply(
                         "sort_mode": g.sort_mode,
                         "archived": i64::from(g.archived),
                         "deleted": i64::from(g.deleted),
-                        "order_key": g.order_key,
+                        "order_key": order_key,
                     })
                 })
                 .collect();
@@ -445,11 +464,46 @@ pub fn merge_and_apply(
                         if let Some(t) = state.directory["trash"].as_array_mut() {
                             t.retain(|r| r["entity_id"].as_str() != Some(id.as_str()));
                         }
+                        let mut removed_versions: BTreeSet<String> = BTreeSet::new();
+                        state.history.retain(|h| {
+                            if h["sheet_id"].as_str() == Some(id.as_str()) {
+                                if let Some(vid) = h["id"].as_str() {
+                                    removed_versions.insert(vid.to_owned());
+                                }
+                                false
+                            } else {
+                                true
+                            }
+                        });
+                        for vid in &removed_versions {
+                            versions.remove(vid);
+                        }
                         if let Some(refs) = state.media["asset_refs"].as_array_mut() {
                             refs.retain(|r| {
-                                !(r["owner_kind"] == "sheet"
-                                    && r["owner_id"].as_str() == Some(id.as_str()))
+                                let is_sheet_ref = r["owner_kind"] == "sheet"
+                                    && r["owner_id"].as_str() == Some(id.as_str());
+                                let is_hist_ref = r["owner_kind"] == "history"
+                                    && r["owner_id"]
+                                        .as_str()
+                                        .is_some_and(|oid| removed_versions.contains(oid));
+                                !is_sheet_ref && !is_hist_ref
                             });
+                        }
+                        for rel_table in ["sheet_keywords", "sheet_goals", "sheet_pins", "glue_members"] {
+                            if let Some(arr) = state.relations[rel_table].as_array_mut() {
+                                arr.retain(|r| r["sheet_id"].as_str() != Some(id.as_str()));
+                            }
+                        }
+                        normalize_glue_members(&mut state.relations["glue_members"]);
+                        for row in state.notes.values_mut() {
+                            if row
+                                .get("derived_from")
+                                .and_then(|d| d["id"].as_str())
+                                == Some(id.as_str())
+                                && let Some(obj) = row.as_object_mut()
+                            {
+                                obj.remove("derived_from");
+                            }
                         }
                         local_state.notes.remove(&id);
                     }
@@ -603,6 +657,7 @@ pub fn merge_and_apply(
                                 row["deleted"] = json!(0);
                                 row["file"] = Value::Null;
                             }
+                            sync_trash_entry(state, &id, false, &remote_trash);
                             state.docs.insert(id.clone(), Arc::new(remote_doc));
                             merge_sheet_asset_refs(state, &id, &remote_asset_refs);
                             let m_digest = state
@@ -647,7 +702,7 @@ pub fn merge_and_apply(
                             let mut objects: Vec<InlineObject> =
                                 serde_json::from_value(copy_doc["objects"].clone())
                                     .unwrap_or_default();
-                            remap_objects(&mut objects);
+                            remap_objects_deterministic(&copy_id, &mut objects);
                             let orig_src = copy_doc["source"]
                                 .as_str()
                                 .unwrap_or_default()
@@ -751,6 +806,7 @@ pub fn merge_and_apply(
                     state.relations[table] = Value::Array(filtered);
                 }
             }
+            normalize_glue_members(&mut state.relations["glue_members"]);
 
             // Sort tables canonically to pass operations::validate.
             sort_array(&mut state.directory["trash"], "entity_id");
@@ -869,6 +925,56 @@ pub fn merge_and_apply(
     save_local_state(vault, local_state)?;
 
     Ok(result)
+}
+
+fn deterministic_object_id(conflict_note_id: &str, old_id: &str) -> ObjectId {
+    let hex = sha256_hex(format!("{conflict_note_id}:{old_id}"));
+    ObjectId(format!(
+        "{}-{}-{}-{}-{}",
+        &hex[0..8],
+        &hex[8..12],
+        &hex[12..16],
+        &hex[16..20],
+        &hex[20..32],
+    ))
+}
+
+fn remap_objects_deterministic(conflict_note_id: &str, objects: &mut [InlineObject]) {
+    for obj in objects {
+        obj.id = deterministic_object_id(conflict_note_id, &obj.id.0);
+        match &mut obj.kind {
+            ObjectKind::Annotation { note } => {
+                remap_objects_deterministic(conflict_note_id, &mut note.objects);
+            }
+            ObjectKind::Footnote { body } => {
+                remap_objects_deterministic(conflict_note_id, &mut body.objects);
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Ensure every glue chain has at least 2 members with contiguous `seq` `0..len`.
+fn normalize_glue_members(val: &mut Value) {
+    let Some(arr) = val.as_array_mut() else {
+        return;
+    };
+    let mut by_chain: BTreeMap<String, Vec<Value>> = BTreeMap::new();
+    for item in arr.drain(..) {
+        if let Some(cid) = item["chain_id"].as_str() {
+            by_chain.entry(cid.to_owned()).or_default().push(item);
+        }
+    }
+    for (_, mut members) in by_chain {
+        if members.len() < 2 {
+            continue;
+        }
+        members.sort_by_key(|m| m["seq"].as_i64().unwrap_or(0));
+        for (idx, m) in members.iter_mut().enumerate() {
+            m["seq"] = json!(idx as i64);
+        }
+        arr.extend(members);
+    }
 }
 
 fn shift_objects(objects: &mut [InlineObject], delta: usize) {

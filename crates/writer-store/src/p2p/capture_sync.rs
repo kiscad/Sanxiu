@@ -432,6 +432,14 @@ pub fn merge_capture_state(
         }
     }
 
+    // Recompute device-local `sources.last_event` from local `events.seq` so `capture::verify()`
+    // always passes after P2P capture sync.
+    tx.execute(
+        "UPDATE sources
+         SET last_event = COALESCE((SELECT MAX(e.seq) FROM events e WHERE e.source = sources.id AND e.undone = 0), 0)",
+        [],
+    )?;
+
     if changed {
         tx.execute("UPDATE metadata SET serial = serial + 1 WHERE singleton = 1", [])?;
     }

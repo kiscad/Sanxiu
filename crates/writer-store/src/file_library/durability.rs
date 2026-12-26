@@ -2,7 +2,8 @@
 //! No environment switches exist in a production build.
 use super::{operations::Operation::*,*};
 use crate::writer_queue::WriterStore;
-use std::{env,os::unix::fs::symlink,path::PathBuf};
+use serde_json::{Value,json};
+use std::{env,io,os::unix::fs::symlink,path::PathBuf,process::{Command,Stdio}};
 use writer_core::{ByteOffset,EditTransaction,Selection,TextEdit};
 
 fn create(id:&str)->operations::Operation{

@@ -74,6 +74,9 @@ pub struct LocalSyncState {
     pub last_workspace_sha: String,
     /// Last seen local `capture-v1` digest.
     pub last_capture_digest: String,
+    /// Adopted `library_id` when a freshly initialized empty vault joins an existing peer's vault.
+    #[serde(default)]
+    pub synced_library_id: Option<String>,
 }
 
 impl Default for LocalSyncState {
@@ -109,6 +112,7 @@ impl Default for LocalSyncState {
             last_prefs_sha: String::new(),
             last_workspace_sha: String::new(),
             last_capture_digest: String::new(),
+            synced_library_id: None,
         }
     }
 }
@@ -353,6 +357,5 @@ pub fn default_device_name() -> String {
 }
 
 pub fn generate_sync_token() -> String {
-    let raw = uuid::Uuid::new_v4().simple().to_string();
-    format!("{}-{}-{}", &raw[..4], &raw[4..8], &raw[8..12]).to_uppercase()
+    uuid::Uuid::new_v4().simple().to_string()
 }

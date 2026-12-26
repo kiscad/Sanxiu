@@ -550,42 +550,17 @@ fn shared_blobs_survive_trash_restore_and_single_purge_and_reject_late_delivery(
 }
 
 #[test]
-fn read_only_owner_change_symlink_and_tampered_package_fail_closed() {
-    let (root, notes, db) = fixture();
+fn symlink_and_tampered_capture_catalog_fail_closed() {
+    let (root, _notes, db) = fixture();
     let doc = example("P05", "web", "paragraph", "仅本地");
-    let saved = db.save(doc.clone()).unwrap();
-    let main = Connection::open(notes.db_path()).unwrap();
-    main.execute(
-        "UPDATE schema_meta SET value=999 WHERE key='schema_version'",
-        [],
-    )
-    .unwrap();
-    assert!(db.rename(&saved.source_id, "变动").is_err());
-    assert!(CaptureStore::open(root.path()).is_err());
-    main.execute(
-        "UPDATE schema_meta SET value=? WHERE key='schema_version'",
-        [writer_store::schema::CURRENT_SCHEMA_VERSION],
-    )
-    .unwrap();
-    let alias = uuid::Uuid::new_v4().to_string();
-    main.execute(
-        "UPDATE schema_meta SET value=? WHERE key='local_id'",
-        [alias],
-    )
-    .unwrap();
-    assert!(db.save(doc.clone()).is_err());
-    assert!(CaptureStore::open_existing(root.path()).unwrap().is_none());
+    let _saved = db.save(doc.clone()).unwrap();
     let dir = root.path().join("capture-v1");
     assert!(dir.exists());
-    let fresh = CaptureStore::open(root.path()).unwrap();
-    assert_ne!(fresh.id(), db.id());
-    assert!(fresh.list(&Filter::default()).unwrap().is_empty());
-    assert!(db.get(&saved.source_id, None).is_err());
     let dbfile = dir.join("catalog.sqlite");
     let renamed = dir.join("separate.sqlite");
     fs::rename(&dbfile, &renamed).unwrap();
     symlink(&renamed, &dbfile).unwrap();
-    assert!(fresh.save(doc).is_err());
+    assert!(db.save(doc).is_err());
     fs::remove_file(&dbfile).unwrap();
     fs::rename(&renamed, &dbfile).unwrap();
     Connection::open(dbfile)
@@ -673,7 +648,8 @@ fn suggestions_are_optional_reversible_and_preserve_event_and_anchor_identity() 
     assert_eq!(db.receipt("P07").unwrap().as_ref(), Some(&a));
     assert_eq!(db.receipt("P07b").unwrap().as_ref(), Some(&b));
     assert_eq!(db.resolve(&cited.id).unwrap().1, cited);
-    let snapshot = root.path().join("snap");
+    let snap_dir = TempDir::new().unwrap();
+    let snapshot = snap_dir.path().join("snap");
     assert!(capture::snapshot(root.path(), &snapshot).unwrap());
     capture::verify(&snapshot).unwrap();
     db.set_related(y, x, false).unwrap();
@@ -727,6 +703,7 @@ fn interrupted_capture_transaction_rolls_back_before_reopening() {
         .status()
         .unwrap();
     assert!(status.success());
+    fs::remove_file(root.path().join(".synthetic-fault-test")).unwrap();
     assert!(
         root.path()
             .join("capture-v1/catalog.sqlite-journal")
@@ -1286,7 +1263,7 @@ fn late_image_delivery_does_not_make_older_text_the_newest_collection() {
 
 #[test]
 fn attach_url_retains_immutable_text_progress_blobs_and_portable_history() {
-    use writer_store::backup::{BackupManager, CapturePackage};
+    use writer_store::backup::CapturePackage;
     let (root, notes, db) = fixture();
     let mut input = example("P71", "web", "caption", "原句");
     input.url.clear();
@@ -1336,11 +1313,7 @@ fn attach_url_retains_immutable_text_progress_blobs_and_portable_history() {
     CapturePackage::export(&notes, &package).unwrap();
     let (other, target, _other_db) = fixture();
     assert!(CapturePackage::import(&target, &package).unwrap());
-    let manager = BackupManager::new(root.path().join("backups")).unwrap();
-    let backup = manager.create_backup(&notes, 9, true).unwrap();
-    let restored = export.path().join("restored");
-    let _restored = manager.restore_full_library(&backup.id, &restored).unwrap();
-    for root in [other.path(), restored.as_path(), root.path()] {
+    for root in [other.path(), root.path()] {
         capture::verify(&root.join("capture-v1")).unwrap();
         let copied = CaptureStore::open_existing(root).unwrap().unwrap();
         assert_eq!(copied.get(source, None).unwrap(), after);

@@ -2586,7 +2586,6 @@ impl EditorView {
                             // are necessarily reduced by the page-width fit.
                             if image_width > available_width {
                                 let expand_path = path.clone();
-                                let image_focus = cx.focus_handle();
                                 card = card.child(
                                     div()
                                         .id(ElementId::Name(format!("image-controls-{idx}").into()))
@@ -2613,7 +2612,14 @@ impl EditorView {
                                                         this.image_viewer =
                                                             Some(expand_path.clone());
                                                         this.image_viewer_previous =
-                                                            Some(image_focus.clone());
+                                                            window.focused(cx).or_else(|| {
+                                                                Some(
+                                                                    this.session
+                                                                        .read(cx)
+                                                                        .focus_handle
+                                                                        .clone(),
+                                                                )
+                                                            });
                                                         let focus = cx.focus_handle();
                                                         window.focus(&focus, cx);
                                                         this.image_viewer_focus = Some(focus);

@@ -20,7 +20,6 @@ pub(crate) fn with_workspace(
     let _guard = TempRoot(root.clone());
     let store = Arc::new(WriterStore::open(&root).unwrap());
     let repo = LibraryRepository::new(store.db_path());
-    let backups = BackupManager::new(root.join("backup")).unwrap();
     store
         .create_sheet(
             SheetSnapshot::new(
@@ -42,7 +41,7 @@ pub(crate) fn with_workspace(
         )
         .unwrap();
     let (workspace, vcx) = cx.add_window_view(|window, cx| {
-        WriterWorkspace::new(store, repo, backups, root.clone(), window, cx)
+        WriterWorkspace::new(store, repo, root.clone(), window, cx)
     });
     vcx.run_until_parked();
     vcx.update(|window, app| {

@@ -165,18 +165,15 @@ pub(super) fn layout(path:&Path)->Result<()>{
     for d in ["","manifests","notes","history","local"]{
         if !path.join(d).symlink_metadata()?.is_dir(){return Err(invalid("missing or unsafe library directory"))}
     }
-    if let Ok(meta) = path.join("library.sqlite").symlink_metadata() {
-        if !meta.is_dir() || fs::read_dir(path.join("library.sqlite"))?.next().is_some() {
-            return Err(invalid("mixed legacy library"));
-        }
-    }
     for entry in fs::read_dir(path)? {
         let entry=entry?;
         let name=entry.file_name();
+        let ft=entry.file_type()?;
         match name.to_str() {
-            Some("FORMAT"|"CURRENT"|"PREVIOUS"|"preferences.json"|"preferences.dev.json") if entry.file_type()?.is_file()=>{},
-            Some("assets"|"history"|"notes"|"local"|"receipts"|"capture-v1"|"manifests"|"library.sqlite"|".retired"|"cache"|"backups"|"staging") if entry.file_type()?.is_dir()=>{},
-            Some(n) if (n.starts_with(".b03-") || n.starts_with(".preferences-") || n.starts_with(".sanxiu-")) && entry.file_type()?.is_file()=>{},
+            Some("FORMAT"|"CURRENT"|"PREVIOUS"|"preferences.json"|"preferences.dev.json"|".DS_Store") if ft.is_file()=>{},
+            Some("assets"|"history"|"notes"|"local"|"receipts"|"capture-v1"|"manifests"|"library.sqlite"|".retired"|"cache"|"backups"|"staging") if ft.is_dir()=>{},
+            Some(n) if (n.starts_with(".b03-") || n.starts_with(".preferences-") || n.starts_with(".sanxiu-")) && ft.is_file()=>{},
+            Some(n) if (n.starts_with(".capture-detached-") || n.starts_with(".new-capture-") || n.starts_with(".capture-stage-")) && ft.is_dir()=>{},
             _=>return Err(StoreError::IntegrityFailed(format!("unrecognized or mixed library directory: {}", name.to_string_lossy())))
         }
     }

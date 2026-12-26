@@ -22,13 +22,16 @@ use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream, ToSocketAddrs};
 use std::sync::{
     Arc, Mutex,
-    atomic::{AtomicBool, Ordering},
+    atomic::{AtomicBool, AtomicUsize, Ordering},
 };
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 const MAGIC: &[u8; 6] = b"SXPP01";
+const PRE_AUTH_MAX_FRAME_BYTES: usize = 64 * 1024;
 const MAX_FRAME_BYTES: usize = 256 * 1024 * 1024;
+const MAX_DECOMPRESSED_MANIFEST: u64 = 64 * 1024 * 1024;
+const MAX_CONCURRENT_CONNS: usize = 16;
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(3);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -50,6 +53,8 @@ struct HelloMsg {
     device_id: String,
     device_name: String,
     summary_digest: String,
+    #[serde(default)]
+    empty_vault: bool,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -62,6 +67,33 @@ struct HelloAckMsg {
     device_name: String,
     summary_digest: String,
     up_to_date: bool,
+    #[serde(default)]
+    empty_vault: bool,
+}
+
+fn ct_eq(a: &str, b: &str) -> bool {
+    let ab = a.as_bytes();
+    let bb = b.as_bytes();
+    if ab.len() != bb.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (&x, &y) in ab.iter().zip(bb.iter()) {
+        diff |= x ^ y;
+    }
+    std::hint::black_box(diff) == 0
+}
+
+fn manifest_is_empty(m: &SyncManifest) -> bool {
+    m.notes.is_empty() && m.history.is_empty() && m.captures.is_empty()
+}
+
+struct ConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -110,13 +142,26 @@ impl P2pServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_flag = Arc::clone(&stop);
         let lock_clone = Arc::clone(&sync_lock);
+        let active_conns = Arc::new(AtomicUsize::new(0));
 
         let handle = thread::Builder::new()
             .name("sanxiu-p2p-server".into())
             .spawn(move || {
+                let mut idle_sleep_ms: u64 = 10;
                 while !stop_flag.load(Ordering::Relaxed) {
                     match listener.accept() {
                         Ok((stream, peer_addr)) => {
+                            idle_sleep_ms = 10;
+                            let acquired = active_conns
+                                .try_update(Ordering::AcqRel, Ordering::Acquire, |cur| {
+                                    (cur < MAX_CONCURRENT_CONNS).then_some(cur + 1)
+                                })
+                                .is_ok();
+                            if !acquired {
+                                drop(stream);
+                                continue;
+                            }
+                            let guard = ConnGuard(Arc::clone(&active_conns));
                             let st = Arc::clone(&store);
                             let lk = Arc::clone(&lock_clone);
                             let cb = Arc::clone(&on_event);
@@ -124,6 +169,7 @@ impl P2pServer {
                             let _ = thread::Builder::new()
                                 .name("sanxiu-p2p-conn".into())
                                 .spawn(move || {
+                                    let _conn_guard = guard;
                                     if let Err(err) =
                                         handle_incoming(stream, &peer_ip, &st, &lk, &cb)
                                     {
@@ -132,7 +178,8 @@ impl P2pServer {
                                 });
                         }
                         Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            thread::sleep(Duration::from_millis(60));
+                            thread::sleep(Duration::from_millis(idle_sleep_ms));
+                            idle_sleep_ms = (idle_sleep_ms * 2).min(200);
                         }
                         Err(e) => {
                             if !stop_flag.load(Ordering::Relaxed) {
@@ -243,6 +290,7 @@ pub fn sync_with_peer(
     let mut stream = connect_timeout(addr)?;
     stream.write_all(MAGIC)?;
 
+    let local_empty = manifest_is_empty(&local_manifest);
     let hello = HelloMsg {
         format: P2P_FORMAT_VERSION,
         sync_token: local_state.sync_token.clone(),
@@ -250,10 +298,11 @@ pub fn sync_with_peer(
         device_id: local_manifest.device_id.clone(),
         device_name: local_manifest.device_name.clone(),
         summary_digest: local_manifest.summary_digest.clone(),
+        empty_vault: local_empty,
     };
     write_json_frame(&mut stream, FRAME_HELLO, &hello)?;
 
-    let (kind, payload) = read_frame(&mut stream)?;
+    let (kind, payload) = read_frame_bounded(&mut stream, PRE_AUTH_MAX_FRAME_BYTES)?;
     if kind == FRAME_ERR {
         let msg = String::from_utf8_lossy(&payload).into_owned();
         return Err(StoreError::IntegrityFailed(format!("peer rejected: {msg}")));
@@ -269,6 +318,18 @@ pub fn sync_with_peer(
             "peer handshake failed: {}",
             ack.error
         )));
+    }
+    if !local_manifest.library_id.is_empty()
+        && !ack.library_id.is_empty()
+        && local_manifest.library_id != ack.library_id
+    {
+        if local_empty {
+            local_state.synced_library_id = Some(ack.library_id.clone());
+        } else if !ack.empty_vault {
+            return Err(StoreError::IntegrityFailed(
+                "library_id mismatch: refusing to merge unrelated vaults".into(),
+            ));
+        }
     }
 
     if ack.up_to_date {
@@ -367,12 +428,13 @@ fn handle_incoming(
         return Err(StoreError::IntegrityFailed("invalid protocol banner".into()));
     }
 
-    let (kind, payload) = read_frame(&mut stream)?;
+    let (kind, payload) = read_frame_bounded(&mut stream, PRE_AUTH_MAX_FRAME_BYTES)?;
     match kind {
         FRAME_NOTIFY => {
             let msg: NotifyMsg = serde_json::from_slice(&payload)?;
             let local_state = load_local_state(store.vault_root())?;
-            if local_state.sync_token.trim().is_empty() || msg.sync_token != local_state.sync_token
+            if local_state.sync_token.trim().is_empty()
+                || !ct_eq(&msg.sync_token, &local_state.sync_token)
             {
                 let _ = write_frame(&mut stream, FRAME_ERR, b"invalid sync token");
                 return Err(StoreError::IntegrityFailed("invalid sync token on NOTIFY".into()));
@@ -388,12 +450,32 @@ fn handle_incoming(
         }
         FRAME_HELLO => {
             let hello: HelloMsg = serde_json::from_slice(&payload)?;
-            let _guard = sync_lock.lock().unwrap_or_else(|e| e.into_inner());
+            let _guard = match sync_lock.try_lock() {
+                Ok(guard) => guard,
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) => {
+                    let _ = write_json_frame(
+                        &mut stream,
+                        FRAME_HELLO_ACK,
+                        &HelloAckMsg {
+                            ok: false,
+                            error: "peer busy syncing, retry shortly".into(),
+                            library_id: String::new(),
+                            device_id: String::new(),
+                            device_name: String::new(),
+                            summary_digest: String::new(),
+                            up_to_date: false,
+                            empty_vault: false,
+                        },
+                    );
+                    return Ok(());
+                }
+            };
             let vault = store.vault_root();
             let (mut srv_state, srv_manifest) = build_manifest(store)?;
 
             if srv_state.sync_token.trim().is_empty()
-                || hello.sync_token != srv_state.sync_token
+                || !ct_eq(&hello.sync_token, &srv_state.sync_token)
             {
                 let _ = write_json_frame(
                     &mut stream,
@@ -406,6 +488,7 @@ fn handle_incoming(
                         device_name: String::new(),
                         summary_digest: String::new(),
                         up_to_date: false,
+                        empty_vault: false,
                     },
                 );
                 return Err(StoreError::IntegrityFailed("sync_token mismatch".into()));
@@ -422,9 +505,38 @@ fn handle_incoming(
                         device_name: String::new(),
                         summary_digest: String::new(),
                         up_to_date: false,
+                        empty_vault: false,
                     },
                 );
                 return Err(StoreError::IntegrityFailed("unsupported p2p format".into()));
+            }
+
+            let srv_empty = manifest_is_empty(&srv_manifest);
+            if !srv_manifest.library_id.is_empty()
+                && !hello.library_id.is_empty()
+                && srv_manifest.library_id != hello.library_id
+            {
+                if srv_empty {
+                    srv_state.synced_library_id = Some(hello.library_id.clone());
+                } else if !hello.empty_vault {
+                    let _ = write_json_frame(
+                        &mut stream,
+                        FRAME_HELLO_ACK,
+                        &HelloAckMsg {
+                            ok: false,
+                            error: "library_id mismatch: refusing to merge unrelated vaults".into(),
+                            library_id: String::new(),
+                            device_id: String::new(),
+                            device_name: String::new(),
+                            summary_digest: String::new(),
+                            up_to_date: false,
+                            empty_vault: false,
+                        },
+                    );
+                    return Err(StoreError::IntegrityFailed(
+                        "library_id mismatch: refusing to merge unrelated vaults".into(),
+                    ));
+                }
             }
 
             let up_to_date = hello.summary_digest == srv_manifest.summary_digest;
@@ -439,6 +551,7 @@ fn handle_incoming(
                     device_name: srv_manifest.device_name.clone(),
                     summary_digest: srv_manifest.summary_digest.clone(),
                     up_to_date,
+                    empty_vault: srv_empty,
                 },
             )?;
 
@@ -520,13 +633,20 @@ fn write_frame(stream: &mut TcpStream, kind: u8, payload: &[u8]) -> Result<(), S
 }
 
 fn read_frame(stream: &mut TcpStream) -> Result<(u8, Vec<u8>), StoreError> {
+    read_frame_bounded(stream, MAX_FRAME_BYTES)
+}
+
+fn read_frame_bounded(
+    stream: &mut TcpStream,
+    max_bytes: usize,
+) -> Result<(u8, Vec<u8>), StoreError> {
     let mut header = [0u8; 5];
     stream.read_exact(&mut header)?;
     let kind = header[0];
     let len = u32::from_be_bytes([header[1], header[2], header[3], header[4]]) as usize;
-    if len > MAX_FRAME_BYTES {
+    if len > max_bytes {
         return Err(StoreError::IntegrityFailed(format!(
-            "incoming frame too large: {len}"
+            "incoming frame too large: {len} (limit {max_bytes})"
         )));
     }
     let mut buf = vec![0u8; len];
@@ -584,9 +704,15 @@ fn read_compressed_manifest(stream: &mut TcpStream) -> Result<SyncManifest, Stor
             "expected MANIFEST frame, got {kind}"
         )));
     }
-    let mut dec = ZlibDecoder::new(payload.as_slice());
+    let dec = ZlibDecoder::new(payload.as_slice());
     let mut raw = Vec::new();
-    dec.read_to_end(&mut raw)?;
+    dec.take(MAX_DECOMPRESSED_MANIFEST + 1)
+        .read_to_end(&mut raw)?;
+    if raw.len() as u64 > MAX_DECOMPRESSED_MANIFEST {
+        return Err(StoreError::IntegrityFailed(format!(
+            "decompressed manifest exceeds limit ({MAX_DECOMPRESSED_MANIFEST} bytes)"
+        )));
+    }
     Ok(serde_json::from_slice(&raw)?)
 }
 

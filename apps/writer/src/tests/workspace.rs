@@ -6,12 +6,13 @@ impl Drop for Scratch {
         let _ = std::fs::remove_dir_all(&self.0);
     }
 }
-fn setup() -> (Scratch, Arc<WriterStore>, LibraryRepository, BackupManager) {
+fn setup() -> (Scratch, Arc<WriterStore>, LibraryRepository) {
     let dir = Scratch(std::env::temp_dir().join(format!("ur3-{}", uuid::Uuid::new_v4())));
     std::fs::create_dir(&dir.0).unwrap();
     let store = Arc::new(WriterStore::open(&dir.0).unwrap());
     let repo = LibraryRepository::new(store.db_path());
-    let backups = BackupManager::new(dir.0.join("backups")).unwrap();
+    repo.create_group(GroupId("other".into()), "Other", None)
+        .unwrap();
     for (i, (g, id, text)) in [
         ("inbox", "a", "aa"),
         ("inbox", "b", "bb"),
@@ -27,14 +28,14 @@ fn setup() -> (Scratch, Arc<WriterStore>, LibraryRepository, BackupManager) {
             )
             .unwrap();
     }
-    (dir, store, repo, backups)
+    (dir, store, repo)
 }
 #[gpui_kit::test]
 fn merge_then_type_xy(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let (dir, store, repo, backups) = setup();
+    let (dir, store, repo) = setup();
     let (ws, vcx) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, dir.0.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, dir.0.clone(), w, c)
     });
     let a = SheetId("a".into());
     vcx.update(|_, cx| {
@@ -84,9 +85,9 @@ fn merge_then_type_xy(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn merge_three_across_groups_must_be_atomic(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let (dir, store, repo, backups) = setup();
+    let (dir, store, repo) = setup();
     let (ws, vcx) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, dir.0.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, dir.0.clone(), w, c)
     });
     vcx.update(|_, cx| {
         ws.update(cx, |s, cx| {
@@ -116,9 +117,9 @@ fn merge_three_across_groups_must_be_atomic(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn deleting_group_must_clear_active_editor(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let (dir, store, repo, backups) = setup();
+    let (dir, store, repo) = setup();
     let (ws, vcx) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, dir.0.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, dir.0.clone(), w, c)
     });
     vcx.update(|_, cx| {
         ws.update(cx, |s, cx| {
@@ -138,9 +139,9 @@ fn deleting_group_must_clear_active_editor(cx: &mut TestAppContext) {
 #[gpui_kit::test]
 fn glue_two_different_sheets(cx: &mut TestAppContext) {
     cx.update(gpui_kit::init);
-    let (dir, store, repo, backups) = setup();
+    let (dir, store, repo) = setup();
     let (ws, vcx) = cx.add_window_view(|w, c| {
-        WriterWorkspace::new(store.clone(), repo, backups, dir.0.clone(), w, c)
+        WriterWorkspace::new(store.clone(), repo, dir.0.clone(), w, c)
     });
     vcx.update(|_, cx| {
         ws.update(cx, |s, cx| {

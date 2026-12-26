@@ -36,7 +36,6 @@ impl Preview {
 pub(super) enum Job {
     List,
     Verify,
-    Restore(String),
     Preview(Cleanup),
     Clean(uuid::Uuid),
 }
@@ -84,7 +83,7 @@ impl WriterWorkspace {
         {
             return;
         }
-        self.attachments.busy = matches!(job, Job::Clean(_) | Job::Restore(_));
+        self.attachments.busy = matches!(job, Job::Clean(_));
         let request = uuid::Uuid::new_v4();
         p.request = request;
         p.loading = true;
@@ -104,10 +103,6 @@ impl WriterWorkspace {
             match job {
                 Job::List => {}
                 Job::Verify => {
-                    verify = true;
-                }
-                Job::Restore(_hash) => {
-                    message = "Already verified · 文件完好".into();
                     verify = true;
                 }
                 Job::Preview(kind) => {
@@ -277,21 +272,6 @@ impl WriterWorkspace {
                 );
             }
             item = item.child(line);
-        }
-        if enabled
-            && !self.store.is_read_only()
-            && record.verified == Some(false)
-            && !record.locations.is_empty()
-        {
-            let hash = record.hash.clone();
-            item = item.child(
-                self.file_button(t("Recover from backup", "从备份补回"), true)
-                    .id(("asset-repair", i))
-                    .debug_selector(move || format!("asset-repair-{i}"))
-                    .on_click(
-                        cx.listener(move |s, _, _, cx| s.asset_job(Job::Restore(hash.clone()), cx)),
-                    ),
-            );
         }
         item
     }

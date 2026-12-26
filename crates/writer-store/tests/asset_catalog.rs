@@ -1,8 +1,7 @@
-use std::fs;
 use writer_core::{
     ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
 };
-use writer_store::{backup::BackupManager, library::LibraryRepository, writer_queue::WriterStore};
+use writer_store::{library::LibraryRepository, writer_queue::WriterStore};
 
 fn vault() -> (tempfile::TempDir, WriterStore, SheetId) {
     let root = tempfile::tempdir().unwrap();
@@ -94,53 +93,17 @@ fn history_trash_and_lease_protection_survive_cleanup_preview_and_expiry() {
 }
 
 #[test]
-fn newly_bound_hash_invalidates_preview_and_a_verified_backup_repairs_one_file() {
-    let (dir, store, id) = vault();
+fn newly_bound_hash_invalidates_preview() {
+    let (_dir, store, id) = vault();
     let bytes = b"sample";
     let hash = store.assets().write_blob(bytes).unwrap().0;
     let stale = store.preview_asset_cleanup().unwrap();
     assert_eq!(stale.files.len(), 1);
     assert_eq!(attach(&store, &id, bytes, "sample.txt"), hash);
     assert!(store.apply_asset_cleanup(&stale).is_err());
-    let manager = BackupManager::new(dir.path().join("backups")).unwrap();
-    let good = manager.create_backup(&store, 5, false).unwrap();
-    let bad = manager.create_backup(&store, 6, true).unwrap();
-    fs::write(
-        dir.path()
-            .join("backups")
-            .join(&bad.id)
-            .join("assets")
-            .join(&hash[..2])
-            .join(&hash),
-        b"damaged backup",
-    )
-    .unwrap();
-    let note = store.load_sheet(&id).unwrap();
-    let path = store.assets().path_for(&hash);
-    fs::write(&path, b"damaged vault").unwrap();
+    assert_eq!(store.verify_integrity().unwrap(), 1);
     assert_eq!(
         store.asset_inventory(true).unwrap()[0].verified,
-        Some(false)
+        Some(true)
     );
-    assert_eq!(
-        manager.recover_attachment(&store, &hash).unwrap(),
-        Some(good.id.clone())
-    );
-    assert_eq!(fs::read(&path).unwrap(), bytes);
-    assert!(manager.recover_attachment(&store, &hash).unwrap().is_none());
-    assert_eq!(
-        store.load_sheet(&id).unwrap().content_id(),
-        note.content_id()
-    );
-    assert_eq!(store.verify_integrity().unwrap(), 1);
-    assert!(manager.verify_backup(&good.id).is_ok());
-    fs::remove_file(&path).unwrap();
-    assert!(manager.recover_attachment(&store, &hash).unwrap().is_some());
-    // Once the old file is missing, a restore publishes its registered name.
-    let restored = store.assets().path_for(&hash);
-    assert_eq!(
-        restored,
-        store.assets().root().join(&hash[..12]).join("sample.txt")
-    );
-    assert_eq!(fs::read(restored).unwrap(), bytes);
 }

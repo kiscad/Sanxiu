@@ -84,13 +84,7 @@ fn roundtrip_and_duplicate_strategies() {
         let hash = digest(b"payload");
         assert_eq!(snapshot.assets.len(), 1);
         assert_eq!(
-            fs::read(
-                vault
-                    .join("assets")
-                    .join(&hash[..12])
-                    .join(&snapshot.assets[&hash])
-            )
-            .unwrap(),
+            fs::read(vault.join("assets").join(&hash[..2]).join(&hash)).unwrap(),
             b"payload"
         );
         assert_eq!(
@@ -335,7 +329,7 @@ fn menu_preview_cancel_confirm_skip_copy_and_export(cx: &mut gpui_kit::TestAppCo
         v.run_until_parked();
     };
     let open = |v: &mut gpui_kit::VisualTestContext| {
-        v.simulate_keystrokes("f10 up up up up up up up up up enter");
+        v.update(|w, cx| ws.update(cx, |s, cx| s.open_markdown_folder(w, cx)));
         v.run_until_parked();
     };
     let choose = |v: &mut gpui_kit::VisualTestContext| {

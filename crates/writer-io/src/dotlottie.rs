@@ -479,8 +479,8 @@ pub fn render_dotlottie(
     let bytes = fs::read(path)?;
     let width = animation_info.width;
     let height = animation_info.height;
-    let mut player = Player::with_threads(thorvg_worker_count());
     let mut scratch = vec![0u32; width as usize * height as usize];
+    let mut player = Player::with_threads(thorvg_worker_count());
     player
         .set_sw_target(&mut scratch, width, width, height, ColorSpace::ABGR8888)
         .map_err(|error| DotLottieError::Render(error.to_string()))?;
@@ -847,8 +847,8 @@ pub fn ensure_dotlottie_preview(path: impl AsRef<Path>) -> Result<PathBuf, DotLo
     let sample_span = frame_count.saturating_sub(1) as f32;
     let sample_position =
         |index: usize| (index as f32 * sample_span / sample_denominator).max(0.001);
-    let mut player = Player::with_threads(thorvg_worker_count());
     let mut scratch = vec![0u32; target_width as usize * target_height as usize];
+    let mut player = Player::with_threads(thorvg_worker_count());
     player
         .set_sw_target(
             &mut scratch,

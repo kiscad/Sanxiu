@@ -5,7 +5,7 @@ use std::{fs, io::Cursor, os::unix::fs::symlink, path::Path};
 use tempfile::TempDir;
 use writer_core::{GroupId, SheetId, SheetSnapshot};
 use writer_store::{
-    backup::{BackupManager, BackupPolicy, BackupSource, CapturePackage, OpenBackup},
+    backup::{BackupSource, CapturePackage},
     capture::{Block, CaptureInput, CaptureStore, Receipt, Selection},
     drive::{MAX_BUNDLE_BYTES, VaultBundle},
     writer_queue::{FaultInjector, WriterStore},
@@ -68,17 +68,16 @@ fn check_capture(root: &Path, r: &Receipt) {
         png()
     );
 }
-fn setup() -> (TempDir, WriterStore, BackupManager) {
+fn setup() -> (TempDir, WriterStore) {
     let tmp = TempDir::new().unwrap();
     let local = tmp.path().join("local");
     let store = vault(&local, "first note");
-    let manager = BackupManager::new(local.join("backups")).unwrap();
-    (tmp, store, manager)
+    (tmp, store)
 }
 
 #[test]
 fn same_note_bytes_with_or_without_private_sources_and_pull_preserves_them() {
-    let (tmp, local, manager) = setup();
+    let (tmp, local) = setup();
     let root = tmp.path().join("local");
     let first = tmp.path().join("first.vault");
     let after = tmp.path().join("after.vault");
@@ -107,90 +106,12 @@ fn same_note_bytes_with_or_without_private_sources_and_pull_preserves_them() {
     VaultBundle::create(&dst, &remote, 42).unwrap();
     VaultBundle::apply(&local, &remote, &expected.digest, MAX_BUNDLE_BYTES).unwrap();
     check_capture(&root, &r);
-    let prior = manager.list_backups().unwrap().pop().unwrap();
-    assert_eq!(prior.source, BackupSource::Sync);
-    assert_eq!(prior.capture.unwrap().blobs, 1);
-    let restore = tmp.path().join("prior");
-    let _restored = manager.restore_full_library(&prior.id, &restore).unwrap();
-    check_capture(&restore, &r);
-}
-
-#[test]
-fn combined_manual_and_automatic_backups_preserve_their_own_versions() {
-    let (tmp, store, manager) = setup();
-    let root = tmp.path().join("local");
-    let old = manager.create_backup(&store, 1, true).unwrap();
-    assert!(old.capture.is_none());
-    let r = sample(&root, "manual");
-    let manual = manager.create_backup(&store, 2, true).unwrap();
-    assert_eq!(manual.capture.as_ref().unwrap().blobs, 1);
-    let s = sample(&root, "scheduled");
-    let scheduled = manager.create_backup(&store, 3, false).unwrap();
-    let original = VaultBundle::local_id(&root).unwrap();
-    for m in [&old, &manual, &scheduled] {
-        assert_eq!(manager.verify_backup(&m.id).unwrap(), *m);
-        let dest = tmp.path().join(&m.id);
-        let _copy = manager.restore_full_library(&m.id, &dest).unwrap();
-        assert_ne!(VaultBundle::local_id(&dest).unwrap(), original);
-        if m.id == old.id {
-            assert!(!dest.join("capture-v1").exists());
-        } else {
-            check_capture(&dest, &r);
-            assert_eq!(
-                CaptureStore::open(&dest)
-                    .unwrap()
-                    .receipt(&s.request_id)
-                    .unwrap()
-                    .is_some(),
-                m.id == scheduled.id
-            );
-        }
-    }
-    let other = vault(&tmp.path().join("only-note"), "other");
-    manager
-        .import_sheet_copy(
-            &other,
-            &manual.id,
-            &SheetId("test".into()),
-            GroupId("inbox".into()),
-            40,
-        )
-        .unwrap();
-    assert!(!tmp.path().join("only-note/capture-v1").exists());
-}
-
-#[test]
-fn manual_directory_travels_alone_but_an_automatic_point_needs_its_pool() {
-    let (tmp, store, manager) = setup();
-    let root = tmp.path().join("local");
-    let r = sample(&root, "transfer");
-    let manual = manager.create_backup(&store, 1, true).unwrap();
-    let automatic = manager.create_backup(&store, 2, false).unwrap();
-    let offline = tmp.path().join("offline");
-    fs::create_dir(&offline).unwrap();
-    for m in [&manual, &automatic] {
-        fs::rename(root.join("backups").join(&m.id), offline.join(&m.id)).unwrap();
-    }
-    let preview = OpenBackup::open(&offline.join(&manual.id)).unwrap();
-    let dest = tmp.path().join("recovered");
-    preview.restore_to_new(&dest).unwrap();
-    check_capture(&dest, &r);
-    assert!(OpenBackup::open(&offline.join(&automatic.id)).is_err());
-    fs::rename(
-        root.join("backups/capture-objects-v1"),
-        offline.join("capture-objects-v1"),
-    )
-    .unwrap();
-    let preview = OpenBackup::open(&offline.join(&automatic.id)).unwrap();
-    let second = tmp.path().join("automatic");
-    preview.restore_to_new(&second).unwrap();
-    check_capture(&second, &r);
 }
 
 #[test]
 fn published_identity_follows_local_material_but_join_isolates_even_on_equal_content() {
     for equal in [true, false] {
-        let (tmp, local, manager) = setup();
+        let (tmp, local) = setup();
         let root = tmp.path().join("local");
         let r = sample(&root, "before");
         let stale = CaptureStore::open(&root).unwrap();
@@ -228,27 +149,12 @@ fn published_identity_follows_local_material_but_join_isolates_even_on_equal_con
         perform().unwrap();
         assert!(stale.receipt(&r.request_id).is_err());
         assert!(CaptureStore::open_existing(&root).unwrap().is_none());
-        let m = manager.list_backups().unwrap().pop().unwrap();
-        assert!(m.capture.is_some() && m.is_protected());
-        assert_eq!(m.source, BackupSource::BeforeJoin);
-        let recovered = tmp.path().join("recovered");
-        let _copy = manager.restore_full_library(&m.id, &recovered).unwrap();
-        check_capture(&recovered, &r);
-        // A new local library can start at the previous one's serial.
-        // The pre-join point must not suppress its first automatic backup.
-        sample(&root, "after-join");
-        assert!(
-            manager
-                .backup_captures_if_due(&local, m.created_at_secs + 1)
-                .unwrap()
-                .is_some()
-        );
     }
 }
 
 #[test]
 fn opening_an_empty_panel_does_not_prevent_first_import() {
-    let (tmp, store, _) = setup();
+    let (tmp, store) = setup();
     let sample = sample(&tmp.path().join("local"), "initial");
     let pkg = tmp.path().join("first.package");
     CapturePackage::export(&store, &pkg).unwrap();
@@ -268,7 +174,7 @@ fn opening_an_empty_panel_does_not_prevent_first_import() {
 
 #[test]
 fn portable_capture_transfer_is_explicit_repeatable_and_never_overwrites_other_data() {
-    let (tmp, store, _) = setup();
+    let (tmp, store) = setup();
     let root = tmp.path().join("local");
     let r = sample(&root, "import");
     let pkg = tmp.path().join("reading.bundle");
@@ -332,7 +238,7 @@ fn portable_capture_transfer_is_explicit_repeatable_and_never_overwrites_other_d
 
 #[test]
 fn invalid_package_is_never_published_even_if_external_hash_is_recomputed() {
-    let (tmp, store, _) = setup();
+    let (tmp, store) = setup();
     let root = tmp.path().join("local");
     sample(&root, "tamper");
     let pkg = tmp.path().join("good");
@@ -363,211 +269,4 @@ fn invalid_package_is_never_published_even_if_external_hash_is_recomputed() {
     });
     assert!(CapturePackage::import(&other, &pkg).is_err());
     assert!(!dest.join("capture-v1").exists());
-}
-
-#[test]
-fn missing_or_unlabelled_capture_payload_cannot_masquerade_as_an_old_backup() {
-    let (tmp, store, manager) = setup();
-    let root = tmp.path().join("local");
-    sample(&root, "recover");
-    let m = manager.create_backup(&store, 1, true).unwrap();
-    let dir = root.join("backups").join(&m.id);
-    let target = tmp.path().join("restore");
-    let payload = dir.join("capture-v1.bundle");
-    let saved = fs::read(&payload).unwrap();
-    fs::write(&payload, &saved[..saved.len() - 1]).unwrap();
-    assert!(manager.verify_backup(&m.id).is_err());
-    fs::remove_file(&payload).unwrap();
-    assert!(manager.list_backups().unwrap().is_empty());
-    assert!(manager.restore_full_library(&m.id, &target).is_err());
-    assert!(!target.exists());
-    let mut json = serde_json::to_value(&m).unwrap();
-    json.as_object_mut().unwrap().remove("capture");
-    json["layout"] = "embedded".into();
-    fs::write(
-        dir.join("manifest.json"),
-        serde_json::to_vec(&json).unwrap(),
-    )
-    .unwrap();
-    assert!(manager.verify_backup(&m.id).is_err());
-    assert!(manager.restore_full_library(&m.id, &target).is_err());
-    assert!(manager.list_backups().unwrap().is_empty());
-    assert!(manager.preview_cleanup(BackupPolicy::default()).is_err());
-    assert!(!target.exists());
-}
-
-#[test]
-fn rotation_accounts_for_capture_files_and_respects_unknown_files() {
-    let (tmp, store, manager) = setup();
-    let root = tmp.path().join("local");
-    sample(&root, "rotate");
-    let old = manager.create_backup(&store, 1, false).unwrap();
-    let dir = root.join("backups").join(&old.id);
-    fs::write(dir.join("foreign"), "not ours").unwrap();
-    let new = manager.create_backup(&store, 2, false).unwrap();
-    let policy = BackupPolicy {
-        max_auto_bytes: 0,
-        recent_sync: 0,
-    };
-    let before = manager.preview_cleanup(policy).unwrap();
-    assert!(before.skipped.contains(&old.id));
-    assert!(before.by_source[&BackupSource::Scheduled] > old.capture.as_ref().unwrap().bytes);
-    fs::remove_file(dir.join("foreign")).unwrap();
-    let plan = manager.preview_cleanup(policy).unwrap();
-    assert_eq!(plan.remove, [old]);
-    assert_eq!(manager.apply_cleanup(&plan).unwrap(), 1);
-    assert!(!dir.exists());
-    assert_eq!(manager.verify_backup(&new.id).unwrap(), new);
-}
-
-#[test]
-fn capture_only_schedule_is_debounced_and_a_restored_or_imported_vault_starts_fresh() {
-    let (tmp, store, mgr) = setup();
-    let root = tmp.path().join("local");
-    assert!(mgr.backup_captures_if_due(&store, 10).unwrap().is_none());
-    assert!(!root.join("capture-v1").exists());
-    let captures = CaptureStore::open(&root).unwrap();
-    assert!(mgr.backup_captures_if_due(&store, 20).unwrap().is_none());
-    let r = sample(&root, "first-save");
-    let first = mgr.backup_captures_if_due(&store, 40).unwrap().unwrap();
-    assert_eq!(first.source, BackupSource::Scheduled);
-    assert!(mgr.backup_captures_if_due(&store, 4000).unwrap().is_none());
-    captures.add_note(&r.request_id, "additional note").unwrap();
-    assert!(mgr.backup_captures_if_due(&store, 3639).unwrap().is_none());
-    let later = mgr.backup_captures_if_due(&store, 3640).unwrap().unwrap();
-    assert_ne!(first.id, later.id);
-    assert!(mgr.backup_captures_if_due(&store, 7240).unwrap().is_none());
-    let dest = tmp.path().join("restored");
-    let restored = mgr.restore_full_library(&later.id, &dest).unwrap();
-    let new_mgr = BackupManager::new(dest.join("backups")).unwrap();
-    assert!(
-        new_mgr
-            .backup_captures_if_due(&restored, 3700)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        new_mgr
-            .backup_captures_if_due(&restored, 8000)
-            .unwrap()
-            .is_none()
-    );
-    let file = tmp.path().join("reading.package");
-    CapturePackage::export(&store, &file).unwrap();
-    let target = tmp.path().join("imported");
-    let other = vault(&target, "destination");
-    CapturePackage::import(&other, &file).unwrap();
-    let imported = BackupManager::new(target.join("backups")).unwrap();
-    assert!(
-        imported
-            .backup_captures_if_due(&other, 100)
-            .unwrap()
-            .is_some()
-    );
-    assert!(
-        imported
-            .backup_captures_if_due(&other, 4100)
-            .unwrap()
-            .is_none()
-    );
-}
-
-#[test]
-fn image_pool_has_its_own_budget_and_collection_never_removes_a_matching_note_asset() {
-    use writer_store::assets::AssetStore;
-    let (tmp, store, mgr) = setup();
-    let root = tmp.path().join("local");
-    let r = sample(&root, "pool");
-    let picture = png();
-    let hash = store.assets().write_blob(&picture).unwrap();
-    let conn = rusqlite::Connection::open(store.db_path()).unwrap();
-    AssetStore::register_asset_ref(
-        &conn,
-        &hash,
-        "image/png",
-        picture.len(),
-        "test.png",
-        "sheet",
-        "test",
-        "inline",
-        10,
-    )
-    .unwrap();
-    drop(conn);
-    let manual = mgr.create_backup(&store, 4, true).unwrap();
-    let a = mgr.create_backup(&store, 6, false).unwrap();
-    let b = mgr.create_backup(&store, 3606, false).unwrap();
-    let pool_path = |pool: &str| {
-        root.join("backups")
-            .join(pool)
-            .join(&hash.0[..2])
-            .join(&hash.0)
-    };
-    let local_image = pool_path("capture-objects-v1");
-    let note_image = pool_path("objects-v1");
-    assert!(local_image.is_file() && note_image.is_file());
-    assert_eq!(manual.capture.as_ref().unwrap().shared_bytes, 0);
-    for m in [&a, &b] {
-        assert_eq!(
-            m.capture.as_ref().unwrap().shared_bytes,
-            picture.len() as u64
-        );
-        assert_eq!(mgr.verify_backup(&m.id).unwrap(), *m);
-    }
-    let initial = mgr.preview_cleanup(BackupPolicy::default()).unwrap();
-    assert_eq!(initial.capture_shared_bytes, picture.len() as u64);
-    assert_eq!(initial.shared_bytes, (picture.len() * 2) as u64);
-    assert_eq!(
-        initial.kept_auto_bytes,
-        initial.by_source[&BackupSource::Scheduled] + initial.shared_bytes
-    );
-    let no_budget = BackupPolicy {
-        max_auto_bytes: 0,
-        recent_sync: 0,
-    };
-    let plan = mgr.preview_cleanup(no_budget).unwrap();
-    assert_eq!(plan.remove, [a]);
-    mgr.apply_cleanup(&plan).unwrap();
-    assert!(local_image.exists());
-    let c = CaptureStore::open(&root).unwrap();
-    c.set_trashed(&r.source_id, true).unwrap();
-    c.purge(&r.source_id).unwrap();
-    let last = mgr.create_backup(&store, 7206, false).unwrap();
-    let plan = mgr.preview_cleanup(no_budget).unwrap();
-    assert_eq!(plan.remove, [b]);
-    assert!(plan.reclaim_bytes > picture.len() as u64);
-    mgr.apply_cleanup(&plan).unwrap();
-    assert!(!local_image.exists());
-    assert!(note_image.is_file());
-    assert_eq!(mgr.verify_backup(&last.id).unwrap(), last);
-    let dest = tmp.path().join("manual-recovery");
-    let _copy = mgr.restore_full_library(&manual.id, &dest).unwrap();
-    check_capture(&dest, &r);
-}
-
-#[test]
-fn damaged_pool_or_a_missing_manifest_reference_never_leads_to_false_recovery_or_gc() {
-    let (tmp, store, mgr) = setup();
-    let root = tmp.path().join("local");
-    sample(&root, "protected");
-    let m = mgr.create_backup(&store, 4, false).unwrap();
-    let sha = format!("{:x}", Sha256::digest(png()));
-    let image = root
-        .join("backups/capture-objects-v1")
-        .join(&sha[..2])
-        .join(&sha);
-    let dest = tmp.path().join("damaged");
-    fs::write(&image, b"not a picture").unwrap();
-    assert!(mgr.verify_backup(&m.id).is_err());
-    assert!(mgr.restore_full_library(&m.id, &dest).is_err());
-    assert!(!dest.exists());
-    fs::write(&image, png()).unwrap();
-    assert_eq!(mgr.verify_backup(&m.id).unwrap(), m);
-    let manifest = root.join("backups").join(&m.id).join("manifest.json");
-    let mut edited = serde_json::to_value(&m).unwrap();
-    edited["capture"]["pooled"] = serde_json::json!([]);
-    fs::write(manifest, serde_json::to_vec(&edited).unwrap()).unwrap();
-    assert!(mgr.verify_backup(&m.id).is_err());
-    assert!(mgr.rotate_backups().is_err());
-    assert_eq!(fs::read(&image).unwrap(), png());
 }

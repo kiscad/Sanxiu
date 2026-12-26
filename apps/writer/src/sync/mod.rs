@@ -444,7 +444,10 @@ impl WriterWorkspace {
                 let old_caret = self.editor_session.read(cx).selection.head.0;
                 self.editor_session.update(cx, |sess, cx| {
                     sess.switch_sheet(fresh);
-                    let clamped = old_caret.min(sess.snapshot.len_bytes());
+                    let clamped = sess
+                        .snapshot
+                        .text_string()
+                        .floor_char_boundary(old_caret.min(sess.snapshot.len_bytes()));
                     sess.selection = Selection::caret(ByteOffset(clamped));
                     cx.notify();
                 });
@@ -501,7 +504,10 @@ impl WriterWorkspace {
                 .active_content_id
                 .is_none_or(|cid| cid == sess.snapshot.content_id());
             if valid_exact {
-                let pos = relay.workspace.caret_byte.min(sess.snapshot.len_bytes());
+                let pos = sess
+                    .snapshot
+                    .text_string()
+                    .floor_char_boundary(relay.workspace.caret_byte.min(sess.snapshot.len_bytes()));
                 sess.selection = Selection::caret(ByteOffset(pos));
                 cx.notify();
             }
@@ -725,7 +731,7 @@ pub(crate) fn run_daemon_cli(vault: &Path, port_override: Option<u16>) -> i32 {
         store.vault_root().display(),
         cfg.device_name,
         cfg.device_id,
-        cfg.sync_token,
+        redact_sync_token(&cfg.sync_token),
         cfg.peers.len()
     );
 
@@ -759,6 +765,19 @@ pub(crate) fn run_daemon_cli(vault: &Path, port_override: Option<u16>) -> i32 {
             }
         }
         std::thread::sleep(Duration::from_secs(1));
+    }
+}
+
+fn redact_sync_token(token: &str) -> String {
+    let trimmed = token.trim();
+    if trimmed.is_empty() {
+        return "<unset>".to_owned();
+    }
+    if trimmed.chars().count() <= 4 {
+        "****".to_owned()
+    } else {
+        let prefix: String = trimmed.chars().take(4).collect();
+        format!("{prefix}****")
     }
 }
 
@@ -813,7 +832,7 @@ pub(crate) fn run_sync_status_cli(vault: &Path) -> i32 {
     println!("Vault:       {}", vault.display());
     println!("Device:      {} ({})", cfg.device_name, cfg.device_id);
     println!("Listen port: {}", cfg.listen_port);
-    println!("Sync token:  {}", cfg.sync_token);
+    println!("Sync token:  {}", redact_sync_token(&cfg.sync_token));
     println!("Auto sync:   {}", cfg.auto_sync);
     println!("Peers ({}):", cfg.peers.len());
     for p in &cfg.peers {

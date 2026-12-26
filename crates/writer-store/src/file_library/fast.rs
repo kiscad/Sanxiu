@@ -561,17 +561,81 @@ impl FastView {
             }
         }
         let total = rows_in_group.len();
+        if matches!(sort_mode.as_str(), "title_asc" | "title_desc" | "title") {
+            let mut all_cards = Vec::with_capacity(total);
+            for row in &rows_in_group {
+                if cancel.load(Ordering::Relaxed) {
+                    return Ok(SidebarPage {
+                        cards: Vec::new(),
+                        total,
+                        cancelled: true,
+                        used_index: false,
+                    });
+                }
+                let doc = self.load_note_doc(row)?;
+                let sheet = Self::snapshot_from_doc(row, &doc)?;
+                let (title, preview) = derive_clean_title_and_preview(&sheet);
+                let text = sheet.text_string();
+                let id = sheet.id.0;
+                all_cards.push(SheetCard {
+                    pinned: pinned.contains(&id),
+                    tags: tags_map.get(&id).cloned().unwrap_or_default(),
+                    id,
+                    group_id: group_id.to_owned(),
+                    title,
+                    preview,
+                    rev: sheet.rev.0,
+                    created_at: sheet.created_at.unwrap_or(0),
+                    updated_at: row["updated_at"].as_i64().unwrap_or(0),
+                    favorite: sheet.favorite,
+                    material: sheet.material,
+                    word_count: text.split_whitespace().count(),
+                    char_count: text.chars().count(),
+                });
+            }
+            all_cards.sort_by(|a, b| {
+                b.pinned.cmp(&a.pinned).then_with(|| match sort_mode.as_str() {
+                    "title_desc" => b
+                        .title
+                        .to_lowercase()
+                        .cmp(&a.title.to_lowercase())
+                        .then_with(|| a.id.cmp(&b.id)),
+                    _ => a
+                        .title
+                        .to_lowercase()
+                        .cmp(&b.title.to_lowercase())
+                        .then_with(|| a.id.cmp(&b.id)),
+                })
+            });
+            let start = range.start.min(total);
+            let end = range.end.min(total);
+            let cards = all_cards.drain(start..end).collect();
+            return Ok(SidebarPage {
+                cards,
+                total,
+                cancelled: false,
+                used_index: false,
+            });
+        }
         rows_in_group.sort_by(|a, b| {
             let ap = pinned.contains(a["id"].as_str().unwrap_or(""));
             let bp = pinned.contains(b["id"].as_str().unwrap_or(""));
             bp.cmp(&ap).then_with(|| match sort_mode.as_str() {
-                "updated" => b["updated_at"]
+                "updated_desc" | "updated" => b["updated_at"]
                     .as_i64()
                     .cmp(&a["updated_at"].as_i64())
                     .then_with(|| manual_order_key(a).cmp(&manual_order_key(b))),
-                "created" => b["created_at"]
+                "updated_asc" => a["updated_at"]
+                    .as_i64()
+                    .cmp(&b["updated_at"].as_i64())
+                    .then_with(|| manual_order_key(a).cmp(&manual_order_key(b))),
+                "created_desc" | "created" => b["created_at"]
                     .as_i64()
                     .cmp(&a["created_at"].as_i64())
+                    .then_with(|| manual_order_key(a).cmp(&manual_order_key(b))),
+                "created_asc" => a["created_at"]
+                    .as_i64()
+                    .cmp(&b["created_at"].as_i64())
                     .then_with(|| manual_order_key(a).cmp(&manual_order_key(b))),
                 _ => manual_order_key(a).cmp(&manual_order_key(b)),
             })

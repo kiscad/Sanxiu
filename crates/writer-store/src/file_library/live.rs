@@ -386,25 +386,40 @@ impl Writer {
         let mut g = (*head.now).clone();
         let seq = g.seq().checked_add(1).ok_or_else(|| invalid("generation overflow"))?;
         let state = Arc::make_mut(&mut g.state);
-        let id_set: BTreeSet<&str> = ids.iter().map(String::as_str).collect();
-        let mut purged = 0usize;
-        for id in &id_set {
-            if let Some(row) = state.notes.get(*id)
+        let mut purged_ids = BTreeSet::new();
+        for id in ids {
+            if let Some(row) = state.notes.get(id.as_str())
                 && row["deleted"] != 0
             {
-                state.notes.remove(*id);
-                state.docs.remove(*id);
-                purged += 1;
+                state.notes.remove(id.as_str());
+                state.docs.remove(id.as_str());
+                purged_ids.insert(id.as_str());
             }
         }
+        let purged = purged_ids.len();
         if purged == 0 {
             return Ok(0);
         }
+        for row in state.notes.values_mut() {
+            let matches_purged = row
+                .get("derived_from")
+                .and_then(|from| {
+                    from.get("id")
+                        .and_then(serde_json::Value::as_str)
+                        .or_else(|| from.as_str())
+                })
+                .is_some_and(|src_id| purged_ids.contains(src_id));
+            if matches_purged
+                && let Some(obj) = row.as_object_mut()
+            {
+                obj.remove("derived_from");
+            }
+        }
         if let Some(trash) = state.directory["trash"].as_array_mut() {
-            trash.retain(|t| !t["entity_id"].as_str().is_some_and(|id| id_set.contains(id)));
+            trash.retain(|t| !t["entity_id"].as_str().is_some_and(|id| purged_ids.contains(id)));
         }
         state.history.retain(|h| {
-            let keep = !h["sheet_id"].as_str().is_some_and(|id| id_set.contains(id));
+            let keep = !h["sheet_id"].as_str().is_some_and(|id| purged_ids.contains(id));
             if !keep
                 && let Some(vid) = h["id"].as_str()
             {
@@ -414,13 +429,13 @@ impl Writer {
         });
         for key in ["sheet_keywords", "sheet_goals", "sheet_pins", "glue_members"] {
             if let Some(arr) = state.relations[key].as_array_mut() {
-                arr.retain(|r| !r["sheet_id"].as_str().is_some_and(|id| id_set.contains(id)));
+                arr.retain(|r| !r["sheet_id"].as_str().is_some_and(|id| purged_ids.contains(id)));
             }
         }
         if let Some(refs) = state.media["asset_refs"].as_array_mut() {
             refs.retain(|r| {
                 !(r["owner_kind"] == "sheet"
-                    && r["owner_id"].as_str().is_some_and(|id| id_set.contains(id)))
+                    && r["owner_id"].as_str().is_some_and(|id| purged_ids.contains(id)))
             });
         }
         operations::validate(&g.state)?;

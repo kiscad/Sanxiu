@@ -42,6 +42,7 @@ pub(crate) const AUTO_CHECK_COOLDOWN_SECS: u64 = 24 * 60 * 60;
 const MAX_MANIFEST_BYTES: u64 = 256 * 1024;
 const MAX_SIGNATURE_BYTES: u64 = 4 * 1024;
 const MAX_ARCHIVE_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_EXTRACTED_BYTES: u64 = 256 * 1024 * 1024;
 const HTTP_TIMEOUT_SECS: u64 = 20;
 const DOWNLOAD_TIMEOUT_SECS: u64 = 300;
 const APP_ID: &str = "io.github.kiscad.Sanxiu";
@@ -369,6 +370,29 @@ pub(crate) fn parse_semver(raw: &str) -> Option<(u64, u64, u64, Option<String>)>
     Some((major, minor, patch, pre))
 }
 
+fn cmp_prerelease(a: &str, b: &str) -> std::cmp::Ordering {
+    let mut a_parts = a.split('.');
+    let mut b_parts = b.split('.');
+    loop {
+        match (a_parts.next(), b_parts.next()) {
+            (Some(ap), Some(bp)) => {
+                let ord = match (ap.parse::<u64>(), bp.parse::<u64>()) {
+                    (Ok(an), Ok(bn)) => an.cmp(&bn),
+                    (Ok(_), Err(_)) => std::cmp::Ordering::Less,
+                    (Err(_), Ok(_)) => std::cmp::Ordering::Greater,
+                    (Err(_), Err(_)) => ap.cmp(bp),
+                };
+                if ord != std::cmp::Ordering::Equal {
+                    return ord;
+                }
+            }
+            (Some(_), None) => return std::cmp::Ordering::Greater,
+            (None, Some(_)) => return std::cmp::Ordering::Less,
+            (None, None) => return std::cmp::Ordering::Equal,
+        }
+    }
+}
+
 /// Returns `true` when `remote` is strictly newer than `local`.
 pub(crate) fn is_newer_version(remote: &str, local: &str) -> bool {
     let (Some(r), Some(l)) = (parse_semver(remote), parse_semver(local)) else {
@@ -382,12 +406,42 @@ pub(crate) fn is_newer_version(remote: &str, local: &str) -> bool {
             (None, Some(_)) => true,
             (Some(_), None) => false,
             (None, None) => false,
-            (Some(rp), Some(lp)) => rp > lp,
+            (Some(rp), Some(lp)) => cmp_prerelease(rp, lp) == std::cmp::Ordering::Greater,
         },
     }
 }
 
+fn validate_safe_filename(name: &str) -> Result<(), String> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains('\0') {
+        return Err(format!("Unsafe filename in update manifest: {name:?}"));
+    }
+    let mut comps = Path::new(name).components();
+    match (comps.next(), comps.next()) {
+        (Some(Component::Normal(_)), None) => Ok(()),
+        _ => Err(format!("Unsafe filename in update manifest: {name:?}")),
+    }
+}
+
+fn shell_single_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+fn validate_update_url(url: &str) -> Result<(), String> {
+    let url = url.trim();
+    #[cfg(test)]
+    let allowed = url.starts_with("https://")
+        || url.starts_with("http://")
+        || url.starts_with("file://");
+    #[cfg(not(test))]
+    let allowed = url.starts_with("https://");
+    if !allowed {
+        return Err(format!("Refusing non-HTTPS update URL: {url}"));
+    }
+    Ok(())
+}
+
 fn configured_public_key_hex() -> Option<String> {
+    #[cfg(any(test, debug_assertions))]
     if let Ok(over) = env::var("SANXIU_UPDATE_PUBLIC_KEY_HEX") {
         let trimmed = over.trim();
         if !trimmed.is_empty() {
@@ -447,6 +501,8 @@ fn http_agent(timeout_secs: u64) -> ureq::Agent {
 }
 
 fn fetch_bytes(url: &str, max_bytes: u64) -> Result<Vec<u8>, String> {
+    validate_update_url(url)?;
+    #[cfg(test)]
     if let Some(path) = url.strip_prefix("file://") {
         let meta = fs::metadata(path).map_err(|e| format!("Cannot read {path}: {e}"))?;
         if meta.len() > max_bytes {
@@ -484,6 +540,7 @@ fn extract_embedded_manifest(body: &str) -> Option<(Vec<u8>, String)> {
 }
 
 fn fetch_manifest_and_sig() -> Result<(Vec<u8>, Option<String>), String> {
+    #[cfg(any(test, debug_assertions))]
     if let Ok(custom) = env::var("SANXIU_UPDATE_MANIFEST_URL") {
         let trimmed = custom.trim();
         if !trimmed.is_empty() {
@@ -520,7 +577,7 @@ fn fetch_manifest_and_sig() -> Result<(Vec<u8>, Option<String>), String> {
 }
 
 /// Check GitHub Releases for a newer compatible version.
-pub(crate) fn check_for_updates(force: bool) -> Result<CheckOutcome, String> {
+pub(crate) fn check_for_updates(_force: bool) -> Result<CheckOutcome, String> {
     let (raw_manifest, sig_opt) = fetch_manifest_and_sig()?;
 
     let signature_verified = if let Some(pub_hex) = configured_public_key_hex() {
@@ -541,7 +598,7 @@ pub(crate) fn check_for_updates(force: bool) -> Result<CheckOutcome, String> {
     cfg.last_check_epoch = now_epoch_secs();
     let _ = cfg.save();
 
-    if !force && manifest.sequence < cfg.highest_sequence {
+    if manifest.sequence < cfg.highest_sequence {
         return Err("Rejected stale release sequence (possible rollback replay)".to_owned());
     }
 
@@ -603,6 +660,7 @@ fn download_verified<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    validate_update_url(url)?;
     if expected_size > MAX_ARCHIVE_BYTES {
         return Err("Update archive exceeds maximum allowed size".to_owned());
     }
@@ -611,9 +669,19 @@ where
             .map_err(|e| format!("Cannot create download directory: {e}"))?;
     }
 
+    #[cfg(test)]
     let mut reader: Box<dyn Read> = if let Some(local_path) = url.strip_prefix("file://") {
         Box::new(File::open(local_path).map_err(|e| format!("Cannot open {local_path}: {e}"))?)
     } else {
+        let agent = http_agent(DOWNLOAD_TIMEOUT_SECS);
+        let resp = agent
+            .get(url)
+            .call()
+            .map_err(|e| format!("Download failed: {e}"))?;
+        Box::new(resp.into_body().into_reader())
+    };
+    #[cfg(not(test))]
+    let mut reader: Box<dyn Read> = {
         let agent = http_agent(DOWNLOAD_TIMEOUT_SECS);
         let resp = agent
             .get(url)
@@ -663,8 +731,9 @@ where
 fn safe_extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
     let file = File::open(archive_path)
         .map_err(|e| format!("Failed opening archive {}: {e}", archive_path.display()))?;
-    let gz = GzDecoder::new(file);
+    let gz = GzDecoder::new(file).take(MAX_EXTRACTED_BYTES + 16 * 1024 * 1024);
     let mut archive = Archive::new(gz);
+    let mut total_extracted: u64 = 0;
     for entry in archive
         .entries()
         .map_err(|e| format!("Invalid tar.gz archive: {e}"))?
@@ -690,13 +759,27 @@ fn safe_extract_tar_gz(archive_path: &Path, dest: &Path) -> Result<(), String> {
             fs::create_dir_all(&out_path)
                 .map_err(|e| format!("Failed creating dir {}: {e}", out_path.display()))?;
         } else if kind.is_file() {
+            let entry_size = entry.size();
+            if total_extracted.saturating_add(entry_size) > MAX_EXTRACTED_BYTES {
+                return Err("Extracted archive exceeded maximum allowed size".to_owned());
+            }
             if let Some(parent) = out_path.parent() {
                 fs::create_dir_all(parent)
                     .map_err(|e| format!("Failed creating parent dir: {e}"))?;
             }
-            entry
-                .unpack(&out_path)
+            let mut out_file = File::create(&out_path)
+                .map_err(|e| format!("Failed creating {}: {e}", rel.display()))?;
+            let remaining = MAX_EXTRACTED_BYTES.saturating_sub(total_extracted);
+            let copied = std::io::copy(&mut (&mut entry).take(remaining + 1), &mut out_file)
                 .map_err(|e| format!("Failed extracting {}: {e}", rel.display()))?;
+            total_extracted = total_extracted.saturating_add(copied);
+            if total_extracted > MAX_EXTRACTED_BYTES {
+                let _ = fs::remove_file(&out_path);
+                return Err("Extracted archive exceeded maximum allowed size".to_owned());
+            }
+            if let Ok(mode) = entry.header().mode() {
+                let _ = fs::set_permissions(&out_path, fs::Permissions::from_mode(mode & 0o777));
+            }
         }
     }
     Ok(())
@@ -810,6 +893,9 @@ pub(crate) fn apply_update<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    if !update.signature_verified {
+        return Err("Refusing to apply update without verified Ed25519 signature".to_owned());
+    }
     if !update.formats_compatible {
         return Ok(ApplyOutcome::ManualOnly {
             new_version: update.manifest.version.clone(),
@@ -833,6 +919,7 @@ where
                     reason: "No .deb package attached to this release.".to_owned(),
                 });
             };
+            validate_safe_filename(&pkg.filename)?;
             let cache = update_cache_dir()?;
             let dest = cache.join(&pkg.filename);
             download_verified(&pkg.url, &pkg.sha256, pkg.size, &dest, on_progress)?;
@@ -846,7 +933,7 @@ where
                     "-y".into(),
                     path_str.clone(),
                 ],
-                manual_command: format!("sudo apt install '{path_str}'"),
+                manual_command: format!("sudo apt install {}", shell_single_quote(&path_str)),
             })
         }
         InstallMode::LinuxArch => {
@@ -857,6 +944,7 @@ where
                     reason: "No Arch package attached to this release.".to_owned(),
                 });
             };
+            validate_safe_filename(&pkg.filename)?;
             let cache = update_cache_dir()?;
             let dest = cache.join(&pkg.filename);
             download_verified(&pkg.url, &pkg.sha256, pkg.size, &dest, on_progress)?;
@@ -870,7 +958,7 @@ where
                     "--noconfirm".into(),
                     path_str.clone(),
                 ],
-                manual_command: format!("sudo pacman -U '{path_str}'"),
+                manual_command: format!("sudo pacman -U {}", shell_single_quote(&path_str)),
             })
         }
         InstallMode::MacApp { app_path } => apply_macos_app(update, app_path, &mut on_progress),
@@ -891,6 +979,7 @@ fn apply_linux_managed<F>(
 where
     F: FnMut(u64, Option<u64>),
 {
+    validate_safe_filename(&update.target.filename)?;
     let versions_dir = root.join("versions");
     let mut builder = fs::DirBuilder::new();
     builder.recursive(true).mode(0o700);
@@ -1046,6 +1135,7 @@ where
             update.target.size,
         )
     };
+    validate_safe_filename(dl_filename)?;
     let archive_path = staging_dir.join(dl_filename);
     download_verified(dl_url, dl_sha, dl_size, &archive_path, on_progress)?;
 
@@ -1117,14 +1207,19 @@ where
     let staged_str = staged_app.display().to_string();
     let stage_root_str = staging_dir.display().to_string();
 
+    let app_q = shell_single_quote(&app_str);
+    let backup_q = shell_single_quote(&backup_str);
+    let staged_q = shell_single_quote(&staged_str);
+    let stage_root_q = shell_single_quote(&stage_root_str);
+
     let script = format!(
         r#"#!/bin/sh
 set -eu
 PID={pid}
-APP='{app_str}'
-BACKUP='{backup_str}'
-STAGED='{staged_str}'
-STAGE_ROOT='{stage_root_str}'
+APP={app_q}
+BACKUP={backup_q}
+STAGED={staged_q}
+STAGE_ROOT={stage_root_q}
 
 i=0
 while kill -0 "$PID" 2>/dev/null && [ "$i" -lt 100 ]; do
@@ -1362,6 +1457,64 @@ mod tests {
         assert!(!is_newer_version("0.1.0", "0.1.0"));
         assert!(!is_newer_version("0.0.9", "0.1.0"));
         assert!(is_newer_version("0.2.0-rc.2", "0.2.0-rc.1"));
+        assert!(is_newer_version("0.2.0-rc.10", "0.2.0-rc.2"));
+        assert!(!is_newer_version("0.2.0-rc.2", "0.2.0-rc.10"));
+        assert!(is_newer_version("0.2.0-alpha.1", "0.2.0-alpha"));
+        assert!(is_newer_version("0.2.0-alpha.beta", "0.2.0-alpha.1"));
+    }
+
+    #[test]
+    fn validate_safe_filename_rejects_traversal_and_separators() {
+        assert!(validate_safe_filename("sanxiu-v0.2.0-linux-x86_64.tar.gz").is_ok());
+        assert!(validate_safe_filename("").is_err());
+        assert!(validate_safe_filename(".").is_err());
+        assert!(validate_safe_filename("..").is_err());
+        assert!(validate_safe_filename("../evil.deb").is_err());
+        assert!(validate_safe_filename("dir/evil.deb").is_err());
+        assert!(validate_safe_filename("dir\\evil.deb").is_err());
+        assert!(validate_safe_filename("/etc/passwd").is_err());
+    }
+
+    #[test]
+    fn shell_single_quote_escapes_single_quotes() {
+        assert_eq!(shell_single_quote("/tmp/a b.deb"), "'/tmp/a b.deb'");
+        assert_eq!(
+            shell_single_quote("/tmp/o'reilly;rm -rf /"),
+            "'/tmp/o'\\''reilly;rm -rf /'"
+        );
+    }
+
+    #[test]
+    fn apply_update_rejects_unverified_signature() {
+        let update = UpdateAvailable {
+            current_version: "0.1.0".into(),
+            manifest: ReleaseManifest {
+                schema: 1,
+                version: "0.2.0".into(),
+                tag: "v0.2.0".into(),
+                sequence: 2,
+                published_at: "2026-01-01T00:00:00Z".into(),
+                formats: current_formats(),
+                release_url: "https://github.com/kiscad/Sanxiu/releases/tag/v0.2.0".into(),
+                notes: String::new(),
+                targets: BTreeMap::new(),
+            },
+            target: TargetAsset {
+                filename: "sanxiu.tar.gz".into(),
+                url: "https://example.com/sanxiu.tar.gz".into(),
+                sha256: "0".repeat(64),
+                size: 100,
+                deb: None,
+                arch: None,
+                dmg: None,
+            },
+            install_mode: InstallMode::Unmanaged,
+            formats_compatible: true,
+            signature_verified: false,
+            is_skipped: false,
+        };
+        let err = apply_update(&update, |_, _| {}).unwrap_err();
+        assert!(err.contains("Ed25519 signature"));
     }
 
     #[test]

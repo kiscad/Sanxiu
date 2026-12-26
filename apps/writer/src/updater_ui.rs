@@ -505,7 +505,7 @@ impl WriterWorkspace {
                 if info.signature_verified {
                     self.ui.text("Ed25519 signature verified", "已通过 Ed25519 签名验证")
                 } else {
-                    self.ui.text("SHA-256 verified", "将通过 SHA-256 校验")
+                    self.ui.text("Signature not verified", "未通过签名验证")
                 }
             )));
 
@@ -680,7 +680,10 @@ impl WriterWorkspace {
                     );
                 }
                 Some(ApplyOutcome::ManualOnly { .. }) => {}
-                None if info.formats_compatible && !self.updater.downloading => {
+                None if info.formats_compatible
+                    && info.signature_verified
+                    && !self.updater.downloading =>
+                {
                     let can_download = !matches!(info.install_mode, InstallMode::Unmanaged);
                     if can_download {
                         footer = footer.child(

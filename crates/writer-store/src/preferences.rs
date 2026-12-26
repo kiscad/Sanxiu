@@ -1,7 +1,7 @@
 //! Vault-scoped user preferences (`<vault>/preferences.json`) and global Vault bootstrap pointer
 //! (`~/.config/ulysses-rust/vault.json`).
 
-use crate::profile::{Profile, create_private_dir};
+use crate::profile::{Profile, create_private_dir, vault_exists};
 use serde::{Deserialize, Serialize};
 use std::fs;
 use std::io::{self, Write};
@@ -155,9 +155,14 @@ impl WriterPreferences {
             "plaintext" => self.default_export_format = "txt".to_string(),
             _ => (),
         }
-        self.font_size_px = self.font_size_px.clamp(12.0, 28.0);
-        self.line_height = self.line_height.clamp(1.2, 2.2);
-        self.editor_width_px = self.editor_width_px.clamp(480.0, 1080.0);
+        let defaults = Self::default();
+        let sanitize = |val: f32, default: f32, min: f32, max: f32| {
+            if val.is_finite() { val } else { default }.clamp(min, max)
+        };
+        self.font_size_px = sanitize(self.font_size_px, defaults.font_size_px, 12.0, 28.0);
+        self.line_height = sanitize(self.line_height, defaults.line_height, 1.2, 2.2);
+        self.editor_width_px =
+            sanitize(self.editor_width_px, defaults.editor_width_px, 480.0, 1080.0);
         self.preview_lines = self.preview_lines.min(4);
         self.tab_width = if self.tab_width >= 4 { 4 } else { 2 };
         self.daily_word_goal = self.daily_word_goal.clamp(50, 50_000);
@@ -227,7 +232,7 @@ pub fn legacy_vault_dir() -> PathBuf {
         && let Some(home) = std::env::var_os("HOME")
     {
         let old = PathBuf::from(home).join(".local/share/ulysses-rust");
-        if old.join("library.sqlite").is_file() {
+        if vault_exists(&old) {
             return old;
         }
         return old.with_file_name("writer");
@@ -240,8 +245,8 @@ pub fn ambiguous_vaults() -> Option<(PathBuf, PathBuf)> {
     let new = default_vault_dir();
     (!Profile::current().is_dev()
         && explicit_vault().is_none()
-        && old.join("library.sqlite").is_file()
-        && new.join("library.sqlite").is_file()
+        && vault_exists(&old)
+        && vault_exists(&new)
         && old.canonicalize().ok() != new.canonicalize().ok())
     .then_some((old, new))
 }
@@ -250,10 +255,7 @@ pub fn resolve_active_vault_dir() -> PathBuf {
     explicit_vault().unwrap_or_else(|| {
         let old = legacy_vault_dir();
         let new = default_vault_dir();
-        if !Profile::current().is_dev()
-            && old.join("library.sqlite").is_file()
-            && !new.join("library.sqlite").exists()
-        {
+        if !Profile::current().is_dev() && vault_exists(&old) && !vault_exists(&new) {
             old
         } else {
             new

@@ -424,9 +424,13 @@ impl LibraryRepository {
                 let Some(sid) = g["sheet_id"].as_str() else {
                     continue;
                 };
-                let target = g["target_words"].as_u64().unwrap_or(0) as usize;
+                let target = g["words"]
+                    .as_u64()
+                    .or_else(|| g["target_words"].as_u64())
+                    .unwrap_or(0) as usize;
                 let dir = match g["direction"].as_str() {
                     Some("at_most") => GoalDirection::AtMost,
+                    Some("about") => GoalDirection::About,
                     _ => GoalDirection::AtLeast,
                 };
                 out.insert(SheetId(sid.to_owned()), (target, dir));
@@ -979,9 +983,36 @@ fn summary_from_row(
 fn sort_summaries(items: &mut [SheetSummary], mode: &str) {
     items.sort_by(|a, b| {
         b.pinned.cmp(&a.pinned).then_with(|| match mode {
-            "title_asc" => a.title.to_lowercase().cmp(&b.title.to_lowercase()),
-            "updated_desc" => b.updated_at.cmp(&a.updated_at),
-            "created_desc" => b.created_at.cmp(&a.created_at),
+            "title_asc" | "title" => a
+                .title
+                .to_lowercase()
+                .cmp(&b.title.to_lowercase())
+                .then_with(|| a.id.0.cmp(&b.id.0)),
+            "title_desc" => b
+                .title
+                .to_lowercase()
+                .cmp(&a.title.to_lowercase())
+                .then_with(|| a.id.0.cmp(&b.id.0)),
+            "updated_asc" => a
+                .updated_at
+                .cmp(&b.updated_at)
+                .then_with(|| a.manual_order.cmp(&b.manual_order))
+                .then_with(|| a.id.0.cmp(&b.id.0)),
+            "updated_desc" | "updated" => b
+                .updated_at
+                .cmp(&a.updated_at)
+                .then_with(|| a.manual_order.cmp(&b.manual_order))
+                .then_with(|| a.id.0.cmp(&b.id.0)),
+            "created_asc" => a
+                .created_at
+                .cmp(&b.created_at)
+                .then_with(|| a.manual_order.cmp(&b.manual_order))
+                .then_with(|| a.id.0.cmp(&b.id.0)),
+            "created_desc" | "created" => b
+                .created_at
+                .cmp(&a.created_at)
+                .then_with(|| a.manual_order.cmp(&b.manual_order))
+                .then_with(|| a.id.0.cmp(&b.id.0)),
             _ => a
                 .manual_order
                 .cmp(&b.manual_order)

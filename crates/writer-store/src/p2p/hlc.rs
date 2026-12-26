@@ -3,6 +3,9 @@
 use serde::{Deserialize, Serialize};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Maximum allowed forward wall-clock drift from a remote peer (24 hours).
+pub const MAX_DRIFT_MS: u64 = 24 * 60 * 60 * 1000;
+
 /// A Hybrid Logical Clock timestamp: strictly totally ordered by `(wall_ms, counter, device_id)`.
 #[derive(Clone, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct Hlc {
@@ -35,14 +38,18 @@ impl Hlc {
 
     /// Merge a remote HLC timestamp into this local clock so subsequent local
     /// events are strictly causally after `remote`.
+    /// Clamps extreme forward clock skew to `now_ms + MAX_DRIFT_MS` so one
+    /// misconfigured peer cannot poison the cluster's HLC or tombstone retention.
     pub fn observe(&mut self, remote: &Hlc, local_device_id: &str) -> Hlc {
         let now_ms = physical_now_ms();
-        let max_wall = now_ms.max(self.wall_ms).max(remote.wall_ms);
-        if max_wall == self.wall_ms && max_wall == remote.wall_ms {
+        let max_allowed_wall = now_ms.saturating_add(MAX_DRIFT_MS);
+        let remote_wall = remote.wall_ms.min(max_allowed_wall);
+        let max_wall = now_ms.max(self.wall_ms).max(remote_wall);
+        if max_wall == self.wall_ms && max_wall == remote_wall {
             self.counter = self.counter.max(remote.counter).saturating_add(1);
         } else if max_wall == self.wall_ms {
             self.counter = self.counter.saturating_add(1);
-        } else if max_wall == remote.wall_ms {
+        } else if max_wall == remote_wall {
             self.counter = remote.counter.saturating_add(1);
         } else {
             self.counter = 0;

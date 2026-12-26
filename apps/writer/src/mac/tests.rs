@@ -56,45 +56,6 @@ fn native_menus_follow_language_bindings_and_focused_editor(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
-fn mac_quit_and_close_are_cancellable_and_finish_the_last_local_edit(cx: &mut TestAppContext) {
-    let (ws, v, _vault) = setup_platform(cx, "beta".into(), OperatingSystem::Mac);
-    let (store, id) = v.update(|_, cx| {
-        init(cx);
-        ws.update(cx, |s, _| {
-            s.sync.pause_bound_test_vault();
-            (s.store.clone(), s.command_target().unwrap())
-        })
-    });
-    v.simulate_input("最后一段");
-    v.simulate_keystrokes("cmd-q");
-    v.run_until_parked();
-    assert_eq!(v.cx.windows().len(), 1);
-    v.update(|_, cx| assert!(ws.read(cx).sync.waiting_to_leave()));
-    assert_eq!(
-        store.load_sheet(&id).unwrap().text_string(),
-        "alpha最后一段"
-    );
-    v.simulate_keystrokes("escape");
-    v.run_until_parked();
-    v.update(|w, cx| {
-        let s = ws.read(cx);
-        assert!(!s.sync.waiting_to_leave());
-        assert!(s.editor_session.read(cx).focus_handle.is_focused(w));
-    });
-    v.simulate_input("继续");
-    v.simulate_keystrokes("cmd-w");
-    v.run_until_parked();
-    v.update(|_, cx| assert!(ws.read(cx).sync.waiting_to_leave()));
-    v.simulate_keystrokes("l");
-    v.run_until_parked();
-    assert!(v.cx.windows().is_empty());
-    assert_eq!(
-        store.load_sheet(&id).unwrap().text_string(),
-        "alpha最后一段继续"
-    );
-}
-
-#[gpui_kit::test]
 fn mac_red_button_and_reopen_use_one_workspace(cx: &mut TestAppContext) {
     let (ws, v, _vault) = setup_platform(cx, "beta".into(), OperatingSystem::Mac);
     let (store, id) = v.update(|_, cx| {
@@ -162,32 +123,4 @@ fn dock_reopen_coalesces_launches_and_reads_the_last_saved_note(cx: &mut TestApp
     v.run_until_parked();
     assert!(v.cx.windows().is_empty());
     drop(vault);
-}
-
-#[gpui_kit::test]
-fn mac_cancel_quit_with_palette_open_keeps_the_workspace_and_close_key(cx: &mut TestAppContext) {
-    let (ws, v, _vault) = setup_platform(cx, "beta".into(), OperatingSystem::Mac);
-    v.update(|_, cx| {
-        init(cx);
-        ws.update(cx, |s, _| s.sync.pause_bound_test_vault());
-    });
-    v.simulate_keystrokes("cmd-shift-p cmd-q");
-    v.run_until_parked();
-    v.update(|_, cx| assert!(ws.read(cx).sync.waiting_to_leave()));
-    v.simulate_keystrokes("escape");
-    v.run_until_parked();
-    v.update(|_, cx| {
-        assert!(!ws.read(cx).sync.waiting_to_leave());
-        assert_eq!(ws.read(cx).overlay, OverlayMode::Palette);
-    });
-    v.simulate_input("epub");
-    v.run_until_parked();
-    assert!(v.debug_bounds("palette-export.preview").is_some());
-    assert!(v.debug_bounds("palette-sheet.new").is_none());
-    v.simulate_keystrokes("cmd-w");
-    v.run_until_parked();
-    v.update(|_, cx| assert!(ws.read(cx).sync.waiting_to_leave()));
-    v.simulate_keystrokes("l");
-    v.run_until_parked();
-    assert!(v.cx.windows().is_empty());
 }

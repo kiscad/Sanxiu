@@ -354,9 +354,18 @@ impl IndexReader {
             |r| r.get::<_, i64>(0),
         )? as usize;
         let order_clause = match sort_mode {
-            "updated" => "updated_at DESC, manual_order ASC, created_at ASC, order_key ASC, sheet_id ASC",
-            "created" => "created_at DESC, manual_order ASC, order_key ASC, sheet_id ASC",
-            "title" => "title_folded ASC, sheet_id ASC",
+            "updated_desc" | "updated" => {
+                "updated_at DESC, manual_order ASC, created_at ASC, order_key ASC, sheet_id ASC"
+            }
+            "updated_asc" => {
+                "updated_at ASC, manual_order ASC, created_at ASC, order_key ASC, sheet_id ASC"
+            }
+            "created_desc" | "created" => {
+                "created_at DESC, manual_order ASC, order_key ASC, sheet_id ASC"
+            }
+            "created_asc" => "created_at ASC, manual_order ASC, order_key ASC, sheet_id ASC",
+            "title_asc" | "title" => "title_folded ASC, sheet_id ASC",
+            "title_desc" => "title_folded DESC, sheet_id ASC",
             _ => "manual_order ASC, created_at ASC, order_key ASC, sheet_id ASC",
         };
         let start = range.start.min(total);

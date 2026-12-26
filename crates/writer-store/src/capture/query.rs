@@ -112,9 +112,7 @@ fn get_article(
         .query_map([source], |r| r.get::<_, String>(0))?
         .collect::<rusqlite::Result<_>>()?;
     if !projects.is_empty() {
-        let main = sqlite(&store.vault.join("library.sqlite"), false)?;
-        let mut valid = main.prepare(STUDY)?;
-        projects.retain(|p| valid.exists([p]).unwrap_or(false));
+        retain_study_projects(&store.vault, &mut projects)?;
     }
     check()?;
     Ok((
@@ -130,6 +128,60 @@ fn get_article(
 }
 const STUDY: &str = "SELECT 1 FROM nodes s JOIN nodes p ON s.parent_id=p.id
     WHERE p.kind='project' AND s.kind='study_sources' AND p.deleted=0 AND s.deleted=0 AND (s.id=?1 OR p.id=?1)";
+
+fn valid_study_projects(vault: &Path) -> Result<Option<HashSet<String>>> {
+    if vault.join("FORMAT").is_file() {
+        let view = crate::file_library::fast::FastView::open(vault)?;
+        let mut valid = HashSet::new();
+        if let Some(nodes) = view.directory()["nodes"].as_array() {
+            let live_projects: HashSet<&str> = nodes
+                .iter()
+                .filter(|p| p["kind"] == "project" && p["deleted"] == 0)
+                .filter_map(|p| p["id"].as_str())
+                .collect();
+            for s in nodes {
+                if s["kind"] == "study_sources"
+                    && s["deleted"] == 0
+                    && let Some(parent_id) = s["parent_id"].as_str()
+                    && live_projects.contains(parent_id)
+                {
+                    valid.insert(parent_id.to_owned());
+                    if let Some(sid) = s["id"].as_str() {
+                        valid.insert(sid.to_owned());
+                    }
+                }
+            }
+        }
+        Ok(Some(valid))
+    } else {
+        Ok(None)
+    }
+}
+
+fn study_project_exists(vault: &Path, project_id: &str) -> Result<bool> {
+    if let Some(valid) = valid_study_projects(vault)? {
+        Ok(valid.contains(project_id))
+    } else if vault.join("library.sqlite").is_file() {
+        Ok(sqlite(&vault.join("library.sqlite"), false)?
+            .prepare(STUDY)?
+            .exists([project_id])?)
+    } else {
+        Ok(false)
+    }
+}
+
+fn retain_study_projects(vault: &Path, projects: &mut Vec<String>) -> Result<()> {
+    if let Some(valid) = valid_study_projects(vault)? {
+        projects.retain(|p| valid.contains(p));
+    } else if vault.join("library.sqlite").is_file() {
+        let main = sqlite(&vault.join("library.sqlite"), false)?;
+        let mut valid = main.prepare(STUDY)?;
+        projects.retain(|p| valid.exists([p]).unwrap_or(false));
+    } else {
+        projects.clear();
+    }
+    Ok(())
+}
 
 /// Map the folded match back to the original graphemes. In particular a
 /// lowercase expansion cannot move a hit onto a different emoji or word.
@@ -304,11 +356,7 @@ impl CaptureStore {
         if let Some(token) = cancelled.clone() {
             db.progress_handler(1000, Some(move || token.load(Ordering::Acquire)))?;
         }
-        if !filter.project.is_empty()
-            && !sqlite(&self.vault.join("library.sqlite"), false)?
-                .prepare(STUDY)?
-                .exists([&filter.project])?
-        {
+        if !filter.project.is_empty() && !study_project_exists(&self.vault, &filter.project)? {
             return Ok(vec![]);
         }
         let search = filter.query.trim().to_lowercase();
@@ -682,10 +730,7 @@ impl CaptureStore {
     pub fn set_project(&self, source: &str, project: &str, value: bool) -> Result<()> {
         self.write(|db| {
             if value {
-                if !sqlite(&self.vault.join("library.sqlite"), false)?
-                    .prepare(STUDY)?
-                    .exists([project])?
-                {
+                if !study_project_exists(&self.vault, project)? {
                     return Err(absent());
                 }
                 db.execute(

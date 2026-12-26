@@ -896,7 +896,6 @@ mod tests {
             Fixture(std::env::temp_dir().join(format!("writer-find-{}", uuid::Uuid::new_v4())));
         let store = Arc::new(WriterStore::open(&dir.0).unwrap());
         let repo = LibraryRepository::new(store.db_path());
-        let backups = BackupManager::new(dir.0.join("backups")).unwrap();
         for i in 0..12 {
             let mut snap = SheetSnapshot::new(
                 SheetId(format!("s{i:02}")),
@@ -917,7 +916,7 @@ mod tests {
         repo.add_keyword_to_sheet("inbox", &SheetId("s11".into()), "road", "red")
             .unwrap();
         let (workspace, v) = cx.add_window_view(|w, cx| {
-            WriterWorkspace::new(store, repo, backups, dir.0.clone(), w, cx)
+            WriterWorkspace::new(store, repo, dir.0.clone(), w, cx)
         });
         v.run_until_parked();
         (workspace, v, dir)

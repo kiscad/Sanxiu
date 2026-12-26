@@ -1,4 +1,4 @@
-//! Build a synthetic S02 vault, migrate it once, then discard the entire source.
+//! Build a synthetic file library directly using WriterStore.
 #[allow(dead_code)]
 #[path = "../../../tests/file_library/baseline_samples.rs"]
 mod samples;
@@ -6,11 +6,7 @@ mod samples;
 use samples::Scenario;
 use std::{env, fs, os::unix::fs::PermissionsExt, path::Path};
 use writer_core::{ByteOffset, TextEdit};
-use writer_store::{
-    file_library::{Source, migrate},
-    library::LibraryRepository,
-    writer_queue::WriterStore,
-};
+use writer_store::{library::LibraryRepository, writer_queue::WriterStore};
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut args = env::args_os().skip(1);
@@ -21,8 +17,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         .prefix("sanxiu-b02-demo-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir()?;
-    let vault = temp.path().join("legacy");
-    let store = WriterStore::open_exclusive(&vault)?;
+    let store = WriterStore::open_exclusive(Path::new(&destination))?;
     let sheet = Scenario::Tables.seed(0);
     let id = sheet.id.clone();
     store.create_sheet(sheet, 1)?;
@@ -43,11 +38,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         ByteOffset(before.len_bytes()),
         format!("\n![色卡](asset://{}.png)\n", hash.0),
     ));
-    store.commit_transaction(id, tx, 4)?;
+    store.commit_transaction(id.clone(), tx, 4)?;
     drop(store);
-
-    let report = migrate(&vault, Source::Vault, Path::new(&destination), true, None)?;
     temp.close()?;
-    println!("{report}");
+    println!("created demo library at {} (sheet {})", Path::new(&destination).display(), id.0);
     Ok(())
 }

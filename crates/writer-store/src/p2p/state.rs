@@ -414,7 +414,11 @@ pub fn build_manifest(store: &WriterStore) -> Result<(LocalSyncState, SyncManife
 
     let mut manifest = SyncManifest {
         format: P2P_FORMAT_VERSION,
-        library_id: snap.library_id().to_owned(),
+        library_id: local
+            .synced_library_id
+            .clone()
+            .filter(|id| !id.is_empty())
+            .unwrap_or_else(|| snap.library_id().to_owned()),
         device_id: local.device_id.clone(),
         device_name: local.device_name.clone(),
         clock: local.clock.clone(),
@@ -458,7 +462,28 @@ pub fn compute_summary_digest(m: &SyncManifest) -> Result<String, StoreError> {
         "history": m.history.keys().collect::<Vec<_>>(),
         "relations": m.relations,
         "assets": m.assets.keys().collect::<Vec<_>>(),
-        "captures": m.captures,
+        "captures": json!({
+            "sources": m.captures.sources.iter().map(|s| json!({
+                "id": s["id"],
+                "identity": s["identity"],
+                "title": s["title"],
+                "archived": s["archived"],
+                "trashed": s["trashed"],
+                "state": s["state"],
+                "reading": s["reading"],
+                "block": s["block"],
+                "pos": s["pos"],
+            })).collect::<Vec<_>>(),
+            "revisions": m.captures.revisions,
+            "events": m.captures.events,
+            "retired": m.captures.retired,
+            "event_history": m.captures.event_history,
+            "images": m.captures.images,
+            "projects": m.captures.projects,
+            "related": m.captures.related,
+            "anchors": m.captures.anchors,
+            "blob_hashes": m.captures.blob_hashes,
+        }),
         "prefs": Value::Object(prefs_vals),
         "relay": m.relay.as_ref().map(|r| json!({
             "hlc": r.hlc,

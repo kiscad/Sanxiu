@@ -97,8 +97,11 @@ pub fn relocate_offset(
     replacement_len: usize,
 ) -> ByteOffset {
     let pos = offset.0;
-    let a = edit_start.0;
-    let b = edit_end.0;
+    let (a, b) = if edit_start.0 <= edit_end.0 {
+        (edit_start.0, edit_end.0)
+    } else {
+        (edit_end.0, edit_start.0)
+    };
     if pos < a {
         ByteOffset(pos)
     } else if pos > b {
