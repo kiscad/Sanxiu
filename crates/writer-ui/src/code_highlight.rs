@@ -467,11 +467,11 @@ pub fn display_language_name(language: &str) -> String {
 }
 
 type HighlightCacheKey = (String, bool, u64);
-type HighlightedBlockLines = Vec<Vec<StyledCodeSpan>>;
+type HighlightedBlockLines = Arc<Vec<Vec<StyledCodeSpan>>>;
 
 thread_local! {
     /// Content-addressed cache `(lang, dark, content_hash) -> per-line highlighted spans`.
-    /// Unchanged code blocks return in O(1) without re-running syntect.
+    /// Unchanged code blocks return in O(1) without re-running syntect or deep-cloning spans.
     static HIGHLIGHT_CACHE: RefCell<HashMap<HighlightCacheKey, HighlightedBlockLines>> =
         RefCell::new(HashMap::new());
 }
@@ -482,9 +482,9 @@ pub fn highlight_code_lines_styled(
     language: &str,
     lines: &[&str],
     dark: bool,
-) -> Vec<Vec<StyledCodeSpan>> {
+) -> Arc<Vec<Vec<StyledCodeSpan>>> {
     if lines.is_empty() {
-        return Vec::new();
+        return Arc::new(Vec::new());
     }
 
     let mut hasher = DefaultHasher::new();
@@ -499,14 +499,14 @@ pub fn highlight_code_lines_styled(
         return cached;
     }
 
-    let result = highlight_with_syntect(language, lines, dark);
+    let result = Arc::new(highlight_with_syntect(language, lines, dark));
 
     HIGHLIGHT_CACHE.with(|c| {
         let mut map = c.borrow_mut();
         if map.len() > 256 {
             map.clear();
         }
-        map.insert(cache_key, result.clone());
+        map.insert(cache_key, Arc::clone(&result));
     });
 
     result

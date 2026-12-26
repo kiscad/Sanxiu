@@ -52,7 +52,7 @@ fn divider_is_a_real_row_click_and_arrows_keep_original_positions(cx: &mut TestA
         let s = s.read(c);
         assert_eq!(s.selection.head.0, src.find("\n继续").unwrap());
         assert_eq!(s.hit_map.leaves[&1001].len(), 4);
-        assert_eq!(s.projection().ime_text, src);
+        assert_eq!(s.projection().ime_text(src), src);
     });
     v.simulate_keystrokes("down");
     draw(v);
@@ -215,7 +215,7 @@ fn markdown_links_keep_source_offsets_and_reveal_only_the_edited_link(cx: &mut T
     let hit = v.update(|_, c| {
         let s = s.read(c);
         let p = s.projection();
-        assert_eq!(p.ime_text, src);
+        assert_eq!(p.ime_text(src), src);
         assert_eq!(p.blocks[0].display_text, compact);
         let geom = &s.hit_map.leaves[&1000];
         assert_eq!(geom.len(), compact.len());
@@ -297,7 +297,7 @@ fn markdown_link_boundaries_preserve_ime_and_math_and_skip_literal_examples(
         s.update(c, |s, c| {
             let p = s.projection();
             assert_eq!(p.blocks[5].display_text, "🙂一二ni");
-            assert_eq!(p.ime_text, format!("{src}ni"));
+            assert_eq!(p.ime_text(src), format!("{src}ni"));
             assert_eq!(p.composition_position(2), Some((5, "🙂一二ni".len())));
             s.replace_text_in_range(None, "你", w, c);
             assert_eq!(s.snapshot.text_string(), format!("{src}你"));

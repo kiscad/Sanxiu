@@ -24,7 +24,6 @@ pub struct WriterTheme {
     pub fg_heading: Hsla,
     pub fg_secondary: Hsla,
     pub fg_muted: Hsla,
-    pub fg_marker: Hsla,
     // Selection & Focus states (V01 / W03: accent only on focused pane; neutral gray when unfocused)
     pub accent: Hsla,
     pub active_selection_bg: Hsla,
@@ -40,7 +39,6 @@ pub struct WriterTheme {
     pub accent_ink: Hsla,
     pub warning: Hsla,
     pub success: Hsla,
-    pub glue_line: Hsla,
 }
 
 impl WriterTheme {
@@ -52,7 +50,6 @@ impl WriterTheme {
                 rgb(0x383838)
             }
             .into();
-            self.fg_marker = self.fg_muted;
             self.fg_secondary = self.fg_muted;
             self.hairline = if self.dark {
                 rgb(0x999999)
@@ -103,7 +100,6 @@ impl WriterTheme {
                 fg_heading: rgb(0xedf4ec).into(),
                 fg_secondary: rgb(0xbfcec6).into(),
                 fg_muted: rgb(0xa3b6ab).into(),
-                fg_marker: rgb(0x96ada2).into(),
                 accent: rgb(0x8bd9c1).into(),
                 active_selection_bg: rgb(0x79c4ae).into(),
                 active_selection_fg: rgb(0x0c3028).into(),
@@ -117,7 +113,6 @@ impl WriterTheme {
                 danger: rgb(0xffa798).into(),
                 warning: rgb(0xf3bd79).into(),
                 success: rgb(0x88d5a5).into(),
-                glue_line: rgb(0x7ac7b0).into(),
             }
         } else {
             Self {
@@ -137,7 +132,6 @@ impl WriterTheme {
                 fg_heading: rgb(0x142d2b).into(),
                 fg_secondary: rgb(0x40564f).into(),
                 fg_muted: rgb(0x53675e).into(),
-                fg_marker: rgb(0x60726a).into(),
                 accent: rgb(0x145e55).into(),
                 active_selection_bg: rgb(0x196559).into(),
                 active_selection_fg: rgb(0xffffff).into(),
@@ -151,7 +145,6 @@ impl WriterTheme {
                 danger: rgb(0xab3832).into(),
                 warning: rgb(0x924a21).into(),
                 success: rgb(0x236847).into(),
-                glue_line: rgb(0x347569).into(),
             }
         }
     }
@@ -164,7 +157,6 @@ pub mod metrics {
     pub const SHEET_LIST_DEFAULT_WIDTH_PX: f32 = 250.0;
     pub const DASHBOARD_DEFAULT_WIDTH_PX: f32 = 244.0;
     pub const EDITOR_BODY_WIDTH_PX: f32 = 680.0;
-    pub const BODY_FONT_SIZE_PX: f32 = 16.5;
     pub const DIVIDER_HIT_WIDTH_PX: f32 = 8.0;
 }
 
@@ -198,7 +190,6 @@ mod tests {
                     );
                 };
                 check(t.fg_primary, t.bg_editor, 7.0);
-                check(t.fg_marker, t.bg_editor, 4.5);
                 check(t.active_selection_fg, t.active_selection_bg, 4.5);
                 check(t.accent_ink, t.accent, 4.5);
                 check(rgb(0xffffff).into(), t.danger_fill, 4.5);

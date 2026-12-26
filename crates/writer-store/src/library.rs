@@ -2,7 +2,7 @@
 //! `FastView` + disposable `cache/index.sqlite` for reads, `file_library::Writer` for writes,
 //! and `local/workspace.json` for device-local UI state.
 use crate::file_library::{
-    Action, Attachment, Receipt, Request, Snapshot, Writer,
+    Attachment, Receipt, Snapshot, Writer,
     fast::FastView,
     index::{self, IndexUpdater},
     operations::Operation,
@@ -262,35 +262,18 @@ impl LibraryRepository {
         if self.read_only {
             return Err(StoreError::ReadOnly);
         }
-        let (writer, temp_session) = if let Some(w) = Writer::active_for(&self.root) {
-            let s = w.begin()?;
-            (w, s)
+        let writer = if let Some(w) = Writer::active_for(&self.root) {
+            w
         } else {
-            let w = Writer::open(&self.root)?;
-            let s = w.begin()?;
-            (w, s)
+            Writer::open(&self.root)?
         };
-        let base = writer.snapshot()?.seq();
-        let key = writer.next(temp_session, None)?;
-        let req = Request {
-            key: key.clone(),
-            now: now_secs,
-            action: Action::Structure { base, op },
-            assets,
-        };
-        let res = writer.commit(&[req]);
-        let _ = writer.ack(&key);
-        let _ = writer.close(temp_session);
-        let replies = res?;
+        let receipt = writer.commit_one(op, now_secs, assets)?;
         if let Ok(view) = FastView::open(&self.root)
             && let Ok(mut updater) = IndexUpdater::open_or_create(&view)
         {
             let _ = updater.catch_up(&view);
         }
-        replies
-            .into_iter()
-            .next()
-            .ok_or_else(|| StoreError::IntegrityFailed("missing commit receipt".into()))
+        Ok(receipt)
     }
 
     pub fn list_groups(&self) -> Result<Vec<GroupNode>, StoreError> {

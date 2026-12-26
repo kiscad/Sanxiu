@@ -88,7 +88,7 @@ fn han_spacing_preserves_wrapping_hit_targets_clipboard_and_composition() {
         let em = editor.read(c).font_size_px;
         let session = s.read(c);
         let p = session.projection();
-        assert_eq!(p.ime_text, src);
+        assert_eq!(p.ime_text(src), src);
         let leaves = &session.hit_map.leaves;
         let single = &leaves[&1001];
         let pair = &leaves[&1002];
@@ -173,7 +173,7 @@ fn han_spacing_preserves_wrapping_hit_targets_clipboard_and_composition() {
         });
     });
     draw(v);
-    v.update(|_, c| assert_eq!(s.read(c).projection().ime_text, src));
+    v.update(|_, c| assert_eq!(s.read(c).projection().ime_text(src), src));
     // Changes to the primary family and to the point size must not lock
     // spacing to the pixel size or fallback chain of the preceding frame.
     v.update(|_, c| {

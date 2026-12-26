@@ -43,7 +43,7 @@ fn click_an_inline_formula_then_edit_it_without_disturbing_its_neighbors(cx: &mu
     let hit = v.update(|_, c| {
         let s = s.read(c);
         let p = s.projection();
-        assert_eq!(p.ime_text, src);
+        assert_eq!(p.ime_text(src), src);
         assert_eq!(
             p.blocks[0].display_text,
             "代入 \u{fffc}、\u{fffc}，得到 **答案 \u{fffc}**。"
@@ -112,7 +112,7 @@ fn folding_does_not_renumber_equations_and_source_mode_is_lossless(cx: &mut Test
     v.update(|_, c| {
         let p = s.read(c).projection();
         assert_eq!(p.blocks[2].display_text, "$$a^2 + b^2 = c^2$$");
-        assert_eq!(p.ime_text, src);
+        assert_eq!(p.ime_text(src), src);
         assert_eq!(s.read(c).history.undo_len(), 0);
     });
 }
@@ -135,7 +135,7 @@ fn preedit_and_commit_after_an_equation_use_the_original_utf16_indices(cx: &mut 
         s.update(c, |s, c| {
             let p = s.projection();
             assert_eq!(p.blocks[0].display_text, "🙂令 \u{fffc}ni");
-            assert_eq!(p.ime_text, format!("{src}ni"));
+            assert_eq!(p.ime_text(src), format!("{src}ni"));
             assert_eq!(s.snapshot.text_string(), src);
             s.replace_text_in_range(None, "你", w, c);
             assert_eq!(s.snapshot.text_string(), format!("{src}你"));

@@ -23,11 +23,13 @@ use crate::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde_json::Value;
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, HashMap},
     fs,
     ops::Range,
     os::unix::fs::PermissionsExt,
     path::{Path, PathBuf},
+    sync::{LazyLock, Mutex},
+    time::UNIX_EPOCH,
 };
 use writer_core::SheetSnapshot;
 
@@ -211,10 +213,29 @@ pub(crate) fn init_db(db_path: &Path, view: &FastView) -> Result<Connection> {
     Ok(conn)
 }
 
-fn read_meta(conn: &Connection) -> Result<IndexMeta> {
-    let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-    if check != "ok" {
-        return Err(invalid("index quick_check failed"));
+/// Cache of index files that have already passed `PRAGMA quick_check`, keyed by
+/// canonical path -> `(byte_len, modified_nanos)` so `IndexReader::open_for` does
+/// not re-run `PRAGMA quick_check` on every search keystroke.
+static VERIFIED_INDEX_CACHE: LazyLock<Mutex<HashMap<PathBuf, (u64, u128)>>> =
+    LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn index_file_identity(path: &Path, meta: &fs::Metadata) -> (PathBuf, (u64, u128)) {
+    let canonical = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let modified_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    (canonical, (meta.len(), modified_nanos))
+}
+
+fn read_meta(conn: &Connection, check_integrity: bool) -> Result<IndexMeta> {
+    if check_integrity {
+        let check: String = conn.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" {
+            return Err(invalid("index quick_check failed"));
+        }
     }
     let row = conn
         .query_row(
@@ -277,9 +298,18 @@ impl IndexReader {
         if !meta_fs.is_file() {
             return Err(invalid("unsafe index path"));
         }
+        let (canonical, stamp) = index_file_identity(path, &meta_fs);
+        let already_verified = VERIFIED_INDEX_CACHE
+            .lock()
+            .ok()
+            .and_then(|cache| cache.get(&canonical).copied())
+            == Some(stamp);
         let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-        let meta = read_meta(&conn)?;
+        let meta = read_meta(&conn, !already_verified)?;
         verify_meta_for(&meta, view)?;
+        if !already_verified && let Ok(mut cache) = VERIFIED_INDEX_CACHE.lock() {
+            cache.insert(canonical, stamp);
+        }
         Ok(Some(Self {
             path: path.to_owned(),
             conn,
@@ -446,7 +476,7 @@ impl IndexUpdater {
         let path = index_path(view.path());
         if path.symlink_metadata().is_ok() {
             match Connection::open(&path).map(|conn| {
-                let meta = read_meta(&conn);
+                let meta = read_meta(&conn, true);
                 (conn, meta)
             }) {
                 Ok((conn, Ok(meta))) if verify_meta_for(&meta, view).is_ok() => {
@@ -456,6 +486,11 @@ impl IndexUpdater {
                     return Ok(Self { path, conn });
                 }
                 _ => {
+                    if let Ok(mut cache) = VERIFIED_INDEX_CACHE.lock() {
+                        let canonical =
+                            fs::canonicalize(&path).unwrap_or_else(|_| path.to_path_buf());
+                        cache.remove(&canonical);
+                    }
                     let _ = fs::remove_file(&path);
                     let _ = fs::remove_file(format!("{}-wal", path.display()));
                     let _ = fs::remove_file(format!("{}-shm", path.display()));

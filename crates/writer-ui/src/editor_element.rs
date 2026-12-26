@@ -1666,7 +1666,8 @@ impl EditorView {
 
         // Pre-compute multi-line Tree-sitter (primary) / syntect (fallback) syntax highlighting
         // for every fenced code block so AST scopes, comments, and strings stay accurate across lines.
-        let mut code_line_tokens: HashMap<usize, Vec<StyledCodeSpan>> = HashMap::new();
+        let mut code_line_tokens: HashMap<usize, (std::sync::Arc<Vec<Vec<StyledCodeSpan>>>, usize)> =
+            HashMap::new();
         {
             let mut i = 0usize;
             while i < parsed.blocks.len() {
@@ -1701,8 +1702,9 @@ impl EditorView {
                     }
                     if !body_lines.is_empty() {
                         let highlighted = highlight_code_lines_styled(&lang, &body_lines, dark);
-                        for (b_idx, spans) in body_indices.into_iter().zip(highlighted) {
-                            code_line_tokens.insert(b_idx, spans);
+                        for (line_idx, b_idx) in body_indices.into_iter().enumerate() {
+                            code_line_tokens
+                                .insert(b_idx, (std::sync::Arc::clone(&highlighted), line_idx));
                         }
                     }
                     i = j;
@@ -1787,8 +1789,10 @@ impl EditorView {
                                     fg_ranges.push((0..d_len, palette.marker_muted));
                                 }
                                 CodeLineRole::Body => {
-                                    if let Some(tokens) = code_line_tokens.get(&idx) {
-                                        for tok in tokens {
+                                    if let Some((block_tokens, line_idx)) =
+                                        code_line_tokens.get(&idx)
+                                    {
+                                        for tok in &block_tokens[*line_idx] {
                                             let r = tok.range.start.min(d_len)
                                                 ..tok.range.end.min(d_len);
                                             if r.start < r.end {

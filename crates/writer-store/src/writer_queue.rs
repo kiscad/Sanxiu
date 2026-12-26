@@ -9,7 +9,7 @@ use crate::file_library::{
 };
 use crate::library::{WorkspaceExtras, WorkspaceState, persist_workspace};
 use crate::schema::StoreError;
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeSet, HashMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -146,6 +146,7 @@ impl WriterStore {
         let worker = thread::spawn(move || {
             let mut failures: HashMap<SheetId, (String, String)> = HashMap::new();
             let mut receipts: HashMap<String, DurableReceipt> = HashMap::new();
+            let mut receipt_order: VecDeque<String> = VecDeque::new();
             while let Ok(cmd) = rx.recv() {
                 match cmd {
                     StoreCommand::CommitTx {
@@ -167,6 +168,7 @@ impl WriterStore {
                             &worker_faults,
                             &mut failures,
                             &mut receipts,
+                            &mut receipt_order,
                         );
                         if track_failure {
                             match &res {
@@ -782,6 +784,8 @@ impl Drop for WriterStore {
     }
 }
 
+const MAX_CACHED_RECEIPTS: usize = 2048;
+
 #[allow(clippy::too_many_arguments)]
 fn execute_commit_tx(
     writer: &Writer,
@@ -793,6 +797,7 @@ fn execute_commit_tx(
     faults: &Arc<Mutex<FaultInjector>>,
     failures: &HashMap<SheetId, (String, String)>,
     receipts: &mut HashMap<String, DurableReceipt>,
+    receipt_order: &mut VecDeque<String>,
 ) -> Result<DurableReceipt, StoreError> {
     let f = faults.lock().map_err(|_| StoreError::ReadOnly)?.clone();
     if f.force_read_only || writer.frozen() {
@@ -846,7 +851,16 @@ fn execute_commit_tx(
         rev: saved.rev,
         bound_assets: saved.bound_assets,
     };
-    receipts.insert(tx.id.0, receipt.clone());
+    if receipts.insert(tx.id.0.clone(), receipt.clone()).is_none() {
+        receipt_order.push_back(tx.id.0);
+        while receipts.len() > MAX_CACHED_RECEIPTS {
+            if let Some(oldest) = receipt_order.pop_front() {
+                receipts.remove(&oldest);
+            } else {
+                break;
+            }
+        }
+    }
     if f.fail_after_commit_before_ack {
         return Err(StoreError::InjectedFault("after_commit_before_ack".into()));
     }

@@ -47,8 +47,9 @@ pub fn save_local_state(vault_root: &Path, state: &LocalSyncState) -> Result<(),
         .tempfile_in(&dir)?;
     tmp.write_all(&bytes)?;
     tmp.as_file().sync_all()?;
-    tmp.persist(dir.join("p2p_sync.json"))
-        .map_err(|e| e.error)?;
+    let target = dir.join("p2p_sync.json");
+    tmp.persist(&target).map_err(|e| e.error)?;
+    sync_parent(&target);
     Ok(())
 }
 

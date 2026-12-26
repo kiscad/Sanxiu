@@ -54,7 +54,7 @@ fn standalone_and_nested_code_share_line_metrics_and_hit_targets(cx: &mut TestAp
             assert_eq!(top(1001 + i) - top(1000 + i), px(20.));
             assert_eq!(top(1002 + i) - top(1001 + i), px(20.));
         }
-        assert_eq!(s.projection().ime_text, src);
+        assert_eq!(s.projection().ime_text(src), src);
         leaves[&1004].bounds().center()
     });
     v.simulate_click(hit, Default::default());
@@ -105,7 +105,7 @@ fn xl_code_empty_and_incomplete_fences_stay_visible_and_editable(cx: &mut TestAp
     v.update(|_, c| {
         let s = s.read(c);
         assert_eq!(s.hit_map.leaves.len(), 7);
-        assert_eq!(s.projection().ime_text, src);
+        assert_eq!(s.projection().ime_text(src), src);
     });
     v.simulate_keystrokes("ctrl-end x");
     v.update(|_, c| assert_eq!(s.read(c).snapshot.text_string(), format!("{src}x")));

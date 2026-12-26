@@ -103,7 +103,7 @@ fn projection_keeps_ime_and_objects_anchored_after_hidden_gutter(cx: &mut TestAp
                     "```"
                 ]
             );
-            assert_eq!(p.ime_text, src.replace("(fn)", "\u{fffc}"));
+            assert_eq!(p.ime_text(src), src.replace("(fn)", "\u{fffc}"));
             for (line, body) in [(0, "章"), (1, "节"), (2, "续行"), (5, "- [ ] 逐字")] {
                 let pos = ByteOffset(src.find(body).unwrap());
                 assert_eq!(p.source_to_display(pos), (line, 0));
@@ -373,7 +373,7 @@ fn list_code_is_one_foldable_item_with_individually_editable_lines(cx: &mut Test
             p.display_to_source(3, 2),
             ByteOffset(src.find("print").unwrap())
         );
-        assert_eq!(p.ime_text, src);
+        assert_eq!(p.ime_text(src), src);
     });
     v.simulate_keystrokes("ctrl-up");
     draw(v);

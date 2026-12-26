@@ -81,6 +81,18 @@ pub enum ProjectedSegment {
     },
 }
 
+impl ProjectedSegment {
+    fn source_start(&self) -> usize {
+        match self {
+            ProjectedSegment::Text { source_range, .. }
+            | ProjectedSegment::LinkMarkup { source_range, .. }
+            | ProjectedSegment::Object { source_range, .. }
+            | ProjectedSegment::Equation { source_range, .. } => source_range.start,
+            ProjectedSegment::Composition { source_anchor, .. } => *source_anchor,
+        }
+    }
+}
+
 /// Optional active IME preedit composition rendered inline without mutating `SheetSnapshot`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreeditOverlay {
@@ -97,9 +109,7 @@ pub struct PreeditOverlay {
 pub struct DocumentProjection {
     pub blocks: Vec<DisplayBlock>,
     pub(crate) outline: crate::outline::Outline,
-    /// Concatenated IME projection text (paragraphs joined by `\n`, objects as single U+FFFC, preedit inline).
-    pub ime_text: String,
-    /// Byte-to-source mapping for `ime_text` is derived via segments.
+    /// Total UTF-8 byte length of the source document.
     pub total_source_bytes: usize,
 }
 
@@ -121,7 +131,6 @@ impl DocumentProjection {
         para_ranges.push(start..source.len());
 
         let mut blocks = Vec::with_capacity(para_ranges.len());
-        let mut ime_text = String::with_capacity(source.len());
 
         let mut objects = snapshot.objects.iter().collect::<Vec<&InlineObject>>();
         objects.sort_by_key(|o| o.start);
@@ -141,14 +150,12 @@ impl DocumentProjection {
                 && !objects.peek().is_some_and(|o| o.start.0 < row.body)
             {
                 cursor = row.body;
-                ime_text.push_str(&source[row.start..cursor]);
             }
 
             // Helper to emit plain text while splicing preedit if it falls inside `[from, to)`.
             let emit_plain = |from: usize,
                               to: usize,
                               display_text: &mut String,
-                              ime_text: &mut String,
                               segments: &mut Vec<ProjectedSegment>| {
                 if let Some(comp) = preedit {
                     let cs = comp.replace_source_range.start;
@@ -158,7 +165,6 @@ impl DocumentProjection {
                         if start < to {
                             let d_start = display_text.len();
                             display_text.push_str(&source[start..to]);
-                            ime_text.push_str(&source[start..to]);
                             segments.push(ProjectedSegment::Text {
                                 source_range: start..to,
                                 display_range: d_start..display_text.len(),
@@ -171,7 +177,6 @@ impl DocumentProjection {
                             let d_start = display_text.len();
                             let slice = &source[from..cs];
                             display_text.push_str(slice);
-                            ime_text.push_str(slice);
                             segments.push(ProjectedSegment::Text {
                                 source_range: from..cs,
                                 display_range: d_start..display_text.len(),
@@ -179,7 +184,6 @@ impl DocumentProjection {
                         }
                         let d_start = display_text.len();
                         display_text.push_str(&comp.text);
-                        ime_text.push_str(&comp.text);
                         segments.push(ProjectedSegment::Composition {
                             source_anchor: cs,
                             display_range: d_start..display_text.len(),
@@ -188,7 +192,6 @@ impl DocumentProjection {
                             let d_start2 = display_text.len();
                             let slice = &source[ce..to];
                             display_text.push_str(slice);
-                            ime_text.push_str(slice);
                             segments.push(ProjectedSegment::Text {
                                 source_range: ce..to,
                                 display_range: d_start2..display_text.len(),
@@ -201,7 +204,6 @@ impl DocumentProjection {
                     let d_start = display_text.len();
                     let slice = &source[from..to];
                     display_text.push_str(slice);
-                    ime_text.push_str(slice);
                     segments.push(ProjectedSegment::Text {
                         source_range: from..to,
                         display_range: d_start..display_text.len(),
@@ -220,13 +222,7 @@ impl DocumentProjection {
                     continue;
                 }
                 if obj.start.0 >= cursor {
-                    emit_plain(
-                        cursor,
-                        obj.start.0,
-                        &mut display_text,
-                        &mut ime_text,
-                        &mut segments,
-                    );
+                    emit_plain(cursor, obj.start.0, &mut display_text, &mut segments);
                 }
                 let d_start = display_text.len();
                 let badge = match &obj.kind {
@@ -238,8 +234,6 @@ impl DocumentProjection {
                     _ => obj.display_badge(),
                 };
                 display_text.push_str(badge);
-                // In IME projection, an inline object occupies a single UTF-16 unit (U+FFFC).
-                ime_text.push('\u{FFFC}');
                 segments.push(ProjectedSegment::Object {
                     object_id: obj.id.clone(),
                     is_link: matches!(obj.kind, ObjectKind::Link { .. }),
@@ -250,17 +244,7 @@ impl DocumentProjection {
             }
 
             if cursor <= para_range.end {
-                emit_plain(
-                    cursor,
-                    para_range.end,
-                    &mut display_text,
-                    &mut ime_text,
-                    &mut segments,
-                );
-            }
-
-            if block_index + 1 < para_ranges.len() {
-                ime_text.push('\n');
+                emit_plain(cursor, para_range.end, &mut display_text, &mut segments);
             }
 
             blocks.push(DisplayBlock {
@@ -276,9 +260,43 @@ impl DocumentProjection {
         Self {
             blocks,
             outline,
-            ime_text,
             total_source_bytes,
         }
+    }
+
+    /// Reconstruct the concatenated IME projection text (paragraphs joined by `\n`,
+    /// objects as single U+FFFC, preedit inline) on demand without allocating per frame.
+    pub fn ime_text(&self, source: &str) -> String {
+        let mut out = String::with_capacity(self.total_source_bytes);
+        for (idx, block) in self.blocks.iter().enumerate() {
+            if let Some(row) = self.outline.row(block.block_index)
+                && block
+                    .segments
+                    .first()
+                    .is_none_or(|s| s.source_start() >= row.body)
+            {
+                out.push_str(&source[row.start..row.body]);
+            }
+            for seg in &block.segments {
+                match seg {
+                    ProjectedSegment::Text { source_range, .. }
+                    | ProjectedSegment::LinkMarkup { source_range, .. }
+                    | ProjectedSegment::Equation { source_range, .. } => {
+                        out.push_str(&source[source_range.clone()]);
+                    }
+                    ProjectedSegment::Object { .. } => {
+                        out.push('\u{FFFC}');
+                    }
+                    ProjectedSegment::Composition { display_range, .. } => {
+                        out.push_str(&block.display_text[display_range.clone()]);
+                    }
+                }
+            }
+            if idx + 1 < self.blocks.len() {
+                out.push('\n');
+            }
+        }
+        out
     }
 
     /// Fold only complete links within a single uninterrupted text run. The

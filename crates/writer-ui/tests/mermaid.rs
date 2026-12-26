@@ -63,7 +63,7 @@ fn diagram_only_sheet_previews_at_both_edges_and_refreshes_after_edits(cx: &mut 
             s.read(cx).selection,
             Selection::caret(ByteOffset(src.find("flowchart").unwrap()))
         );
-        assert_eq!(s.read(cx).projection().ime_text, src);
+        assert_eq!(s.read(cx).projection().ime_text(src), src);
     });
     v.simulate_keystrokes("home x ctrl-end");
     redraw(v);
@@ -130,7 +130,7 @@ fn list_item_renders_as_diagram_and_respects_preview_preference(cx: &mut TestApp
     redraw(v);
     assert!(v.debug_bounds("mermaid-2").is_none());
     assert!(v.debug_bounds("code-card-2").is_some());
-    v.update(|_, cx| assert_eq!(s.read(cx).projection().ime_text, src));
+    v.update(|_, cx| assert_eq!(s.read(cx).projection().ime_text(src), src));
 }
 
 #[gpui_kit::test]
@@ -150,7 +150,7 @@ fn incomplete_invalid_and_unrelated_fences_remain_code(cx: &mut TestAppContext) 
     ] {
         assert!(v.debug_bounds(name).is_none());
     }
-    v.update(|_, cx| assert_eq!(s.read(cx).projection().ime_text, src));
+    v.update(|_, cx| assert_eq!(s.read(cx).projection().ime_text(src), src));
 }
 
 #[gpui_kit::test]

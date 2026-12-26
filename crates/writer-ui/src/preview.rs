@@ -169,17 +169,6 @@ pub fn parse_markdown_image_line(line: &str) -> Option<ParsedImageLine> {
     Some(ParsedImageLine { alt, src })
 }
 
-/// Detect a standalone display math equation line `$$latex$$` (trimmed).
-pub fn parse_display_equation_line(line: &str) -> Option<String> {
-    let trimmed = line.trim();
-    let inner = trimmed.strip_prefix("$$")?.strip_suffix("$$")?;
-    let latex = inner.trim();
-    if latex.is_empty() || latex.contains("$$") {
-        return None;
-    }
-    Some(latex.to_string())
-}
-
 /// Resolve an image `src` string into a local `PathBuf` (expanding `~/` and `file://` if present).
 pub fn resolve_image_path(src: &str) -> Option<PathBuf> {
     let s = src.trim();

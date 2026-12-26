@@ -440,6 +440,9 @@ pub fn apply_transaction(
     Ok((next_snapshot, entry))
 }
 
+/// Maximum undo history entries retained per open sheet to bound memory usage.
+const MAX_HISTORY_ENTRIES: usize = 500;
+
 /// Undo/redo stack that ALWAYS advances sheet `Revision` monotonically.
 #[derive(Debug, Default, Clone)]
 pub struct HistoryStack {
@@ -461,6 +464,9 @@ impl HistoryStack {
     }
 
     pub fn push(&mut self, entry: HistoryEntry) {
+        if self.undo_stack.len() >= MAX_HISTORY_ENTRIES {
+            self.undo_stack.remove(0);
+        }
         self.undo_stack.push(entry);
         self.redo_stack.clear();
     }

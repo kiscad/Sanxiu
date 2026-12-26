@@ -8,7 +8,7 @@ use gpui_kit::{
     App, Bounds, FontFallbacks, Global, Pixels, Point, TextRun, Window,
     base::text::editor_host::LeafGeometry, px,
 };
-use std::{ops::Range, rc::Rc};
+use std::{cell::RefCell, collections::HashMap, ops::Range, rc::Rc};
 use writer_core::{BlockKind, InlineSpanKind, ParsedBlock};
 
 // Our auxiliary face supplies one private blank advance, 40/1000 em.
@@ -19,6 +19,16 @@ const GAP: char = '\u{10fffd}';
 const FONT: &str = "Sanxiu Tracking";
 struct Installed(bool);
 impl Global for Installed {}
+
+type FallbacksCacheKey = (String, Vec<String>, u32);
+
+thread_local! {
+    /// Small cache of verified tracking fallback chains keyed by
+    /// `(primary_family, incoming_fallbacks, scale_factor_bits)` to avoid
+    /// re-resolving fonts and shaping `GAP` on every `render_sheet()` call.
+    static FALLBACKS_CACHE: RefCell<HashMap<FallbacksCacheKey, FontFallbacks>> =
+        RefCell::new(HashMap::new());
+}
 
 pub(super) fn fallbacks(
     window: &Window,
@@ -37,10 +47,21 @@ pub(super) fn fallbacks(
     if !cx.global::<Installed>().0 {
         return None;
     }
-    let mut families = font
+
+    let existing_fallbacks = font
         .fallbacks
         .as_ref()
         .map_or_else(Vec::new, |f| f.fallback_list().to_vec());
+    let cache_key = (
+        font.family.to_string(),
+        existing_fallbacks.clone(),
+        window.scale_factor().to_bits(),
+    );
+    if let Some(cached) = FALLBACKS_CACHE.with(|c| c.borrow().get(&cache_key).cloned()) {
+        return Some(cached);
+    }
+
+    let mut families = existing_fallbacks;
     families.push(FONT.into());
     let fallbacks = FontFallbacks::from_fonts(families);
     font.fallbacks = Some(fallbacks.clone());
@@ -67,7 +88,17 @@ pub(super) fn fallbacks(
         }],
         None,
     );
-    ((probe.width() - px(4.)).abs() < px(0.05)).then_some(fallbacks)
+    let verified = ((probe.width() - px(4.)).abs() < px(0.05)).then_some(fallbacks);
+    if let Some(ref resolved) = verified {
+        FALLBACKS_CACHE.with(|c| {
+            let mut map = c.borrow_mut();
+            if map.len() >= 16 {
+                map.clear();
+            }
+            map.insert(cache_key, resolved.clone());
+        });
+    }
+    verified
 }
 
 fn han(c: char) -> bool {
@@ -287,6 +318,6 @@ mod tests {
             }
         }
         assert_eq!(snap.text_string(), source);
-        assert!(!projection.ime_text.contains(GAP));
+        assert!(!projection.ime_text(source).contains(GAP));
     }
 }
