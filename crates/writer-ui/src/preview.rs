@@ -92,28 +92,12 @@ pub fn is_image_path(path: &Path) -> bool {
     )
 }
 
-/// Supported dotLottie v2 animation asset extension.
-pub fn is_dotlottie_path(path: &Path) -> bool {
-    if path.to_string_lossy().starts_with("asset://") {
-        return path
-            .to_string_lossy()
-            .to_ascii_lowercase()
-            .ends_with(".lottie");
-    }
-    path.extension()
-        .and_then(|ext| ext.to_str())
-        .is_some_and(|ext| ext.eq_ignore_ascii_case("lottie"))
-}
-
 /// Return the MIME type used when importing a supported editor asset.
 ///
 /// The URI preserves the original extension independently of the on-disk
 /// name. This metadata lets backup/export consumers identify
 /// the payload without guessing from its content.
 pub fn asset_mime_for_path(path: &Path) -> Option<&'static str> {
-    if is_dotlottie_path(path) {
-        return Some("application/zip+dotlottie");
-    }
     let ext = path.extension()?.to_str()?.to_ascii_lowercase();
     Some(match ext.as_str() {
         "png" => "image/png",
@@ -128,12 +112,6 @@ pub fn asset_mime_for_path(path: &Path) -> Option<&'static str> {
         "qoi" => "image/qoi",
         _ => return None,
     })
-}
-
-/// Resolve a content-addressed vault asset URI into its immutable blob path.
-/// The URI identifies the content and its type independently of its local name.
-pub fn resolve_asset_path(src: &str, asset_root: Option<&Path>) -> Option<PathBuf> {
-    writer_store::assets::resolve_blob_path(asset_root?, image_asset_hash(src)?)
 }
 
 pub(crate) fn image_asset_hash(src: &str) -> Option<&str> {
@@ -157,34 +135,10 @@ pub(crate) fn image_asset_hash(src: &str) -> Option<&str> {
             | "tiff"
             | "ico"
             | "qoi"
-            | "lottie"
     ) {
         return None;
     }
     Some(hash)
-}
-
-/// Inspection never looks for or generates display files next to the archive.
-pub type DotLottiePreview = writer_io::dotlottie::DotLottieAnimationInfo;
-
-pub fn inspect_dotlottie(path: &Path) -> Option<DotLottiePreview> {
-    let file = writer_store::assets::open_regular(path).ok()?;
-    let info = writer_io::dotlottie::inspect_dotlottie_reader(file).ok()?;
-    info.animations
-        .into_iter()
-        .find(|a| a.id == info.initial_animation)
-}
-
-/// Format a local dotLottie asset as a standalone Markdown image-like line.
-/// The editor renders `.lottie` content directly from the archive.
-pub fn format_markdown_dotlottie_for_path(path: &Path) -> String {
-    let alt = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("animation")
-        .trim();
-    let alt = if alt.is_empty() { "animation" } else { alt };
-    format!("![{alt}]({})", path.display())
 }
 
 /// Format a local image path as a standalone Markdown image line `![alt](path)`.
@@ -696,46 +650,8 @@ mod link_tests {
     }
 
     #[test]
-    fn dotlottie_paths_are_inserted_as_image_like_lines() {
-        let path = Path::new("assets/zb-h1-overlap.lottie");
-        assert!(is_dotlottie_path(path));
-        assert!(!is_dotlottie_path(Path::new("assets/diagram.json")));
-        assert_eq!(
-            format_markdown_dotlottie_for_path(path),
-            "![zb-h1-overlap](assets/zb-h1-overlap.lottie)"
-        );
-    }
-
-    #[test]
-    fn asset_dotlottie_uri_resolves_only_inside_the_vault_root() {
-        let dir =
-            std::env::temp_dir().join(format!("sanxiu-preview-asset-test-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
-        let hash = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-        let path = dir.join(&hash[..2]).join(hash);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"dotlottie").unwrap();
-        assert_eq!(
-            resolve_asset_path(&format!("asset://{hash}.lottie"), Some(&dir)),
-            Some(path)
-        );
-        assert!(resolve_asset_path("asset://../escape.lottie", Some(&dir)).is_none());
-        let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
     fn asset_image_uri_resolves_and_mime_is_classified() {
-        let dir = std::env::temp_dir().join(format!(
-            "sanxiu-preview-image-asset-test-{}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).unwrap();
         let hash = "abcdef0123456789abcdef0123456789abcdef0123456789abcdef0123456789";
-        let path = dir.join(&hash[..2]).join(hash);
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-        std::fs::write(&path, b"png").unwrap();
         let uri = format!("asset://{hash}.png");
         for suffix in [
             format!("({uri})"),
@@ -745,10 +661,7 @@ mod link_tests {
             let image = parse_markdown_image_line(&format!("![图]{suffix}")).unwrap();
             assert_eq!(image.alt, "图");
             assert_eq!(image.src, uri);
-            assert_eq!(
-                resolve_asset_path(&image.src, Some(&dir)).as_ref(),
-                Some(&path)
-            );
+            assert_eq!(image_asset_hash(&image.src), Some(hash));
         }
         assert_eq!(
             parse_markdown_image_line("![图](a(b).png \"标题\")")
@@ -785,7 +698,6 @@ mod link_tests {
             Some("image/svg+xml")
         );
         assert!(asset_mime_for_path(Path::new("notes.txt")).is_none());
-        let _ = std::fs::remove_dir_all(dir);
     }
 
     #[test]

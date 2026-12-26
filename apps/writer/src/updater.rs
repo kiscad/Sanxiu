@@ -25,9 +25,8 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tar::Archive;
 use writer_store::{
-    drive::{BUNDLE_VERSION, repository::INDEX_VERSION},
     profile::Profile,
-    schema::CURRENT_SCHEMA_VERSION,
+    schema::{BUNDLE_VERSION, CURRENT_SCHEMA_VERSION, REPOSITORY_INDEX_VERSION as INDEX_VERSION},
 };
 
 pub(crate) const DEFAULT_RELEASE_API_URL: &str =

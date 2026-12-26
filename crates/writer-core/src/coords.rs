@@ -1,4 +1,3 @@
-use crate::model::SheetId;
 use ropey::Rope;
 use serde::{Deserialize, Serialize};
 use unicode_segmentation::GraphemeCursor;
@@ -29,12 +28,6 @@ impl Utf16Offset {
     }
 }
 
-/// Extended grapheme cluster index (UAX #29).
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Default, Serialize, Deserialize,
-)]
-pub struct GraphemeIndex(pub usize);
-
 /// Directional bias for an anchor when an edit occurs at its exact position.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum AnchorBias {
@@ -48,44 +41,6 @@ pub enum CaretAffinity {
     Upstream,
     #[default]
     Downstream,
-}
-
-/// Stable cross-edit anchor referencing a position inside a sheet.
-#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub struct Anchor {
-    pub sheet_id: SheetId,
-    pub offset: ByteOffset,
-    pub bias: AnchorBias,
-}
-
-impl Anchor {
-    pub fn new(sheet_id: SheetId, offset: ByteOffset, bias: AnchorBias) -> Self {
-        Self {
-            sheet_id,
-            offset,
-            bias,
-        }
-    }
-
-    /// Relocate this anchor across a single text edit `[edit_start, edit_end) -> replacement_len`.
-    pub fn relocate(
-        &self,
-        edit_start: ByteOffset,
-        edit_end: ByteOffset,
-        replacement_len: usize,
-    ) -> Self {
-        Self {
-            sheet_id: self.sheet_id.clone(),
-            offset: relocate_offset(
-                self.offset,
-                self.bias,
-                edit_start,
-                edit_end,
-                replacement_len,
-            ),
-            bias: self.bias,
-        }
-    }
 }
 
 /// Relocate a byte offset with a given bias across `[edit_start, edit_end) -> replacement_len`.

@@ -1,7 +1,7 @@
 //! M04 library rules: sorting (L02), 50-sheet multi-select view cap (L07),
 //! and customizable keybinding registry with conflict detection (Section 6.2).
 
-use crate::model::{ActionId, SheetId};
+use crate::model::SheetId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -137,22 +137,6 @@ impl KeybindingRegistry {
         }
         conflicts.sort_by(|a, b| a.chord.cmp(&b.chord));
         conflicts
-    }
-
-    pub fn action_id_name(id: ActionId) -> &'static str {
-        match id {
-            ActionId::SheetNew => "sheet.new",
-            ActionId::SheetSplit => "sheet.split",
-            ActionId::SheetGlue => "sheet.glue",
-            ActionId::SheetUnglue => "sheet.unglue",
-            ActionId::SheetMerge => "sheet.merge",
-            ActionId::SheetCreateVersion => "sheet.create_version",
-            ActionId::EditUndo => "edit.undo",
-            ActionId::EditRedo => "edit.redo",
-            ActionId::ObjectOpenFootnote => "object.open_footnote",
-            ActionId::ObjectClosePopover => "object.close_popover",
-            ActionId::ExportPreview => "export.preview",
-        }
     }
 }
 

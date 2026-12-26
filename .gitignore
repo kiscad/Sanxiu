@@ -8,3 +8,5 @@
 ui-review/
 review-r3/
 Agent实战/
+.ruff_cache/
+dotlottie-lab/

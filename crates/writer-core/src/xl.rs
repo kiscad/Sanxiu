@@ -1113,18 +1113,6 @@ fn find_unescaped(haystack: &str, needle: &str) -> Option<usize> {
     None
 }
 
-/// Apply or toggle an inline XL wrapper (e.g. `**` for bold, `_` for emphasis) on `[start, end)`.
-pub fn wrap_selection_text(selected: &str, prefix: &str, suffix: &str) -> String {
-    if selected.starts_with(prefix)
-        && selected.ends_with(suffix)
-        && selected.len() >= prefix.len() + suffix.len()
-    {
-        selected[prefix.len()..selected.len() - suffix.len()].to_string()
-    } else {
-        format!("{prefix}{selected}{suffix}")
-    }
-}
-
 /// Source byte ranges of Markdown link and image destinations. Preserve
 /// angle brackets and quoted titles when replacing a destination. Use the
 /// editor's scanner so code samples and escaped labels stay inert.

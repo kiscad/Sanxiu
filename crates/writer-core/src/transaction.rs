@@ -659,7 +659,7 @@ pub fn merge_sheets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::coords::{Anchor, byte_to_utf16, utf16_to_byte};
+    use crate::coords::{byte_to_utf16, relocate_offset, utf16_to_byte};
     use crate::model::GroupId;
 
     #[test]
@@ -728,9 +728,6 @@ mod tests {
             },
         });
 
-        let anchor_before = Anchor::new(snap.id.clone(), ByteOffset(3), AnchorBias::Left);
-        let anchor_after = Anchor::new(snap.id.clone(), ByteOffset(3), AnchorBias::Right);
-
         // Insert "大" (3 bytes) at byte 0 -> footnote shifts from [3,7) to [6,10)
         let tx = EditTransaction::simple_text(
             &snap,
@@ -751,15 +748,11 @@ mod tests {
 
         // Zero-width insert at anchor pos 3: Left stays 3, Right moves to 6
         assert_eq!(
-            anchor_before
-                .relocate(ByteOffset(3), ByteOffset(3), 3)
-                .offset,
+            relocate_offset(ByteOffset(3), AnchorBias::Left, ByteOffset(3), ByteOffset(3), 3),
             ByteOffset(3)
         );
         assert_eq!(
-            anchor_after
-                .relocate(ByteOffset(3), ByteOffset(3), 3)
-                .offset,
+            relocate_offset(ByteOffset(3), AnchorBias::Right, ByteOffset(3), ByteOffset(3), 3),
             ByteOffset(6)
         );
 

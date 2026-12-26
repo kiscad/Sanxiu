@@ -17,7 +17,7 @@ import tempfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
-SOURCES = ("Cargo.toml", "Cargo.lock", "apps", "crates", "tools", "vendor", "xtask", "tests")
+SOURCES = ("Cargo.toml", "Cargo.lock", "apps", "crates", "tools", "tests")
 # Same root order and depth-first component order as apps/writer/build.rs.
 BUILD_INPUTS = (
     "Cargo.toml",
@@ -27,7 +27,6 @@ BUILD_INPUTS = (
     "apps/writer/src",
     "apps/writer/assets",
     "crates",
-    "vendor",
 )
 ICONS = ("sanxiu.svg", "sanxiu-128.png", "sanxiu-512.png", "sanxiu.png")
 LAUNCHERS = ("io.github.kiscad.Sanxiu.desktop", "io.github.kiscad.Sanxiu.Dev.desktop")
@@ -41,7 +40,6 @@ REQUIRED = (
     "apps/writer/src/build_info.rs",
     "apps/writer/src/sync/mod.rs",
     "crates/writer-ui/src/editor_element/SanxiuTracking.ttf",
-    "vendor/dotlottie-rs/deps/thorvg/inc/thorvg.h",
     *("apps/writer/assets/" + icon for icon in ICONS),
     *("apps/writer/packaging/" + name for name in LAUNCHERS),
 )

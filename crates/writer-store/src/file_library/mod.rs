@@ -1,22 +1,16 @@
 //! Native Plan B file library: per-note lossless UTF-8 JSON originals, sharded
 //! manifests, content-addressed assets, disposable local search index, joint backups,
 //! and independent multi-device sync.
-pub mod capture_bridge;
 mod disk;
-pub mod editor;
-pub mod exchange;
 pub mod fast;
 mod format;
 mod gc;
 pub mod index;
 mod live;
 mod model;
-pub mod navigation;
 pub mod operations;
 pub mod read_note;
 pub mod receipts;
-pub mod space;
-pub mod sync;
 #[cfg(test)]
 mod durability;
 

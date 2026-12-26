@@ -192,36 +192,6 @@ pub fn rank_quick_open(sheets: &[(SheetSnapshot, String)], query: &str) -> Vec<Q
     ranked
 }
 
-/// Build safe non-overlapping body `TextEdit`s for Replace All, rejecting edits that would split inline objects.
-pub fn build_replace_all_edits(
-    snapshot: &SheetSnapshot,
-    query: &str,
-    replacement: &str,
-    opts: SearchOptions,
-) -> Vec<crate::transaction::TextEdit> {
-    let hits = find_in_sheet(snapshot, query, opts);
-    let mut edits = Vec::new();
-    for hit in hits {
-        if hit.field != MatchField::Body {
-            continue;
-        }
-        let s = hit.byte_range.start;
-        let e = hit.byte_range.end;
-        let touches_object = snapshot
-            .objects
-            .iter()
-            .any(|o| s < o.end.0 && e > o.start.0);
-        if !touches_object {
-            edits.push(crate::transaction::TextEdit::replace(
-                ByteOffset(s),
-                ByteOffset(e),
-                replacement,
-            ));
-        }
-    }
-    edits
-}
-
 /// A search result is a write capability only for the specific revision
 /// and field that produced it. Keep objects (including nested notes) intact.
 pub fn can_replace_hit(snapshot: &SheetSnapshot, hit: &SearchHit) -> bool {

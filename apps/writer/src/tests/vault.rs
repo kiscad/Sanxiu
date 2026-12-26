@@ -427,19 +427,6 @@ fn recent_is_local_to_the_open_vault_even_with_matching_ids(cx: &mut TestAppCont
             s.editor_session
                 .update(c, |e, _| e.set_selection(Selection::caret(ByteOffset(3))));
             assert_eq!(s.navigation.recent, [other.clone(), sid()]);
-            let parent = a.parent().unwrap();
-            let pack = parent.join("offline");
-            writer_store::drive::VaultBundle::create(&s.store, &pack, 20).unwrap();
-            let restored = writer_store::drive::VaultBundle::restore(
-                &pack,
-                parent.join("other-device"),
-                writer_store::drive::MAX_BUNDLE_BYTES,
-            )
-            .unwrap();
-            let state = LibraryRepository::new(restored.db_path())
-                .load_workspace_with_extras()
-                .unwrap();
-            assert!(state.1.is_none());
         })
     });
     v.update(|w, c| ws.update(c, |s, c| switch(s, &b, w, c)));

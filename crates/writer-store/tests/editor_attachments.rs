@@ -1,10 +1,7 @@
 use writer_core::{
     ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
 };
-use writer_store::{
-    drive::{MAX_BUNDLE_BYTES, VaultBundle},
-    writer_queue::{FaultInjector, WriterStore},
-};
+use writer_store::writer_queue::{FaultInjector, WriterStore};
 #[test]
 fn abandoned_or_rejected_assets_do_not_change_the_synced_snapshot_and_retries_are_atomic() {
     let root = tempfile::tempdir().unwrap();
@@ -12,7 +9,6 @@ fn abandoned_or_rejected_assets_do_not_change_the_synced_snapshot_and_retries_ar
     let id = SheetId("a".into());
     let first = SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "hello");
     store.create_sheet(first.clone(), 1).unwrap();
-    let before = VaultBundle::logical_digest(&store).unwrap();
     let abandoned = store
         .stage_editor_asset(b"unused", "image/png", "never.png")
         .unwrap();
@@ -22,7 +18,6 @@ fn abandoned_or_rejected_assets_do_not_change_the_synced_snapshot_and_retries_ar
     let file = store
         .stage_editor_asset(b"payload", "image/png", "a.png")
         .unwrap();
-    assert_eq!(VaultBundle::logical_digest(&store).unwrap(), before);
     let text = format!("![photo](asset://{}.png)\n", file.hash());
     let tx = EditTransaction::simple_text(
         &first,
@@ -59,12 +54,4 @@ fn abandoned_or_rejected_assets_do_not_change_the_synced_snapshot_and_retries_ar
     store.set_faults(Default::default());
     commit().unwrap();
     assert_eq!(store.verify_integrity().unwrap(), 1);
-    let pack = root.path().join("handoff");
-    VaultBundle::create(&store, &pack, 3).unwrap();
-    let remote = VaultBundle::restore(&pack, root.path().join("third"), MAX_BUNDLE_BYTES).unwrap();
-    assert!(remote.assets().verify_blob(file.hash()).unwrap());
-    assert_eq!(
-        remote.load_sheet(&id).unwrap().text_string(),
-        format!("{text}hello")
-    );
 }

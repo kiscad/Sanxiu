@@ -64,9 +64,6 @@ pub(crate) fn file_type(path: &Path, data: &[u8]) -> Result<(&'static str, Strin
         .to_ascii_lowercase();
     if let Some(mime) = preview::asset_mime_for_path(path) {
         match ext.as_str() {
-            "lottie" => {
-                writer_io::dotlottie::inspect_dotlottie_bytes(data).map_err(|e| e.to_string())?;
-            }
             "svg" => {
                 // An SVG may refer to local resources. Never resolve them on import.
                 let mut opts = resvg::usvg::Options::default();

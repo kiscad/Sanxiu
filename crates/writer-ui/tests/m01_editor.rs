@@ -500,14 +500,14 @@ After code.";
         writer_core::BlockKind::Paragraph
     );
 
-    // Verify Tree-sitter handles mainstream languages directly and syntect handles fallback languages
+    // Verify syntect + two-face handles mainstream and extended languages directly
     for lang in [
         "rust", "py", "ts", "tsx", "go", "cpp", "java", "sql", "json", "bash", "toml", "yaml",
     ] {
         assert_eq!(
             writer_ui::code_highlight::backend_for_language(lang),
-            writer_ui::code_highlight::HighlightBackend::TreeSitter,
-            "expected Tree-sitter backend for language '{lang}'"
+            writer_ui::code_highlight::HighlightBackend::Syntect,
+            "expected Syntect backend for language '{lang}'"
         );
     }
     assert!(writer_ui::code_highlight::supports_language("ruby"));
@@ -804,8 +804,8 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
     assert!(!writer_ui::preview::is_image_path(std::path::Path::new(
         "/tmp/readme.txt"
     )));
-    assert!(writer_ui::preview::is_dotlottie_path(std::path::Path::new(
-        "/tmp/diagram.lottie"
+    assert!(writer_ui::preview::is_image_path(std::path::Path::new(
+        "/tmp/diagram.svg"
     )));
 
     let snap = SheetSnapshot::new(
@@ -836,20 +836,20 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
             );
             assert_eq!(sess.drop_target_block_for_point(below_mid), 2);
 
-            // Drop one image, one dotLottie asset, and one ignored non-image at block 1
+            // Drop one PNG, one animated WebP, and one ignored non-image at block 1
             // (between Line 0 and Line 1).
             let ok = sess.insert_images_at_block(
                 1,
                 &[
                     std::path::PathBuf::from("/tmp/diagram.png"),
-                    std::path::PathBuf::from("/tmp/animation.lottie"),
+                    std::path::PathBuf::from("/tmp/animation.webp"),
                     std::path::PathBuf::from("/tmp/notes.txt"),
                 ],
             );
             assert!(ok);
             assert_eq!(
                 sess.snapshot.text_string(),
-                "Line 0\n![diagram](/tmp/diagram.png)\n![animation](/tmp/animation.lottie)\nLine 1\nLine 2"
+                "Line 0\n![diagram](/tmp/diagram.png)\n![animation](/tmp/animation.webp)\nLine 1\nLine 2"
             );
 
             // Caret is placed on `Line 1`, so the newly dropped image line is NOT being edited
@@ -861,15 +861,15 @@ fn drag_drop_image_inserts_at_target_line(cx: &mut TestAppContext) {
 }
 
 /// Exercise the platform file-drop path itself, rather than only the session helper.
-/// A `.lottie` archive must arrive as `ExternalPaths`, be accepted by the editor root,
-/// and become a Markdown image-like source line.
+/// An animated `.webp` asset must arrive as `ExternalPaths`, be accepted by the editor root,
+/// and become a Markdown image source line.
 #[gpui_kit::test]
-fn platform_drop_accepts_dotlottie_archive(cx: &mut TestAppContext) {
+fn platform_drop_accepts_animated_webp(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         writer_ui::editor_element::init_editor_keybindings(cx);
     });
-    let snap = SheetSnapshot::new(SheetId("drop-lottie".into()), GroupId("g1".into()), "Intro");
+    let snap = SheetSnapshot::new(SheetId("drop-webp".into()), GroupId("g1".into()), "Intro");
     let session = cx.new(|cx| EditorSession::new(snap, cx));
     let (_, vcx) = cx.add_window_view(|_, _| EditorView::new(session.clone(), 460.0));
     vcx.run_until_parked();
@@ -882,7 +882,7 @@ fn platform_drop_accepts_dotlottie_archive(cx: &mut TestAppContext) {
             FileDropEvent::Entered {
                 position,
                 paths: ExternalPaths(
-                    [std::path::PathBuf::from("/tmp/animation.lottie")]
+                    [std::path::PathBuf::from("/tmp/animation.webp")]
                         .into_iter()
                         .collect(),
                 ),
@@ -893,7 +893,7 @@ fn platform_drop_accepts_dotlottie_archive(cx: &mut TestAppContext) {
         window.dispatch_event(FileDropEvent::Submit { position }.to_platform_input(), cx);
         assert_eq!(
             session.read(cx).snapshot.text_string(),
-            "![animation](/tmp/animation.lottie)\nIntro"
+            "![animation](/tmp/animation.webp)\nIntro"
         );
     });
 }

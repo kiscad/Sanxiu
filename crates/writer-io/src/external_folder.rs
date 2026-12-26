@@ -4,8 +4,7 @@
 
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
@@ -15,12 +14,6 @@ pub enum ExternalFolderError {
     Io(#[from] std::io::Error),
     #[error("external root directory is unavailable or unmounted: {0}")]
     RootUnavailable(String),
-    #[error("file conflict detected on {path}: external file changed since baseline")]
-    Conflict {
-        path: PathBuf,
-        disk_content: String,
-        local_content: String,
-    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -118,17 +111,6 @@ impl ExternalFolderMount {
         self.tracked.get(rel)
     }
 
-    /// Mark an in-memory edit on a tracked external file (dirty until saved).
-    pub fn edit_in_memory(&mut self, rel: &Path, new_content: impl Into<String>) -> bool {
-        if let Some(st) = self.tracked.get_mut(rel) {
-            st.content = new_content.into();
-            st.dirty = true;
-            true
-        } else {
-            false
-        }
-    }
-
     /// Reconcile an external disk change:
     /// - Clean buffer -> reload seamlessly & update baseline.
     /// - Dirty buffer -> report `ConflictDetected` with BOTH disk & local contents (never overwrite).
@@ -162,44 +144,6 @@ impl ExternalFolderMount {
                 local_content: st.content.clone(),
             })
         }
-    }
-
-    /// Save dirty buffer atomically (temp file -> fsync -> rename) ONLY if disk baseline still matches.
-    /// Untouched (clean) files are NEVER rewritten.
-    pub fn save_if_dirty(&mut self, rel: &Path) -> Result<bool, ExternalFolderError> {
-        if !self.root.is_dir() {
-            return Err(ExternalFolderError::RootUnavailable(
-                self.root.display().to_string(),
-            ));
-        }
-        let Some(st) = self.tracked.get_mut(rel) else {
-            return Ok(false);
-        };
-        if !st.dirty {
-            return Ok(false);
-        }
-
-        let abs = self.root.join(rel);
-        let mut tmp = tempfile::NamedTempFile::new_in(&self.root)?;
-        tmp.as_file()
-            .set_permissions(fs::symlink_metadata(&abs)?.permissions())?;
-        tmp.write_all(st.content.as_bytes())?;
-        tmp.as_file().sync_all()?;
-        let disk_content = read_regular(&abs)?;
-        if sha256_str(&disk_content) != st.baseline_sha256 {
-            return Err(ExternalFolderError::Conflict {
-                path: abs,
-                disk_content,
-                local_content: st.content.clone(),
-            });
-        }
-        tmp.persist(&abs).map_err(|e| e.error)?;
-        if let Ok(dir) = File::open(&self.root) {
-            let _ = dir.sync_all();
-        }
-        st.baseline_sha256 = sha256_str(&st.content);
-        st.dirty = false;
-        Ok(true)
     }
 }
 

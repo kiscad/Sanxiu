@@ -41,26 +41,6 @@ pub struct ImportItemReport {
     pub details: Vec<String>,
 }
 
-/// I03: TextBundle v1/v2 `info.json` retaining unknown vendor keys losslessly.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct TextBundleInfo {
-    pub version: u32,
-    #[serde(rename = "type")]
-    pub content_type: Option<String>,
-    #[serde(default)]
-    pub transient: bool,
-    #[serde(flatten)]
-    pub extra: BTreeMap<String, serde_json::Value>,
-}
-
-#[derive(Debug, Clone)]
-pub struct TextBundleData {
-    pub info: TextBundleInfo,
-    pub text: String,
-    pub assets: BTreeMap<String, Vec<u8>>,
-    pub report: ImportItemReport,
-}
-
 fn validate_safe_relative_path(rel: &Path) -> Result<(), ExchangeError> {
     if rel.is_absolute() {
         return Err(ExchangeError::UnsafePath(rel.display().to_string()));
@@ -72,90 +52,6 @@ fn validate_safe_relative_path(rel: &Path) -> Result<(), ExchangeError> {
         }
     }
     Ok(())
-}
-
-/// I03: Write a TextBundle v2 directory (`info.json`, `text.markdown`, `assets/`).
-pub fn write_textbundle(
-    dir: impl AsRef<Path>,
-    text: &str,
-    assets: &BTreeMap<String, Vec<u8>>,
-    extra_meta: BTreeMap<String, serde_json::Value>,
-) -> Result<(), ExchangeError> {
-    let root = dir.as_ref();
-    fs::create_dir_all(root.join("assets"))?;
-    let info = TextBundleInfo {
-        version: 2,
-        content_type: Some("net.daringfireball.markdown".into()),
-        transient: false,
-        extra: extra_meta,
-    };
-    fs::write(root.join("info.json"), serde_json::to_vec_pretty(&info)?)?;
-    fs::write(root.join("text.markdown"), text.as_bytes())?;
-    for (name, bytes) in assets {
-        validate_safe_relative_path(Path::new(name))?;
-        fs::write(root.join("assets").join(name), bytes)?;
-    }
-    Ok(())
-}
-
-/// I03: Read a TextBundle v1 or v2 directory, preserving unknown metadata and reporting missing assets.
-pub fn read_textbundle(dir: impl AsRef<Path>) -> Result<TextBundleData, ExchangeError> {
-    let root = dir.as_ref();
-    let info_path = root.join("info.json");
-    if !info_path.exists() {
-        return Err(ExchangeError::MissingFile("info.json".into()));
-    }
-    let info: TextBundleInfo = serde_json::from_str(&fs::read_to_string(&info_path)?)?;
-
-    // Locate text.* (text.markdown, text.md, text.txt)
-    let text_file = ["text.markdown", "text.md", "text.txt"]
-        .iter()
-        .map(|n| root.join(n))
-        .find(|p| p.exists())
-        .ok_or_else(|| ExchangeError::MissingFile("text.*".into()))?;
-    let text = fs::read_to_string(text_file)?;
-
-    let mut assets = BTreeMap::new();
-    let mut details = Vec::new();
-    let assets_dir = root.join("assets");
-    if assets_dir.exists() {
-        for entry in fs::read_dir(&assets_dir)?.flatten() {
-            let meta = fs::symlink_metadata(entry.path())?;
-            if meta.file_type().is_symlink() {
-                return Err(ExchangeError::UnsafePath(
-                    entry.path().display().to_string(),
-                ));
-            }
-            if meta.is_file() {
-                let name = entry.file_name().to_string_lossy().to_string();
-                let bytes = fs::read(entry.path())?;
-                assets.insert(name, bytes);
-            }
-        }
-    } else {
-        details.push("assets directory absent".into());
-    }
-
-    let status = if !info.extra.is_empty() {
-        details.push(format!(
-            "preserved {} unknown metadata keys",
-            info.extra.len()
-        ));
-        FidelityStatus::Exact
-    } else {
-        FidelityStatus::Exact
-    };
-
-    Ok(TextBundleData {
-        info,
-        text,
-        assets,
-        report: ImportItemReport {
-            source_id: root.display().to_string(),
-            status,
-            details,
-        },
-    })
 }
 
 /// I06: Native Lossless Library Exchange Bundle (`manifest.json`, `sheets/<id>.json`, `assets/<sha256>`).

@@ -305,17 +305,16 @@ fn invalid_ulss_is_localized_and_cannot_modify_markup() {
 }
 
 #[test]
-fn rescans_and_deleted_external_files_never_drop_dirty_content() {
+fn rescans_remove_deleted_clean_external_files() {
     let d = tempfile::tempdir().unwrap();
     let path = d.path().join("f.md");
     let rel = Path::new("f.md");
     fs::write(&path, "before").unwrap();
     let mut mount = ExternalFolderMount::open(d.path(), "md").unwrap();
-    assert!(mount.edit_in_memory(rel, "unsaved"));
+    assert_eq!(mount.get(rel).unwrap().content, "before");
     fs::remove_file(&path).unwrap();
     assert!(mount.scan().unwrap().is_empty());
-    assert_eq!(mount.get(rel).unwrap().content, "unsaved");
-    assert!(mount.save_if_dirty(rel).is_err());
+    assert!(mount.get(rel).is_none());
     assert!(!path.exists());
 }
 

@@ -960,14 +960,8 @@ impl EditorSession {
         }
         let md_lines: Vec<String> = paths
             .iter()
-            .filter(|p| crate::preview::is_image_path(p) || crate::preview::is_dotlottie_path(p))
-            .map(|p| {
-                if crate::preview::is_dotlottie_path(p) {
-                    crate::preview::format_markdown_dotlottie_for_path(p)
-                } else {
-                    crate::preview::format_markdown_image_for_path(p)
-                }
-            })
+            .filter(|p| crate::preview::is_image_path(p))
+            .map(|p| crate::preview::format_markdown_image_for_path(p))
             .collect();
         if md_lines.is_empty() {
             return false;

@@ -7,9 +7,6 @@ use std::sync::Arc;
 use uuid::Uuid;
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
-pub struct SpaceId(pub String);
-
-#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 pub struct GroupId(pub String);
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -314,22 +311,6 @@ impl SheetSnapshot {
     pub fn object_by_id(&self, id: &ObjectId) -> Option<&InlineObject> {
         self.objects.iter().find(|obj| &obj.id == id)
     }
-}
-
-/// Stable action identifiers shared across menus, shortcuts, mouse, and CLI.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum ActionId {
-    SheetNew,
-    SheetSplit,
-    SheetGlue,
-    SheetUnglue,
-    SheetMerge,
-    SheetCreateVersion,
-    EditUndo,
-    EditRedo,
-    ObjectOpenFootnote,
-    ObjectClosePopover,
-    ExportPreview,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

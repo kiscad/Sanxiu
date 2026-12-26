@@ -19,8 +19,69 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "apps/writer/packag
 from candidate import digest, parse_version, require
 from mac_bundle import identity as bundle_identity
 
-sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "sync"))
-from machine_trial import platform_record, verify_platform
+
+def system():
+    if sys.platform == "darwin":
+        return "macos"
+    if sys.platform == "linux":
+        for line in Path("/etc/os-release").read_text().splitlines():
+            if line.startswith("ID="):
+                return line[3:].strip('"').lower()
+    return "other"
+
+
+def omarchy_version():
+    # Match bin/omarchy-version without running a script from the user's PATH.
+    root = Path(os.environ.get("OMARCHY_PATH", Path.home() / ".local/share/omarchy"))
+    if not root.is_absolute() or not (root / "bin/omarchy-version").is_file():
+        return None
+    with (root / "version").open(encoding="ascii") as stream:
+        version = stream.read(65).strip()
+    require(
+        re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version),
+        "Cannot identify Omarchy version",
+    )
+    return version
+
+
+def platform_record():
+    os_id = system()
+    if os_id == "macos":
+        translated = subprocess.check_output(
+            ["/usr/sbin/sysctl", "-in", "sysctl.proc_translated"],
+            text=True,
+            timeout=8,
+        ).strip()
+        require(
+            translated in ("", "0"),
+            "Use native Python and a native terminal without Rosetta",
+        )
+    return {
+        "system": os_id,
+        "arch": platform.machine(),
+        "omarchy_version": omarchy_version() if os_id in {"arch", "omarchy"} else None,
+    }
+
+
+def verify_platform(record, expected, target):
+    os_id, cpu = record["system"], record["arch"]
+    version = record["omarchy_version"]
+    if expected == "macos":
+        require(os_id == "macos" and cpu in {"arm64", "x86_64"}, "Expected a native Mac")
+        triple = ("aarch64" if cpu == "arm64" else "x86_64") + "-apple-darwin"
+    else:
+        if expected == "omarchy":
+            require(
+                os_id in {"arch", "omarchy"}
+                and isinstance(version, str)
+                and re.fullmatch(r"[0-9]+[.][0-9]+[.][0-9]+", version),
+                "Expected an installed Omarchy environment",
+            )
+        else:
+            require(expected == os_id == "ubuntu", "Expected an Ubuntu host")
+        require(cpu in {"x86_64", "aarch64"}, "Unsupported Linux architecture")
+        triple = cpu + "-unknown-linux-gnu"
+    require(target == triple, "Operating system or CPU does not match build target")
 
 COMMON = {
     "physical": "确认是实体目标机，应用使用真实 GPU，记录渲染器和验证方法",

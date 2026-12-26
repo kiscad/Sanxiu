@@ -905,9 +905,7 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
     v.run_until_parked();
     v.simulate_keystrokes("enter up shift-down");
     v.run_until_parked();
-    let scratch = tempfile::tempdir().unwrap();
-    let target = scratch.path().join("restored");
-    let expected = v.update(|_, cx| {
+    v.update(|_, cx| {
         ws.update(cx, |s, cx| {
             assert_eq!(s.list.visible.len(), 2);
             // The newer draft starts the group. Glue follows visible order.
@@ -932,33 +930,17 @@ fn writing_filter_glue_split_export_restore_and_reopen(cx: &mut TestAppContext) 
                 assert!(text.contains(phrase), "missing {phrase}");
             }
             assert!(!text.contains("内部评价"));
-            let pack = scratch.path().join("bundle.pack");
-            writer_store::drive::VaultBundle::create(&s.store, &pack, now_secs()).unwrap();
-            let restored = writer_store::drive::VaultBundle::restore(
-                &pack,
-                &target,
-                writer_store::drive::MAX_BUNDLE_BYTES,
-            )
-            .unwrap();
-            let tail = restored.load_sheet(&chains[0][2]).unwrap();
+            let tail = s.store.load_sheet(&chains[0][2]).unwrap();
             assert_eq!(tail.objects.len(), 2);
             assert!(tail.objects.iter().any(
                 |o| matches!(&o.kind,ObjectKind::Footnote{body} if body.source.contains("内部评价"))
             ));
-            chains[0].clone()
+            assert_eq!(
+                delivery::export_cli(&s.repo, first).unwrap(),
+                delivery::export_cli(&s.repo, second).unwrap()
+            );
         })
     });
-    let reopened = WriterStore::open(&target).unwrap();
-    let repo = LibraryRepository::new(reopened.db_path());
-    assert_eq!(
-        repo.list_all_glued_chains().unwrap(),
-        vec![expected.clone()]
-    );
-    assert_eq!(
-        delivery::export_cli(&repo, first).unwrap(),
-        delivery::export_cli(&repo, second).unwrap()
-    );
-    assert_eq!(reopened.load_sheet(&expected[2]).unwrap().objects.len(), 2);
 }
 
 #[gpui_kit::test]
@@ -1112,92 +1094,6 @@ fn group_pins_stay_first_for_every_sort_and_do_not_leak_into_other_views(cx: &mu
             assert!(!s.repo.sheet_summary(&gamma).unwrap().pinned);
         })
     });
-}
-
-#[gpui_kit::test]
-fn rejected_same_revision_draft_survives_retry_and_reopens_without_overwriting(
-    cx: &mut TestAppContext,
-) {
-    use writer_store::drive::{MAX_BUNDLE_BYTES, VaultBundle};
-    let (ws, v, source) = setup_with_middle(cx, "from Aba".into());
-    let scratch = tempfile::tempdir().unwrap();
-    let incoming = scratch.path().join("incoming");
-    let id = SheetId("beta".into());
-    let remote = WriterStore::open(scratch.path().join("remote")).unwrap();
-    remote
-        .create_sheet(
-            SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "from Abc"),
-            1,
-        )
-        .unwrap();
-    VaultBundle::create(&remote, &incoming, 2).unwrap();
-    v.update(|_, cx| {
-        ws.update(cx, |s, cx| {
-            s.open_sheet(id.clone(), cx);
-            assert_eq!(s.editor_session.read(cx).snapshot.text_string(), "from Aba");
-            let digest = VaultBundle::logical_digest(&s.store).unwrap();
-            VaultBundle::apply(&s.store, &incoming, &digest, MAX_BUNDLE_BYTES).unwrap();
-            s.editor_session.update(cx, |ed, cx| {
-                ed.set_selection(Selection::caret(ByteOffset(8)));
-                assert!(ed.insert_text_plain("x", "type"));
-                cx.notify();
-            });
-            assert!(!s.saved(cx));
-            assert_eq!(
-                s.editor_session.read(cx).snapshot.text_string(),
-                "from Abax"
-            );
-            s.retry_saves(cx);
-            assert!(!s.saved(cx));
-            assert_eq!(s.store.load_sheet(&id).unwrap().text_string(), "from Abc");
-            assert!(
-                VaultBundle::create(&s.store, scratch.path().join("must-not-publish"), 3).is_err()
-            );
-            s.save_copy_at(scratch.path().to_owned(), cx);
-        })
-    });
-    v.run_until_parked();
-    v.update(|w, cx| {
-        ws.update(cx, |s, cx| {
-            assert!(s.saves.recovery.is_some(), "{}", s.status_banner);
-            s.open_recovery_copy(w, cx);
-        })
-    });
-    v.run_until_parked();
-    let reopened = v.update(|_, cx| {
-        ws.update(cx, |s, cx| {
-            assert_ne!(s.data_root, source.0, "{}", s.status_banner);
-            assert_eq!(
-                s.editor_session.read(cx).snapshot.text_string(),
-                "from Abax"
-            );
-            assert!(s.save_error.is_none());
-            s.editor_session.update(cx, |ed, cx| {
-                ed.set_selection(Selection::caret(ByteOffset(9)));
-                assert!(ed.insert_text_plain("续写", "type"));
-                cx.notify();
-            });
-            assert!(s.saved(cx));
-            s.data_root.clone()
-        })
-    });
-    assert_eq!(
-        WriterStore::open(&reopened)
-            .unwrap()
-            .load_sheet(&id)
-            .unwrap()
-            .text_string(),
-        "from Abax续写"
-    );
-    assert_eq!(
-        WriterStore::open(&source.0)
-            .unwrap()
-            .load_sheet(&id)
-            .unwrap()
-            .text_string(),
-        "from Abc"
-    );
-    assert_eq!(remote.load_sheet(&id).unwrap().text_string(), "from Abc");
 }
 
 #[gpui_kit::test]

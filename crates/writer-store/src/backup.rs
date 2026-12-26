@@ -1,6 +1,5 @@
 //! Portable capture package export/import and vault integrity verification.
 //! Local full-library backup has been removed in favor of Plan B native files + SSH sync.
-use crate::assets::AssetStore;
 use crate::schema::StoreError;
 use crate::space::{self, Area};
 use crate::writer_queue::WriterStore;
@@ -10,60 +9,10 @@ use sha2::{Digest, Sha256};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::os::unix::fs::DirBuilderExt;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 mod captures;
 pub use captures::{CapturePackage, CaptureSummary};
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Eq, PartialEq, Ord, PartialOrd)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupSource {
-    Manual,
-    BeforeUpgrade,
-    BeforeJoin,
-    BeforeConflict,
-    Sync,
-    Scheduled,
-    #[default]
-    #[serde(other)]
-    Unknown,
-}
-
-#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, Eq, PartialEq)]
-#[serde(rename_all = "snake_case")]
-pub enum BackupAssets {
-    #[default]
-    Local,
-    SharedPool,
-}
-
-impl BackupAssets {
-    #[allow(dead_code)]
-    pub(crate) fn includes_capture(self) -> bool {
-        false
-    }
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize, Eq, PartialEq)]
-#[allow(dead_code)]
-pub(crate) struct BackupManifest {
-    pub id: String,
-    pub layout: BackupAssets,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub capture: Option<CaptureSummary>,
-}
-
-mod objects {
-    use super::*;
-    #[allow(dead_code)]
-    pub(super) fn capture_root(root: &Path, create: bool) -> Result<PathBuf, StoreError> {
-        let dir = root.join(".sanxiu-capture-objects");
-        if create {
-            crate::profile::create_private_dir(&dir)?;
-        }
-        Ok(dir)
-    }
-}
 
 fn sync_dir(path: &Path) -> Result<(), StoreError> {
     File::open(path)?.sync_all()?;

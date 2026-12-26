@@ -21,37 +21,6 @@ fn orphan_asset_gc_removes_blob_and_metadata_on_reopen() {
 }
 
 #[test]
-fn referenced_dotlottie_preview_sidecars_survive_gc() {
-    let dir = TempDir::new().unwrap();
-    let staging = TempDir::new().unwrap();
-    let store = WriterStore::open(dir.path()).unwrap();
-    let sheet_id = SheetId("sheet-dotlottie-sidecars".into());
-    store
-        .create_sheet(
-            SheetSnapshot::new(sheet_id.clone(), GroupId("inbox".into()), "animation"),
-            10,
-        )
-        .unwrap();
-    let src = staging.path().join("animation.lottie");
-    std::fs::write(&src, b"dotlottie-archive").unwrap();
-    let blob = store
-        .import_asset_for_sheet(&sheet_id, &src, "application/zip+dotlottie", "dotlottie", 10)
-        .unwrap();
-    let asset_path = store.assets().path_for(&blob.0);
-    let poster = asset_path.with_extension("poster.png");
-    let frame = asset_path.with_file_name(format!("{}.frame-00000.png", blob.0));
-    let gif = asset_path.with_extension("preview.gif");
-    let marker = asset_path.with_extension("preview.thorvg");
-    for sidecar in [&poster, &frame, &gif, &marker] {
-        std::fs::write(sidecar, b"cache").unwrap();
-    }
-    assert_eq!(store.gc_orphan_assets().unwrap(), 0);
-    for sidecar in [&poster, &frame, &gif, &marker] {
-        assert!(sidecar.exists(), "GC removed {}", sidecar.display());
-    }
-}
-
-#[test]
 fn purging_old_trash_releases_sheet_asset_references() {
     let dir = TempDir::new().unwrap();
     let staging = TempDir::new().unwrap();

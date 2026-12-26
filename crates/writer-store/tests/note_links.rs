@@ -2,7 +2,6 @@ use writer_core::{
     ByteOffset, EditTransaction, GroupId, Selection, SheetId, SheetSnapshot, TextEdit,
 };
 use writer_store::{
-    drive::{MAX_BUNDLE_BYTES, VaultBundle},
     library::LibraryRepository,
     note_links::NoteLink,
     writer_queue::WriterStore,
@@ -74,18 +73,6 @@ fn links_and_backlinks_follow_current_identity_across_rename_move_trash_and_hand
             .is_none()
     );
     repo.restore_trashed_sheet(&target, 23).unwrap();
-    let pack = root.path().join("handoff");
-    VaultBundle::create(&a, &pack, 24).unwrap();
-    let b = VaultBundle::restore(&pack, root.path().join("b"), MAX_BUNDLE_BYTES).unwrap();
-    let other = LibraryRepository::new(b.db_path());
-    assert_eq!(
-        other.note_relations(&target).unwrap().incoming[0].link.id,
-        source
-    );
-    assert_eq!(
-        other.note_relations(&source).unwrap().outgoing[0].link,
-        keyed
-    );
     let c = WriterStore::open(root.path().join("c")).unwrap();
     let different = LibraryRepository::new(c.db_path());
     make(&c, "different", "# Renamed", 10);

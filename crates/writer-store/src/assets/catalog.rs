@@ -9,9 +9,6 @@ use std::{
 };
 use writer_core::{SheetId, model::AssetMetadata};
 
-#[path = "dotlottie_cleanup.rs"]
-mod dotlottie_cleanup;
-
 impl AssetStore {
     /// Separate explicit staged imports and managed files from literal URLs.
     pub fn recovery_assets(
@@ -69,31 +66,6 @@ pub struct AssetFile {
     pub bytes: u64,
     modified: SystemTime,
     inode: u64,
-}
-
-impl AssetFile {
-    pub(super) fn remove(&self, root: &File) -> Result<(), StoreError> {
-        use rustix::fs::{AtFlags, statat, unlinkat};
-        let changed = || StoreError::IntegrityFailed("attachment changed during cleanup".into());
-        let dir = self
-            .path
-            .parent()
-            .and_then(Path::file_name)
-            .and_then(|s| s.to_str())
-            .ok_or_else(changed)?;
-        let name = self.path.file_name().ok_or_else(changed)?;
-        let bucket = named::open_bucket(root, dir)?;
-        let stat =
-            statat(&bucket, name, AtFlags::SYMLINK_NOFOLLOW).map_err(std::io::Error::from)?;
-        if stat.st_ino != self.inode || stat.st_size as u64 != self.bytes {
-            return Err(changed());
-        }
-        unlinkat(&bucket, name, AtFlags::empty()).map_err(std::io::Error::from)?;
-        if named::named_bucket(dir) {
-            let _ = unlinkat(root, dir, AtFlags::REMOVEDIR);
-        }
-        Ok(())
-    }
 }
 
 #[derive(Debug, Clone, Eq, PartialEq)]

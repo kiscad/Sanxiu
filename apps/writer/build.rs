@@ -47,7 +47,6 @@ fn main() {
         "apps/writer/src",
         "apps/writer/assets",
         "crates",
-        "vendor",
     ] {
         let path = root.join(input);
         println!("cargo:rerun-if-changed={}", path.display());

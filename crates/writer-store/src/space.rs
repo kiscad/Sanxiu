@@ -10,7 +10,6 @@ const MARGIN: u64 = 4 << 20;
 pub(crate) enum Area {
     Temp,
     Vault,
-    Backup,
     Output,
 }
 impl Area {
@@ -18,7 +17,6 @@ impl Area {
         match self {
             Self::Temp => "temporary files / 临时文件",
             Self::Vault => "vault / 文库",
-            Self::Backup => "backups / 备份",
             Self::Output => "destination / 目标目录",
         }
     }
@@ -28,32 +26,6 @@ pub(crate) fn database_bytes(db: &Connection) -> Result<u64, StoreError> {
     let bytes: u64 = db.query_row("PRAGMA page_size", [], |r| r.get(0))?;
     let pages: u64 = db.query_row("PRAGMA page_count", [], |r| r.get(0))?;
     Ok(bytes.saturating_mul(pages))
-}
-
-pub(crate) fn attachment_bytes(
-    db: &Connection,
-    pool: Option<&crate::assets::AssetStore>,
-) -> Result<u64, StoreError> {
-    let mut size = 0u64;
-    let mut query = db.prepare(
-        "SELECT sha256,byte_len FROM assets WHERE sha256 IN (SELECT sha256 FROM asset_refs)",
-    )?;
-    let mut rows = query.query([])?;
-    while let Some(row) = rows.next()? {
-        let hash: String = row.get(0)?;
-        let len: u64 = row.get(1)?;
-        if let Some(store) = pool
-            && let Some(path) = store.existing_blob(&hash)?
-            && path
-                .symlink_metadata()
-                .is_ok_and(|m| m.is_file() && m.len() == len)
-        {
-            // A reuse estimate only. Snapshot creation still hashes both files.
-            continue;
-        }
-        size = size.saturating_add(len);
-    }
-    Ok(size)
 }
 
 fn inspect(path: &Path) -> Result<(u64, u64), StoreError> {
@@ -104,11 +76,6 @@ pub(crate) fn require(areas: &[(Area, &Path, u64)]) -> Result<(), StoreError> {
     check_volumes(areas, inspect)
 }
 
-/// Available bytes on the volume containing an existing or proposed path.
-pub fn available_bytes(path: &Path) -> Result<u64, StoreError> {
-    Ok(inspect(path)?.1)
-}
-
 pub fn require_output(path: &Path, bytes: u64) -> Result<(), StoreError> {
     require(&[(Area::Output, path, bytes)])
 }
@@ -127,17 +94,6 @@ pub fn publish_directory(stage: tempfile::TempDir, target: &Path) -> Result<(), 
         .unwrap_or(Path::new("."));
     fs::File::open(parent)?.sync_all()?;
     Ok(())
-}
-
-/// V1 names do not include the length. Bound unknown-size downloads by the
-/// actual free space on the temporary volume, leaving room for metadata.
-pub fn download_limit(path: &Path, limit: u64) -> Result<u64, StoreError> {
-    let dir = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    require(&[(Area::Temp, dir, 1)])?;
-    Ok(inspect(dir)?.1.saturating_sub(MARGIN).min(limit))
 }
 
 #[cfg(test)]

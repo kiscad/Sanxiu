@@ -4,7 +4,6 @@ use rusqlite::Connection;
 use std::{
     fs,
     os::unix::fs::PermissionsExt,
-    path::Path,
     sync::atomic::AtomicBool,
 };
 use writer_core::{
@@ -15,8 +14,8 @@ use writer_store::file_library::{
     Action, Request, Writer,
     fast::{ActiveTarget, FastView, MissingReason},
     index::{
-        IndexReader, IndexTask, IndexUpdater, QueryScope, RebuildJob, SearchRequest, backlinks,
-        index_path, quick_open, remove_index, search,
+        IndexReader, IndexTask, IndexUpdater, QueryScope, SearchRequest, backlinks,
+        index_path, quick_open, search,
     },
     operations::{NewNote, Operation},
 };
@@ -493,141 +492,4 @@ fn b04_04_fresh_search_invalidates_top_50_and_matches_oracle_on_cjk_tables_footn
     assert_eq!(quick_open(&view_new, Some(&stale_idx), "占位不可搜", 10).unwrap().total, 0);
     assert_eq!(quick_open(&view_new, Some(&stale_idx), "实值秘钥", 10).unwrap().total, 1);
     assert_eq!(quick_open(&view_new, Some(&stale_idx), "脚注隐藏词", 10).unwrap().total, 1);
-}
-
-#[test]
-fn b04_05_interruptible_rebuild_prioritizes_survives_concurrent_edits_and_never_claims_false_zero() {
-    let tmp = tempfile::tempdir().unwrap();
-    let path = tmp.path().join("lib");
-    let w = Writer::create(&path).unwrap();
-    let s = w.begin().unwrap();
-    structure(
-        &w,
-        s,
-        Operation::CreateGroup {
-            id: "prio".into(),
-            parent: None,
-            name: "当前组".into(),
-        },
-        1,
-    );
-    create_note(&w, s, "p1", "prio", "# 优先组稿件\n\n优先关键词", vec![], 2);
-    for i in 0..15 {
-        create_note(
-            &w,
-            s,
-            &format!("n-{i:02}"),
-            "inbox",
-            &format!("# 普通稿 {i}\n\n普通内容 尾部专属词{i}"),
-            vec![],
-            3 + i as i64,
-        );
-    }
-
-    // Delete index completely; writing still works without index.
-    remove_index(&path).unwrap();
-    assert!(!index_path(&path).exists());
-    let view0 = FastView::open(&path).unwrap();
-    let logical_before_rebuild = view0.logical_sha256().to_owned();
-
-    // Start rebuild prioritizing "prio" group and "n-14", run only 2 items.
-    let mut job = RebuildJob::start(&view0, Some("prio"), &["n-14".into()]).unwrap();
-    let cancel = AtomicBool::new(false);
-    let p1 = job.step(&view0, 2, &cancel).unwrap();
-    assert_eq!(p1.indexed_notes, 2);
-    assert_eq!(p1.total_notes, 16);
-    assert!(!p1.complete);
-
-    // Partial search with allow_full_scan=false finds prioritized notes immediately,
-    // and marks unindexed miss as uncertain_zero=true (never definitive zero!).
-    let partial = job.partial_reader(&view0).unwrap();
-    let hit_prio = search(
-        &view0,
-        Some(&partial),
-        &SearchRequest {
-            query: "优先关键词".into(),
-            scope: QueryScope::All,
-            offset: 0,
-            limit: 10,
-            allow_full_scan: false,
-            compute_total: true,
-        },
-    )
-    .unwrap();
-    assert_eq!(hit_prio.total, 1);
-    assert!(!hit_prio.coverage.complete);
-
-    let miss_unindexed = search(
-        &view0,
-        Some(&partial),
-        &SearchRequest {
-            query: "尾部专属词0".into(),
-            scope: QueryScope::All,
-            offset: 0,
-            limit: 10,
-            allow_full_scan: false,
-            compute_total: true,
-        },
-    )
-    .unwrap();
-    assert_eq!(miss_unindexed.total, 0);
-    assert!(!miss_unindexed.coverage.complete);
-    assert!(miss_unindexed.coverage.uncertain_zero);
-
-    // With allow_full_scan=true, full scan finds it even mid-rebuild.
-    let found_scan = search(
-        &view0,
-        Some(&partial),
-        &SearchRequest {
-            query: "尾部专属词0".into(),
-            scope: QueryScope::All,
-            offset: 0,
-            limit: 10,
-            allow_full_scan: true,
-            compute_total: true,
-        },
-    )
-    .unwrap();
-    assert_eq!(found_scan.total, 1);
-    assert!(found_scan.coverage.complete);
-    drop(partial);
-
-    // Abort interrupted rebuild: staging file cleaned up, live index untouched.
-    let staging = job.staging_path().to_owned();
-    job.abort();
-    assert!(!staging.exists());
-    assert!(!index_path(&path).exists());
-
-    // Start a fresh rebuild while concurrently editing and adding a note in Writer.
-    let mut job2 = RebuildJob::start(&view0, Some("prio"), &[]).unwrap();
-    job2.step(&view0, 5, &cancel).unwrap();
-
-    // Concurrent edit + new note during rebuild!
-    edit_replace_all(&w, s, "p1", "# 优先组稿件\n\n重建期间并发新词", 50);
-    create_note(&w, s, "concurrent-new", "inbox", "# 并发新稿\n\n重建期间新增", vec![], 51);
-    let view_latest = FastView::open(&path).unwrap();
-    let expected_logical = view_latest.logical_sha256().to_owned();
-    assert_ne!(logical_before_rebuild, expected_logical);
-
-    // Finish rebuild against latest view -> catches up concurrent edits and swaps atomically.
-    let final_db = job2.finish(&view_latest).unwrap();
-    assert_eq!(final_db, index_path(&path));
-
-    let live_idx = IndexReader::open_for(&view_latest).unwrap().unwrap();
-    assert!(live_idx.is_clean_for(&view_latest).unwrap());
-    assert_eq!(
-        quick_open(&view_latest, Some(&live_idx), "重建期间并发新词", 10)
-            .unwrap()
-            .total,
-        1
-    );
-    assert_eq!(
-        quick_open(&view_latest, Some(&live_idx), "重建期间新增", 10)
-            .unwrap()
-            .total,
-        1
-    );
-    // Originals and logical digest unchanged by rebuild.
-    assert_eq!(FastView::open(&path).unwrap().logical_sha256(), expected_logical);
-    assert!(Path::new(&final_db).is_file());
 }

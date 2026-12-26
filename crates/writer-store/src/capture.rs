@@ -8,7 +8,7 @@
 use crate::{
     assets::AssetStore,
     schema::StoreError,
-    space, vault_lock,
+    space,
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, params};
 use sha2::{Digest, Sha256};
@@ -168,11 +168,6 @@ impl CaptureStore {
     }
     fn open_inner(vault: &Path, create: bool) -> Result<Option<Self>> {
         let vault = vault.canonicalize()?;
-        let _writer = if vault.join("FORMAT").is_file() {
-            None
-        } else {
-            Some(vault_lock::acquire(&vault, false)?)
-        };
         let owner = vault_identity(&vault)?;
         let dir = vault.join(DIRECTORY);
         if create {
@@ -211,11 +206,6 @@ impl CaptureStore {
     }
 
     fn access<T>(&self, write: bool, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let _writer = if self.vault.join("FORMAT").is_file() {
-            None
-        } else {
-            Some(vault_lock::acquire(&self.vault, false)?)
-        };
         let _lock = directory_lock(&self.dir, write)?;
         let mut db = catalog(&self.dir, write)?;
         if vault_identity(&self.vault)? != self.owner

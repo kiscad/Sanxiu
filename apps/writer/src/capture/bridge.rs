@@ -10,8 +10,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use writer_store::{
-    drive::VaultBundle,
     profile::{Profile, create_private_dir},
+    vault_lock::vault_local_id,
 };
 type Result<T> = std::result::Result<T, Box<dyn std::error::Error>>;
 const MAX: u64 = 92 * 1024 * 1024;
@@ -61,7 +61,7 @@ fn key(root: &Path) -> Result<String> {
     hash.update(m.dev().to_le_bytes());
     hash.update(m.ino().to_le_bytes());
     hash.update(root.canonicalize()?.as_os_str().as_encoded_bytes());
-    hash.update(VaultBundle::local_id(root)?);
+    hash.update(vault_local_id(root)?);
     Ok(format!("{:x}", hash.finalize()))
 }
 fn base() -> Result<PathBuf> {

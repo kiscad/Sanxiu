@@ -5,10 +5,36 @@ use crate::{
     file_library::fast::FastView,
     library::{LibraryRepository, SheetSummary},
     schema::StoreError,
-    sync_privacy::{LocalDeepLink, parse_deep_link},
 };
 use std::collections::HashSet;
 use writer_core::{InlineObject, ObjectKind, SheetId, xl::markdown_destinations};
+
+/// Parse and validate local deep-links (`writer-local://sheet/<id>` or `writer-local://group/<id>`).
+/// Strictly rejects arbitrary external URLs or write-triggering web links.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LocalDeepLink {
+    Sheet(SheetId),
+    Group(writer_core::GroupId),
+}
+
+pub fn parse_deep_link(uri: &str) -> Option<LocalDeepLink> {
+    let rest = uri.strip_prefix("writer-local://")?;
+    if let Some(sid) = rest.strip_prefix("sheet/")
+        && !sid.is_empty()
+        && !sid.contains('/')
+        && !sid.contains('?')
+    {
+        return Some(LocalDeepLink::Sheet(SheetId(sid.to_string())));
+    }
+    if let Some(gid) = rest.strip_prefix("group/")
+        && !gid.is_empty()
+        && !gid.contains('/')
+        && !gid.contains('?')
+    {
+        return Some(LocalDeepLink::Group(writer_core::GroupId(gid.to_string())));
+    }
+    None
+}
 
 #[derive(Clone, Debug, Eq, PartialEq, Hash)]
 pub struct NoteLink {

@@ -22,7 +22,6 @@ DEPS = (
     "gpui-pre-apple",
     "rusqlite",
     "libsqlite3-sys",
-    "dotlottie-rs",
     "bindgen",
     "objc2-metal",
 )

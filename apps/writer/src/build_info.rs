@@ -6,9 +6,8 @@ use std::{
     path::{Path, PathBuf},
 };
 use writer_store::{
-    drive::{BUNDLE_VERSION, repository::INDEX_VERSION},
     profile::Profile,
-    schema::CURRENT_SCHEMA_VERSION,
+    schema::{BUNDLE_VERSION, CURRENT_SCHEMA_VERSION, REPOSITORY_INDEX_VERSION as INDEX_VERSION},
 };
 
 pub(super) fn version() -> String {

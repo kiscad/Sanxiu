@@ -2,12 +2,10 @@
 //! Never stores historical full text, raw object trees, per-edit transactions,
 //! or attachments. Never participates in backup or sync.
 pub mod query;
-pub mod rebuild;
 
 pub use query::{
     Coverage, QueryScope, SearchHit, SearchPage, SearchRequest, backlinks, quick_open, search,
 };
-pub use rebuild::{RebuildJob, RebuildProgress};
 
 use super::{
     Result,

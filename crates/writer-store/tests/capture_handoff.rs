@@ -2,32 +2,21 @@
 //! two independent vaults using the note wire format and generated test data.
 //! No browser, remote service, profile configuration or network is involved.
 use base64::{Engine, engine::general_purpose::STANDARD};
-use flate2::read::ZlibDecoder;
-use rusqlite::{Connection, params};
-use std::{
-    fs,
-    io::{Cursor, Read},
-    path::Path,
-};
+use std::io::Cursor;
 use writer_core::{
     ByteOffset, EditTransaction, GroupId, Selection as Caret, SheetId, SheetSnapshot, TextEdit,
-    xl::markdown_destinations,
 };
 use writer_store::{
-    backup::{BackupSource, CapturePackage},
     capture::{Anchor, Block, CaptureInput, CaptureStore, Selection},
-    drive::{MAX_BUNDLE_BYTES, VaultBundle},
     library::LibraryRepository,
-    writer_queue::{FaultInjector, WriterStore},
+    writer_queue::WriterStore,
 };
 
 type Result<T = ()> = std::result::Result<T, Box<dyn std::error::Error>>;
-const PROJECT: &str = "circuits";
 const URL: &str = "https://capture.invalid/experiment";
 const CONTEXT: &str = "未摘录的实验条件。";
 const FIRST: &str = "第一次读数是 17。";
 const LATER: &str = "第一次读数是 23。";
-const COMMENT: &str = "私下核对仪表误差";
 const REASON: &str = "周末复现这次测量";
 
 fn chart() -> Result<Vec<u8>> {
@@ -176,227 +165,4 @@ fn demo_b_backlinks_follow_live_note_parts_and_copies_across_restart() -> Result
     assert_eq!(db.resolve(&old.id)?.1, old);
     assert_eq!(db.resolve(&new.id)?.1, new);
     Ok(())
-}
-
-// Resolve the destination parsed from the *received* note, not a cached
-// anchor from A. This same probe runs after migration, pull and recovery.
-struct Evidence {
-    note: SheetId,
-    text: String,
-    citation: Anchor,
-    mark: Anchor,
-    latest: String,
-    image: Vec<u8>,
-}
-impl Evidence {
-    fn check_wire(&self, path: &Path, quoted: bool) -> Result {
-        let bytes = fs::read(path)?;
-        // Inspect the uncompressed canonical rows. Searching the compressed
-        // file would miss even the quotation that must reach the other vault.
-        let payload = bytes.strip_prefix(b"SANXIU-VAULT\x02").unwrap();
-        let packed = u64::from_le_bytes(payload[8..16].try_into()?) as usize;
-        let expanded = u64::from_le_bytes(payload[16..24].try_into()?) as usize;
-        // Only the checksum follows this test's rows. No note attachments
-        // were requested, so the transfer must have no object data at all.
-        assert_eq!(payload.len(), 24 + packed);
-        let mut rows = Vec::new();
-        ZlibDecoder::new(&payload[24..24 + packed]).read_to_end(&mut rows)?;
-        assert_eq!(rows.len(), expanded);
-        let wire: serde_json::Value = serde_json::from_slice(&rows)?;
-        let mut decoded = String::from_utf8_lossy(&rows).into_owned();
-        if let Some(blobs) = wire.get("blobs").and_then(|v| v.as_object()) {
-            for arr in blobs.values().filter_map(|v| v.as_array()) {
-                let raw: Vec<u8> = arr
-                    .iter()
-                    .filter_map(|n| n.as_u64().map(|b| b as u8))
-                    .collect();
-                assert!(!raw.windows(self.image.len()).any(|w| w == self.image));
-                decoded.push_str(&String::from_utf8_lossy(&raw));
-            }
-        }
-        assert_eq!(decoded.contains(FIRST), quoted);
-        for private in [CONTEXT, LATER, COMMENT, REASON] {
-            assert!(!decoded.contains(private));
-        }
-        assert!(!decoded.contains(&STANDARD.encode(&self.image)));
-        assert!(!rows.windows(self.image.len()).any(|w| w == self.image));
-        Ok(())
-    }
-
-    fn note_link(&self, store: &WriterStore) -> Result<String> {
-        let text = store.load_sheet(&self.note)?.text_string();
-        assert_eq!(text, self.text);
-        let destinations = markdown_destinations(&text);
-        let [range] = destinations.as_slice() else {
-            panic!("expected one citation")
-        };
-        let id = text[range.clone()]
-            .strip_prefix("writer-local://citation/")
-            .unwrap();
-        let links =
-            LibraryRepository::new(store.db_path()).citation_backlinks(&[id.to_owned()].into())?;
-        assert_eq!(links.len(), 1);
-        assert_eq!(links[0].link.id, self.note);
-        Ok(id.into())
-    }
-
-    fn offline(&self, store: &WriterStore, with_project: bool) -> Result {
-        let link = self.note_link(store)?;
-        let db = CaptureStore::open_existing(store.db_path().parent().unwrap())?.unwrap();
-        let (old, anchor) = db.resolve(&link)?;
-        assert_eq!(anchor, self.citation);
-        assert_eq!(old.summary.revision_id, anchor.revision_id);
-        assert_eq!(old.blocks[0].text, format!("{CONTEXT}{FIRST}"));
-        assert_eq!(fs::read(db.image_path(&old.blocks[1].image)?)?, self.image);
-        assert!(old.notes.iter().any(|s| s == REASON));
-        assert_eq!(
-            db.marks(&anchor.source_id)?.as_slice(),
-            std::slice::from_ref(&self.mark)
-        );
-        let projects = if with_project { vec![PROJECT] } else { vec![] };
-        assert_eq!(old.projects, projects);
-        let current = db.get(&anchor.source_id, None)?;
-        assert_eq!(current.summary.versions, 2);
-        assert_eq!(current.summary.revision_id, self.latest);
-        assert!(current.blocks[0].text.ends_with(LATER));
-        Ok(())
-    }
-}
-
-#[test]
-fn demo_c_notes_travel_first_then_their_sources_are_recovered_explicitly() -> Result {
-    let temp = tempfile::tempdir()?;
-    let file = |name: &str| temp.path().join(name);
-    let (left, right) = (file("a"), file("b"));
-    let a = WriterStore::open_exclusive(&left)?;
-    let note = SheetId("study".into());
-    let other = SheetId("unrelated".into());
-    for id in [&note, &other] {
-        a.create_sheet(
-            SheetSnapshot::new(id.clone(), GroupId("inbox".into()), "笔记"),
-            1,
-        )?;
-    }
-    a.create_study_project(GroupId(PROJECT.into()), "测量", 2)?;
-    let initial = VaultBundle::logical_digest(&a)?;
-    let image = chart()?;
-
-    // Only the local reading library has changed since the initial note digest.
-    let db = CaptureStore::open(&left)?;
-    let first = db.save(material("first", FIRST, &image))?;
-    db.set_project(&first.source_id, PROJECT, true)?;
-    let seed = VaultBundle::create(&a, file("initial.notes"), 12)?;
-    assert_eq!(seed.digest, initial);
-    let b = VaultBundle::restore(file("initial.notes"), &right, MAX_BUNDLE_BYTES)?;
-    assert!(!right.join("capture-v1").exists());
-
-    // A cites the original measurement. The author changes the number
-    // before B receives the updated note. Private context stays local.
-    let selection = measurement(FIRST);
-    let mark = db.mark(&first.revision_id, &selection, COMMENT)?;
-    let citation = db.cite(&first.revision_id, &selection)?;
-    assert_eq!(citation.quote, FIRST);
-    let excerpt = excerpt(&citation);
-    append(&a, &note, &excerpt)?;
-    db.confirm_citation(&citation.id)?;
-    let revision = db.save(material("revised", LATER, &image))?;
-    let evidence = Evidence {
-        note,
-        text: format!("笔记{excerpt}"),
-        citation,
-        mark,
-        latest: revision.revision_id,
-        image,
-    };
-    let wire = file("with-quote.notes");
-    let quoted = VaultBundle::create(&a, &wire, 21)?;
-    evidence.check_wire(&file("initial.notes"), false)?;
-    evidence.check_wire(&wire, true)?;
-    assert_eq!(quoted.assets, 0);
-    VaultBundle::apply(&b, &wire, &initial, MAX_BUNDLE_BYTES)?;
-    assert_eq!(evidence.note_link(&b)?, evidence.citation.id);
-    assert!(CaptureStore::open_existing(&right)?.is_none());
-
-    let package = file("reading.capture");
-    let exported = CapturePackage::export(&a, &package)?;
-    assert_eq!(CapturePackage::preview(&package)?, exported);
-    assert!(CapturePackage::import(&b, &package)?);
-    assert!(!CapturePackage::import(&b, &package)?);
-    drop(b);
-    let b = WriterStore::open_exclusive(&right)?;
-    evidence.offline(&b, false)?;
-    assert_eq!(VaultBundle::logical_digest(&b)?, quoted.digest);
-
-    // Build a valid but conflicting package in a disposable restored copy.
-    // Both packages carry the same citation ID, bound to different versions.
-    let collision = file("standalone");
-    {
-        let restored_copy = VaultBundle::restore(&wire, &collision, MAX_BUNDLE_BYTES)?;
-        assert!(CapturePackage::import(&restored_copy, &package)?);
-    }
-    let sql = Connection::open(collision.join("capture-v1/catalog.sqlite"))?;
-    assert_eq!(
-        sql.execute(
-            "UPDATE anchors SET revision=?1,quote=?2 WHERE id=?3",
-            params![evidence.latest, LATER, evidence.citation.id],
-        )?,
-        1
-    );
-    drop(sql);
-    let branch = WriterStore::open_exclusive(&collision)?;
-    assert_eq!(
-        CaptureStore::open(&collision)?
-            .resolve(&evidence.citation.id)?
-            .1
-            .quote,
-        LATER
-    );
-    let conflict = file("conflict.capture");
-    CapturePackage::export(&branch, &conflict)?;
-    assert_ne!(CapturePackage::preview(&conflict)?.sha256, exported.sha256);
-    assert!(CapturePackage::import(&b, &conflict).is_err());
-    evidence.offline(&b, false)?;
-
-    // Pull the unrelated change back to A after B has the private originals.
-    append(&b, &other, "，来自另一台设备")?;
-    let incoming = file("from-b.notes");
-    VaultBundle::create(&b, &incoming, 23)?;
-    evidence.check_wire(&incoming, true)?;
-    VaultBundle::apply(&a, &incoming, &quoted.digest, MAX_BUNDLE_BYTES)?;
-    assert_eq!(a.load_sheet(&other)?.text_string(), "笔记，来自另一台设备");
-    evidence.offline(&a, true)?;
-
-    // Reproduce the crash window after a remote join committed the new note
-    // identity but before physical isolation of the old directory. Even if
-    // the old host retries, the original grant cannot write to this vault.
-    let original_owner = db.vault_id().to_owned();
-    a.set_faults(FaultInjector {
-        fail_after_commit_before_ack: true,
-        ..Default::default()
-    });
-    VaultBundle::apply_with_source(
-        &a,
-        file("initial.notes"),
-        &VaultBundle::logical_digest(&a)?,
-        MAX_BUNDLE_BYTES,
-        BackupSource::BeforeJoin,
-    )?;
-    drop(a);
-    let detached = fs::read_dir(&left)?
-        .collect::<std::io::Result<Vec<_>>>()?
-        .into_iter()
-        .find(|entry| {
-            entry
-                .file_name()
-                .to_string_lossy()
-                .starts_with(".capture-detached-")
-        })
-        .unwrap();
-    fs::rename(detached.path(), left.join("capture-v1"))?;
-    let reopened = WriterStore::open_exclusive(&left)?;
-    assert_ne!(VaultBundle::local_id(&left)?, original_owner);
-    assert!(db.save(material("late", FIRST, &evidence.image)).is_err());
-    assert!(CaptureStore::open_existing(&left)?.is_none());
-    assert_eq!(VaultBundle::logical_digest(&reopened)?, initial);
-    evidence.offline(&b, false)
 }

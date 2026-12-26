@@ -1,5 +1,5 @@
 use sha2::{Digest, Sha256};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
 use tempfile::TempDir;
@@ -8,54 +8,19 @@ use writer_core::{
 };
 use writer_io::{
     ExportMode, ExportScope, build_export_plan,
-    exchange::{
-        ExchangeError, FidelityStatus, export_native_exchange_bundle,
-        import_native_exchange_bundle, read_textbundle, write_textbundle,
-    },
+    exchange::{export_native_exchange_bundle, import_native_exchange_bundle},
     external_folder::{ExternalFolderError, ExternalFolderMount, ExternalSyncEvent},
     html_rtf::{render_html, render_rtf},
     render_export_ir,
 };
 
-/// T14: TextBundle v2 roundtrip (preserving unknown vendor metadata & rejecting symlinks),
-/// Native I06 Exchange Bundle lossless roundtrip (Unicode, order, objects, asset SHA-256),
+/// T14: Native I06 Exchange Bundle lossless roundtrip (Unicode, order, objects, asset SHA-256),
 /// and E02 HTML/RTF export with explicit RTF table degradation warning.
 #[test]
-fn t14_textbundle_native_exchange_and_html_rtf_export() {
+fn t14_native_exchange_and_html_rtf_export() {
     let dir = TempDir::new().unwrap();
 
-    // 1. TextBundle v2 with unknown metadata & asset
-    let tb_dir = dir.path().join("sample.textbundle");
-    let mut tb_assets = BTreeMap::new();
-    tb_assets.insert("photo.png".into(), b"png-bytes-123".to_vec());
-    let mut extra = BTreeMap::new();
-    extra.insert(
-        "com.example.custom".into(),
-        serde_json::json!({"tag": "preserved"}),
-    );
-    write_textbundle(&tb_dir, "# 雨中\n正文与图片", &tb_assets, extra).unwrap();
-
-    let loaded_tb = read_textbundle(&tb_dir).unwrap();
-    assert_eq!(loaded_tb.info.version, 2);
-    assert_eq!(loaded_tb.text, "# 雨中\n正文与图片");
-    assert_eq!(loaded_tb.assets.get("photo.png").unwrap(), b"png-bytes-123");
-    assert!(loaded_tb.info.extra.contains_key("com.example.custom"));
-    assert_eq!(loaded_tb.report.status, FidelityStatus::Exact);
-
-    // Unsafe path traversal rejected
-    let mut bad_assets = BTreeMap::new();
-    bad_assets.insert("../escape.txt".into(), b"bad".to_vec());
-    assert!(matches!(
-        write_textbundle(
-            dir.path().join("bad.textbundle"),
-            "x",
-            &bad_assets,
-            BTreeMap::new()
-        ),
-        Err(ExchangeError::UnsafePath(_))
-    ));
-
-    // 2. Native I06 lossless exchange bundle roundtrip
+    // 1. Native I06 lossless exchange bundle roundtrip
     let mut s1 = SheetSnapshot::new(
         SheetId("s-1".into()),
         GroupId("g-1".into()),
@@ -116,10 +81,9 @@ fn t14_textbundle_native_exchange_and_html_rtf_export() {
     assert!(rtf.warnings[0].contains("RTF table fidelity"));
 }
 
-/// T15: External Folders concurrent edits, clean reload, conflict preservation (no silent overwrite),
-/// untouched file non-rewrite, and unmounted directory safety.
+/// T15: External Folders clean reload and unmounted directory safety.
 #[test]
-fn t15_external_folder_sync_conflict_and_unmount_safety() {
+fn t15_external_folder_sync_and_unmount_safety() {
     let dir = TempDir::new().unwrap();
     let file_path = dir.path().join("chapter1.md");
     fs::write(&file_path, "# Chapter 1\nOriginal text").unwrap();
@@ -131,37 +95,18 @@ fn t15_external_folder_sync_conflict_and_unmount_safety() {
         "# Chapter 1\nOriginal text"
     );
 
-    // 1. Clean buffer: untouched file is never rewritten by save_if_dirty
-    assert!(!mount.save_if_dirty(rel).unwrap());
-
-    // 2. External editor modifies disk while buffer is clean -> reloads seamlessly
+    // 1. External editor modifies disk while buffer is clean -> reloads seamlessly
     fs::write(&file_path, "# Chapter 1\nExternal v2").unwrap();
     assert_eq!(
         mount.poll_external_change(rel).unwrap(),
         ExternalSyncEvent::ReloadedClean("# Chapter 1\nExternal v2".into())
     );
-
-    // 3. Local buffer becomes dirty AND external editor also modifies disk -> conflict preserved!
-    mount.edit_in_memory(rel, "# Chapter 1\nLocal v3");
-    fs::write(&file_path, "# Chapter 1\nExternal v3").unwrap();
     assert_eq!(
         mount.poll_external_change(rel).unwrap(),
-        ExternalSyncEvent::ConflictDetected {
-            disk_content: "# Chapter 1\nExternal v3".into(),
-            local_content: "# Chapter 1\nLocal v3".into(),
-        }
-    );
-    // Attempting to save dirty buffer MUST fail with Conflict and NOT overwrite disk
-    assert!(matches!(
-        mount.save_if_dirty(rel),
-        Err(ExternalFolderError::Conflict { .. })
-    ));
-    assert_eq!(
-        fs::read_to_string(&file_path).unwrap(),
-        "# Chapter 1\nExternal v3"
+        ExternalSyncEvent::Unchanged
     );
 
-    // 4. Unmounted / missing root directory returns RootUnavailable instead of deleting tracked sheets
+    // 2. Unmounted / missing root directory returns RootUnavailable instead of deleting tracked sheets
     fs::remove_dir_all(dir.path()).unwrap();
     assert!(matches!(
         mount.scan(),

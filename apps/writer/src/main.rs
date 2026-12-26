@@ -14,7 +14,6 @@ mod capture;
 mod cli;
 mod commands;
 mod delivery;
-mod dotlottie_cleanup;
 mod fonts;
 mod history;
 mod library_view;

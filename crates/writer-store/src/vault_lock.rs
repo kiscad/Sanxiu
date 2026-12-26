@@ -2,18 +2,10 @@
 //! inode so aliases and a crash cannot leave a stale lock file. SQLite's own
 //! short write transactions do not protect a long-lived editor snapshot.
 use crate::schema::StoreError;
-use std::collections::HashMap;
-use std::fs::{File, TryLockError};
+use std::fs::{self, File, TryLockError};
 use std::path::Path;
-use std::sync::{Arc, Mutex, OnceLock, Weak};
 
-#[cfg(unix)]
-type Key = (u64, u64);
-#[cfg(not(unix))]
-type Key = std::path::PathBuf;
-
-/// An exclusive directory lock. Only the shared writer lease participates in
-/// HELD. A cleaner must never share its lock with an in-process writer.
+/// An exclusive directory lock.
 pub(crate) struct Lease(File);
 
 impl Lease {
@@ -31,10 +23,6 @@ impl Lease {
         let locked = self.0.metadata()?;
         Ok(current.is_dir() && (current.dev(), current.ino()) == (locked.dev(), locked.ino()))
     }
-
-    pub(crate) fn directory(&self) -> &File {
-        &self.0
-    }
 }
 
 impl Drop for Lease {
@@ -45,78 +33,55 @@ impl Drop for Lease {
     }
 }
 
-pub(crate) fn acquire(root: &Path, independent: bool) -> Result<Arc<Lease>, StoreError> {
-    static HELD: OnceLock<Mutex<HashMap<Key, Weak<Lease>>>> = OnceLock::new();
-    let file = File::open(root)?;
-    #[cfg(unix)]
-    let key = {
-        use std::os::unix::fs::MetadataExt;
-        let meta = file.metadata()?;
-        (meta.dev(), meta.ino())
-    };
-    #[cfg(not(unix))]
-    let key = root.canonicalize()?;
-    let mut held = HELD.get_or_init(Default::default).lock().unwrap();
-    if let Some(lease) = held.get(&key).and_then(Weak::upgrade) {
-        // Short repository connections and secondary internal handles may
-        // participate in this process's lease, but never a new desktop owner.
-        return if independent {
-            Err(StoreError::VaultBusy)
-        } else {
-            Ok(lease)
-        };
+/// Return the machine-local vault identity for a Plan B library.
+pub fn vault_local_id(vault_root: &Path) -> Result<String, StoreError> {
+    if let Some(w) = crate::file_library::Writer::active_for(vault_root) {
+        return Ok(w.snapshot()?.sync_local_id().to_owned());
     }
-    // Classify backups even when busy. The desktop's ordinary busy-vault
-    // preview would otherwise bypass backup verification.
-    crate::backup::reject_snapshot_as_vault(root)?;
-    let lease = Arc::new(Lease::lock(file)?);
-    let db = root.join("library.sqlite");
-    if let Ok(meta) = db.symlink_metadata() {
-        if !meta.is_file() {
-            return Err(StoreError::IntegrityFailed(
-                "unsafe vault database path".into(),
-            ));
-        }
-        #[cfg(unix)]
-        if std::os::unix::fs::MetadataExt::nlink(&meta) != 1 {
-            return Err(StoreError::IntegrityFailed(
-                "database has multiple hard links".into(),
-            ));
-        }
+    if let Ok(snap) = crate::file_library::Snapshot::open(vault_root) {
+        return Ok(snap.sync_local_id().to_owned());
     }
-    held.retain(|_, file| file.strong_count() > 0);
-    held.insert(key, Arc::downgrade(&lease));
-    Ok(lease)
+    Ok(crate::file_library::fast::FastView::open(vault_root)?
+        .instance_id()
+        .to_owned())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
+fn is_lower_hex(s: &str, n: usize) -> bool {
+    s.len() == n
+        && s.bytes()
+            .all(|b| b.is_ascii_digit() || matches!(b, b'a'..=b'f'))
+}
 
-    #[test]
-    fn inherited_descriptor_cannot_extend_the_last_writer_lease() {
-        let root = tempfile::tempdir().unwrap();
-        let writer = acquire(root.path(), true).unwrap();
-        let connection = acquire(root.path(), false).unwrap();
-        let inherited = writer.0.try_clone().unwrap();
-        drop(writer);
-        assert!(matches!(
-            acquire(root.path(), true),
-            Err(StoreError::VaultBusy)
-        ));
-        let competing = File::open(root.path()).unwrap();
-        assert!(matches!(
-            competing.try_lock(),
-            Err(TryLockError::WouldBlock)
-        ));
-        drop(connection);
-        let reopened = acquire(root.path(), true).unwrap();
-        drop(inherited);
-        assert!(matches!(
-            competing.try_lock(),
-            Err(TryLockError::WouldBlock)
-        ));
-        drop(reopened);
-        competing.try_lock().unwrap();
+/// Opening a repository in the vault picker must not initialize an empty
+/// library beside its commits. Only examine names on first creation.
+pub fn contains_repository_files(path: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(path) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(name) = name.to_str() else {
+            continue;
+        };
+        let Some((version, rest)) = name.split_once('-') else {
+            continue;
+        };
+        let Some((namespace, payload)) = rest.split_once('-') else {
+            continue;
+        };
+        if !is_lower_hex(namespace, 16) {
+            continue;
+        }
+        match version {
+            "01" | "04" if payload.ends_with(".bundle") => return true,
+            "02" if payload
+                .strip_suffix(".object")
+                .is_some_and(|s| is_lower_hex(s, 64)) =>
+            {
+                return true;
+            }
+            _ => (),
+        }
     }
+    false
 }

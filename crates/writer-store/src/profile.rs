@@ -44,14 +44,6 @@ impl Profile {
         }
     }
 
-    pub fn cache_name(self) -> &'static str {
-        if self.is_dev() {
-            ".sync-cache-dev"
-        } else {
-            ".sync-cache"
-        }
-    }
-
     pub fn config_dir(self) -> Option<PathBuf> {
         self.directory("XDG_CONFIG_HOME", ".config")
     }

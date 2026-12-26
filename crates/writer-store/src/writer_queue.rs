@@ -9,7 +9,6 @@ use crate::file_library::{
 };
 use crate::library::{WorkspaceExtras, WorkspaceState, persist_workspace};
 use crate::schema::StoreError;
-use sha2::{Digest, Sha256};
 use std::collections::{BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, mpsc};
@@ -120,7 +119,7 @@ impl WriterStore {
         }
         if !root.join("FORMAT").is_file()
             && root.is_dir()
-            && crate::drive::repository::contains_repository_files(root)?
+            && crate::vault_lock::contains_repository_files(root)
         {
             return Err(StoreError::IntegrityFailed(
                 "this folder is a sync repository, not a writable library".into(),
@@ -873,14 +872,6 @@ pub(crate) fn now_unix_secs() -> i64 {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs() as i64)
         .unwrap_or(0)
-}
-
-pub(crate) fn sha256_str(source: &str, objects_json: &str) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(source.as_bytes());
-    hasher.update(b"\x00");
-    hasher.update(objects_json.as_bytes());
-    format!("{:x}", hasher.finalize())
 }
 
 pub(crate) fn remap_objects(objects: &mut [InlineObject]) {

@@ -4,7 +4,7 @@ use crate::code_highlight::{
 };
 use crate::editor_session::{DraftResolved, EditorSession, SlashCommandKind};
 use crate::preview::{
-    image_asset_hash, image_dimensions, is_dotlottie_path, parse_markdown_image_line,
+    image_asset_hash, image_dimensions, parse_markdown_image_line,
     resolve_image_path,
 };
 use crate::projection::{DocumentProjection, ProjectedSegment};
@@ -33,7 +33,7 @@ use writer_core::{
 
 mod asset_paths;
 mod decoration;
-mod dotlottie;
+mod animated_media;
 mod equations;
 mod mermaid;
 mod outline;
@@ -546,10 +546,10 @@ pub struct EditorView {
     math_cache: RefCell<equations::Cache>,
     diagrams: RefCell<mermaid::Cache>,
     asset_paths: RefCell<asset_paths::Lookups>,
-    dotlottie_cache: RefCell<dotlottie::Cache>,
-    dotlottie_viewer: Option<std::path::PathBuf>,
-    dotlottie_viewer_previous: Option<FocusHandle>,
-    dotlottie_viewer_focus: Option<FocusHandle>,
+    animated_media_cache: RefCell<animated_media::Cache>,
+    animated_media_viewer: Option<std::path::PathBuf>,
+    animated_media_viewer_previous: Option<FocusHandle>,
+    animated_media_viewer_focus: Option<FocusHandle>,
     /// Full-window viewer for raster/SVG images inserted in a note.
     image_viewer: Option<std::path::PathBuf>,
     image_viewer_previous: Option<FocusHandle>,
@@ -606,10 +606,10 @@ impl EditorView {
             math_cache: RefCell::default(),
             diagrams: RefCell::default(),
             asset_paths: RefCell::default(),
-            dotlottie_cache: RefCell::default(),
-            dotlottie_viewer: None,
-            dotlottie_viewer_previous: None,
-            dotlottie_viewer_focus: None,
+            animated_media_cache: RefCell::default(),
+            animated_media_viewer: None,
+            animated_media_viewer_previous: None,
+            animated_media_viewer_focus: None,
             image_viewer: None,
             image_viewer_previous: None,
             image_viewer_focus: None,
@@ -2341,7 +2341,7 @@ impl EditorView {
                             .unwrap_or(asset_paths::State::Missing),
                         None => asset_paths::State::from(resolve_image_path(&parsed_img.src)),
                     };
-                    let is_dotlottie = is_dotlottie_path(std::path::Path::new(&parsed_img.src));
+                    let maybe_animated = animated_media::might_be_animated(&parsed_img.src);
                     let is_remote = parsed_img.src.starts_with("http://")
                         || parsed_img.src.starts_with("https://");
 
@@ -2372,186 +2372,195 @@ impl EditorView {
                         }));
 
                     if let asset_paths::State::Ready(path) = resolved {
-                        if is_dotlottie {
-                            // Drop the mutable borrow before reading the displayed frame.
-                            let metadata_state = {
-                                let mut cache = self.dotlottie_cache.borrow_mut();
-                                cache.lookup_metadata(&path, cx)
-                            };
-                            match metadata_state {
-                                dotlottie::MetadataState::Ready(animation) => {
-                                    let display = self.dotlottie_cache.borrow().display(&path);
-                                    let playing = display.playing;
-                                    let frame_width = (max_width - 22.0).max(1.0);
-                                    let frame_height = frame_width * animation.height as f32
-                                        / animation.width as f32;
-                                    let frame = if let Some(preview) = display.image {
-                                        img(preview)
-                                            .id(ElementId::Name(
-                                                format!("dotlottie-preview-image-{idx}").into(),
-                                            ))
-                                            .w_full()
-                                            .h_full()
-                                            .object_fit(ObjectFit::Contain)
-                                            .rounded(px(4.0))
-                                            .into_any_element()
-                                    } else {
-                                        div()
-                                            .text_xs()
-                                            .text_color(preview_muted)
-                                            .child(if display.failed {
-                                                self.tr(
-                                                    "dotLottie preview unavailable",
-                                                    "dotLottie 预览不可用",
-                                                )
-                                            } else if display.limited {
-                                                self.tr("Open to view animation", "打开以查看动画")
-                                            } else {
-                                                self.tr("Loading animation…", "正在载入动图…")
-                                            })
-                                            .into_any_element()
-                                    };
-                                    let active = self.dotlottie_viewer.is_none();
-                                    let bounds = dotlottie::fit(
-                                        &animation,
-                                        frame_width,
-                                        frame_height,
-                                        window.scale_factor(),
-                                        false,
-                                    );
-                                    let visible = display.visible;
-                                    let area = div()
-                                        .w_full()
-                                        .h(px(frame_height))
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .child(frame);
-                                    card = card.child(
-                                        div().w_full().child(area).on_children_prepainted(
-                                            move |children, w, _| {
-                                                if active
-                                                    && children.first().is_some_and(|b| {
-                                                        b.intersects(&w.content_mask().bounds)
-                                                    })
-                                                {
-                                                    visible.set(Some(bounds));
-                                                }
-                                            },
-                                        ),
-                                    );
-                                    let player_path = path.clone();
-                                    let play_label = if playing { "Pause" } else { "Play" };
-                                    let play_label_zh = if playing { "暂停" } else { "播放" };
-                                    let frame_status = format!(
-                                        "Frame {}/{}",
-                                        display.current, animation.total_frames
-                                    );
-                                    let mut controls = div()
+                        let animated_ready = if maybe_animated {
+                            match self.animated_media_cache.borrow_mut().lookup_metadata(&path, cx)
+                            {
+                                animated_media::MetadataState::Ready(info) => Some(info),
+                                animated_media::MetadataState::Pending
+                                | animated_media::MetadataState::Static => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some(media) = animated_ready {
+                            if let Some(display) = self.animated_media_cache.borrow().display(&path) {
+                                let playing = display.playing;
+                                let is_step_svg = media.kind == animated_media::MediaKind::StepSvg;
+                                let frame_width = (max_width - 22.0).max(1.0);
+                                let frame_height = frame_width * media.height as f32
+                                    / media.width.max(1) as f32;
+                                let frame = if let Some(preview) = display.image {
+                                    img(preview)
                                         .id(ElementId::Name(
-                                            format!("dotlottie-controls-{idx}").into(),
+                                            format!("animated-media-preview-{idx}").into(),
                                         ))
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .gap(px(6.0))
+                                        .w_full()
+                                        .h_full()
+                                        .object_fit(ObjectFit::Contain)
+                                        .rounded(px(4.0))
+                                        .into_any_element()
+                                } else {
+                                    div()
                                         .text_xs()
-                                        .child(div().text_color(preview_muted).child(frame_status));
-                                    for (label, label_zh, action) in [
-                                        ("◀", "上一帧", dotlottie::Action::Previous),
-                                        (play_label, play_label_zh, dotlottie::Action::Toggle),
-                                        ("▶", "下一帧", dotlottie::Action::Next),
-                                    ] {
-                                        let key = player_path.clone();
-                                        controls = controls.child(
-                                            div()
-                                                .id(ElementId::Name(
-                                                    format!("dotlottie-control-{idx}-{label}")
-                                                        .into(),
-                                                ))
-                                                .role(Role::Button)
-                                                .aria_label(self.tr(label, label_zh))
-                                                .px(px(8.0))
-                                                .py(px(3.0))
-                                                .rounded(px(4.0))
-                                                .bg(preview_border)
-                                                .cursor_pointer()
-                                                .on_editor_action(cx.listener(
-                                                    move |this, _, _, cx| {
-                                                        cx.stop_propagation();
-                                                        this.dotlottie_cache
-                                                            .get_mut()
-                                                            .act(&key, action);
-                                                        cx.notify();
-                                                    },
-                                                ))
-                                                .child(self.tr(label, label_zh)),
-                                        );
+                                        .text_color(preview_muted)
+                                        .child(if display.failed {
+                                            self.tr("Preview unavailable", "预览不可用")
+                                        } else if display.limited {
+                                            self.tr("Open to view animation", "打开以查看动画")
+                                        } else {
+                                            self.tr("Loading animation…", "正在载入动图…")
+                                        })
+                                        .into_any_element()
+                                };
+                                let active = self.animated_media_viewer.is_none();
+                                let bounds = animated_media::fit(
+                                    &media,
+                                    frame_width,
+                                    frame_height,
+                                    window.scale_factor(),
+                                    false,
+                                );
+                                let visible = display.visible;
+                                let area = div()
+                                    .w_full()
+                                    .h(px(frame_height))
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(frame);
+                                card = card.child(
+                                    div().w_full().child(area).on_children_prepainted(
+                                        move |children, w, _| {
+                                            if active
+                                                && children.first().is_some_and(|b| {
+                                                    b.intersects(&w.content_mask().bounds)
+                                                })
+                                            {
+                                                visible.set(Some(bounds));
+                                            }
+                                        },
+                                    ),
+                                );
+                                let player_path = path.clone();
+                                let play_label = if playing { "Pause" } else { "Play" };
+                                let play_label_zh = if playing { "暂停" } else { "播放" };
+                                let status_text = if is_step_svg {
+                                    match media.step_label(display.current.saturating_sub(1)) {
+                                        Some(label) => format!(
+                                            "Step {}/{} · {}",
+                                            display.current, media.total_frames, label
+                                        ),
+                                        None => format!(
+                                            "Step {}/{}",
+                                            display.current, media.total_frames
+                                        ),
                                     }
+                                } else {
+                                    format!("Frame {}/{}", display.current, media.total_frames)
+                                };
+                                let mut controls = div()
+                                    .id(ElementId::Name(
+                                        format!("animated-media-controls-{idx}").into(),
+                                    ))
+                                    .flex()
+                                    .flex_wrap()
+                                    .items_center()
+                                    .justify_center()
+                                    .gap(px(6.0))
+                                    .text_xs()
+                                    .child(div().text_color(preview_muted).child(status_text));
+                                let (prev_zh, next_zh) = if is_step_svg {
+                                    ("上一步", "下一步")
+                                } else {
+                                    ("上一帧", "下一帧")
+                                };
+                                for (label, label_zh, action) in [
+                                    ("◀", prev_zh, animated_media::Action::Previous),
+                                    (play_label, play_label_zh, animated_media::Action::Toggle),
+                                    ("▶", next_zh, animated_media::Action::Next),
+                                ] {
                                     let key = player_path.clone();
                                     controls = controls.child(
                                         div()
                                             .id(ElementId::Name(
-                                                format!("dotlottie-expand-{idx}").into(),
+                                                format!("animated-media-ctrl-{idx}-{label}").into(),
                                             ))
-                                            .debug_selector(|| format!("dotlottie-expand-{idx}"))
                                             .role(Role::Button)
-                                            .aria_label(self.tr("Maximize", "最大化"))
+                                            .aria_label(self.tr(label, label_zh))
                                             .px(px(8.0))
                                             .py(px(3.0))
                                             .rounded(px(4.0))
                                             .bg(preview_border)
                                             .cursor_pointer()
-                                            .on_editor_action(cx.listener(
-                                                move |this, _, window, cx| {
-                                                    cx.stop_propagation();
-                                                    this.dotlottie_viewer = Some(key.clone());
-                                                    this.dotlottie_viewer_previous =
-                                                        window.focused(cx).or_else(|| {
-                                                            Some(
-                                                                this.session
-                                                                    .read(cx)
-                                                                    .focus_handle
-                                                                    .clone(),
-                                                            )
-                                                        });
-                                                    let focus = cx.focus_handle();
-                                                    window.focus(&focus, cx);
-                                                    this.dotlottie_viewer_focus = Some(focus);
-                                                    cx.notify();
-                                                },
-                                            ))
-                                            .child(self.tr("Open", "打开")),
-                                    );
-                                    card = card.child(controls);
-                                }
-                                dotlottie::MetadataState::Pending => {
-                                    card = card.child(
-                                        div()
-                                            .px(px(12.0))
-                                            .py(px(18.0))
-                                            .text_xs()
-                                            .text_color(preview_muted)
-                                            .child(self.tr(
-                                                "Preparing dotLottie metadata…",
-                                                "正在准备 dotLottie 元数据…",
-                                            )),
+                                            .on_editor_action(cx.listener(move |this, _, _, cx| {
+                                                cx.stop_propagation();
+                                                this.animated_media_cache
+                                                    .get_mut()
+                                                    .act(&key, action);
+                                                cx.notify();
+                                            }))
+                                            .child(self.tr(label, label_zh)),
                                     );
                                 }
-                                dotlottie::MetadataState::Failed => {
-                                    card = card.child(
-                                        div()
-                                            .px(px(12.0))
-                                            .py(px(18.0))
-                                            .text_xs()
-                                            .text_color(preview_muted)
-                                            .child(self.tr(
-                                                "Invalid dotLottie v2 asset",
-                                                "dotLottie v2 资源无效",
-                                            )),
-                                    );
-                                }
+                                let speed_key = player_path.clone();
+                                controls = controls.child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("animated-media-speed-{idx}").into(),
+                                        ))
+                                        .role(Role::Button)
+                                        .aria_label(self.tr("Playback speed", "播放倍速"))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(preview_border)
+                                        .cursor_pointer()
+                                        .on_editor_action(cx.listener(move |this, _, _, cx| {
+                                            cx.stop_propagation();
+                                            this.animated_media_cache
+                                                .get_mut()
+                                                .act(&speed_key, animated_media::Action::CycleSpeed);
+                                            cx.notify();
+                                        }))
+                                        .child(display.speed.label()),
+                                );
+                                let key = player_path.clone();
+                                controls = controls.child(
+                                    div()
+                                        .id(ElementId::Name(
+                                            format!("animated-media-expand-{idx}").into(),
+                                        ))
+                                        .debug_selector(|| format!("animated-media-expand-{idx}"))
+                                        .role(Role::Button)
+                                        .aria_label(self.tr("Maximize", "最大化"))
+                                        .px(px(8.0))
+                                        .py(px(3.0))
+                                        .rounded(px(4.0))
+                                        .bg(preview_border)
+                                        .cursor_pointer()
+                                        .on_editor_action(cx.listener(
+                                            move |this, _, window, cx| {
+                                                cx.stop_propagation();
+                                                this.animated_media_viewer = Some(key.clone());
+                                                this.animated_media_viewer_previous =
+                                                    window.focused(cx).or_else(|| {
+                                                        Some(
+                                                            this.session
+                                                                .read(cx)
+                                                                .focus_handle
+                                                                .clone(),
+                                                        )
+                                                    });
+                                                let focus = cx.focus_handle();
+                                                window.focus(&focus, cx);
+                                                this.animated_media_viewer_focus = Some(focus);
+                                                cx.notify();
+                                            },
+                                        ))
+                                        .child(self.tr("Open", "打开")),
+                                );
+                                card = card.child(controls);
                             }
                         } else if let Some((natural_width, natural_height)) =
                             self.cached_image_dimensions(&path)
@@ -3172,22 +3181,22 @@ impl EditorView {
         }
     }
 
-    fn dotlottie_viewer_element(
+    fn animated_media_viewer_element(
         &mut self,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let path = self.dotlottie_viewer.clone()?;
-        let Some(preview) = self.dotlottie_cache.borrow().ready(&path) else {
-            self.dotlottie_viewer = None;
-            self.dotlottie_viewer_focus = None;
-            self.dotlottie_viewer_previous = None;
+        let path = self.animated_media_viewer.clone()?;
+        let Some(preview) = self.animated_media_cache.borrow().ready(&path) else {
+            self.animated_media_viewer = None;
+            self.animated_media_viewer_focus = None;
+            self.animated_media_viewer_previous = None;
             cx.notify();
             return None;
         };
-        let display = self.dotlottie_cache.borrow().display(&path);
+        let display = self.animated_media_cache.borrow().display(&path)?;
         let viewport = window.viewport_size();
-        display.visible.set(Some(dotlottie::fit(
+        display.visible.set(Some(animated_media::fit(
             &preview,
             viewport.width.into(),
             (f32::from(viewport.height) - 48.).max(1.),
@@ -3195,15 +3204,16 @@ impl EditorView {
             true,
         )));
         let playing = display.playing;
+        let is_step_svg = preview.kind == animated_media::MediaKind::StepSvg;
         let source = display.image;
-        use dotlottie::Action;
-        let focus = self.dotlottie_viewer_focus.clone()?;
+        use animated_media::Action;
+        let focus = self.animated_media_viewer_focus.clone()?;
         let theme =
             crate::theme::WriterTheme::for_mode(self.dark_theme).with_contrast(self.high_contrast);
         let close = |this: &mut EditorView, w: &mut Window, cx: &mut Context<EditorView>| {
-            this.dotlottie_viewer = None;
-            this.dotlottie_viewer_focus = None;
-            if let Some(previous) = this.dotlottie_viewer_previous.take() {
+            this.animated_media_viewer = None;
+            this.animated_media_viewer_focus = None;
+            if let Some(previous) = this.animated_media_viewer_previous.take() {
                 w.focus(&previous, cx);
             }
             cx.notify();
@@ -3221,10 +3231,18 @@ impl EditorView {
                 .hover(|d| d.bg(theme.bg_button_hover))
                 .on_editor_action(cx.listener(move |this, _, _, cx| {
                     cx.stop_propagation();
-                    this.dotlottie_cache.get_mut().act(&key, action);
+                    this.animated_media_cache.get_mut().act(&key, action);
                     cx.notify();
                 }))
                 .child(label)
+        };
+        let status_text = if is_step_svg {
+            match preview.step_label(display.current.saturating_sub(1)) {
+                Some(label) => format!("Step {}/{} · {}", display.current, preview.total_frames.max(1), label),
+                None => format!("Step {}/{}", display.current, preview.total_frames.max(1)),
+            }
+        } else {
+            format!("Frame {}/{}", display.current, preview.total_frames.max(1))
         };
         let close_path = path.clone();
         let toolbar = div()
@@ -3236,23 +3254,44 @@ impl EditorView {
             .flex_shrink_0()
             .border_b_1()
             .border_color(theme.hairline)
-            .child(button("dotlottie-viewer-first", "首帧", Action::First))
-            .child(button("dotlottie-viewer-prev", "上一帧", Action::Previous))
             .child(button(
-                "dotlottie-viewer-play",
-                if playing { "暂停" } else { "播放" },
+                "media-viewer-first",
+                self.tr("First", if is_step_svg { "首步" } else { "首帧" }),
+                Action::First,
+            ))
+            .child(button(
+                "media-viewer-prev",
+                self.tr("Prev", if is_step_svg { "上一步" } else { "上一帧" }),
+                Action::Previous,
+            ))
+            .child(button(
+                "media-viewer-play",
+                if playing {
+                    self.tr("Pause", "暂停")
+                } else {
+                    self.tr("Play", "播放")
+                },
                 Action::Toggle,
             ))
-            .child(button("dotlottie-viewer-next", "下一帧", Action::Next))
-            .child(button("dotlottie-viewer-last", "末帧", Action::Last))
-            .child(div().text_xs().text_color(theme.fg_muted).child(format!(
-                "Frame {}/{}",
-                display.current,
-                preview.total_frames.max(1)
-            )))
+            .child(button(
+                "media-viewer-next",
+                self.tr("Next", if is_step_svg { "下一步" } else { "下一帧" }),
+                Action::Next,
+            ))
+            .child(button(
+                "media-viewer-last",
+                self.tr("Last", if is_step_svg { "末步" } else { "末帧" }),
+                Action::Last,
+            ))
+            .child(button(
+                "media-viewer-speed",
+                display.speed.label(),
+                Action::CycleSpeed,
+            ))
+            .child(div().text_xs().text_color(theme.fg_muted).child(status_text))
             .child(
                 div()
-                    .id("dotlottie-viewer-close")
+                    .id("media-viewer-close")
                     .role(Role::Button)
                     .aria_label(self.tr("Close", "关闭"))
                     .px(px(10.))
@@ -3262,7 +3301,7 @@ impl EditorView {
                     .hover(|d| d.bg(theme.bg_button_hover))
                     .on_editor_action(cx.listener(move |this, _, w, cx| {
                         cx.stop_propagation();
-                        if this.dotlottie_viewer.as_ref() == Some(&close_path) {
+                        if this.animated_media_viewer.as_ref() == Some(&close_path) {
                             close(this, w, cx);
                         }
                     }))
@@ -3288,9 +3327,9 @@ impl EditorView {
                 .into_any_element(),
         };
         let panel = div()
-            .id("dotlottie-viewer")
+            .id("animated-media-viewer")
             .role(Role::Dialog)
-            .aria_label(self.tr("dotLottie animation", "dotLottie 动画"))
+            .aria_label(self.tr("Interactive animation", "交互动图"))
             .absolute()
             .top_0()
             .left_0()
@@ -3313,7 +3352,7 @@ impl EditorView {
                     "space" => Action::Toggle,
                     _ => return,
                 };
-                this.dotlottie_cache.get_mut().act(&path, action);
+                this.animated_media_cache.get_mut().act(&path, action);
                 cx.notify();
             }))
             .child(toolbar)
@@ -3545,12 +3584,12 @@ impl Render for EditorView {
                 cache.begin();
                 cache.finish(cx);
                 this.diagrams.get_mut().finish(cx);
-                this.dotlottie_cache.get_mut().release(cx);
+                this.animated_media_cache.get_mut().release(cx);
             })
             .detach();
             cx.observe_window_visibility(window, |view, visibility, _, cx| {
                 if !visibility.is_visible() {
-                    view.dotlottie_cache.get_mut().suspend(cx);
+                    view.animated_media_cache.get_mut().suspend(cx);
                 }
                 cx.notify();
             })
@@ -3575,10 +3614,10 @@ impl Render for EditorView {
             self.folded_keys.clear();
             self.rail_folds.clear();
             self.viewer = None;
-            self.dotlottie_cache.get_mut().release(cx);
-            self.dotlottie_viewer = None;
-            self.dotlottie_viewer_previous = None;
-            self.dotlottie_viewer_focus = None;
+            self.animated_media_cache.get_mut().release(cx);
+            self.animated_media_viewer = None;
+            self.animated_media_viewer_previous = None;
+            self.animated_media_viewer_focus = None;
             self.image_viewer = None;
             self.image_viewer_previous = None;
             self.image_viewer_focus = None;
@@ -4350,15 +4389,15 @@ impl Render for EditorView {
             );
         }
 
-        if self.dotlottie_cache.get_mut().has_entries() {
+        if self.animated_media_cache.get_mut().has_entries() {
             // Prepaint supplies clipped bounds, including duplicate uses of a
             // single asset. Only then decide which players need another frame.
             cx.defer_in(window, |view, window, cx| {
-                view.dotlottie_cache.get_mut().finish(window, cx)
+                view.animated_media_cache.get_mut().finish(window, cx)
             });
         }
         root.children(self.diagram_viewer(window, cx))
-            .children(self.dotlottie_viewer_element(window, cx))
+            .children(self.animated_media_viewer_element(window, cx))
             .children(self.image_viewer_element(window, cx))
     }
 }

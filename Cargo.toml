@@ -6,9 +6,7 @@ members = [
     "crates/writer-io",
     "crates/writer-store",
     "crates/writer-ui",
-    "xtask",
 ]
-exclude = ["vendor/dotlottie-rs"]
 
 [workspace.package]
 version = "0.1.0"
@@ -17,25 +15,7 @@ license = "MIT OR Apache-2.0"
 
 [workspace.dependencies]
 async-io = "2.6"
-gpui-kit = { version = "=0.13.0", features = [
-    "tree-sitter",
-    "tree-sitter-rust",
-    "tree-sitter-python",
-    "tree-sitter-javascript",
-    "tree-sitter-typescript",
-    "tree-sitter-tsx",
-    "tree-sitter-go",
-    "tree-sitter-c",
-    "tree-sitter-cpp",
-    "tree-sitter-java",
-    "tree-sitter-bash",
-    "tree-sitter-html",
-    "tree-sitter-css",
-    "tree-sitter-sql",
-    "tree-sitter-toml",
-    "tree-sitter-yaml",
-    "tree-sitter-markdown",
-] }
+gpui-kit = "=0.13.0"
 latex-rust = "=3.0.3"
 ropey = "1.6"
 unicode-segmentation = "1.12"
@@ -48,7 +28,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 uuid = { version = "1.11", features = ["v4", "serde"] }
 tempfile = "3.14"
-syntect = { version = "5.3", default-features = false, features = ["parsing", "default-syntaxes", "regex-fancy"] }
+syntect = { version = "5.3", default-features = false, features = ["parsing", "regex-fancy"] }
 two-face = { version = "0.4", default-features = false, features = ["syntect-fancy"] }
 
 writer-core = { path = "crates/writer-core" }

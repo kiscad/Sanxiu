@@ -1,10 +1,9 @@
 //! D07-D09 Pure Statistics, Writing Goals, and Session History calculation module.
 //! Shared by live counter, Dashboard Progress, Goals, and Export scope preview.
 
-use crate::model::{Revision, SheetId, SheetSnapshot};
+use crate::model::SheetSnapshot;
 use crate::xl::{BlockKind, InlineSpanKind, parse_xl};
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, HashSet};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// D07: Computed text statistics for a sheet or selection.
@@ -195,142 +194,10 @@ pub enum GoalDirection {
     AtMost,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub enum GoalUnit {
-    Characters,
-    Words,
-    Pages,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct WritingGoal {
-    pub unit: GoalUnit,
-    pub target: usize,
-    pub direction: GoalDirection,
-    pub remaining_writing_days: usize,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum GoalProgress {
-    /// Positive daily suggestion: `ceil(max(target - done, 0) / remaining_writing_days)`.
-    DailyTarget {
-        remaining: usize,
-        suggested_per_day: usize,
-    },
-    /// Deadline reached with 0 writing days left.
-    Due { remaining: usize },
-    /// For `AtMost`: remaining budget before exceeding limit.
-    RemainingQuota { quota_left: isize },
-}
-
-impl WritingGoal {
-    pub fn evaluate(&self, current: usize) -> GoalProgress {
-        match self.direction {
-            GoalDirection::AtMost => GoalProgress::RemainingQuota {
-                quota_left: self.target as isize - current as isize,
-            },
-            GoalDirection::AtLeast | GoalDirection::About => {
-                let remaining = self.target.saturating_sub(current);
-                if self.remaining_writing_days == 0 {
-                    GoalProgress::Due { remaining }
-                } else {
-                    let suggested_per_day = remaining.div_ceil(self.remaining_writing_days);
-                    GoalProgress::DailyTarget {
-                        remaining,
-                        suggested_per_day,
-                    }
-                }
-            }
-        }
-    }
-}
-
-/// D09: Session history tracker recording net writing delta per local day,
-/// deduplicated by transaction ID, never creating empty-day records.
-#[derive(Debug, Default, Clone, Serialize, Deserialize)]
-pub struct SessionHistory {
-    /// Map from `YYYY-MM-DD` local date string to net delta written that day.
-    days: BTreeMap<String, isize>,
-    seen_tx_ids: HashSet<String>,
-}
-
-impl SessionHistory {
-    pub fn new() -> Self {
-        Self::default()
-    }
-
-    /// Record an editing delta for a transaction. Duplicate `tx_id` is ignored.
-    /// Undo simply submits a negative delta with its own `tx_id`.
-    pub fn record_edit(&mut self, local_date: &str, tx_id: &str, net_delta: isize) {
-        if net_delta == 0 || !self.seen_tx_ids.insert(tx_id.to_string()) {
-            return;
-        }
-        let entry = self.days.entry(local_date.to_string()).or_insert(0);
-        *entry += net_delta;
-    }
-
-    pub fn delete_session(&mut self, local_date: &str) -> bool {
-        self.days.remove(local_date).is_some()
-    }
-
-    pub fn sessions(&self) -> &BTreeMap<String, isize> {
-        &self.days
-    }
-
-    pub fn best_day(&self) -> Option<(&str, isize)> {
-        self.days
-            .iter()
-            .max_by_key(|(_, v)| **v)
-            .map(|(k, v)| (k.as_str(), *v))
-    }
-
-    pub fn average_per_active_day(&self) -> f64 {
-        if self.days.is_empty() {
-            return 0.0;
-        }
-        let sum: isize = self.days.values().sum();
-        sum as f64 / self.days.len() as f64
-    }
-
-    /// Export full session history to CSV (`date,net_delta`).
-    pub fn to_csv(&self) -> String {
-        let mut out = String::from("date,net_delta\n");
-        for (date, delta) in &self.days {
-            out.push_str(&format!("{date},{delta}\n"));
-        }
-        out
-    }
-}
-
-/// D06: Revision-bound proofreading suggestion. Stale suggestions cannot be applied.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct ProofreadSuggestion {
-    pub id: String,
-    pub sheet_id: SheetId,
-    pub expected_rev: Revision,
-    pub category: String,
-    pub byte_start: usize,
-    pub byte_end: usize,
-    pub expected_snippet: String,
-    pub replacement: String,
-    pub message: String,
-}
-
-impl ProofreadSuggestion {
-    /// Verify that this suggestion still matches the sheet's current revision and snippet.
-    pub fn is_applicable(&self, snapshot: &SheetSnapshot) -> bool {
-        if snapshot.id != self.sheet_id || snapshot.rev != self.expected_rev {
-            return false;
-        }
-        let src = snapshot.text_string();
-        src.get(self.byte_start..self.byte_end) == Some(self.expected_snippet.as_str())
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::GroupId;
+    use crate::model::{GroupId, SheetId};
 
     #[test]
     fn outline_markers_task_states_and_quotes_do_not_advance_writing_goals() {
@@ -364,64 +231,7 @@ mod tests {
     }
 
     #[test]
-    fn t13_goals_sessions_csv_and_stale_suggestion_guard() {
-        // Goal: remaining 101 across 2 writable days -> daily suggestion = ceil(101/2) = 51
-        let goal = WritingGoal {
-            unit: GoalUnit::Words,
-            target: 101,
-            direction: GoalDirection::AtLeast,
-            remaining_writing_days: 2,
-        };
-        assert_eq!(
-            goal.evaluate(0),
-            GoalProgress::DailyTarget {
-                remaining: 101,
-                suggested_per_day: 51
-            }
-        );
-
-        // Zero writable days -> Due
-        let due_goal = WritingGoal {
-            remaining_writing_days: 0,
-            ..goal.clone()
-        };
-        assert_eq!(due_goal.evaluate(50), GoalProgress::Due { remaining: 51 });
-
-        // Session history: deduplicates tx, corrects undo, never creates empty days, exports CSV
-        let mut hist = SessionHistory::new();
-        hist.record_edit("2026-12-14", "tx-1", 40);
-        hist.record_edit("2026-12-14", "tx-1", 40); // duplicate ignored
-        hist.record_edit("2026-12-14", "tx-undo", -10);
-        // Skip 2026-12-15 (no writing -> must NOT appear)
-        hist.record_edit("2026-12-16", "tx-2", 60);
-
-        assert_eq!(hist.sessions().len(), 2);
-        assert_eq!(hist.sessions().get("2026-12-14"), Some(&30));
-        assert_eq!(hist.sessions().get("2026-12-15"), None);
-        assert_eq!(hist.best_day(), Some(("2026-12-16", 60)));
-        assert_eq!(
-            hist.to_csv(),
-            "date,net_delta\n2026-12-14,30\n2026-12-16,60\n"
-        );
-
-        // Stale suggestion rejected once sheet revision advances
-        let mut snap = SheetSnapshot::new(SheetId("s1".into()), GroupId("g1".into()), "清晨的船");
-        let suggestion = ProofreadSuggestion {
-            id: "sug-1".into(),
-            sheet_id: snap.id.clone(),
-            expected_rev: Revision(0),
-            category: "风格".into(),
-            byte_start: 0,
-            byte_end: 6,
-            expected_snippet: "清晨".into(),
-            replacement: "拂晓".into(),
-            message: "可选更紧凑用词".into(),
-        };
-        assert!(suggestion.is_applicable(&snap));
-        snap.rev = Revision(1);
-        assert!(!suggestion.is_applicable(&snap));
-
-        // CJK + Latin word count & comment exclusion
+    fn cjk_and_latin_word_count_excludes_comments() {
         let prose = SheetSnapshot::new(
             SheetId("s2".into()),
             GroupId("g1".into()),

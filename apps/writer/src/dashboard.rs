@@ -26,10 +26,6 @@ struct Aggregate {
 }
 
 impl Dashboard {
-    pub(super) fn editing_keyword(&self) -> bool {
-        self.editing.is_some()
-    }
-
     pub(super) fn new(w: &mut Window, cx: &mut Context<WriterWorkspace>) -> Self {
         Self {
             index: None,

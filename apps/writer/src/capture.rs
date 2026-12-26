@@ -150,7 +150,6 @@ pub(super) struct Panel {
     note_filter: Option<Entity<InputState>>,
     filter_author: bool,
     bound: bool,
-    last_check: i64,
     rename: Option<Entity<InputState>>,
     find: Option<Entity<InputState>>,
     citations: Vec<Anchor>,

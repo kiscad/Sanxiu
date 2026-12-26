@@ -35,26 +35,6 @@ pub(crate) fn quarantine_if_mismatched(root: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn authorize_renewal(vault: &Path, old_id: &str, next_id: &str) -> Result<()> {
-    let dir = vault.join(DIRECTORY);
-    if !exists(&dir)? {
-        return Ok(());
-    }
-    let _lock = directory_lock(&dir, true)?;
-    let db = catalog(&dir, true)?;
-    if !bound(&db, old_id)? || vault_identity(vault)? != old_id || Uuid::parse_str(next_id).is_err()
-    {
-        return Err(invalid("capture vault changed"));
-    }
-    // The old ID is still valid until the note transaction commits. If it
-    // never commits, no future user of this path can guess the pending UUID.
-    db.execute(
-        "UPDATE metadata SET vault=?,pending=? WHERE singleton=1",
-        params![old_id, next_id],
-    )?;
-    Ok(())
-}
-
 pub(crate) fn rebind(dir: &Path, id: &str) -> Result<()> {
     if Uuid::parse_str(id).is_err() {
         return Err(invalid("invalid restored owner"));
@@ -116,7 +96,7 @@ pub fn snapshot(root: &Path, target: &Path) -> Result<bool> {
         super::vault_identity(root)?
     } else {
         check_file(&root.join("library.sqlite"))?;
-        crate::drive::VaultBundle::local_id(root)?
+        crate::vault_lock::vault_local_id(root)?
     };
     if !bound(&db, &id)? || target.try_exists()? {
         return Err(invalid("capture snapshot target changed"));
@@ -157,7 +137,7 @@ pub fn snapshot(root: &Path, target: &Path) -> Result<bool> {
     let current_id = if root.join("FORMAT").is_file() {
         super::vault_identity(root)?
     } else {
-        crate::drive::VaultBundle::local_id(root)?
+        crate::vault_lock::vault_local_id(root)?
     };
     if current_id != id {
         return Err(invalid("vault changed during capture backup"));

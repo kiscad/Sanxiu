@@ -2,6 +2,8 @@
 use thiserror::Error;
 
 pub const CURRENT_SCHEMA_VERSION: i64 = 2;
+pub const BUNDLE_VERSION: u32 = 2;
+pub const REPOSITORY_INDEX_VERSION: u32 = 2;
 
 #[derive(Debug, Error)]
 pub enum StoreError {

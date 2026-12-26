@@ -16,8 +16,6 @@ Usage:
   writer sync-status                 Show P2P device info, pairing token, peers & Tailscale scan
   writer verify-vault DIR            Check a local vault without editing
   writer restore-drafts COPY DIR     Reopen a recovery copy in a new, unbound vault
-  writer clean-dotlottie VAULT [--apply]  Preview or remove verified legacy animation previews
-  writer organize-assets VAULT --apply    Move verified attachments into short folders with original names
   writer capture --help              Save, read and transfer local web captures
   writer new-sheet [--group ID]      Insert UTF-8 stdin as a new note
   writer list-sheets [--group ID]    List notes (default group: inbox)
@@ -80,8 +78,6 @@ pub(super) fn run(args: &[OsString]) -> i32 {
         (Some(cmd @ ("import-markdown" | "export-markdown")), args) => {
             return markdown::command(cmd, args);
         }
-        (Some("clean-dotlottie"), args) => return dotlottie_cleanup::command(args),
-        (Some("organize-assets"), args) => return dotlottie_cleanup::organize(args),
         (Some("capture"), args) => return capture::command::command(args),
         (Some("verify-vault"), [dir]) => {
             let Some(dir) = text(dir) else {
@@ -120,7 +116,7 @@ pub(super) fn run(args: &[OsString]) -> i32 {
                 println!("{note:?}");
                 return 0;
             }
-            let Some(target) = text(uri).and_then(writer_store::sync_privacy::parse_deep_link)
+            let Some(target) = text(uri).and_then(writer_store::note_links::parse_deep_link)
             else {
                 eprintln!("rejected invalid or unsafe deep-link");
                 return 1;
