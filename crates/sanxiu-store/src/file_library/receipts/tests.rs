@@ -310,3 +310,60 @@ fn damaged_journal_or_payload_fails_closed() {
     files.blobs.remove(hash);
     assert!(files.load(&before).is_err());
 }
+
+#[test]
+fn legacy_4096_window_journal_loads_and_compacts_to_current_window() {
+    let mut files = Files::default();
+    let mut ledger = Ledger::new("local");
+    let session = ledger.begin().unwrap();
+    let mut all_delivered = Vec::new();
+    for seq in 2..=151u64 {
+        let receipt = issue(&mut ledger, session, Some("s1"), seq);
+        ledger.ack(&receipt.key).unwrap();
+        all_delivered.push(receipt);
+    }
+    let pending_a = issue(&mut ledger, session, Some("s1"), 152);
+    let pending_b = issue(&mut ledger, session, Some("s1"), 153);
+    let mut legacy_root = files.save(&mut ledger);
+
+    // Replace the compacted 1-page delivered list with legacy 3-page delivered list (150 entries: 64 + 64 + 22)
+    // plus the existing pending page, matching what v0.1.0 / v0.1.1 wrote on disk.
+    let pending_page = legacy_root["pages"].as_array().unwrap().last().unwrap().clone();
+    let mut legacy_pages = Vec::new();
+    for chunk in all_delivered.chunks(PAGE) {
+        let bytes = serde_json::to_vec(chunk).unwrap();
+        legacy_pages.push(files.put(&bytes).unwrap());
+    }
+    legacy_pages.push(pending_page);
+    assert_eq!(legacy_pages.len(), 4);
+    legacy_root["pages"] = Value::Array(legacy_pages);
+
+    // Loading the legacy 4096-window journal must succeed and keep the 64 most recent delivered receipts.
+    let mut loaded = files.load(&legacy_root).unwrap();
+    assert_eq!(loaded.pending_count(), 2);
+    assert!(loaded.lookup(&all_delivered[0].key, &all_delivered[0].digest).is_err());
+    let newest = all_delivered.last().unwrap();
+    assert_eq!(
+        loaded.lookup(&newest.key, &newest.digest).unwrap(),
+        Some(newest.clone())
+    );
+    let oldest_kept = &all_delivered[all_delivered.len() - RETAIN_DELIVERED];
+    assert_eq!(
+        loaded.lookup(&oldest_kept.key, &oldest_kept.digest).unwrap(),
+        Some(oldest_kept.clone())
+    );
+
+    // Saving compacts down to 1 delivered page + 1 pending page, and subsequent ack() evicts oldest_kept first.
+    let compacted = files.save(&mut loaded);
+    assert_eq!(compacted["pages"].as_array().unwrap().len(), 2);
+    let mut reloaded = files.load(&compacted).unwrap();
+    reloaded.ack(&pending_a.key).unwrap();
+    assert!(reloaded.lookup(&oldest_kept.key, &oldest_kept.digest).is_err());
+    assert_eq!(
+        reloaded.lookup(&pending_a.key, &pending_a.digest).unwrap(),
+        Some(pending_a)
+    );
+    assert_eq!(reloaded.pending_count(), 1);
+    reloaded.ack(&pending_b.key).unwrap();
+    assert_eq!(reloaded.pending_count(), 0);
+}

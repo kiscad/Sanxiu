@@ -10,6 +10,7 @@ use std::{
 };
 
 pub const RETAIN_DELIVERED: usize = 64;
+const LEGACY_RETAIN_DELIVERED: usize = 4096;
 const PAGE: usize = 64;
 const MAX_JSON: usize = 64 << 20;
 const KIND: &str = "sanxiu-receipts";
@@ -431,10 +432,17 @@ impl Ledger {
             return Err(invalid("inconsistent receipt totals"));
         }
         let pending = usize::try_from(pending).map_err(|_| invalid("too many pending receipts"))?;
-        let delivered = header.acknowledged.min(RETAIN_DELIVERED as u64) as usize;
-        if header.pages.len() != delivered.div_ceil(PAGE) + pending.div_ceil(PAGE) {
-            return Err(invalid("receipt page count mismatch"));
-        }
+        let pending_pages = pending.div_ceil(PAGE);
+        let current_delivered = header.acknowledged.min(RETAIN_DELIVERED as u64) as usize;
+        let legacy_delivered = header.acknowledged.min(LEGACY_RETAIN_DELIVERED as u64) as usize;
+        let delivered_count =
+            if header.pages.len() == current_delivered.div_ceil(PAGE) + pending_pages {
+                current_delivered
+            } else if header.pages.len() == legacy_delivered.div_ceil(PAGE) + pending_pages {
+                legacy_delivered
+            } else {
+                return Err(invalid("receipt page count mismatch"));
+            };
         let mut refs = std::mem::take(&mut header.pages).into_iter();
         let mut known = BTreeSet::new();
         let mut positions = BTreeMap::new();
@@ -479,8 +487,30 @@ impl Ledger {
             }
             Ok(pages)
         };
-        let delivered = read_pages(delivered, false)?;
+        let mut delivered = read_pages(delivered_count, false)?;
         let waiting = read_pages(pending, true)?;
+        if delivered_count > RETAIN_DELIVERED {
+            // Legacy v0.1.0/v0.1.1 vault with a 4096-entry delivered window:
+            // keep the most recent RETAIN_DELIVERED entries in ring-buffer FIFO order
+            // so the next atomic publish compacts delivered receipts down to 1 page.
+            let mut rows: Vec<Receipt> = delivered.entries().cloned().collect();
+            rows.sort_unstable_by(|a, b| (a.sequence, &a.key).cmp(&(b.sequence, &b.key)));
+            let keep = rows.split_off(rows.len() - RETAIN_DELIVERED);
+            let mut ring: Vec<Option<Receipt>> = vec![None; RETAIN_DELIVERED];
+            let base = (header.acknowledged as usize) % RETAIN_DELIVERED;
+            for (i, row) in keep.into_iter().enumerate() {
+                ring[(base + i) % RETAIN_DELIVERED] = Some(row);
+            }
+            let mut compacted = Pages::default();
+            for chunk in ring.chunks_mut(PAGE) {
+                let entries: Vec<Receipt> = chunk.iter_mut().map(|r| r.take().unwrap()).collect();
+                compacted.0.push(Arc::new(Page {
+                    entries,
+                    reference: None,
+                }));
+            }
+            delivered = compacted;
+        }
         // Count pending rows per stream as well as checking each gap. A
         // missing result must never be mistaken for a valid acknowledgement.
         for (&session, streams) in &header.active {
